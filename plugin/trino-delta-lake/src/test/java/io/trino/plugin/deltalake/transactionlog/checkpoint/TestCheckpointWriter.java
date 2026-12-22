@@ -23,6 +23,8 @@ import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.hdfs.HdfsFileSystemFactory;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.deltalake.DeltaLakeColumnMetadata;
 import io.trino.plugin.deltalake.DeltaLakeConfig;
@@ -36,6 +38,7 @@ import io.trino.plugin.deltalake.transactionlog.TransactionEntry;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeJsonFileStatistics;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeParquetFileStatistics;
+import io.trino.plugin.hive.parquet.TrinoParquetDataSource;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.predicate.TupleDomain;
@@ -61,6 +64,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -72,6 +77,7 @@ import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.convertParquetToJsonStatistics;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractPartitionColumns;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.DELETION_VECTORS_FEATURE_NAME;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.addFileEntry;
@@ -95,6 +101,7 @@ import static io.trino.util.DateTimeUtils.parseDate;
 import static java.math.RoundingMode.HALF_UP;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 public class TestCheckpointWriter
 {
@@ -1039,6 +1046,114 @@ public class TestCheckpointWriter
         }
     }
 
+    @Test
+    public void testSidecarWriteReadRoundtrip()
+            throws IOException
+    {
+        MetadataEntry metadataEntry = new MetadataEntry(
+                "metadataId",
+                "metadataName",
+                "metadataDescription",
+                new MetadataEntry.Format("parquet", ImmutableMap.of()),
+                """
+                {
+                  "type": "struct",
+                  "fields": [
+                    {"name": "part_key", "type": "integer", "nullable": true, "metadata": {}},
+                    {"name": "l", "type": "long", "nullable": true, "metadata": {}},
+                    {"name": "str", "type": "string", "nullable": true, "metadata": {}}
+                  ]
+                }""",
+                ImmutableList.of("part_key"),
+                ImmutableMap.of("delta.checkpointPolicy", "v2"),
+                1000);
+        ProtocolEntry protocolEntry = new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("v2Checkpoint")), Optional.of(ImmutableSet.of("v2Checkpoint")));
+        AddFileEntry addFileEntry = new AddFileEntry(
+                "part_key=7/addFilePath",
+                ImmutableMap.of("part_key", "7"),
+                1000,
+                1001,
+                true,
+                Optional.of(
+                        """
+                        {"numRecords":20,"minValues":{"l":1,"str":"a"},"maxValues":{"l":10,"str":"z"},"nullCount":{"l":0,"str":2}}"""),
+                Optional.empty(),
+                ImmutableMap.of("someTag", "someValue"),
+                Optional.empty());
+        RemoveFileEntry removeFileEntry = new RemoveFileEntry(
+                "part_key=7/removeFilePath",
+                ImmutableMap.of("part_key", "7"),
+                1000,
+                true,
+                Optional.empty());
+        CheckpointEntries entries = new CheckpointEntries(
+                metadataEntry,
+                protocolEntry,
+                ImmutableSet.of(new TransactionEntry("appId", 1, 1001)),
+                ImmutableSet.of(addFileEntry),
+                ImmutableSet.of(removeFileEntry));
+
+        File targetFile = Files.createTempFile("testSidecarWriteReadRoundtrip-", ".parquet").toFile();
+        targetFile.deleteOnExit();
+        String targetPath = "file://" + targetFile.getAbsolutePath();
+        targetFile.delete(); // file must not exist when writer is called
+        new CheckpointWriter(typeManager, checkpointSchemaManager, "test").writeSidecar(entries, createOutputFile(targetPath));
+
+        TrinoFileSystem fileSystem = new HdfsFileSystemFactory(HDFS_ENVIRONMENT, HDFS_FILE_SYSTEM_STATS).create(SESSION);
+        TrinoInputFile sidecarFile = fileSystem.newInputFile(Location.of(targetPath));
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(
+                new TrinoParquetDataSource(sidecarFile, ParquetReaderOptions.defaultOptions(), new FileFormatDataSourceStats()),
+                Optional.empty());
+        assertThat(parquetMetadata.getFileMetaData().getSchema().getFields())
+                .extracting(org.apache.parquet.schema.Type::getName)
+                .containsExactly("add", "remove");
+
+        // Read the sidecar the way TableSnapshot reads V2 checkpoint sidecars
+        CheckpointEntryIterator iterator = new CheckpointEntryIterator(
+                sidecarFile,
+                SESSION,
+                sidecarFile.length(),
+                checkpointSchemaManager,
+                typeManager,
+                ImmutableSet.of(ADD, REMOVE),
+                Optional.of(metadataEntry),
+                Optional.of(protocolEntry),
+                new FileFormatDataSourceStats(),
+                ParquetReaderOptions.defaultOptions(),
+                true,
+                new DeltaLakeConfig().getDomainCompactionThreshold(),
+                TupleDomain.all(),
+                Optional.of(alwaysTrue()));
+        ImmutableList.Builder<AddFileEntry> readAddEntries = ImmutableList.builder();
+        ImmutableList.Builder<RemoveFileEntry> readRemoveEntries = ImmutableList.builder();
+        try {
+            while (iterator.hasNext()) {
+                DeltaLakeTransactionLogEntry entry = iterator.next();
+                assertThat(entry.getMetaData()).isNull();
+                assertThat(entry.getProtocol()).isNull();
+                assertThat(entry.getTxn()).isNull();
+                if (entry.getAdd() != null) {
+                    readAddEntries.add(entry.getAdd());
+                }
+                if (entry.getRemove() != null) {
+                    readRemoveEntries.add(entry.getRemove());
+                }
+            }
+        }
+        finally {
+            iterator.close();
+        }
+
+        assertThat(readRemoveEntries.build()).containsExactly(removeFileEntry);
+        AddFileEntry readAddEntry = getOnlyElement(readAddEntries.build());
+        assertThat(readAddEntry.getPath()).isEqualTo(addFileEntry.getPath());
+        assertThat(readAddEntry.getPartitionValues()).isEqualTo(addFileEntry.getPartitionValues());
+        assertThat(readAddEntry.getSize()).isEqualTo(addFileEntry.getSize());
+        assertThat(readAddEntry.getModificationTime()).isEqualTo(addFileEntry.getModificationTime());
+        assertThat(readAddEntry.getTags()).isEqualTo(addFileEntry.getTags());
+        assertThat(readAddEntry.getStats().orElseThrow().getNumRecords()).hasValue(20L);
+    }
+
     private AddFileEntry makeComparable(Map<String, Type> columnTypeMapping, AddFileEntry original)
     {
         return new AddFileEntry(
@@ -1170,5 +1285,107 @@ public class TestCheckpointWriter
     {
         DeltaLakeParquetFileStatistics statistics = (DeltaLakeParquetFileStatistics) getOnlyElement(entries.addFileEntries()).getStats().orElseThrow();
         return convertParquetToJsonStatistics(columnTypeMapping, statistics);
+    }
+
+    @Test
+    public void testSplitFileActions()
+    {
+        MetadataEntry metadataEntry = new MetadataEntry(
+                "metadataId",
+                "metadataName",
+                "metadataDescription",
+                new MetadataEntry.Format("metadataFormatProvider", ImmutableMap.of()),
+                "{\"type\":\"struct\",\"fields\":[]}",
+                ImmutableList.of(),
+                ImmutableMap.of(),
+                1000);
+        ProtocolEntry protocolEntry = new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("v2Checkpoint")), Optional.of(ImmutableSet.of("v2Checkpoint")));
+        Set<AddFileEntry> addFileEntries = IntStream.range(0, 5)
+                .mapToObj(i -> new AddFileEntry("add" + i, ImmutableMap.of(), 1, 1, true, Optional.empty(), Optional.empty(), ImmutableMap.of(), Optional.empty()))
+                .collect(toImmutableSet());
+        Set<RemoveFileEntry> removeFileEntries = IntStream.range(0, 3)
+                .mapToObj(i -> new RemoveFileEntry("remove" + i, ImmutableMap.of(), 1, true, Optional.empty()))
+                .collect(toImmutableSet());
+        CheckpointEntries entries = new CheckpointEntries(
+                metadataEntry,
+                protocolEntry,
+                ImmutableSet.of(new TransactionEntry("app", 1, 1)),
+                addFileEntries,
+                removeFileEntries);
+
+        List<CheckpointEntries> parts = CheckpointWriterManager.splitFileActions(entries, 3);
+        assertThat(parts).extracting(part -> part.addFileEntries().size() + part.removeFileEntries().size()).containsExactly(3, 3, 2);
+        assertEqualsIgnoreOrder(parts.stream().flatMap(part -> part.addFileEntries().stream()).collect(toImmutableList()), addFileEntries);
+        assertEqualsIgnoreOrder(parts.stream().flatMap(part -> part.removeFileEntries().stream()).collect(toImmutableList()), removeFileEntries);
+        assertThat(parts).allSatisfy(part -> {
+            assertThat(part.transactionEntries()).isEmpty();
+            assertThat(part.metadataEntry()).isEqualTo(metadataEntry);
+            assertThat(part.protocolEntry()).isEqualTo(protocolEntry);
+        });
+
+        assertThat(CheckpointWriterManager.splitFileActions(entries, 100)).hasSize(1);
+        assertThat(CheckpointWriterManager.splitFileActions(entries, 1)).hasSize(8);
+        assertThat(CheckpointWriterManager.splitFileActions(
+                new CheckpointEntries(metadataEntry, protocolEntry, ImmutableSet.of(), ImmutableSet.of(), ImmutableSet.of()), 3)).isEmpty();
+    }
+
+    @Test
+    public void testSortForRangeSidecars()
+    {
+        MetadataEntry metadataEntry = new MetadataEntry(
+                "metadataId",
+                "metadataName",
+                "metadataDescription",
+                new MetadataEntry.Format("metadataFormatProvider", ImmutableMap.of()),
+                """
+                {"type":"struct","fields":[
+                  {"name":"id","type":"long","nullable":true,"metadata":{}},
+                  {"name":"n","type":"integer","nullable":true,"metadata":{}},
+                  {"name":"f","type":"float","nullable":true,"metadata":{}}]}
+                """,
+                ImmutableList.of("n", "f"),
+                ImmutableMap.of(),
+                1000);
+        ProtocolEntry protocolEntry = new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("v2Checkpoint")), Optional.of(ImmutableSet.of("v2Checkpoint")));
+        // Typed order differs from the string order of the partition values ("10" < "2", "-0.5" < "-3.0") and from the path order
+        Set<AddFileEntry> addFileEntries = ImmutableSet.of(
+                rangeSidecarsAddEntry("p1", ImmutableMap.of("n", "10", "f", "1.5")),
+                rangeSidecarsAddEntry("p2", ImmutableMap.of("n", "2", "f", "-0.5")),
+                rangeSidecarsAddEntry("p3", ImmutableMap.of("n", "2", "f", "-3.0")),
+                rangeSidecarsAddEntry("p4", ImmutableMap.of("f", "1")),
+                rangeSidecarsAddEntry("p0", ImmutableMap.of("n", "10", "f", "1.5")),
+                rangeSidecarsAddEntry("p5", ImmutableMap.of("n", "", "f", "0")));
+        Set<RemoveFileEntry> removeFileEntries = ImmutableSet.of(
+                new RemoveFileEntry("r2", ImmutableMap.of("n", "1"), 1, true, Optional.empty()),
+                new RemoveFileEntry("r1", ImmutableMap.of("n", "3"), 1, true, Optional.empty()));
+        CheckpointEntries entries = new CheckpointEntries(
+                metadataEntry,
+                protocolEntry,
+                ImmutableSet.of(new TransactionEntry("app", 1, 1)),
+                addFileEntries,
+                removeFileEntries);
+
+        CheckpointEntries sorted = CheckpointWriterManager.sortForRangeSidecars(
+                entries,
+                extractPartitionColumns(metadataEntry, protocolEntry, TESTING_TYPE_MANAGER),
+                TESTING_TYPE_MANAGER.getTypeOperators());
+        // Null partition values first, then by n, f and path
+        assertThat(sorted.addFileEntries()).extracting(AddFileEntry::getPath).containsExactly("p5", "p4", "p3", "p2", "p0", "p1");
+        assertThat(sorted.removeFileEntries()).extracting(RemoveFileEntry::path).containsExactly("r1", "r2");
+        assertThat(sorted.transactionEntries()).isEqualTo(entries.transactionEntries());
+        assertThat(sorted.metadataEntry()).isEqualTo(metadataEntry);
+
+        // Adds fill the first sidecars, removes the last ones
+        assertThat(CheckpointWriterManager.splitFileActions(sorted, 3))
+                .extracting(part -> part.addFileEntries().stream().map(AddFileEntry::getPath).toList(), part -> part.removeFileEntries().stream().map(RemoveFileEntry::path).toList())
+                .containsExactly(
+                        tuple(List.of("p5", "p4", "p3"), List.of()),
+                        tuple(List.of("p2", "p0", "p1"), List.of()),
+                        tuple(List.of(), List.of("r1", "r2")));
+    }
+
+    private static AddFileEntry rangeSidecarsAddEntry(String path, Map<String, String> partitionValues)
+    {
+        return new AddFileEntry(path, partitionValues, 1, 1, true, Optional.empty(), Optional.empty(), ImmutableMap.of(), Optional.empty());
     }
 }

@@ -51,6 +51,7 @@ public class MetadataEntry
     public static final String DELTA_CHANGE_DATA_FEED_ENABLED_PROPERTY = "delta.enableChangeDataFeed";
     public static final String DELTA_RANDOMIZE_FILE_PREFIXES_PROPERTY = "delta.randomizeFilePrefixes";
     public static final String DELTA_RANDOM_PREFIX_LENGTH_PROPERTY = "delta.randomPrefixLength";
+    public static final String DELTA_CHECKPOINT_POLICY_PROPERTY = "delta.checkpointPolicy";
 
     private static final String DELTA_CHECKPOINT_INTERVAL_PROPERTY = "delta.checkpointInterval";
 
@@ -173,11 +174,26 @@ public class MetadataEntry
         }
     }
 
+    /**
+     * Whether the table asks for V2 spec checkpoints, i.e. {@code delta.checkpointPolicy} is set to anything other than {@code classic}.
+     * See https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-checkpoint-table-feature
+     */
+    @JsonIgnore
+    public boolean isV2CheckpointPolicy()
+    {
+        if (configuration == null) {
+            return false;
+        }
+        String policy = configuration.get(DELTA_CHECKPOINT_POLICY_PROPERTY);
+        return policy != null && !policy.equalsIgnoreCase("classic");
+    }
+
     public static Map<String, String> configurationForNewTable(
             Optional<Long> checkpointInterval,
             Optional<Boolean> changeDataFeedEnabled,
             boolean deletionVectorsEnabled,
             boolean objectStoreLayoutEnabled,
+            boolean v2CheckpointPolicy,
             ColumnMappingMode columnMappingMode,
             OptionalInt maxFieldId)
     {
@@ -187,6 +203,9 @@ public class MetadataEntry
         configurationMapBuilder.put(DELETION_VECTORS_CONFIGURATION_KEY, Boolean.toString(deletionVectorsEnabled));
         if (objectStoreLayoutEnabled) {
             configurationMapBuilder.put(DELTA_RANDOMIZE_FILE_PREFIXES_PROPERTY, "true");
+        }
+        if (v2CheckpointPolicy) {
+            configurationMapBuilder.put(DELTA_CHECKPOINT_POLICY_PROPERTY, "v2");
         }
         switch (columnMappingMode) {
             case NONE -> {}

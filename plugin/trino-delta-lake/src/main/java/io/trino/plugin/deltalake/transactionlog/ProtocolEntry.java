@@ -48,6 +48,7 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.IN
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.MIN_VERSION_SUPPORTS_READER_FEATURES;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.MIN_VERSION_SUPPORTS_WRITER_FEATURES;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.TIMESTAMP_NTZ_FEATURE_NAME;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.V2_CHECKPOINT_FEATURE_NAME;
 import static java.util.Objects.requireNonNull;
 
 public record ProtocolEntry(
@@ -208,6 +209,16 @@ public record ProtocolEntry(
             writerVersion = max(writerVersion, DELETION_VECTORS_SUPPORTED_WRITER_VERSION);
             readerFeatures.add(DELETION_VECTORS_FEATURE_NAME);
             writerFeatures.add(DELETION_VECTORS_FEATURE_NAME);
+            return this;
+        }
+
+        public Builder enableV2Checkpoint()
+        {
+            // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-checkpoint-table-feature
+            readerVersion = max(readerVersion, MIN_VERSION_SUPPORTS_READER_FEATURES);
+            writerVersion = max(writerVersion, MIN_VERSION_SUPPORTS_WRITER_FEATURES);
+            readerFeatures.add(V2_CHECKPOINT_FEATURE_NAME);
+            writerFeatures.add(V2_CHECKPOINT_FEATURE_NAME);
             return this;
         }
 

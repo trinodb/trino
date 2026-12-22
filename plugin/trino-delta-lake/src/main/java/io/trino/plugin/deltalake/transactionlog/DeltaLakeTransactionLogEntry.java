@@ -116,6 +116,12 @@ public class DeltaLakeTransactionLogEntry
         return new DeltaLakeTransactionLogEntry(null, null, null, null, null, null, cdcEntry, null, null);
     }
 
+    public static DeltaLakeTransactionLogEntry checkpointMetadataEntry(CheckpointMetadataEntry checkpointMetadata)
+    {
+        requireNonNull(checkpointMetadata, "checkpointMetadata is null");
+        return new DeltaLakeTransactionLogEntry(null, null, null, null, null, null, null, null, checkpointMetadata);
+    }
+
     public static DeltaLakeTransactionLogEntry sidecarEntry(SidecarEntry sidecarEntry)
     {
         requireNonNull(sidecarEntry, "sidecarEntry is null");

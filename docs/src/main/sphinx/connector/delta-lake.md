@@ -214,8 +214,8 @@ values. Typical usage does not require you to configure them.
     is parallelized.
   - `8`
 * - `delta.checkpoint-processing.parallelism`
-  - Number of threads used for retrieving checkpoint files of each table. Currently, only 
-    retrievals of V2 Checkpoint's sidecar files are parallelized.
+  - Number of threads used for reading and writing checkpoint files of each table.
+    Currently, only V2 Checkpoint's sidecar files operations are parallelized.
   - `4`
 * - `delta.load-metadata-from-checksum-file`
   - Speed up query planning by reading table metadata and protocol
@@ -224,6 +224,11 @@ values. Typical usage does not require you to configure them.
     file is missing, incomplete, or malformed. The equivalent catalog
     session property is `load_metadata_from_checksum_file`.
   - `true`
+* - `delta.checkpoint.v2-sidecar-max-actions`
+  - Maximum number of add and remove file actions in a single V2 checkpoint sidecar.
+    Checkpoints of larger tables are split into several sidecar files, written in
+    parallel.
+  - `50000`
 :::
 
 ### Catalog session properties
@@ -422,7 +427,7 @@ features](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#table-featur
 * - Vacuum protocol check
   - Readers and writers
 * - V2 checkpoint
-  - Readers only
+  - Readers and writers
 :::
 
 No other features are supported.
@@ -619,6 +624,21 @@ this property is `0s`. There is a minimum retention session property as well,
 
 Tables that use deletion vectors are supported. Deletion vector files are kept
 and removed under the same rules as data files.
+
+### V2 Checkpoints
+
+Trino supports reading and writing to Delta Lake tables using
+[V2 checkpoints](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-spec)
+if the table sets `delta.checkpointPolicy` to `v2`. If the policy is unset, or
+set to `classic`, then classic checkpoints are used.
+
+When v2 checkpoints are enabled, Trino writes UUID-named json checkpoints with
+parquet sidecars containing actions. Parquet v2 checkpoints, and checkpoints
+with embedded actions, are not supported.
+
+File actions are ordered: first all add actions, then all remove actions. Within
+this, all actions are ordered by `partitionValues`, so that readers that push
+a partition filter into the sidecars are able to skip most of them.
 
 (delta-lake-data-management)=
 ### Data management
@@ -832,6 +852,15 @@ The following table properties are available for use:
     is stored as `delta.randomizeFilePrefixes` in Delta Lake metadata, and
     later writes follow it. Defaults to the `delta.object-store-layout.enabled`
     catalog configuration property.
+* - `checkpoint_policy`
+  - Checkpoint policy. Possible values are:
+
+    * `CLASSIC`
+    * `V2`, which enables the v2 checkpoint table feature and makes writers
+      create v2 checkpoints with sidecar files.
+
+    Defaults to `CLASSIC`. Only applies when creating a table, and cannot be
+    changed with `ALTER TABLE`.
 :::
 
 The following example uses all available table properties:
@@ -845,7 +874,8 @@ WITH (
   change_data_feed_enabled = false,
   column_mapping_mode = 'name',
   deletion_vectors_enabled = false,
-  object_store_layout_enabled = true
+  object_store_layout_enabled = true,
+  checkpoint_policy = 'classic'
 )
 AS SELECT name, comment, regionkey FROM tpch.tiny.nation;
 ```

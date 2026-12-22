@@ -367,7 +367,7 @@ public class TransactionLogAccess
         Matcher v2Checkpoint = V2_CHECKPOINT.matcher(fileName);
         if (v2Checkpoint.matches()) {
             long version = Long.parseLong(v2Checkpoint.group(1));
-            return Optional.of(new LastCheckpoint(version, file.length(), Optional.empty(), Optional.of(new V2Checkpoint(fileName))));
+            return Optional.of(new LastCheckpoint(version, file.length(), Optional.empty(), Optional.of(new V2Checkpoint(fileName, file.length(), file.lastModified().toEpochMilli()))));
         }
 
         return Optional.empty();

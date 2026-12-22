@@ -101,6 +101,7 @@ public class DeltaLakeConfig
     private boolean metadataVirtualThreadsEnabled = true;
     private int checkpointProcessingParallelism = 4;
     private boolean loadMetadataFromChecksumFile = true;
+    private long v2CheckpointSidecarMaxActions = 50_000;
 
     public Duration getMetadataCacheTtl()
     {
@@ -657,6 +658,20 @@ public class DeltaLakeConfig
     public DeltaLakeConfig setLoadMetadataFromChecksumFile(boolean loadMetadataFromChecksumFile)
     {
         this.loadMetadataFromChecksumFile = loadMetadataFromChecksumFile;
+        return this;
+    }
+
+    @Min(1)
+    public long getV2CheckpointSidecarMaxActions()
+    {
+        return v2CheckpointSidecarMaxActions;
+    }
+
+    @ConfigDescription("Maximum number of add and remove file actions in one sidecar file of a V2 checkpoint")
+    @Config("delta.checkpoint.v2-sidecar-max-actions")
+    public DeltaLakeConfig setV2CheckpointSidecarMaxActions(long v2CheckpointSidecarMaxActions)
+    {
+        this.v2CheckpointSidecarMaxActions = v2CheckpointSidecarMaxActions;
         return this;
     }
 }

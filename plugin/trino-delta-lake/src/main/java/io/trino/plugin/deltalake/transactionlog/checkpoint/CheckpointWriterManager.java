@@ -14,29 +14,36 @@
 package io.trino.plugin.deltalake.transactionlog.checkpoint;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.json.JsonCodec;
+import io.airlift.json.JsonMapperProvider;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.DeltaLakeConfig;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
 import io.trino.plugin.deltalake.DeltaLakeTableCredentials;
 import io.trino.plugin.deltalake.ForDeltaLakeMetadata;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
+import io.trino.plugin.deltalake.transactionlog.CheckpointMetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry;
 import io.trino.plugin.deltalake.transactionlog.FileEntryKey;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.RemoveFileEntry;
+import io.trino.plugin.deltalake.transactionlog.SidecarEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
+import io.trino.plugin.deltalake.transactionlog.V2Checkpoint;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointWriter.CheckpointFileWriter;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.TrinoException;
@@ -44,13 +51,25 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.TypeManager;
+import io.trino.spi.type.TypeOperators;
+import jakarta.annotation.Nullable;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
@@ -58,27 +77,44 @@ import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Predicates.alwaysTrue;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isParquetWriterPageIndexEnabled;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractPartitionColumns;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.V2_CHECKPOINT_FEATURE_NAME;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.checkpointMetadataEntry;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.metadataEntry;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.protocolEntry;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.sidecarEntry;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.transactionEntry;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.LAST_CHECKPOINT_FILENAME;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.deserializePartitionValue;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogDir;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.ADD;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.METADATA;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.PROTOCOL;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.REMOVE;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.TRANSACTION;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static java.util.Objects.requireNonNull;
+import static java.util.UUID.randomUUID;
 
 /**
  * Writes a checkpoint from the last checkpoint and the commits after it.
  * Only metadata, protocol, transaction and log tail entries are held in memory.
  * Add and remove entries of the last checkpoint are copied to the new file as they are read,
  * skipping files that a later commit touched.
+ * V2 checkpoints are the exception: their add and remove entries are all held in memory, to sort them over the sidecar files.
  */
 public class CheckpointWriterManager
 {
+    private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get();
+    private static final String SIDECARS_DIRECTORY = "_sidecars";
+
     private final TypeManager typeManager;
     private final CheckpointSchemaManager checkpointSchemaManager;
     private final DeltaLakeFileSystemFactory fileSystemFactory;
@@ -88,6 +124,7 @@ public class CheckpointWriterManager
     private final JsonCodec<LastCheckpoint> lastCheckpointCodec;
     private final Executor executorService;
     private final int checkpointProcessingParallelism;
+    private final long v2CheckpointSidecarMaxActions;
 
     @Inject
     public CheckpointWriterManager(
@@ -135,6 +172,7 @@ public class CheckpointWriterManager
         this.lastCheckpointCodec = requireNonNull(lastCheckpointCodec, "lastCheckpointCodec is null");
         this.executorService = requireNonNull(executorService, "ExecutorService is null");
         this.checkpointProcessingParallelism = deltaLakeConfig.getCheckpointProcessingParallelism();
+        this.v2CheckpointSidecarMaxActions = deltaLakeConfig.getV2CheckpointSidecarMaxActions();
     }
 
     public void writeCheckpoint(ConnectorSession session, TableSnapshot snapshot, Optional<DeltaLakeTableCredentials> tableCredentials)
@@ -201,63 +239,41 @@ public class CheckpointWriterManager
             CheckpointEntries logTailEntries = checkpointBuilder.build();
 
             Location transactionLogDir = Location.of(getTransactionLogDir(snapshot.getTableLocation()));
-            Location targetFile = transactionLogDir.appendPath("%020d.checkpoint.parquet".formatted(newCheckpointVersion));
-            TrinoOutputFile checkpointFile = fileSystem.newOutputFile(targetFile);
-            long checkpointEntryCount;
             CheckpointWriter checkpointWriter = checkpointWriterFactory.apply(session);
-            try (CheckpointFileWriter checkpointFileWriter = checkpointWriter.createWriter(logTailEntries.metadataEntry(), logTailEntries.protocolEntry(), checkpointFile)) {
-                for (TransactionEntry transactionEntry : logTailEntries.transactionEntries()) {
-                    checkpointFileWriter.writeTransaction(transactionEntry);
-                }
-
-                if (lastCheckpointMetadataAndProtocol.isPresent()) {
-                    // Files touched by commits after the last checkpoint supersede the entries the last checkpoint holds for them
-                    Set<FileEntryKey> logTailFileKeys = Stream.concat(
-                                    logTailEntries.addFileEntries().stream().map(FileEntryKey::of),
-                                    logTailEntries.removeFileEntries().stream().map(FileEntryKey::of))
-                            .collect(toImmutableSet());
-                    try (Stream<DeltaLakeTransactionLogEntry> checkpointLogEntriesStream = snapshot.getCheckpointTransactionLogEntries(
-                            session,
-                            ImmutableSet.of(ADD, REMOVE),
-                            checkpointSchemaManager,
-                            typeManager,
-                            fileSystem,
-                            fileFormatDataSourceStats,
-                            lastCheckpointMetadataAndProtocol,
-                            TupleDomain.all(),
-                            Optional.of(alwaysTrue()),
-                            checkpointReadExecutor)) {
-                        // forEach receives entries one at a time, iterator() on this stream buffers the whole checkpoint
-                        checkpointLogEntriesStream.forEach(logEntry -> {
-                            try {
-                                AddFileEntry addFileEntry = logEntry.getAdd();
-                                if (addFileEntry != null && !logTailFileKeys.contains(FileEntryKey.of(addFileEntry))) {
-                                    checkpointFileWriter.writeAddFile(addFileEntry);
-                                }
-                                RemoveFileEntry removeFileEntry = logEntry.getRemove();
-                                if (removeFileEntry != null && !logTailFileKeys.contains(FileEntryKey.of(removeFileEntry))) {
-                                    checkpointFileWriter.writeRemoveFile(removeFileEntry);
-                                }
-                            }
-                            catch (IOException e) {
-                                throw new UncheckedIOException(e);
-                            }
-                        });
+            LastCheckpoint newLastCheckpoint;
+            if (isV2CheckpointEnabled(logTailEntries.metadataEntry(), logTailEntries.protocolEntry())) {
+                // Sorting the file entries over the sidecars requires all of them in memory
+                ImmutableSet.Builder<AddFileEntry> addFileEntries = ImmutableSet.builder();
+                ImmutableSet.Builder<RemoveFileEntry> removeFileEntries = ImmutableSet.builder();
+                readLastCheckpointFileEntries(session, snapshot, fileSystem, lastCheckpointMetadataAndProtocol, logTailEntries, checkpointReadExecutor, addFileEntries::add, removeFileEntries::add);
+                CheckpointEntries checkpointEntries = new CheckpointEntries(
+                        logTailEntries.metadataEntry(),
+                        logTailEntries.protocolEntry(),
+                        logTailEntries.transactionEntries(),
+                        addFileEntries.addAll(logTailEntries.addFileEntries()).build(),
+                        removeFileEntries.addAll(logTailEntries.removeFileEntries()).build());
+                newLastCheckpoint = writeV2Checkpoint(fileSystem, transactionLogDir, newCheckpointVersion, checkpointEntries, checkpointWriter);
+            }
+            else {
+                Location targetFile = transactionLogDir.appendPath("%020d.checkpoint.parquet".formatted(newCheckpointVersion));
+                TrinoOutputFile checkpointFile = fileSystem.newOutputFile(targetFile);
+                try (CheckpointFileWriter checkpointFileWriter = checkpointWriter.createWriter(logTailEntries.metadataEntry(), logTailEntries.protocolEntry(), checkpointFile)) {
+                    for (TransactionEntry transactionEntry : logTailEntries.transactionEntries()) {
+                        checkpointFileWriter.writeTransaction(transactionEntry);
                     }
+                    readLastCheckpointFileEntries(session, snapshot, fileSystem, lastCheckpointMetadataAndProtocol, logTailEntries, checkpointReadExecutor, checkpointFileWriter::writeAddFile, checkpointFileWriter::writeRemoveFile);
+                    for (AddFileEntry addFileEntry : logTailEntries.addFileEntries()) {
+                        checkpointFileWriter.writeAddFile(addFileEntry);
+                    }
+                    for (RemoveFileEntry removeFileEntry : logTailEntries.removeFileEntries()) {
+                        checkpointFileWriter.writeRemoveFile(removeFileEntry);
+                    }
+                    checkpointFileWriter.finish();
+                    newLastCheckpoint = new LastCheckpoint(newCheckpointVersion, checkpointFileWriter.getEntryCount(), Optional.empty(), Optional.empty());
                 }
-
-                for (AddFileEntry addFileEntry : logTailEntries.addFileEntries()) {
-                    checkpointFileWriter.writeAddFile(addFileEntry);
-                }
-                for (RemoveFileEntry removeFileEntry : logTailEntries.removeFileEntries()) {
-                    checkpointFileWriter.writeRemoveFile(removeFileEntry);
-                }
-                checkpointFileWriter.finish();
-                checkpointEntryCount = checkpointFileWriter.getEntryCount();
             }
 
             // update last checkpoint file
-            LastCheckpoint newLastCheckpoint = new LastCheckpoint(newCheckpointVersion, checkpointEntryCount, Optional.empty(), Optional.empty());
             Location checkpointPath = transactionLogDir.appendPath(LAST_CHECKPOINT_FILENAME);
             TrinoOutputFile outputFile = fileSystem.newOutputFile(checkpointPath);
             outputFile.createOrOverwrite(lastCheckpointCodec.toJsonBytes(newLastCheckpoint));
@@ -265,5 +281,262 @@ public class CheckpointWriterManager
         catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * Passes on the add and remove entries of the last checkpoint one at a time, skipping files that a later commit touched
+     */
+    private void readLastCheckpointFileEntries(
+            ConnectorSession session,
+            TableSnapshot snapshot,
+            TrinoFileSystem fileSystem,
+            Optional<MetadataAndProtocolEntry> lastCheckpointMetadataAndProtocol,
+            CheckpointEntries logTailEntries,
+            Executor checkpointReadExecutor,
+            FileEntryConsumer<AddFileEntry> addFileConsumer,
+            FileEntryConsumer<RemoveFileEntry> removeFileConsumer)
+            throws IOException
+    {
+        if (lastCheckpointMetadataAndProtocol.isEmpty()) {
+            return;
+        }
+
+        // Files touched by commits after the last checkpoint supersede the entries the last checkpoint holds for them
+        Set<FileEntryKey> logTailFileKeys = Stream.concat(
+                        logTailEntries.addFileEntries().stream().map(FileEntryKey::of),
+                        logTailEntries.removeFileEntries().stream().map(FileEntryKey::of))
+                .collect(toImmutableSet());
+        try (Stream<DeltaLakeTransactionLogEntry> checkpointLogEntriesStream = snapshot.getCheckpointTransactionLogEntries(
+                session,
+                ImmutableSet.of(ADD, REMOVE),
+                checkpointSchemaManager,
+                typeManager,
+                fileSystem,
+                fileFormatDataSourceStats,
+                lastCheckpointMetadataAndProtocol,
+                TupleDomain.all(),
+                Optional.of(alwaysTrue()),
+                checkpointReadExecutor)) {
+            // forEach receives entries one at a time, iterator() on this stream buffers the whole checkpoint
+            checkpointLogEntriesStream.forEach(logEntry -> {
+                try {
+                    AddFileEntry addFileEntry = logEntry.getAdd();
+                    if (addFileEntry != null && !logTailFileKeys.contains(FileEntryKey.of(addFileEntry))) {
+                        addFileConsumer.accept(addFileEntry);
+                    }
+                    RemoveFileEntry removeFileEntry = logEntry.getRemove();
+                    if (removeFileEntry != null && !logTailFileKeys.contains(FileEntryKey.of(removeFileEntry))) {
+                        removeFileConsumer.accept(removeFileEntry);
+                    }
+                }
+                catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        }
+    }
+
+    private interface FileEntryConsumer<T>
+    {
+        void accept(T entry)
+                throws IOException;
+    }
+
+    private static boolean isV2CheckpointEnabled(MetadataEntry metadataEntry, ProtocolEntry protocolEntry)
+    {
+        // Writers may always produce classic V1 checkpoints, so only switch to V2 checkpoints when the table asks for them
+        // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoints
+        return protocolEntry.writerFeaturesContains(V2_CHECKPOINT_FEATURE_NAME) && metadataEntry.isV2CheckpointPolicy();
+    }
+
+    /**
+     * Writes the add and remove file actions in sidecar files of at most {@code v2CheckpointSidecarMaxActions} actions each,
+     * in parallel. A failed write leaves the sidecars already written behind, as unreferenced files.
+     */
+    private List<SidecarEntry> writeSidecars(
+            TrinoFileSystem fileSystem,
+            Location transactionLogDir,
+            long version,
+            CheckpointEntries entries,
+            CheckpointWriter checkpointWriter)
+            throws IOException
+    {
+        CheckpointEntries sortedEntries = sortForRangeSidecars(entries, extractPartitionColumns(entries.metadataEntry(), entries.protocolEntry(), typeManager), typeManager.getTypeOperators());
+        List<CheckpointEntries> parts = splitFileActions(sortedEntries, v2CheckpointSidecarMaxActions);
+        if (parts.isEmpty()) {
+            // A checkpoint without file actions needs no sidecar
+            return ImmutableList.of();
+        }
+
+        Location sidecarsDirectory = transactionLogDir.appendPath(SIDECARS_DIRECTORY);
+        Executor executor = new BoundedExecutor(executorService, checkpointProcessingParallelism);
+        List<CompletableFuture<SidecarEntry>> futures = new ArrayList<>();
+        for (int part = 0; part < parts.size(); part++) {
+            // Same naming as Delta Lake for Spark, the part number is informational
+            String sidecarName = "%020d.checkpoint.%010d.%010d.%s.parquet".formatted(version, part + 1, parts.size(), randomUUID());
+            CheckpointEntries partEntries = parts.get(part);
+            futures.add(CompletableFuture.supplyAsync(() -> {
+                try {
+                    Location sidecarLocation = sidecarsDirectory.appendPath(sidecarName);
+                    checkpointWriter.writeSidecar(partEntries, fileSystem.newOutputFile(sidecarLocation));
+                    TrinoInputFile sidecarFile = fileSystem.newInputFile(sidecarLocation);
+                    return new SidecarEntry(sidecarName, sidecarFile.length(), sidecarFile.lastModified().toEpochMilli(), Optional.empty());
+                }
+                catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }, executor));
+        }
+
+        try {
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
+        }
+        catch (CompletionException e) {
+            futures.forEach(future -> future.cancel(true));
+            Throwable cause = e.getCause();
+            if (cause instanceof UncheckedIOException uncheckedIOException) {
+                throw uncheckedIOException.getCause();
+            }
+            throwIfUnchecked(cause);
+            throw new RuntimeException(cause);
+        }
+        return futures.stream()
+                .map(CompletableFuture::join)
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Orders the add entries by their typed partition values, nulls first, then by path, and the remove entries by path.
+     * {@link #splitFileActions} keeps adds before removes, so removes fill their own sidecars, each add sidecar covers a
+     * narrow range of {@code partitionValues_parsed}, and the path splits large partitions.
+     */
+    @VisibleForTesting
+    static CheckpointEntries sortForRangeSidecars(CheckpointEntries entries, List<DeltaLakeColumnHandle> partitionColumns, TypeOperators typeOperators)
+    {
+        List<MethodHandle> comparators = partitionColumns.stream()
+                .map(column -> typeOperators.getComparisonUnorderedFirstOperator(column.type(), simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL)))
+                .collect(toImmutableList());
+        Comparator<Object[]> partitionValuesComparator = (left, right) -> {
+            for (int i = 0; i < comparators.size(); i++) {
+                int result = compareNullsFirst(comparators.get(i), left[i], right[i]);
+                if (result != 0) {
+                    return result;
+                }
+            }
+            return 0;
+        };
+
+        record SortKey(AddFileEntry entry, Object[] partitionValues) {}
+
+        List<AddFileEntry> sortedAddFileEntries = entries.addFileEntries().stream()
+                .map(entry -> {
+                    Map<String, Optional<String>> partitionValues = entry.getCanonicalPartitionValues();
+                    Object[] values = new Object[partitionColumns.size()];
+                    for (int i = 0; i < values.length; i++) {
+                        DeltaLakeColumnHandle column = partitionColumns.get(i);
+                        values[i] = deserializePartitionValue(column, partitionValues.getOrDefault(column.basePhysicalColumnName(), Optional.empty()));
+                    }
+                    return new SortKey(entry, values);
+                })
+                .sorted(Comparator.comparing(SortKey::partitionValues, partitionValuesComparator)
+                        .thenComparing(key -> key.entry().getPath()))
+                .map(SortKey::entry)
+                .collect(toImmutableList());
+        List<RemoveFileEntry> sortedRemoveFileEntries = entries.removeFileEntries().stream()
+                .sorted(Comparator.comparing(RemoveFileEntry::path))
+                .collect(toImmutableList());
+        return new CheckpointEntries(
+                entries.metadataEntry(),
+                entries.protocolEntry(),
+                entries.transactionEntries(),
+                ImmutableSet.copyOf(sortedAddFileEntries),
+                ImmutableSet.copyOf(sortedRemoveFileEntries));
+    }
+
+    private static int compareNullsFirst(MethodHandle comparator, @Nullable Object left, @Nullable Object right)
+    {
+        if (left == null || right == null) {
+            return Boolean.compare(left != null, right != null);
+        }
+        try {
+            return (int) (long) comparator.invoke(left, right);
+        }
+        catch (Throwable throwable) {
+            throwIfUnchecked(throwable);
+            throw new RuntimeException(throwable);
+        }
+    }
+
+    @VisibleForTesting
+    static List<CheckpointEntries> splitFileActions(CheckpointEntries entries, long maxActionsPerPart)
+    {
+        checkArgument(maxActionsPerPart > 0, "maxActionsPerPart must be positive");
+        ImmutableList.Builder<CheckpointEntries> parts = ImmutableList.builder();
+        Iterator<AddFileEntry> addFileEntries = entries.addFileEntries().iterator();
+        Iterator<RemoveFileEntry> removeFileEntries = entries.removeFileEntries().iterator();
+        while (addFileEntries.hasNext() || removeFileEntries.hasNext()) {
+            ImmutableSet.Builder<AddFileEntry> partAddFileEntries = ImmutableSet.builder();
+            ImmutableSet.Builder<RemoveFileEntry> partRemoveFileEntries = ImmutableSet.builder();
+            long actions = 0;
+            while (actions < maxActionsPerPart && addFileEntries.hasNext()) {
+                partAddFileEntries.add(addFileEntries.next());
+                actions++;
+            }
+            while (actions < maxActionsPerPart && removeFileEntries.hasNext()) {
+                partRemoveFileEntries.add(removeFileEntries.next());
+                actions++;
+            }
+            parts.add(new CheckpointEntries(
+                    entries.metadataEntry(),
+                    entries.protocolEntry(),
+                    ImmutableSet.of(),
+                    partAddFileEntries.build(),
+                    partRemoveFileEntries.build()));
+        }
+        return parts.build();
+    }
+
+    private LastCheckpoint writeV2Checkpoint(
+            TrinoFileSystem fileSystem,
+            Location transactionLogDir,
+            long version,
+            CheckpointEntries entries,
+            CheckpointWriter checkpointWriter)
+            throws IOException
+    {
+        List<SidecarEntry> sidecarEntries = writeSidecars(fileSystem, transactionLogDir, version, entries, checkpointWriter);
+
+        ByteArrayOutputStream topLevelContents = new ByteArrayOutputStream();
+        writeJsonEntry(topLevelContents, checkpointMetadataEntry(new CheckpointMetadataEntry(version, Optional.empty())));
+        writeJsonEntry(topLevelContents, metadataEntry(entries.metadataEntry()));
+        writeJsonEntry(topLevelContents, protocolEntry(entries.protocolEntry()));
+        for (TransactionEntry transactionEntry : entries.transactionEntries()) {
+            writeJsonEntry(topLevelContents, transactionEntry(transactionEntry));
+        }
+        for (SidecarEntry sidecarEntry : sidecarEntries) {
+            writeJsonEntry(topLevelContents, sidecarEntry(sidecarEntry));
+        }
+
+        String checkpointName = "%020d.checkpoint.%s.json".formatted(version, randomUUID());
+        Location checkpointLocation = transactionLogDir.appendPath(checkpointName);
+        try (OutputStream outputStream = fileSystem.newOutputFile(checkpointLocation).create()) {
+            outputStream.write(topLevelContents.toByteArray());
+        }
+        TrinoInputFile checkpointFile = fileSystem.newInputFile(checkpointLocation);
+
+        // checkpointMetadata, metaData, protocol and sidecar actions are counted in, as they are actions stored in the checkpoint
+        long size = 3L + entries.transactionEntries().size() + entries.addFileEntries().size() + entries.removeFileEntries().size() + sidecarEntries.size();
+        return new LastCheckpoint(
+                version,
+                size,
+                Optional.empty(),
+                Optional.of(new V2Checkpoint(checkpointName, checkpointFile.length(), checkpointFile.lastModified().toEpochMilli())));
+    }
+
+    private static void writeJsonEntry(OutputStream outputStream, DeltaLakeTransactionLogEntry entry)
+            throws IOException
+    {
+        outputStream.write(JSON_MAPPER.writeValueAsBytes(entry));
+        outputStream.write('\n');
     }
 }

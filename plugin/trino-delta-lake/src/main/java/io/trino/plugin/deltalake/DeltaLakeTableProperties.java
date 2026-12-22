@@ -20,6 +20,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.type.ArrayType;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
@@ -44,6 +45,13 @@ public class DeltaLakeTableProperties
     public static final String COLUMN_MAPPING_MODE_PROPERTY = "column_mapping_mode";
     public static final String DELETION_VECTORS_ENABLED_PROPERTY = "deletion_vectors_enabled";
     public static final String OBJECT_STORE_LAYOUT_ENABLED_PROPERTY = "object_store_layout_enabled";
+    public static final String CHECKPOINT_POLICY_PROPERTY = "checkpoint_policy";
+
+    public enum CheckpointPolicy
+    {
+        CLASSIC,
+        V2,
+    }
 
     private final List<PropertyMetadata<?>> tableProperties;
 
@@ -100,6 +108,16 @@ public class DeltaLakeTableProperties
                         "Enables the Delta Lake object store file layout",
                         config.isObjectStoreLayoutEnabled(),
                         false))
+                .add(stringProperty(
+                        CHECKPOINT_POLICY_PROPERTY,
+                        "Checkpoint policy. Possible values: [CLASSIC, V2]",
+                        CheckpointPolicy.CLASSIC.name(),
+                        value -> {
+                            if (Arrays.stream(CheckpointPolicy.values()).map(Enum::name).noneMatch(policy -> policy.equalsIgnoreCase(value))) {
+                                throw new IllegalArgumentException(format("Invalid value [%s]. Valid values: [CLASSIC, V2]", value));
+                            }
+                        },
+                        false))
                 .build();
     }
 
@@ -144,6 +162,15 @@ public class DeltaLakeTableProperties
     public static boolean getDeletionVectorsEnabled(Map<String, Object> tableProperties)
     {
         return (boolean) tableProperties.getOrDefault(DELETION_VECTORS_ENABLED_PROPERTY, false);
+    }
+
+    public static CheckpointPolicy getCheckpointPolicy(Map<String, Object> tableProperties)
+    {
+        Object value = tableProperties.get(CHECKPOINT_POLICY_PROPERTY);
+        if (value == null) {
+            return CheckpointPolicy.CLASSIC;
+        }
+        return CheckpointPolicy.valueOf(value.toString().toUpperCase(ENGLISH));
     }
 
     public static boolean getObjectStoreLayoutEnabled(Map<String, Object> tableProperties)
