@@ -78,7 +78,8 @@
 - { modules: plugin/trino-lakehouse }
 - { modules: plugin/trino-mariadb }
 - { modules: plugin/trino-mongodb }
-- { modules: plugin/trino-mysql }
+- { modules: plugin/trino-mysql, profile: test-core }
+- { modules: plugin/trino-mysql, profile: test-connector }
 - { modules: plugin/trino-opensearch }
 - { modules: plugin/trino-oracle }
 - { modules: plugin/trino-pinot }
