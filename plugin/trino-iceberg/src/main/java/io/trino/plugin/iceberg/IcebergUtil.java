@@ -53,6 +53,8 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
@@ -190,6 +192,8 @@ import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getAllPartitionFields;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getPartitionColumnType;
+import static io.trino.plugin.iceberg.util.Timestamps.compareTimestampNanosToRange;
+import static io.trino.plugin.iceberg.util.Timestamps.compareTimestampTzNanosToRange;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampFromNanos;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzFromMicros;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzFromNanos;
@@ -801,16 +805,30 @@ public final class IcebergUtil
         if (!range.isLowUnbounded()) {
             Object boundedValue = range.getLowBoundedValue();
             Optional<Object> adjacentValue = range.isLowInclusive() ? type.getPreviousValue(boundedValue) : type.getNextValue(boundedValue);
-            if (adjacentValue.isEmpty() || yieldSamePartitioningValue(field, transform, type, boundedValue, adjacentValue.get(), targetTypeEqualOperator)) {
+            if (adjacentValue.isEmpty() || !isTransformable(type, boundedValue) || !isTransformable(type, adjacentValue.get()) ||
+                    yieldSamePartitioningValue(field, transform, type, boundedValue, adjacentValue.get(), targetTypeEqualOperator)) {
                 return false;
             }
         }
         if (!range.isHighUnbounded()) {
             Object boundedValue = range.getHighBoundedValue();
             Optional<Object> adjacentValue = range.isHighInclusive() ? type.getNextValue(boundedValue) : type.getPreviousValue(boundedValue);
-            if (adjacentValue.isEmpty() || yieldSamePartitioningValue(field, transform, type, boundedValue, adjacentValue.get(), targetTypeEqualOperator)) {
+            if (adjacentValue.isEmpty() || !isTransformable(type, boundedValue) || !isTransformable(type, adjacentValue.get()) ||
+                    yieldSamePartitioningValue(field, transform, type, boundedValue, adjacentValue.get(), targetTypeEqualOperator)) {
                 return false;
             }
+        }
+        return true;
+    }
+
+    // A nanosecond timestamp beyond the range of Iceberg nanosecond timestamps cannot be transformed
+    private static boolean isTransformable(io.trino.spi.type.Type type, Object value)
+    {
+        if (type.equals(TIMESTAMP_NANOS)) {
+            return compareTimestampNanosToRange((LongTimestamp) value) == 0;
+        }
+        if (type.equals(TIMESTAMP_TZ_NANOS)) {
+            return compareTimestampTzNanosToRange((LongTimestampWithTimeZone) value) == 0;
         }
         return true;
     }

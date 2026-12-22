@@ -30,7 +30,6 @@ import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.Range;
-import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
@@ -58,13 +57,13 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.CoercionFailures;
 import io.trino.type.LikeFunctions;
 import io.trino.type.LikePattern;
 import io.trino.type.TypeCoercion;
 import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandle;
-import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -75,7 +74,6 @@ import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
@@ -96,7 +94,6 @@ import static io.trino.spi.function.OperatorType.SATURATED_FLOOR_CAST;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static io.trino.spi.predicate.TupleDomain.strictUnion;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
-import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.sql.ir.Booleans.FALSE;
@@ -371,16 +368,6 @@ public final class DomainTranslator
                 Type castSourceType = castExpression.expression().type();
                 Type castTargetType = castExpression.type();
                 // With function preimages, the cast providers supply these conservative domains
-                if (!functionPreimagesEnabled && castSourceType instanceof VarcharType varcharType && castTargetType == DATE) {
-                    Optional<ExtractionResult> result = createVarcharCastToDateComparisonExtractionResult(
-                            normalized,
-                            varcharType,
-                            complement,
-                            originalExpression);
-                    if (result.isPresent()) {
-                        return result.get();
-                    }
-                }
                 if (!functionPreimagesEnabled && castSourceType instanceof CharType charType && castTargetType instanceof VarcharType varcharType) {
                     Optional<ExtractionResult> result = createCharCastToVarcharOrderingExtractionResult(
                             normalized,
@@ -404,7 +391,8 @@ public final class DomainTranslator
                     }
                     return visitExpression(originalExpression, complement);
                 }
-                if (functionPreimagesEnabled || !isOrderPreserving(castExpression)) {
+                // A coercion that fails on some input decides the comparison there, so it cannot be removed
+                if (functionPreimagesEnabled || !isOrderPreserving(castExpression) || CoercionFailures.mayFail(castSourceType, castTargetType)) {
                     //
                     // we cannot use non-coercion cast to literal_type on symbol side to build tuple domain
                     //
@@ -569,107 +557,6 @@ public final class DomainTranslator
             //  For injective and order-preserving cast we can convert equality comparison on cast values into equality comparison on source type values
             //  For non-injective but still order-preserving cast, we can create a wider domain to capture the range of all the source type values that produce given target type value.
             return typeCoercion.canCoerce(cast.expression().type(), cast.type());
-        }
-
-        private Optional<ExtractionResult> createVarcharCastToDateComparisonExtractionResult(
-                NormalizedSimpleComparison comparison,
-                VarcharType sourceType,
-                boolean complement,
-                Expression originalExpression)
-        {
-            Expression sourceExpression = ((Cast) comparison.expression()).expression();
-            ComparisonOperator operator = comparison.comparisonOperator();
-            NullableValue value = comparison.value();
-
-            if (complement || value.isNull()) {
-                return Optional.empty();
-            }
-            if (!(sourceExpression instanceof Reference sourceReference)) {
-                // Calculation is not useful
-                return Optional.empty();
-            }
-            Symbol sourceSymbol = Symbol.from(sourceReference);
-
-            if (!sourceType.isUnbounded() && sourceType.getBoundedLength() < 10) {
-                // too short
-                return Optional.empty();
-            }
-
-            LocalDate date = LocalDate.ofEpochDay((long) value.getValue());
-            if (date.getYear() < 1001 || date.getYear() > 9998) {
-                // Edge cases. 1-year margin so that we can go to next/prev year for < or > comparisons
-                return Optional.empty();
-            }
-
-            // superset of possible values, for the "normal case"
-            ValueSet valueSet;
-
-            switch (operator) {
-                // the value is not null, so a null source value satisfies neither EQUAL (unknown) nor IDENTICAL (false)
-                case EQUAL, IDENTICAL -> valueSet = dateStringRanges(date, sourceType);
-                case NOT_EQUAL -> {
-                    if (date.getDayOfMonth() < 10) {
-                        // TODO: possible to handle but cumbersome
-                        return Optional.empty();
-                    }
-                    valueSet = ValueSet.all(sourceType).subtract(dateStringRanges(date, sourceType));
-                }
-                case LESS_THAN, LESS_THAN_OR_EQUAL -> valueSet =
-                        ValueSet.ofRanges(Range.lessThan(sourceType, utf8Slice(Integer.toString(date.getYear() + 1))));
-                case GREATER_THAN, GREATER_THAN_OR_EQUAL -> valueSet =
-                        ValueSet.ofRanges(Range.greaterThan(sourceType, utf8Slice(Integer.toString(date.getYear() - 1))));
-                default -> {
-                    return Optional.empty();
-                }
-            }
-
-            // Date representations starting with whitespace, sign or leading zeroes.
-            valueSet = valueSet.union(ValueSet.ofRanges(
-                    Range.lessThan(sourceType, utf8Slice("1")),
-                    Range.greaterThan(sourceType, utf8Slice("9"))));
-
-            return Optional.of(new ExtractionResult(
-                    TupleDomain.withColumnDomains(ImmutableMap.of(sourceSymbol, Domain.create(valueSet, false))),
-                    originalExpression));
-        }
-
-        /**
-         * @return Date representations of the form 2005-09-09, 2005-09-9, 2005-9-09 and 2005-9-9 expanded to ranges:
-         *         {@code [2005-09-09, 2005-09-0:), [2005-09-9, 2005-09-:), [2005-9-09, 2005-9-0:), [2005-9-9, 2005-9-:)}
-         *         (the {@code :} character is the next one after {@code 9}).
-         */
-        private static SortedRangeSet dateStringRanges(LocalDate date, VarcharType domainType)
-        {
-            checkArgument(date.getYear() >= 1000 && date.getYear() <= 9999, "Unsupported date: %s", date);
-
-            int month = date.getMonthValue();
-            int day = date.getDayOfMonth();
-            boolean isMonthSingleDigit = date.getMonthValue() < 10;
-            boolean isDaySingleDigit = date.getDayOfMonth() < 10;
-
-            // A specific date value like 2005-09-10 can be a result of a CAST for number of various forms,
-            // as the value can have optional sign, leading zeros for the year, and surrounding whitespace,
-            // E.g. '  +002005-9-9  '.
-
-            List<Range> valueRanges = new ArrayList<>(4);
-            for (boolean useSingleDigitMonth : List.of(true, false)) {
-                for (boolean useSingleDigitDay : List.of(true, false)) {
-                    if (useSingleDigitMonth && !isMonthSingleDigit) {
-                        continue;
-                    }
-                    if (useSingleDigitDay && !isDaySingleDigit) {
-                        continue;
-                    }
-                    String dateString = date.getYear() +
-                            ((!useSingleDigitMonth && isMonthSingleDigit) ? "-0" : "-") + month +
-                            ((!useSingleDigitDay && isDaySingleDigit) ? "-0" : "-") + day;
-                    String nextStringPrefix = dateString.substring(0, dateString.length() - 1) + (char) (dateString.charAt(dateString.length() - 1) + 1); // cannot overflow
-                    verify(dateString.length() <= domainType.getLength().orElse(Integer.MAX_VALUE), "dateString length exceeds type bounds");
-                    verify(dateString.length() == nextStringPrefix.length(), "Next string length mismatch");
-                    valueRanges.add(Range.range(domainType, utf8Slice(dateString), true, utf8Slice(nextStringPrefix), false));
-                }
-            }
-            return (SortedRangeSet) ValueSet.ofRanges(valueRanges);
         }
 
         /// Extract a domain from `CAST(char_expression AS varchar) OP varchar_constant` for an ordering `OP`.
@@ -1247,7 +1134,8 @@ public final class DomainTranslator
         protected ExtractionResult visitIsNull(IsNull node, Boolean complement)
         {
             if (!(node.value() instanceof Reference reference)) {
-                return super.visitIsNull(node, complement);
+                return extractPreimage(node, complement)
+                        .orElseGet(() -> super.visitIsNull(node, complement));
             }
 
             Symbol symbol = Symbol.from(reference);

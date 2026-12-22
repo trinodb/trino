@@ -15,12 +15,18 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.graph.SuccessorsFunction;
 import com.google.common.graph.Traverser;
 import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.function.OperatorType;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.sql.ir.Call;
@@ -35,11 +41,19 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.assertions.BasePlanTest;
+import io.trino.sql.planner.iterative.IterativeOptimizer;
+import io.trino.sql.planner.iterative.rule.RemoveRedundantIdentityProjections;
 import io.trino.sql.planner.iterative.rule.UnwrapFunctionInComparison;
+import io.trino.sql.planner.optimizations.PlanNodeSearcher;
+import io.trino.sql.planner.optimizations.PlanOptimizer;
+import io.trino.sql.planner.optimizations.PredicatePushDown;
+import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.type.DateTimes;
 import io.trino.util.DateTimeUtils;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -59,12 +73,12 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimestampType.createTimestampType;
-import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
@@ -78,6 +92,8 @@ import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.type.Reals.toReal;
 import static java.lang.String.format;
@@ -484,9 +500,9 @@ public class TestUnwrapCastInComparison
 
         testUnwrap("smallint", "a <= CAST(NULL AS DOUBLE)", new Constant(BOOLEAN, null));
 
-        testUnwrap("smallint", "a IS DISTINCT FROM CAST(NULL AS DOUBLE)", not(new IsNull(new Cast(new Reference(SMALLINT, "a"), DOUBLE))));
+        testUnwrap("smallint", "a IS DISTINCT FROM CAST(NULL AS DOUBLE)", not(new IsNull(new Reference(SMALLINT, "a"))));
 
-        testUnwrap("bigint", "a IS DISTINCT FROM CAST(NULL AS DOUBLE)", not(new IsNull(new Cast(new Reference(BIGINT, "a"), DOUBLE))));
+        testUnwrap("bigint", "a IS DISTINCT FROM CAST(NULL AS DOUBLE)", not(new IsNull(new Reference(BIGINT, "a"))));
     }
 
     @Test
@@ -560,13 +576,13 @@ public class TestUnwrapCastInComparison
         Session losAngelesSession = withZone(session, TimeZoneKey.getTimeZoneKey("America/Los_Angeles"));
 
         // same zone
-        testUnwrap(utcSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-10-26")))));
-        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 Europe/Warsaw'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-10-26")))));
-        testUnwrap(losAngelesSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 America/Los_Angeles'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-10-26")))));
+        testUnwrap(utcSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 UTC"))));
+        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 Europe/Warsaw'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 Europe/Warsaw"))));
+        testUnwrap(losAngelesSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 America/Los_Angeles'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 America/Los_Angeles"))));
 
         // different zone
-        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-10-26")))));
-        testUnwrap(losAngelesSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-10-26")))));
+        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 UTC"))));
+        testUnwrap(losAngelesSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 UTC"))));
 
         // maximum precision
         testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-10-26 11:02:18.123456789321 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-10-26")))));
@@ -575,57 +591,57 @@ public class TestUnwrapCastInComparison
         // DST forward -- Warsaw changed clock 1h forward on 2020-03-29T01:00 UTC (2020-03-29T02:00 local time)
         // Note that in given session input TIMESTAMP values  2020-03-29 02:31 and 2020-03-29 03:31 produce the same value 2020-03-29 01:31 UTC (conversion is not monotonic)
         // last before
-        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-03-29")))));
-        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59.999 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-03-29")))));
-        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59.13 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-03-29")))));
+        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59 UTC'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-03-29 00:59:59 UTC"))));
+        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59.999 UTC'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(3)), new Constant(createTimestampWithTimeZoneType(3), DateTimes.parseTimestampWithTimeZone(3, "2020-03-29 00:59:59.999 UTC"))));
+        testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59.13 UTC'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(2)), new Constant(createTimestampWithTimeZoneType(2), DateTimes.parseTimestampWithTimeZone(2, "2020-03-29 00:59:59.13 UTC"))));
         testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59.999999 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-03-29")))));
         testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59.999999999 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-03-29")))));
         testUnwrap(warsawSession, "date", "a > TIMESTAMP '2020-03-29 00:59:59.999999999999 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("2020-03-29")))));
 
         // equal
-        testUnwrap(utcSession, "date", "a = TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "a = TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(EQUAL, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
         testUnwrap(utcSession, "date", "a = TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", comparison(EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a = TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", comparison(EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a = TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", comparison(EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
 
         // not equal
-        testUnwrap(utcSession, "date", "a <> TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(NOT_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "a <> TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(NOT_EQUAL, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
         testUnwrap(utcSession, "date", "a <> TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", comparison(NOT_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a <> TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", comparison(NOT_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a <> TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", comparison(NOT_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
 
         // less than
-        testUnwrap(utcSession, "date", "a < TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(LESS_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "a < TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(LESS_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
         testUnwrap(utcSession, "date", "a < TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", comparison(LESS_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a < TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", comparison(LESS_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a < TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", comparison(LESS_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
 
         // less than or equal
-        testUnwrap(utcSession, "date", "a <= TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(LESS_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "a <= TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(LESS_THAN_OR_EQUAL, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
         testUnwrap(utcSession, "date", "a <= TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", comparison(LESS_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a <= TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", comparison(LESS_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a <= TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", comparison(LESS_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
 
         // greater than
-        testUnwrap(utcSession, "date", "a > TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "a > TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(GREATER_THAN, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
         testUnwrap(utcSession, "date", "a > TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a > TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a > TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", comparison(GREATER_THAN, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
 
         // greater than or equal
-        testUnwrap(utcSession, "date", "a >= TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(GREATER_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "a >= TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(GREATER_THAN_OR_EQUAL, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
         testUnwrap(utcSession, "date", "a >= TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", comparison(GREATER_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a >= TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", comparison(GREATER_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a >= TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", comparison(GREATER_THAN_OR_EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
 
         // is distinct
-        testUnwrap(utcSession, "date", "a IS DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00 UTC'", not(comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22"))))));
+        testUnwrap(utcSession, "date", "a IS DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00 UTC'", not(comparison(IDENTICAL, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC")))));
         testUnwrap(utcSession, "date", "a IS DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", not(comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22"))))));
         testUnwrap(utcSession, "date", "a IS DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", not(comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22"))))));
         testUnwrap(utcSession, "date", "a IS DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", not(comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22"))))));
 
         // is not distinct
-        testUnwrap(utcSession, "date", "a IS NOT DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "a IS NOT DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00 UTC'", comparison(IDENTICAL, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
         testUnwrap(utcSession, "date", "a IS NOT DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00.000000 UTC'", comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a IS NOT DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00.000000000 UTC'", comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
         testUnwrap(utcSession, "date", "a IS NOT DISTINCT FROM TIMESTAMP '1981-06-22 00:00:00.000000000000 UTC'", comparison(IDENTICAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
@@ -636,10 +652,11 @@ public class TestUnwrapCastInComparison
         testUnwrap("date", "CAST(a AS TIMESTAMP WITH TIME ZONE) <= NULL", new Constant(BOOLEAN, null));
         testUnwrap("date", "CAST(a AS TIMESTAMP WITH TIME ZONE) > NULL", new Constant(BOOLEAN, null));
         testUnwrap("date", "CAST(a AS TIMESTAMP WITH TIME ZONE) >= NULL", new Constant(BOOLEAN, null));
-        testUnwrap("date", "CAST(a AS TIMESTAMP WITH TIME ZONE) IS DISTINCT FROM NULL", not(new IsNull(new Cast(new Reference(DATE, "a"), TIMESTAMP_TZ_MILLIS))));
+        testUnwrap("date", "CAST(a AS TIMESTAMP WITH TIME ZONE) IS DISTINCT FROM NULL", not(new IsNull(new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(3)))));
+        testUnwrap("date", "CAST(a AS TIMESTAMP(6) WITH TIME ZONE) IS DISTINCT FROM NULL", not(new IsNull(new Reference(DATE, "a"))));
 
         // timestamp with time zone value on the left
-        testUnwrap(utcSession, "date", "TIMESTAMP '1981-06-22 00:00:00 UTC' = a", comparison(EQUAL, new Reference(DATE, "a"), new Constant(DATE, (long) DateTimeUtils.parseDate(utf8Slice("1981-06-22")))));
+        testUnwrap(utcSession, "date", "TIMESTAMP '1981-06-22 00:00:00 UTC' = a", comparison(EQUAL, new Cast(new Reference(DATE, "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "1981-06-22 00:00:00 UTC"))));
     }
 
     @Test
@@ -654,13 +671,13 @@ public class TestUnwrapCastInComparison
         Session losAngelesSession = withZone(session, TimeZoneKey.getTimeZoneKey("America/Los_Angeles"));
 
         // same zone
-        testUnwrap(utcSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-10-26 11:02:18"))));
-        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 Europe/Warsaw'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-10-26 11:02:18"))));
-        testUnwrap(losAngelesSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 America/Los_Angeles'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-10-26 11:02:18"))));
+        testUnwrap(utcSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 UTC"))));
+        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 Europe/Warsaw'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 Europe/Warsaw"))));
+        testUnwrap(losAngelesSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 America/Los_Angeles'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 America/Los_Angeles"))));
 
         // different zone
-        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-10-26 12:02:18"))));
-        testUnwrap(losAngelesSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-10-26 04:02:18"))));
+        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 UTC"))));
+        testUnwrap(losAngelesSession, "timestamp(0)", "a > TIMESTAMP '2020-10-26 11:02:18 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-26 11:02:18 UTC"))));
 
         // short timestamp, short timestamp with time zone being coerced to long timestamp with time zone
         testUnwrap(warsawSession, "timestamp(6)", "a > TIMESTAMP '2020-10-26 11:02:18.12 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(6), "a"), new Constant(createTimestampType(6), DateTimes.parseTimestamp(6, "2020-10-26 12:02:18.120000"))));
@@ -681,15 +698,15 @@ public class TestUnwrapCastInComparison
         // DST forward -- Warsaw changed clock 1h forward on 2020-03-29T01:00 UTC (2020-03-29T02:00 local time)
         // Note that in given session input TIMESTAMP values  2020-03-29 02:31 and 2020-03-29 03:31 produce the same value 2020-03-29 01:31 UTC (conversion is not monotonic)
         // last before
-        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-03-29 00:59:59 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-03-29 01:59:59"))));
-        testUnwrap(warsawSession, "timestamp(3)", "a > TIMESTAMP '2020-03-29 00:59:59.999 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "2020-03-29 01:59:59.999"))));
+        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-03-29 00:59:59 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-03-29 00:59:59 UTC"))));
+        testUnwrap(warsawSession, "timestamp(3)", "a > TIMESTAMP '2020-03-29 00:59:59.999 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(3), "a"), createTimestampWithTimeZoneType(3)), new Constant(createTimestampWithTimeZoneType(3), DateTimes.parseTimestampWithTimeZone(3, "2020-03-29 00:59:59.999 UTC"))));
         testUnwrap(warsawSession, "timestamp(6)", "a > TIMESTAMP '2020-03-29 00:59:59.13 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(6), "a"), new Constant(createTimestampType(6), DateTimes.parseTimestamp(6, "2020-03-29 01:59:59.130000"))));
         testUnwrap(warsawSession, "timestamp(6)", "a > TIMESTAMP '2020-03-29 00:59:59.999999 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(6), "a"), new Constant(createTimestampType(6), DateTimes.parseTimestamp(6, "2020-03-29 01:59:59.999999"))));
         testUnwrap(warsawSession, "timestamp(9)", "a > TIMESTAMP '2020-03-29 00:59:59.999999999 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(9), "a"), new Constant(createTimestampType(9), DateTimes.parseTimestamp(9, "2020-03-29 01:59:59.999999999"))));
         testUnwrap(warsawSession, "timestamp(12)", "a > TIMESTAMP '2020-03-29 00:59:59.999999999999 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(12), "a"), new Constant(createTimestampType(12), DateTimes.parseTimestamp(12, "2020-03-29 01:59:59.999999999999"))));
         // first after
-        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-03-29 02:00:00 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-03-29 04:00:00"))));
-        testUnwrap(warsawSession, "timestamp(3)", "a > TIMESTAMP '2020-03-29 02:00:00.000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "2020-03-29 04:00:00.000"))));
+        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-03-29 02:00:00 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-03-29 02:00:00 UTC"))));
+        testUnwrap(warsawSession, "timestamp(3)", "a > TIMESTAMP '2020-03-29 02:00:00.000 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(3), "a"), createTimestampWithTimeZoneType(3)), new Constant(createTimestampWithTimeZoneType(3), DateTimes.parseTimestampWithTimeZone(3, "2020-03-29 02:00:00.000 UTC"))));
         testUnwrap(warsawSession, "timestamp(6)", "a > TIMESTAMP '2020-03-29 02:00:00.000000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(6), "a"), new Constant(createTimestampType(6), DateTimes.parseTimestamp(6, "2020-03-29 04:00:00.000000"))));
         testUnwrap(warsawSession, "timestamp(9)", "a > TIMESTAMP '2020-03-29 02:00:00.000000000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(9), "a"), new Constant(createTimestampType(9), DateTimes.parseTimestamp(9, "2020-03-29 04:00:00.000000000"))));
         testUnwrap(warsawSession, "timestamp(12)", "a > TIMESTAMP '2020-03-29 02:00:00.000000000000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(12), "a"), new Constant(createTimestampType(12), DateTimes.parseTimestamp(12, "2020-03-29 04:00:00.000000000000"))));
@@ -711,8 +728,8 @@ public class TestUnwrapCastInComparison
         }
 
         // first after
-        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-10-25 02:00:00 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(0), "a"), new Constant(createTimestampType(0), DateTimes.parseTimestamp(0, "2020-10-25 03:00:00"))));
-        testUnwrap(warsawSession, "timestamp(3)", "a > TIMESTAMP '2020-10-25 02:00:00.000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "2020-10-25 03:00:00.000"))));
+        testUnwrap(warsawSession, "timestamp(0)", "a > TIMESTAMP '2020-10-25 02:00:00 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(0), "a"), createTimestampWithTimeZoneType(0)), new Constant(createTimestampWithTimeZoneType(0), DateTimes.parseTimestampWithTimeZone(0, "2020-10-25 02:00:00 UTC"))));
+        testUnwrap(warsawSession, "timestamp(3)", "a > TIMESTAMP '2020-10-25 02:00:00.000 UTC'", comparison(GREATER_THAN, new Cast(new Reference(createTimestampType(3), "a"), createTimestampWithTimeZoneType(3)), new Constant(createTimestampWithTimeZoneType(3), DateTimes.parseTimestampWithTimeZone(3, "2020-10-25 02:00:00.000 UTC"))));
         testUnwrap(warsawSession, "timestamp(6)", "a > TIMESTAMP '2020-10-25 02:00:00.000000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(6), "a"), new Constant(createTimestampType(6), DateTimes.parseTimestamp(6, "2020-10-25 03:00:00.000000"))));
         testUnwrap(warsawSession, "timestamp(9)", "a > TIMESTAMP '2020-10-25 02:00:00.000000000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(9), "a"), new Constant(createTimestampType(9), DateTimes.parseTimestamp(9, "2020-10-25 03:00:00.000000000"))));
         testUnwrap(warsawSession, "timestamp(12)", "a > TIMESTAMP '2020-10-25 02:00:00.000000000000 UTC'", comparison(GREATER_THAN, new Reference(createTimestampType(12), "a"), new Constant(createTimestampType(12), DateTimes.parseTimestamp(12, "2020-10-25 03:00:00.000000000000"))));
@@ -843,7 +860,7 @@ public class TestUnwrapCastInComparison
         testUnwrap("timestamp(3)", "CAST(a AS DATE) <= NULL", new Constant(BOOLEAN, null));
         testUnwrap("timestamp(3)", "CAST(a AS DATE) > NULL", new Constant(BOOLEAN, null));
         testUnwrap("timestamp(3)", "CAST(a AS DATE) >= NULL", new Constant(BOOLEAN, null));
-        testUnwrap("timestamp(3)", "CAST(a AS DATE) IS DISTINCT FROM NULL", not(new IsNull(new Cast(new Reference(createTimestampType(3), "a"), DATE))));
+        testUnwrap("timestamp(3)", "CAST(a AS DATE) IS DISTINCT FROM NULL", not(new IsNull(new Reference(createTimestampType(3), "a"))));
 
         // non-optimized expression on the right
         testUnwrap("timestamp(3)", "CAST(a AS DATE) = DATE '1981-06-22' + INTERVAL '2' DAY", new Logical(AND, ImmutableList.of(comparison(GREATER_THAN_OR_EQUAL, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-24 00:00:00.000"))), comparison(LESS_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-25 00:00:00.000"))))));
@@ -909,7 +926,7 @@ public class TestUnwrapCastInComparison
         testUnwrap("timestamp(3)", "date(a) <= NULL", new Constant(BOOLEAN, null));
         testUnwrap("timestamp(3)", "date(a) > NULL", new Constant(BOOLEAN, null));
         testUnwrap("timestamp(3)", "date(a) >= NULL", new Constant(BOOLEAN, null));
-        testUnwrap("timestamp(3)", "date(a) IS DISTINCT FROM NULL", not(new IsNull(new Cast(new Reference(createTimestampType(3), "a"), DATE))));
+        testUnwrap("timestamp(3)", "date(a) IS DISTINCT FROM NULL", not(new IsNull(new Reference(createTimestampType(3), "a"))));
 
         // non-optimized expression on the right
         testUnwrap("timestamp(3)", "date(a) = DATE '1981-06-22' + INTERVAL '2' DAY", new Logical(AND, ImmutableList.of(comparison(GREATER_THAN_OR_EQUAL, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-24 00:00:00.000"))), comparison(LESS_THAN, new Reference(createTimestampType(3), "a"), new Constant(createTimestampType(3), DateTimes.parseTimestamp(3, "1981-06-25 00:00:00.000"))))));
@@ -1155,8 +1172,9 @@ public class TestUnwrapCastInComparison
     public void testTimestampToDateExposesNestedCastForPushdown()
     {
         // One pass binds the inner cast. A subsequent pass projects through the binding,
-        // exposing the date column for predicate pushdown without duplicating evaluation.
-        Expression operand = new Cast(new Reference(DATE, "a"), createTimestampType(6));
+        // exposing the timestamp column for predicate pushdown without duplicating evaluation.
+        // The inner cast cannot fail, so the second pass can remove it.
+        Expression operand = new Cast(new Reference(createTimestampType(3), "a"), createTimestampType(6));
 
         for (ComparisonOperator operator : asList(EQUAL, NOT_EQUAL, IDENTICAL)) {
             Expression unwrapped = UnwrapFunctionInComparison.unwrap(
@@ -1170,6 +1188,142 @@ public class TestUnwrapCastInComparison
             assertThat(unwrapped).as("operator %s", operator).isNotInstanceOf(Let.class);
             assertThat(occurrences(unwrapped, operand)).as("operator %s", operator).isZero();
         }
+    }
+
+    @Test
+    public void testPredicatePushDownSimplifiesUnwrappedCase()
+    {
+        List<PlanOptimizer> optimizers = ImmutableList.of(
+                new UnaliasSymbolReferences(),
+                new PredicatePushDown(getPlanTester().getPlannerContext(), false, false),
+                new IterativeOptimizer(
+                        "RemoveRedundantIdentityProjections",
+                        getPlanTester().getPlannerContext(),
+                        new RuleStatsRecorder(),
+                        getPlanTester().getStatsCalculator(),
+                        getPlanTester().getCostCalculator(),
+                        ImmutableSet.of(new RemoveRedundantIdentityProjections())));
+
+        // PredicatePushDown inlines y = year(orderdate), unwraps y IN (1995, NULL) to a three-valued CASE,
+        // and simplifies that CASE directly to a date range before SimplifyFilterPredicate runs.
+        assertPlan(
+                "SELECT y FROM (SELECT year(orderdate) y FROM orders) WHERE y IN (BIGINT '1995', CAST(NULL AS BIGINT))",
+                output(
+                        project(
+                                filter(
+                                        new Logical(AND, ImmutableList.of(
+                                                not(new IsNull(new Reference(DATE, "orderdate"))),
+                                                comparison(GREATER_THAN_OR_EQUAL, new Reference(DATE, "orderdate"), new Constant(DATE, LocalDate.of(1995, 1, 1).toEpochDay())),
+                                                comparison(LESS_THAN, new Reference(DATE, "orderdate"), new Constant(DATE, LocalDate.of(1996, 1, 1).toEpochDay())))),
+                                        tableScan("orders", ImmutableMap.of("orderdate", "orderdate"))))),
+                optimizers);
+    }
+
+    @Test
+    public void testTryCast()
+    {
+        // Narrowing integral TRY_CAST in a filter simplifies directly onto the source column
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) = TINYINT '5'",
+                output(
+                        filter(
+                                comparison(EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 5L)),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) > TINYINT '10'",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 11L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) IS NOT NULL",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) IS NULL",
+                output(
+                        filter(
+                                new Logical(OR, ImmutableList.of(
+                                        new IsNull(new Reference(BIGINT, "orderkey")),
+                                        comparison(LESS_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                        comparison(GREATER_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE NOT (TRY_CAST(orderkey AS TINYINT) > TINYINT '10')",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 10L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        // Negated equality simplifies out of CASE/TRY_CAST into the expected ranges over orderkey
+        Plan negatedEqualityPlan = plan("SELECT orderkey FROM orders WHERE NOT (TRY_CAST(orderkey AS TINYINT) = TINYINT '5')");
+        FilterNode negatedEqualityFilter = (FilterNode) PlanNodeSearcher.searchFrom(negatedEqualityPlan.getRoot())
+                .where(FilterNode.class::isInstance)
+                .findOnlyElement();
+        assertThat(negatedEqualityFilter.getPredicate().toString()).doesNotContain("$try_cast");
+        DomainTranslator.ExtractionResult negatedEqualityExtracted = DomainTranslator.getExtractionResult(
+                getPlanTester().getPlannerContext(),
+                getPlanTester().getDefaultSession(),
+                negatedEqualityFilter.getPredicate());
+        assertThat(negatedEqualityExtracted.tupleDomain()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                negatedEqualityFilter.getOutputSymbols().getFirst(), Domain.create(
+                        ValueSet.ofRanges(
+                                Range.range(BIGINT, -128L, true, 4L, true),
+                                Range.range(BIGINT, 6L, true, 127L, true)),
+                        false))));
+        assertThat(negatedEqualityExtracted.remainingExpression()).isEqualTo(TRUE);
+
+        // Compound AND and OR predicates over TRY_CAST simplify cleanly onto orderkey
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) > TINYINT '1' AND TRY_CAST(orderkey AS TINYINT) < TINYINT '5'",
+                output(
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(GREATER_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 2L)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 4L)))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey AS TINYINT) = TINYINT '1' OR TRY_CAST(orderkey AS TINYINT) = TINYINT '5'",
+                output(
+                        filter(
+                                new In(new Reference(BIGINT, "orderkey"), ImmutableList.of(new Constant(BIGINT, 1L), new Constant(BIGINT, 5L))),
+                                tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+
+        // Filter pushed through a projection of TRY_CAST simplifies onto the source column
+        assertPlan("SELECT t FROM (SELECT TRY_CAST(orderkey AS TINYINT) t FROM orders) WHERE t = TINYINT '5'",
+                output(
+                        project(
+                                filter(
+                                        comparison(EQUAL, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 5L)),
+                                        tableScan("orders", ImmutableMap.of("orderkey", "orderkey"))))));
+
+        assertPlan("SELECT t FROM (SELECT TRY_CAST(orderkey AS TINYINT) t FROM orders) WHERE t IS NULL",
+                output(
+                        project(
+                                filter(
+                                        new Logical(OR, ImmutableList.of(
+                                                new IsNull(new Reference(BIGINT, "orderkey")),
+                                                comparison(LESS_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, -128L)),
+                                                comparison(GREATER_THAN, new Reference(BIGINT, "orderkey"), new Constant(BIGINT, 127L)))),
+                                        tableScan("orders", ImmutableMap.of("orderkey", "orderkey"))))));
+
+        // IS NOT DISTINCT FROM against a non-null constant simplifies to IDENTICAL over the source column
+        testUnwrap("bigint", "TRY_CAST(a AS TINYINT) IS NOT DISTINCT FROM TINYINT '5'", comparison(IDENTICAL, new Reference(BIGINT, "a"), new Constant(BIGINT, 5L)));
+
+        // Non-trivial expression in a filter simplifies through Let + Case and inlines the single-use Let binding
+        ResolvedFunction addBigint = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
+        assertPlan("SELECT orderkey FROM orders WHERE TRY_CAST(orderkey + custkey AS TINYINT) = TINYINT '5'",
+                output(
+                        project(
+                                filter(
+                                        comparison(IDENTICAL, new Call(addBigint, ImmutableList.of(new Reference(BIGINT, "orderkey"), new Reference(BIGINT, "custkey"))), new Constant(BIGINT, 5L)),
+                                        tableScan("orders", ImmutableMap.of("orderkey", "orderkey", "custkey", "custkey"))))));
     }
 
     private static int occurrences(Expression tree, Expression target)

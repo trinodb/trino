@@ -17,13 +17,22 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.metadata.FunctionPreimages;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.ir.Bind;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.planner.ComparisonPreimages;
 import io.trino.sql.planner.SymbolAllocator;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
+import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
+import static io.trino.operator.scalar.json.JsonValueFunction.JSON_VALUE_FUNCTION_NAME;
 
 public final class UnwrapFunctionInComparison
         extends ExpressionRewriteRuleSet
@@ -50,16 +59,83 @@ public final class UnwrapFunctionInComparison
         return ExpressionTreeRewriter.rewriteWith(new io.trino.sql.ir.ExpressionRewriter<Void>()
         {
             @Override
+            public Expression rewriteCall(Call node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                int protectedLambdaArgument = protectedLambdaArgument(node);
+                if (protectedLambdaArgument >= 0) {
+                    // Preimage rewrites may suppress failures of the original expression, which
+                    // turns TRY(...) NULL results into TRUE/FALSE or changes JSON_VALUE
+                    // DEFAULT ... ON EMPTY error handling. Do not rewrite inside the protected
+                    // lambda body, while still rewriting other arguments and Bind values evaluated
+                    // outside the call.
+                    List<Expression> arguments = node.arguments();
+                    List<Expression> rewrittenArguments = new ArrayList<>(arguments.size());
+                    boolean changed = false;
+                    for (int i = 0; i < arguments.size(); i++) {
+                        Expression argument = arguments.get(i);
+                        Expression rewritten = i == protectedLambdaArgument
+                                ? rewriteProtectedLambda(argument, context, treeRewriter)
+                                : treeRewriter.rewrite(argument, context);
+                        rewrittenArguments.add(rewritten);
+                        changed |= rewritten != argument;
+                    }
+                    return changed ? new Call(node.function(), rewrittenArguments) : node;
+                }
+                return rewriteExpression(node, context, treeRewriter);
+            }
+
+            @Override
             public Expression rewriteExpression(Expression node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
             {
+                // Try rewriting compound boolean predicates (NOT, AND, OR) before rewriting their
+                // boolean children, so truth domains compose directly instead of wrapping an
+                // already-emitted 3-valued CASE inside NOT/AND/OR.
+                boolean compound = ComparisonPreimages.isCompoundBoolean(node);
+                if (compound) {
+                    Optional<Expression> rewrittenCompound = preimages.rewrite(session, functionPreimages, node, allocator);
+                    if (rewrittenCompound.isPresent()) {
+                        return treeRewriter.defaultRewrite(rewrittenCompound.get(), context);
+                    }
+                }
                 Expression rewritten = treeRewriter.defaultRewrite(node, context);
                 // Fold comparison constants and fixed function parameters during the
                 // existing traversal, without optimizing the whole expression again.
                 if (!rewritten.children().isEmpty() && rewritten.children().stream().allMatch(Constant.class::isInstance)) {
                     rewritten = plannerContext.getExpressionOptimizer().process(rewritten, session, allocator, ImmutableMap.of()).orElse(rewritten);
                 }
+                if (compound && rewritten == node) {
+                    return rewritten;
+                }
                 return preimages.rewrite(session, functionPreimages, rewritten, allocator).orElse(rewritten);
             }
         }, expression);
+    }
+
+    private static int protectedLambdaArgument(Call node)
+    {
+        if (node.function().name().equals(builtinFunctionName(TRY_FUNCTION_NAME)) && node.arguments().size() == 1) {
+            return 0;
+        }
+        if (node.function().name().equals(builtinFunctionName(JSON_VALUE_FUNCTION_NAME)) && node.arguments().size() == 8) {
+            return 5;
+        }
+        return -1;
+    }
+
+    private static Expression rewriteProtectedLambda(Expression argument, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+    {
+        if (argument instanceof Bind bind) {
+            List<Expression> rewrittenValues = new ArrayList<>(bind.values().size());
+            boolean changed = false;
+            for (Expression value : bind.values()) {
+                Expression rewritten = treeRewriter.rewrite(value, context);
+                rewrittenValues.add(rewritten);
+                changed |= rewritten != value;
+            }
+            if (changed) {
+                return new Bind(rewrittenValues, bind.function());
+            }
+        }
+        return argument;
     }
 }

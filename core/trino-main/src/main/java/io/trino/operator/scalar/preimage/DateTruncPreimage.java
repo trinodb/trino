@@ -32,9 +32,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.multiplyExact;
 
@@ -55,11 +57,39 @@ public final class DateTruncPreimage
         }
     }
 
-    private static Optional<PreimageResult> project(Context context, Domain resultDomain)
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
     {
-        Type type = resultDomain.getType();
-        if (context.signature().getArgumentTypes().size() != 2 || context.inputArgument() != 1 ||
-                !(type.equals(DATE) || type instanceof TimestampType)) {
+        Optional<Slice> unitValue = supportedUnit(context);
+        if (unitValue.isEmpty()) {
+            return Optional.empty();
+        }
+        // Truncation fails when the start of the unit falls below the minimum of the type
+        Type type = context.signature().getArgumentTypes().get(1);
+        Function<Object, Object> truncate = value -> context.functions().invoke(List.of(unitValue.get(), value));
+        Type.Range bounds = type.getRange().orElseThrow();
+        if (type instanceof TimestampType timestamp && !timestamp.isShort()) {
+            // Truncation ignores the picoseconds, so the inputs within one microsecond are defined alike
+            return CastPreimages.definedInterval(
+                    type,
+                    type,
+                    ((LongTimestamp) bounds.getMin()).getEpochMicros(),
+                    ((LongTimestamp) bounds.getMax()).getEpochMicros(),
+                    0,
+                    micros -> new LongTimestamp(micros, 0),
+                    micros -> new LongTimestamp(micros, PICOSECONDS_PER_MICROSECOND - 1),
+                    truncate);
+        }
+        return CastPreimages.definedInterval(type, type, (long) bounds.getMin(), (long) bounds.getMax(), 0, position -> position, position -> position, truncate);
+    }
+
+    private static Optional<Slice> supportedUnit(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 2 || context.inputArgument() != 1) {
+            return Optional.empty();
+        }
+        Type type = context.signature().getArgumentTypes().get(1);
+        if (!(type.equals(DATE) || type instanceof TimestampType)) {
             return Optional.empty();
         }
         Slice unitValue = (Slice) context.arguments().getFirst().orElseThrow().getValue();
@@ -67,6 +97,18 @@ public final class DateTruncPreimage
         if (!Set.of("hour", "day", "week", "month", "quarter", "year").contains(unit) || (type.equals(DATE) && unit.equals("hour"))) {
             return Optional.empty();
         }
+        return Optional.of(unitValue);
+    }
+
+    private static Optional<PreimageResult> project(Context context, Domain resultDomain)
+    {
+        Optional<Slice> supportedUnit = supportedUnit(context);
+        if (supportedUnit.isEmpty() || !resultDomain.getType().equals(context.signature().getArgumentTypes().get(1))) {
+            return Optional.empty();
+        }
+        Type type = resultDomain.getType();
+        Slice unitValue = supportedUnit.get();
+        String unit = unitValue.toStringUtf8().toLowerCase(Locale.ENGLISH);
         List<Range> ranges = new ArrayList<>();
         for (Range range : resultDomain.getValues().getRanges().getOrderedRanges()) {
             ValueSet projected = ValueSet.all(type);

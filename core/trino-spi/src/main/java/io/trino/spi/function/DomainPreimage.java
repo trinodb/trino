@@ -17,6 +17,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.PreimageResult.Exactness;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
+import io.trino.spi.predicate.ValueSet;
 
 import java.util.List;
 import java.util.Optional;
@@ -34,10 +35,14 @@ import static java.util.Objects.requireNonNull;
 /// when a call is unsupported, including when a known boundary conversion cannot be performed.
 /// Unrelated implementation errors must propagate rather than being treated as unsupported calls.
 ///
-/// The function must return null exactly when the selected input is null, with the other
-/// arguments fixed. On every input where the function succeeds, the provider's answer must
-/// preserve the result and must not introduce a failure. Inputs on which the function fails
-/// do not constrain the answer.
+/// All arguments are non-nullable, so a null input always evaluates to null. A function with a
+/// nullable return may also evaluate to null for non-null inputs. On every input where the
+/// function succeeds, the provider's answer must preserve the result (including null results)
+/// and must not introduce a failure. Inputs on which the function fails do not constrain the
+/// provider's answer, but the engine never replaces such a failure with a result: it limits
+/// exact answers to [#definedInputs] and adds every other input to conservative answers. A
+/// provider for a function that can fail must therefore report its defined inputs, or the
+/// engine does not use it.
 public interface DomainPreimage
 {
     /// Returns the input values whose function results belong to `resultDomain`.
@@ -48,8 +53,14 @@ public interface DomainPreimage
     /// Honor [Context#requiredExactness]:
     /// return an empty optional if the requested accuracy cannot be provided.
     ///
-    /// Null belongs to the exact input set if and only if it belongs to the requested result
-    /// set. A conservative answer must also include null when the requested set includes it.
+    /// Null membership in the returned domain follows two rules:
+    /// - A null input always evaluates to null, so null belongs to an `EXACT` preimage if and
+    ///   only if `resultDomain.isNullAllowed()` is true, and a `CONSERVATIVE` preimage must
+    ///   include null when `resultDomain.isNullAllowed()` is true.
+    /// - For a function with a nullable return, non-null inputs that evaluate to null belong to
+    ///   an `EXACT` preimage if and only if `resultDomain.isNullAllowed()` is true, and must be
+    ///   included in a `CONSERVATIVE` preimage when `resultDomain.isNullAllowed()` is true.
+    ///
     /// An empty optional means unsupported; a result containing [Domain#none] means
     /// that no input matches. These have different meanings for callers.
     Optional<PreimageResult> preimage(Context context, Domain resultDomain);
@@ -81,6 +92,24 @@ public interface DomainPreimage
     default boolean isComparisonIdentity(Context context)
     {
         return false;
+    }
+
+    /// Returns the exact set of non-null input values on which the function is defined, that is,
+    /// does not raise an error, or an empty optional if that set is unknown or cannot be
+    /// represented as a [ValueSet]. A null input is always defined: the function returns null.
+    ///
+    /// A returned [ValueSet] promises that the function succeeds on every non-null input in the
+    /// set and fails on every non-null input outside it. When the function never fails on any
+    /// non-null input, this is [ValueSet#all] for the selected input type. The set is exact,
+    /// not merely a subset of the defined inputs, so that a consumer can also rely on its
+    /// complement, for example to project `TRY_CAST`, which returns null where the cast fails.
+    ///
+    /// The engine uses [#comparisonConstant] and [#isComparisonIdentity] only when the function
+    /// never fails. A failure that decides the result of a comparison must be raised, so these
+    /// operations, which remove the function, cannot be used for a function that may fail.
+    default Optional<ValueSet> definedInputs(Context context)
+    {
+        return Optional.empty();
     }
 
     /// Describes a function call in which one input argument may vary and every other argument

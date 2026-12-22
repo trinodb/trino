@@ -25,17 +25,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
+import static io.trino.operator.scalar.preimage.CastPreimages.INTEGRAL_TYPES;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
-import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.spi.type.IntegerType.INTEGER;
-import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.TinyintType.TINYINT;
 
 public final class IntegralCastPreimage
         implements DomainPreimage
 {
-    private static final List<Type> INTEGRAL_TYPES = List.of(TINYINT, SMALLINT, INTEGER, BIGINT);
-
     @Override
     public Optional<PreimageResult> preimage(Context context, Domain resultDomain)
     {
@@ -75,5 +70,19 @@ public final class IntegralCastPreimage
             }
         }
         return Optional.of(new PreimageResult(Domain.create(ValueSet.copyOfRanges(source, ranges), resultDomain.isNullAllowed()), EXACT));
+    }
+
+    @Override
+    public Optional<ValueSet> definedInputs(Context context)
+    {
+        if (context.signature().getArgumentTypes().size() != 1) {
+            return Optional.empty();
+        }
+        int sourceRank = INTEGRAL_TYPES.indexOf(context.signature().getArgumentTypes().getFirst());
+        // Only widening casts are projected, and they cannot fail
+        if (sourceRank < 0 || sourceRank >= INTEGRAL_TYPES.indexOf(context.signature().getReturnType())) {
+            return Optional.empty();
+        }
+        return CastPreimages.allInputs(context);
     }
 }
