@@ -20,6 +20,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.airlift.slice.InputStreamSliceInput;
 import io.airlift.slice.Slice;
+import io.airlift.units.DataSize;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.plugin.exchange.filesystem.ExchangeSourceFile;
 import io.trino.plugin.exchange.filesystem.ExchangeStorageReader;
@@ -48,7 +49,9 @@ import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.plugin.exchange.filesystem.MetricsBuilder.SOURCE_FILES_PROCESSED;
+import static java.lang.Math.clamp;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -155,6 +158,8 @@ public class HadoopFileSystemExchangeStorage
             implements ExchangeStorageReader
     {
         private static final int INSTANCE_SIZE = instanceSize(HadoopExchangeStorageReader.class);
+        // InputStreamSliceInput requires at least 1 KB
+        private static final int MIN_READ_BUFFER_SIZE_IN_BYTES = toIntExact(DataSize.of(1, KILOBYTE).toBytes());
 
         private final FileSystem fileSystem;
         @GuardedBy("this")
@@ -239,7 +244,9 @@ public class HadoopFileSystemExchangeStorage
                 throws IOException
         {
             Path fileURL = new Path(sourceFile.getFileUri());
-            return new InputStreamSliceInput(fileSystem.open(fileURL), blockSize);
+            // Size the buffer to the file so small files do not allocate the full block size
+            int bufferSize = clamp(sourceFile.getFileSize(), MIN_READ_BUFFER_SIZE_IN_BYTES, blockSize);
+            return new InputStreamSliceInput(fileSystem.open(fileURL), bufferSize);
         }
     }
 
