@@ -31,6 +31,7 @@ import io.trino.spi.Page;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.CatalogVersion;
 import io.trino.spi.exchange.ExchangeId;
+import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.Type;
 import io.trino.split.RemoteSplit;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -114,8 +115,9 @@ public class ExchangeOperator
                         retryPolicy,
                         exchangeManagerRegistry,
                         () -> taskContext.remoteSourceAbandoned(sourceId));
-                // all instances of this operator in the pipeline share the data source, so its info is reported once for the pipeline
+                // all instances of this operator in the pipeline share the data source, so its info and metrics are reported once for the pipeline
                 operatorContext.setPipelineOperatorInfoSupplier(dataSource::getInfo);
+                operatorContext.setPipelineOperatorMetricsSupplier(() -> dataSource.getMetrics().orElse(Metrics.EMPTY));
                 exchangeDataSource = dataSource;
             }
             int operatorInstanceId = nextOperatorInstanceId;
@@ -275,14 +277,8 @@ public class ExchangeOperator
     @Override
     public void close()
     {
-        updateExchangeDataSourceMetrics();
         deserializerMemoryContext.close();
         exchangeDataSource.close();
-    }
-
-    private void updateExchangeDataSourceMetrics()
-    {
-        exchangeDataSource.getMetrics().ifPresent(operatorContext::setPipelineOperatorMetrics);
     }
 
     @ThreadSafe
