@@ -367,4 +367,155 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testNullSafeEqualityFilter()
+    {
+        // UNNEST keeps operands nonconstant so RecognizeNullSafeEquality rewrites the filter.
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3, 4, 5],
+                    ARRAY[BIGINT '10', BIGINT '10', BIGINT '10', NULL, NULL],
+                    ARRAY[BIGINT '10', BIGINT '20', NULL, BIGINT '10', NULL]) t(id, a, b)
+                WHERE a = b OR (a IS NULL AND b IS NULL)
+                """))
+                .matches("VALUES 1, 5");
+
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3, 4, 5],
+                    ARRAY[BIGINT '10', BIGINT '10', BIGINT '10', NULL, NULL],
+                    ARRAY[BIGINT '10', BIGINT '20', NULL, BIGINT '10', NULL]) t(id, a, b)
+                WHERE (a = b OR a IS NULL) AND (a = b OR b IS NULL)
+                """))
+                .matches("VALUES 1, 5");
+
+        assertThat(assertions.query(
+                """
+                SELECT l.id, r.id
+                FROM (SELECT id, a FROM UNNEST(ARRAY[1, 2, 3], ARRAY[BIGINT '10', BIGINT '20', NULL]) t(id, a)) l
+                LEFT JOIN (SELECT id, b FROM UNNEST(ARRAY[10, 20], ARRAY[BIGINT '10', NULL]) t(id, b)) r
+                ON l.a = r.b OR (l.a IS NULL AND r.b IS NULL)
+                """))
+                .matches("VALUES (1, 10), (2, CAST(NULL AS integer)), (3, 20)");
+
+        // DOUBLE and REAL NaN values
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3, 4],
+                    ARRAY[nan(), DOUBLE '1.0', NULL, nan()],
+                    ARRAY[nan(), DOUBLE '1.0', NULL, NULL]) t(id, a, b)
+                WHERE a = b OR (a IS NULL AND b IS NULL)
+                """))
+                .matches("VALUES 2, 3");
+
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3],
+                    ARRAY[CAST(nan() AS real), REAL '1.0', NULL],
+                    ARRAY[CAST(nan() AS real), REAL '1.0', NULL]) t(id, a, b)
+                WHERE a = b OR (a IS NULL AND b IS NULL)
+                """))
+                .matches("VALUES 2, 3");
+
+        // Structural values with nested nulls
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM (
+                    SELECT
+                        id,
+                        CASE id WHEN 1 THEN ROW(1, CAST(NULL AS integer)) WHEN 2 THEN ROW(1, 2) END a,
+                        CASE id WHEN 1 THEN ROW(1, CAST(NULL AS integer)) WHEN 2 THEN ROW(1, 2) END b
+                    FROM UNNEST(ARRAY[1, 2, 3]) t(id))
+                WHERE a = b OR (a IS NULL AND b IS NULL)
+                """))
+                .matches("VALUES 2, 3");
+
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3],
+                    ARRAY[ARRAY[1, CAST(NULL AS integer)], ARRAY[1, 2], CAST(NULL AS ARRAY(integer))],
+                    ARRAY[ARRAY[1, CAST(NULL AS integer)], ARRAY[1, 2], CAST(NULL AS ARRAY(integer))]) t(id, a, b)
+                WHERE a = b OR (a IS NULL AND b IS NULL)
+                """))
+                .matches("VALUES 2, 3");
+
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3],
+                    ARRAY[MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]), MAP(ARRAY[1], ARRAY[2]), CAST(NULL AS MAP(integer, integer))],
+                    ARRAY[MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)]), MAP(ARRAY[1], ARRAY[2]), CAST(NULL AS MAP(integer, integer))]) t(id, a, b)
+                WHERE a = b OR (a IS NULL AND b IS NULL)
+                """))
+                .matches("VALUES 2, 3");
+
+        // Null pair before an intervening failing term
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3],
+                    ARRAY[NULL, BIGINT '1', BIGINT '1'],
+                    ARRAY[NULL, BIGINT '1', BIGINT '2'],
+                    ARRAY[BIGINT '0', BIGINT '0', BIGINT '1']) t(id, a, b, x)
+                WHERE (a IS NULL AND b IS NULL) OR (1 / x = 1) OR (a = b)
+                """))
+                .matches("VALUES 1, 2, 3");
+
+        // Fallible operand short-circuited by = and a later TRUE disjunct
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2],
+                    ARRAY[NULL, BIGINT '1'],
+                    ARRAY[BIGINT '0', BIGINT '1'],
+                    ARRAY[true, false]) t(id, a, x, c)
+                WHERE (a = (1 / x)) OR c OR (a IS NULL AND (1 / x) IS NULL)
+                """))
+                .matches("VALUES 1, 2");
+
+        // Repeated IS NULL terms in one conjunct
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3, 4],
+                    ARRAY[BIGINT '2', BIGINT '2', BIGINT '2', NULL],
+                    ARRAY[BIGINT '3', BIGINT '2', NULL, BIGINT '3'],
+                    ARRAY[true, true, true, true]) t(id, a, b, f)
+                WHERE (a = b OR a IS NULL OR a IS NULL OR b IS NULL OR b IS NULL) AND f
+                """))
+                .matches("VALUES 2, 3, 4");
+
+        // CNF expansion of (a IS NOT DISTINCT FROM b) OR (c IS NOT DISTINCT FROM d)
+        assertThat(assertions.query(
+                """
+                SELECT id
+                FROM UNNEST(
+                    ARRAY[1, 2, 3, 4],
+                    ARRAY[BIGINT '1', BIGINT '1', NULL, BIGINT '1'],
+                    ARRAY[BIGINT '2', BIGINT '1', NULL, BIGINT '2'],
+                    ARRAY[CAST(NULL AS bigint), BIGINT '3', BIGINT '4', BIGINT '4'],
+                    ARRAY[BIGINT '5', BIGINT '6', BIGINT '7', BIGINT '4']) t(id, a, b, c, d)
+                WHERE (a = b OR a IS NULL OR c = d OR c IS NULL)
+                    AND (a = b OR a IS NULL OR c = d OR d IS NULL)
+                    AND (a = b OR b IS NULL OR c = d OR c IS NULL)
+                    AND (a = b OR b IS NULL OR c = d OR d IS NULL)
+                """))
+                .matches("VALUES 2, 3, 4");
+    }
 }
