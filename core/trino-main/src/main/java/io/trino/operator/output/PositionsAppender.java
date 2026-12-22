@@ -16,31 +16,30 @@ package io.trino.operator.output;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.ValueBlock;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 public sealed interface PositionsAppender
         permits RowPositionsAppender, TypedPositionsAppender
 {
     /**
-     * Appends the positions from the list, in the specified order. Implementations are not permitted to modify
-     * the contents of the {@link IntArrayList} argument as it may be passed directly from {@link DictionaryBlock#getRawIds()}
-     * without a defensive copy.
+     * Appends the {@code length} positions starting at {@code offset} in the array, in the specified order. Implementations
+     * are not permitted to modify the contents of the array as it may be passed directly from {@link DictionaryBlock#getRawIds()}
+     * without a defensive copy, nor to retain it after returning, because callers reuse it.
      */
-    void append(IntArrayList positions, ValueBlock source);
+    void append(int[] positions, int offset, int length, ValueBlock source);
 
     void appendRange(ValueBlock block, int offset, int length);
 
     /**
-     * Appends the specified value positionCount times.
-     * The result is the same as with using {@link PositionsAppender#append(IntArrayList, ValueBlock)} with
-     * a position list [0...positionCount -1] but with possible performance optimizations.
+     * Appends the value at position 0 of {@code value} {@code rlePositionCount} times.
+     * The result is the same as calling {@link #append(int, ValueBlock)} with position 0 that many times,
+     * but with possible performance optimizations.
      */
     void appendRle(ValueBlock value, int rlePositionCount);
 
     /**
      * Appends single position. The implementation must be conceptually equal to
-     * {@code append(IntArrayList.wrap(new int[] {position}), source)} but may be optimized.
-     * Caller should avoid using this method if {@link #append(IntArrayList, ValueBlock)} can be used
+     * {@code append(new int[] {position}, 0, 1, source)} but may be optimized.
+     * Caller should avoid using this method if {@link #append(int[], int, int, ValueBlock)} can be used
      * as appending positions one by one can be significantly slower and may not support features
      * like pushing RLE through the appender.
      */

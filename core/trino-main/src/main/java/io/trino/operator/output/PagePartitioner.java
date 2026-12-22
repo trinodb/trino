@@ -408,7 +408,7 @@ public class PagePartitioner
                 partitionPositions.clear();
             }
             else if (!partitionPositions.isEmpty()) {
-                getOrCreatePageBuilder(i).appendToOutputPartition(page, partitionPositions);
+                getOrCreatePageBuilder(i).appendToOutputPartition(page, partitionPositions.elements(), 0, partitionPositions.size());
                 partitionPositions.clear();
             }
         }

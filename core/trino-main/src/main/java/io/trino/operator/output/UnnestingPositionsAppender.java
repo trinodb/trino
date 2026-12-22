@@ -18,12 +18,10 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.type.BlockTypeOperators.BlockPositionIsIdentical;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntArrays;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import jakarta.annotation.Nullable;
 
-import java.util.Arrays;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -97,15 +95,7 @@ public final class UnnestingPositionsAppender
                     int[] rawIds = dictionaryBlock.getRawIds();
                     int rawOffset = dictionaryBlock.getRawIdsOffset();
                     checkFromIndexSize(rawOffset + offset, length, rawIds.length);
-                    IntArrayList positionsList;
-                    if (rawOffset + offset == 0) {
-                        // Fast path, no copy necessary
-                        positionsList = IntArrayList.wrap(rawIds, length);
-                    }
-                    else {
-                        positionsList = IntArrayList.wrap(Arrays.copyOfRange(rawIds, rawOffset + offset, rawOffset + offset + length));
-                    }
-                    delegate.append(positionsList, dictionary);
+                    delegate.append(rawIds, rawOffset + offset, length, dictionary);
                 }
             }
             case ValueBlock valueBlock -> {
@@ -115,38 +105,38 @@ public final class UnnestingPositionsAppender
         }
     }
 
-    public void append(IntArrayList positions, Block source)
+    public void append(int[] positions, int offset, int length, Block source)
     {
-        if (positions.isEmpty()) {
+        if (length == 0) {
             return;
         }
 
         switch (source) {
             case RunLengthEncodedBlock rleBlock -> {
-                appendRle(rleBlock.getValue(), positions.size());
+                appendRle(rleBlock.getValue(), length);
             }
             case DictionaryBlock dictionaryBlock -> {
                 ValueBlock dictionary = dictionaryBlock.getDictionary();
                 if (state == State.UNINITIALIZED) {
                     startDictionary(dictionary);
-                    dictionaryIdsBuilder.appendPositions(positions, dictionaryBlock);
+                    dictionaryIdsBuilder.appendPositions(positions, offset, length, dictionaryBlock);
                 }
                 else if (state == State.DICTIONARY && this.dictionary == dictionary) {
-                    dictionaryIdsBuilder.appendPositions(positions, dictionaryBlock);
+                    dictionaryIdsBuilder.appendPositions(positions, offset, length, dictionaryBlock);
                 }
                 else {
                     transitionToDirect();
 
-                    int[] positionArray = new int[positions.size()];
-                    for (int i = 0; i < positions.size(); i++) {
-                        positionArray[i] = dictionaryBlock.getId(positions.getInt(i));
+                    int[] dictionaryPositions = new int[length];
+                    for (int i = 0; i < length; i++) {
+                        dictionaryPositions[i] = dictionaryBlock.getId(positions[offset + i]);
                     }
-                    delegate.append(IntArrayList.wrap(positionArray), dictionary);
+                    delegate.append(dictionaryPositions, 0, length, dictionary);
                 }
             }
             case ValueBlock valueBlock -> {
                 transitionToDirect();
-                delegate.append(positions, valueBlock);
+                delegate.append(positions, offset, length, valueBlock);
             }
         }
     }
@@ -213,7 +203,7 @@ public final class UnnestingPositionsAppender
     {
         if (state == State.DICTIONARY) {
             int[] dictionaryIds = dictionaryIdsBuilder.getDictionaryIds();
-            delegate.append(IntArrayList.wrap(dictionaryIds, dictionaryIdsBuilder.size()), dictionary);
+            delegate.append(dictionaryIds, 0, dictionaryIdsBuilder.size(), dictionary);
             resetDictionary();
         }
         else if (state == State.RLE) {
@@ -418,15 +408,15 @@ public final class UnnestingPositionsAppender
             size++;
         }
 
-        public void appendPositions(IntArrayList positions, DictionaryBlock block)
+        public void appendPositions(int[] positions, int offset, int length, DictionaryBlock block)
         {
-            checkArgument(!positions.isEmpty(), "positions is empty");
-            ensureCapacity(size + positions.size());
+            checkArgument(length > 0, "positions is empty");
+            ensureCapacity(size + length);
 
-            for (int i = 0; i < positions.size(); i++) {
-                dictionaryIds[size + i] = block.getId(positions.getInt(i));
+            for (int i = 0; i < length; i++) {
+                dictionaryIds[size + i] = block.getId(positions[offset + i]);
             }
-            size += positions.size();
+            size += length;
         }
 
         public void appendRange(DictionaryBlock block, int offset, int length)
