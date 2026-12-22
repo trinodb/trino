@@ -15,6 +15,7 @@ package io.trino.metadata;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
+import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import io.trino.simd.BlockEncodingSimdSupport;
@@ -25,10 +26,14 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeId;
 import io.trino.spi.type.TypeManager;
 
+import java.util.Arrays;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.function.Function;
 
 import static io.airlift.slice.SizeOf.SIZE_OF_INT;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
@@ -38,9 +43,15 @@ public final class InternalBlockEncodingSerde
 {
     public static final BlockEncodingSerde TESTING_BLOCK_ENCODING_SERDE = new InternalBlockEncodingSerde(new BlockEncodingManager(new BlockEncodingSimdSupport(true)), TESTING_TYPE_MANAGER);
 
+    private static final int MAX_PACKED_NAME_LENGTH = 2 * Long.BYTES;
+
     private final Function<String, BlockEncoding> nameToEncoding; // for deserialization
     private final Function<Class<? extends Block>, BlockEncoding> blockToEncoding; // for serialization
     private final Function<TypeId, Type> types;
+
+    // caches avoid encoding or decoding the encoding name for every block
+    private final ConcurrentMap<Class<? extends Block>, NamedBlockEncoding> encodingsByBlockClass = new ConcurrentHashMap<>();
+    private volatile PackedName[] packedNames = new PackedName[0];
 
     @Inject
     public InternalBlockEncodingSerde(BlockEncodingManager blockEncodingManager, TypeManager typeManager)
@@ -59,11 +70,15 @@ public final class InternalBlockEncodingSerde
     @Override
     public Block readBlock(SliceInput input)
     {
-        // read the encoding name
-        String encodingName = readLengthPrefixedString(input);
-
-        // look up the encoding factory
-        BlockEncoding blockEncoding = nameToEncoding.apply(encodingName);
+        // read the encoding name and look up the encoding factory
+        int length = input.readInt();
+        BlockEncoding blockEncoding;
+        if (length >= 0 && length <= MAX_PACKED_NAME_LENGTH) {
+            blockEncoding = blockEncodingByPackedName(input, length);
+        }
+        else {
+            blockEncoding = nameToEncoding.apply(readString(input, length));
+        }
 
         // load read the encoding factory from the output stream
         return blockEncoding.readBlock(this, input);
@@ -74,7 +89,8 @@ public final class InternalBlockEncodingSerde
     {
         while (true) {
             // look up the BlockEncoding
-            BlockEncoding blockEncoding = blockToEncoding.apply(block.getClass());
+            NamedBlockEncoding namedBlockEncoding = namedBlockEncodingByClass(block.getClass());
+            BlockEncoding blockEncoding = namedBlockEncoding.blockEncoding();
 
             // see if a replacement block should be written instead
             Optional<Block> replacementBlock = blockEncoding.replacementBlockForWrite(block);
@@ -84,7 +100,9 @@ public final class InternalBlockEncodingSerde
             }
 
             // write the name to the output
-            writeLengthPrefixedString(output, blockEncoding.getName());
+            Slice encodedName = namedBlockEncoding.encodedName();
+            output.writeInt(encodedName.length());
+            output.writeBytes(encodedName);
 
             // write the block to the output
             blockEncoding.writeBlock(this, output, block);
@@ -97,7 +115,8 @@ public final class InternalBlockEncodingSerde
     public long estimatedWriteSize(Block block)
     {
         while (true) {
-            BlockEncoding blockEncoding = blockToEncoding.apply(block.getClass());
+            NamedBlockEncoding namedBlockEncoding = namedBlockEncodingByClass(block.getClass());
+            BlockEncoding blockEncoding = namedBlockEncoding.blockEncoding();
             // see if a replacement block should be written instead
             Optional<Block> replacementBlock = blockEncoding.replacementBlockForWrite(block);
             if (replacementBlock.isPresent()) {
@@ -107,7 +126,7 @@ public final class InternalBlockEncodingSerde
 
             // length of encoding name + encoding name + block size
             // TODO: improve this estimate by adding estimatedWriteSize to BlockEncoding interface
-            return SIZE_OF_INT + blockEncoding.getName().length() + block.getSizeInBytes();
+            return SIZE_OF_INT + namedBlockEncoding.encodedName().length() + block.getSizeInBytes();
         }
     }
 
@@ -132,9 +151,90 @@ public final class InternalBlockEncodingSerde
         writeLengthPrefixedString(sliceOutput, type.getTypeId().getId());
     }
 
+    /// Matches an encoding name of at most 16 bytes against the names already seen without materializing it, because
+    /// page inputs copy the bytes on every `readSlice`. A name not seen before is built once to look it up. The name
+    /// bytes are packed little-endian into two words: byte `i` of the name is at bit `8 * i` of the first word for
+    /// `i < 8`, and at bit `8 * (i - 8)` of the second word otherwise.
+    private BlockEncoding blockEncodingByPackedName(SliceInput input, int length)
+    {
+        long firstWord = readPackedBytes(input, Math.min(length, Long.BYTES));
+        long secondWord = readPackedBytes(input, Math.max(length - Long.BYTES, 0));
+        for (PackedName packedName : packedNames) {
+            if (packedName.matches(length, firstWord, secondWord)) {
+                return packedName.blockEncoding();
+            }
+        }
+
+        BlockEncoding blockEncoding = nameToEncoding.apply(unpackName(length, firstWord, secondWord));
+        if (blockEncoding != null) {
+            addPackedName(new PackedName(length, firstWord, secondWord, blockEncoding));
+        }
+        return blockEncoding;
+    }
+
+    private synchronized void addPackedName(PackedName packedName)
+    {
+        PackedName[] currentPackedNames = packedNames;
+        for (PackedName existing : currentPackedNames) {
+            if (existing.matches(packedName.length(), packedName.firstWord(), packedName.secondWord())) {
+                return;
+            }
+        }
+        PackedName[] newPackedNames = Arrays.copyOf(currentPackedNames, currentPackedNames.length + 1);
+        newPackedNames[currentPackedNames.length] = packedName;
+        packedNames = newPackedNames;
+    }
+
+    private static long readPackedBytes(SliceInput input, int byteCount)
+    {
+        if (byteCount == Long.BYTES) {
+            return input.readLong();
+        }
+        long word = 0;
+        int shift = 0;
+        if ((byteCount & Integer.BYTES) != 0) {
+            word = Integer.toUnsignedLong(input.readInt());
+            shift = Integer.SIZE;
+        }
+        if ((byteCount & Short.BYTES) != 0) {
+            word |= Short.toUnsignedLong(input.readShort()) << shift;
+            shift += Short.SIZE;
+        }
+        if ((byteCount & Byte.BYTES) != 0) {
+            word |= Byte.toUnsignedLong(input.readByte()) << shift;
+        }
+        return word;
+    }
+
+    private static String unpackName(int length, long firstWord, long secondWord)
+    {
+        byte[] bytes = new byte[length];
+        for (int i = 0; i < length; i++) {
+            long word = i < Long.BYTES ? firstWord : secondWord;
+            bytes[i] = (byte) (word >>> (Byte.SIZE * (i % Long.BYTES)));
+        }
+        return new String(bytes, UTF_8);
+    }
+
+    private NamedBlockEncoding namedBlockEncodingByClass(Class<? extends Block> blockClass)
+    {
+        NamedBlockEncoding namedBlockEncoding = encodingsByBlockClass.get(blockClass);
+        if (namedBlockEncoding == null) {
+            namedBlockEncoding = encodingsByBlockClass.computeIfAbsent(blockClass, clazz -> {
+                BlockEncoding blockEncoding = blockToEncoding.apply(clazz);
+                return new NamedBlockEncoding(blockEncoding, utf8Slice(blockEncoding.getName()));
+            });
+        }
+        return namedBlockEncoding;
+    }
+
     private static String readLengthPrefixedString(SliceInput input)
     {
-        int length = input.readInt();
+        return readString(input, input.readInt());
+    }
+
+    private static String readString(SliceInput input, int length)
+    {
         byte[] bytes = new byte[length];
         input.readBytes(bytes);
         return new String(bytes, UTF_8);
@@ -145,5 +245,27 @@ public final class InternalBlockEncodingSerde
         byte[] bytes = value.getBytes(UTF_8);
         output.writeInt(bytes.length);
         output.writeBytes(bytes);
+    }
+
+    private record PackedName(int length, long firstWord, long secondWord, BlockEncoding blockEncoding)
+    {
+        PackedName
+        {
+            requireNonNull(blockEncoding, "blockEncoding is null");
+        }
+
+        public boolean matches(int length, long firstWord, long secondWord)
+        {
+            return this.length == length && this.firstWord == firstWord && this.secondWord == secondWord;
+        }
+    }
+
+    private record NamedBlockEncoding(BlockEncoding blockEncoding, Slice encodedName)
+    {
+        NamedBlockEncoding
+        {
+            requireNonNull(blockEncoding, "blockEncoding is null");
+            requireNonNull(encodedName, "encodedName is null");
+        }
     }
 }
