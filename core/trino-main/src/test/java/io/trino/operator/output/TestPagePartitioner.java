@@ -68,6 +68,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Function;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -75,6 +76,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
@@ -264,6 +266,36 @@ public class TestPagePartitioner
     }
 
     @Test
+    public void testOutputForManyPartitions()
+    {
+        testOutputForManyPartitions(PartitioningMode.ROW_WISE);
+        testOutputForManyPartitions(PartitioningMode.COLUMNAR);
+    }
+
+    private void testOutputForManyPartitions(PartitioningMode partitioningMode)
+    {
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+
+        // with more partitions than the lane threshold, every row still reaches its partition, also from a second, smaller
+        // page that reuses the scratch of the first
+        int manyPartitionCount = 17;
+        int firstPageRowCount = 40;
+        int rowCount = firstPageRowCount + 36;
+        PagePartitioner manyPartitionPartitioner = pagePartitioner(outputBuffer, BIGINT)
+                .withPartitionFunction(new SumModuloPartitionFunction(manyPartitionCount, 0))
+                .build();
+        processPages(
+                manyPartitionPartitioner,
+                partitioningMode,
+                new Page(createLongSequenceBlock(0, firstPageRowCount)),
+                new Page(createLongSequenceBlock(firstPageRowCount, rowCount)));
+        for (int partition = 0; partition < manyPartitionCount; partition++) {
+            assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(partition), 0))
+                    .containsExactlyElementsOf(LongStream.iterate(partition, value -> value < rowCount, value -> value + manyPartitionCount).boxed().toList());
+        }
+    }
+
+    @Test
     public void testOutputForSimplePageWithReplication()
     {
         testOutputForSimplePageWithReplication(PartitioningMode.ROW_WISE);
@@ -313,6 +345,20 @@ public class TestPagePartitioner
         assertThat(partition0).containsExactlyInAnyOrder(0L, 2L, null);
         List<Object> partition1 = readLongs(outputBuffer.getEnqueuedDeserialized(1), 0);
         assertThat(partition1).containsExactlyInAnyOrder(1L, 3L, null); // null copied to all partitions
+        outputBuffer.clear();
+
+        // null-aware distribution replicates the first row as well as the nulls
+        PagePartitioner replicatingPartitioner = pagePartitioner(outputBuffer, BIGINT).replicate().withNullChannel(0).build();
+        processPages(replicatingPartitioner, partitioningMode, new Page(createLongsBlock(0L, null, 1L, 2L, null, 3L)));
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 0)).containsExactlyInAnyOrder(0L, null, 2L, null);
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(1), 0)).containsExactlyInAnyOrder(0L, null, 1L, null, 3L);
+        outputBuffer.clear();
+
+        // a page whose rows are all null goes whole to every partition
+        PagePartitioner allNullPartitioner = pagePartitioner(outputBuffer, BIGINT).withNullChannel(0).build();
+        processPages(allNullPartitioner, partitioningMode, new Page(createLongsBlock((Long) null, null, null)));
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 0)).containsExactly(null, null, null);
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(1), 0)).containsExactly(null, null, null);
         outputBuffer.clear();
 
         PagePartitioner singlePartitionPartitioner = pagePartitioner(outputBuffer, BIGINT)
@@ -627,7 +673,6 @@ public class TestPagePartitioner
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
         OperatorContext operatorContext = operatorContext();
-        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
         // 4 rows of 10 kB entries flatten to far less than a page
         Block firstBlock = blockFactory.apply(createStringsBlock("a".repeat(10_000), "b".repeat(10_000)));
         Block secondBlock = blockFactory.apply(createStringsBlock("c".repeat(10_000), "d".repeat(10_000)));
@@ -641,7 +686,7 @@ public class TestPagePartitioner
             partitioner.partitionPage(secondPage, operatorContext);
             assertThat(outputBuffer.getEnqueued()).isEmpty();
             // partition 0 no longer shares the dictionary of the page being partitioned, so its rows are reserved at their flattened size
-            assertThat(memoryContext.getBytes() - serializerBytes)
+            assertThat(memoryContext.getBytes() - partitioner.getRetainedSizeInBytesWithoutPageBuilders())
                     .as("%s rows of %s", type, firstBlock.getClass().getSimpleName())
                     .isGreaterThanOrEqualTo(4 * 10_000);
             // the third page goes entirely to partition 0, and partition 1 still shares its dictionary
@@ -818,19 +863,22 @@ public class TestPagePartitioner
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
         OperatorContext operatorContext = operatorContext();
-        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
         PositionsAppenderPageBuilder expectedBuilder = PositionsAppenderPageBuilder.withMaxPageSize(DEFAULT_MAX_PAGE_SIZE_IN_BYTES, ImmutableList.of(BIGINT), POSITIONS_APPENDER_FACTORY);
         try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT).withMemoryContext(memoryContext).build()) {
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes);
+            assertThat(memoryContext.getBytes()).isEqualTo(partitioner.getRetainedSizeInBytesWithoutPageBuilders());
 
             // Both the row-wise and the columnar page go entirely to partition 1.
             for (Page page : ImmutableList.of(new Page(createLongsBlock(1)), new Page(createLongsBlock(3, 5, 7, 9)))) {
                 partitioner.partitionPage(page, operatorContext);
                 expectedBuilder.appendToOutputPartition(page);
-                assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes + expectedBuilder.getRetainedSizeInBytes());
+                assertThat(memoryContext.getBytes()).isEqualTo(partitioner.getRetainedSizeInBytesWithoutPageBuilders() + expectedBuilder.getRetainedSizeInBytes());
             }
+            // the reservation covers the serializer, which has not serialized a page yet, and the scratch: the partition of each
+            // of the 4 columnar rows, and no sorted positions because those rows all go to one partition
+            long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes + scratchRetainedSize(PARTITION_COUNT, 4, 0) + expectedBuilder.getRetainedSizeInBytes());
             partitioner.prepareForRelease(operatorContext);
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes + expectedBuilder.getRetainedSizeInBytes());
+            assertThat(memoryContext.getBytes()).isEqualTo(partitioner.getRetainedSizeInBytesWithoutPageBuilders() + expectedBuilder.getRetainedSizeInBytes());
         }
         assertThat(memoryContext.getBytes()).isZero();
         assertThat(outputBuffer.getEnqueued(0)).isEmpty();
@@ -909,6 +957,8 @@ public class TestPagePartitioner
                         .withMaxMemory(singlePartitionMaxMemory),
                 0,
                 0,
+                // a single output partition skips partitioning, so no position scratch is grown
+                scratchRetainedSize(1, 0, 0),
                 new Page(createLongSequenceBlock(0, 64)),
                 new Page(createLongsBlock(100, 101)),
                 new Page(createLongSequenceBlock(200, 264)),
@@ -925,6 +975,8 @@ public class TestPagePartitioner
                         .withMaxMemory(multiPartitionMaxMemory),
                 1,
                 0,
+                // the partition of each of the 64 rows, and no sorted positions because they all go to one partition
+                scratchRetainedSize(PARTITION_COUNT, 64, 0),
                 new Page(createLongsBlock(oddLongs(0, 64))),
                 new Page(createLongsBlock(oddLongs(64, 68))),
                 new Page(createLongsBlock(oddLongs(100, 164))),
@@ -938,6 +990,8 @@ public class TestPagePartitioner
                         .withMaxMemory(multiPartitionMaxMemory),
                 1,
                 1,
+                // an RLE partition key is partitioned once for the whole page
+                scratchRetainedSize(PARTITION_COUNT, 0, 0),
                 new Page(createRepeatedValuesBlock(1, 64), createLongSequenceBlock(0, 64)),
                 new Page(createRepeatedValuesBlock(1, 4), createLongSequenceBlock(100, 104)),
                 new Page(createRepeatedValuesBlock(1, 64), createLongSequenceBlock(200, 264)),
@@ -952,6 +1006,8 @@ public class TestPagePartitioner
                         .withMaxMemory(multiPartitionMaxMemory),
                 1,
                 0,
+                // a null channel that may have nulls partitions and sorts each of the 64 rows
+                scratchRetainedSize(PARTITION_COUNT, 64, 64),
                 new Page(nullableOddLongsWithoutNulls(0, 64)),
                 new Page(nullableOddLongsWithoutNulls(64, 68)),
                 new Page(nullableOddLongsWithoutNulls(100, 164)),
@@ -964,6 +1020,7 @@ public class TestPagePartitioner
             Function<TestOutputBuffer, PagePartitionerBuilder> builderFactory,
             int targetPartition,
             int valueChannel,
+            long scratchBytes,
             Page largePage1,
             Page smallPage,
             Page largePage2,
@@ -981,7 +1038,7 @@ public class TestPagePartitioner
             // Full page skips page builder allocation and is enqueued directly
             partitioner.partitionPage(largePage1, operatorContext);
 
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes);
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes + scratchBytes);
             if (targetPartition == 1) {
                 assertThat(outputBuffer.getEnqueued(0)).isEmpty();
             }
@@ -993,7 +1050,7 @@ public class TestPagePartitioner
             // Small page is buffered; following full page flushes it first to preserve row order
             partitioner.partitionPage(smallPage, operatorContext);
             assertThat(outputBuffer.getEnqueued(targetPartition)).hasSize(1);
-            assertThat(memoryContext.getBytes()).isGreaterThan(serializerBytes);
+            assertThat(memoryContext.getBytes()).isGreaterThan(serializerBytes + scratchBytes);
 
             partitioner.partitionPage(largePage2, operatorContext);
             assertThat(outputBuffer.getEnqueued(targetPartition)).hasSize(3);
@@ -1100,7 +1157,8 @@ public class TestPagePartitioner
                     createLongSequenceBlock(0, 64));
             partitioner.partitionPage(allNullRlePage, operatorContext);
 
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(allNullRlePage));
+            // an all-null RLE null channel goes to every partition without partitioning, so no position scratch is grown
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(allNullRlePage) + scratchRetainedSize(PARTITION_COUNT, 0, 0));
             assertThat(outputBuffer.getEnqueued(0)).hasSize(1);
             assertThat(outputBuffer.getEnqueued(1)).hasSize(1);
             assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 1)).containsExactlyElementsOf(readLongs(Stream.of(allNullRlePage), 1));
@@ -1162,7 +1220,8 @@ public class TestPagePartitioner
             Page uncompactedDictionaryPage = new Page(DictionaryBlock.create(10, uncompactedDictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1}));
 
             partitioner.partitionPage(uncompactedDictionaryPage, operatorContext);
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(uncompactedDictionaryPage));
+            // a single output partition skips partitioning, so no position scratch is grown
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(uncompactedDictionaryPage) + scratchRetainedSize(1, 0, 0));
             List<Slice> enqueued = outputBuffer.getEnqueued(0);
             assertThat(enqueued).hasSize(1);
             assertThat(enqueued.getFirst().length()).isLessThan(1000);
@@ -1271,6 +1330,14 @@ public class TestPagePartitioner
         PageSerializer serializer = PAGES_SERDE_FACTORY.createSerializer(Optional.empty());
         splitAndSerializePage(page, serializer, _ -> {});
         return serializer.getRetainedSizeInBytes();
+    }
+
+    // the partitioner keeps the partition of each position and the positions sorted by partition, grown to the largest page
+    // partitioned by column, and the per-partition counts and offsets, with counts in 4 lanes for up to 16 partitions
+    private static long scratchRetainedSize(int partitionCount, int partitionPerPositionLength, int partitionedPositionsLength)
+    {
+        checkArgument(partitionCount <= 16, "counts of more than 16 partitions are kept in a single lane");
+        return sizeOfIntArray(partitionPerPositionLength) + sizeOfIntArray(partitionedPositionsLength) + sizeOfIntArray((partitionCount + 1) * 4) + sizeOfIntArray(partitionCount + 2);
     }
 
     private static void processPages(PagePartitioner pagePartitioner, PartitioningMode partitioningMode, Page... pages)
