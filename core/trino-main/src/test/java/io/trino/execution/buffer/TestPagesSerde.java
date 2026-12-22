@@ -21,6 +21,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
+import io.airlift.units.DataSize;
 import io.trino.metadata.InternalBlockEncodingSerde;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
@@ -48,9 +49,13 @@ import java.util.Optional;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createLongRepeatBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
+import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PagesSerdeUtil.readPages;
@@ -252,25 +257,79 @@ public class TestPagesSerde
     }
 
     @Test
-    public void testBuffersBoundedByBlockSize()
+    public void testRetainedMemoryBounded()
     {
         List<Type> types = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
         Iterator<LineItem> iterator = new LineItemGenerator(1, 1, 1).iterator();
         Page smallPage = generatePage(types, 10, iterator);
-        Page largePage = generatePage(types, 3000, iterator);
+        Page largePage = generatePage(types, 39_000, iterator);
+        // a large page, close to the size at which PageSplitterUtil splits pages, gets a buffer over 2 MB
+        assertThat(estimateSerializedSizeInBytes(largePage)).isBetween(DataSize.of(1750, KILOBYTE).toBytes(), DataSize.of(2, MEGABYTE).toBytes());
+        // a huge page gets a buffer over the 4 MB the serializer keeps
+        Page hugePage = generatePage(types, 100_000, iterator);
+        assertThat(estimateSerializedSizeInBytes(hugePage)).isGreaterThan(DataSize.of(4, MEGABYTE).toBytes());
+        Page hugeCompressiblePage = new Page(createLongRepeatBlock(0, 600_000));
+        assertThat(estimateSerializedSizeInBytes(hugeCompressiblePage)).isGreaterThan(DataSize.of(4, MEGABYTE).toBytes());
         int blockSizeInBytes = 1009;
         for (Optional<SecretKey> encryptionKey : ImmutableList.of(Optional.<SecretKey>empty(), Optional.of(createRandomAesEncryptionKey()))) {
             for (CompressionCodec compressionCodec : CompressionCodec.values()) {
                 PagesSerdeFactory serdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, blockSizeInBytes);
                 PageSerializer serializer = serdeFactory.createSerializer(encryptionKey);
                 PageDeserializer deserializer = serdeFactory.createDeserializer(encryptionKey);
-                long serializerInitialSize = serializer.getRetainedSizeInBytes();
-                long deserializerInitialSize = deserializer.getRetainedSizeInBytes();
-                for (Page page : ImmutableList.of(smallPage, largePage, smallPage)) {
-                    assertPageEquals(types, deserializer.deserialize(serializer.serialize(page)), page);
-                    assertThat(serializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(serializerInitialSize + 3L * blockSizeInBytes);
-                    assertThat(deserializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(deserializerInitialSize + 3L * blockSizeInBytes);
+                long serializerBlockBuffersBound = serializer.getRetainedSizeInBytes() + 3L * blockSizeInBytes;
+                long deserializerBlockBuffersBound = deserializer.getRetainedSizeInBytes() + 3L * blockSizeInBytes;
+
+                // the serializer keeps the page buffer of a large page, and reuses it for the next page
+                assertCompactRoundTrip(types, serializer, deserializer, largePage);
+                long serializerRetainedSize = serializer.getRetainedSizeInBytes();
+                assertThat(serializerRetainedSize).isGreaterThan(DataSize.of(2, MEGABYTE).toBytes());
+                assertCompactRoundTrip(types, serializer, deserializer, smallPage);
+                assertThat(serializer.getRetainedSizeInBytes()).isEqualTo(serializerRetainedSize);
+
+                // the serializer does not keep the page buffer of a huge page, and hands the buffer out as the page when
+                // the page fills at least half of it, as an uncompressed page does; a compressed page may be copied out instead
+                Slice serializedHugePage = serializer.serialize(hugePage);
+                if (compressionCodec == NONE) {
+                    assertThat(serializedHugePage.isCompact()).isFalse();
                 }
+                assertThat(serializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(serializerBlockBuffersBound);
+                // the next page does not overwrite the buffer handed out with the huge page
+                assertCompactRoundTrip(types, serializer, deserializer, smallPage);
+                assertPageEquals(types, deserializer.deserialize(serializedHugePage), hugePage);
+                // a compressed huge page that fills less than half of its buffer is copied out
+                if (compressionCodec != NONE) {
+                    assertCompactRoundTrip(ImmutableList.of(BIGINT), serializer, deserializer, hugeCompressiblePage);
+                }
+
+                assertThat(deserializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(deserializerBlockBuffersBound);
+            }
+        }
+    }
+
+    private static void assertCompactRoundTrip(List<Type> types, PageSerializer serializer, PageDeserializer deserializer, Page page)
+    {
+        Slice serialized = serializer.serialize(page);
+        // the serialized page holds no unused buffer space
+        assertThat(serialized.isCompact()).isTrue();
+        assertPageEquals(types, deserializer.deserialize(serialized), page);
+    }
+
+    @Test
+    public void testSerializeAfterFailedPage()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
+        // the failure comes after the first column is written, which spans several compression blocks
+        Page page = generatePage(types, 3000, new LineItemGenerator(1, 1, 1).iterator());
+        int blockSizeInBytes = 1009;
+        for (Optional<SecretKey> encryptionKey : ImmutableList.of(Optional.<SecretKey>empty(), Optional.of(createRandomAesEncryptionKey()))) {
+            for (CompressionCodec compressionCodec : CompressionCodec.values()) {
+                PageSerializer serializer = new PagesSerdeFactory(new FailOnceBlockEncodingSerde(blockEncodingSerde), compressionCodec, blockSizeInBytes).createSerializer(encryptionKey);
+                PageDeserializer deserializer = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, blockSizeInBytes).createDeserializer(encryptionKey);
+
+                assertThatThrownBy(() -> serializer.serialize(page))
+                        .hasMessage("Injected failure");
+                // the next page does not see the partially written page
+                assertPageEquals(types, deserializer.deserialize(serializer.serialize(page)), page);
             }
         }
     }
@@ -449,6 +508,46 @@ public class TestPagesSerde
             out.writeLong(i);
         }
         return new Page(new VariableWidthBlock(1, slice, new int[] {0, slice.length()}, Optional.empty()));
+    }
+
+    private static class FailOnceBlockEncodingSerde
+            implements BlockEncodingSerde
+    {
+        private final BlockEncodingSerde delegate;
+        private boolean failed;
+
+        private FailOnceBlockEncodingSerde(BlockEncodingSerde delegate)
+        {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Block readBlock(SliceInput input)
+        {
+            return delegate.readBlock(input);
+        }
+
+        @Override
+        public void writeBlock(SliceOutput output, Block block)
+        {
+            delegate.writeBlock(output, block);
+            if (!failed) {
+                failed = true;
+                throw new RuntimeException("Injected failure");
+            }
+        }
+
+        @Override
+        public Type readType(SliceInput sliceInput)
+        {
+            return delegate.readType(sliceInput);
+        }
+
+        @Override
+        public void writeType(SliceOutput sliceOutput, Type type)
+        {
+            delegate.writeType(sliceOutput, type);
+        }
     }
 
     private static class RolloverBlockSerde

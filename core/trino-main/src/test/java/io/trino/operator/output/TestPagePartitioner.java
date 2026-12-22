@@ -83,6 +83,7 @@ import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -970,7 +971,7 @@ public class TestPagePartitioner
     {
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
-        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
+        long serializerBytes = serializerRetainedSize(largePage1);
 
         try (PagePartitioner partitioner = builderFactory.apply(outputBuffer).withMemoryContext(memoryContext).build()) {
             OperatorContext operatorContext = operatorContext();
@@ -1047,7 +1048,6 @@ public class TestPagePartitioner
     {
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
-        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
         DataSize maxMemory = DataSize.ofBytes(256 * PARTITION_COUNT);
 
         // replicatesAnyRow must still replicate row 0 of the first large page to all partitions, and both pages reach partition 1 in order
@@ -1098,7 +1098,7 @@ public class TestPagePartitioner
                     createLongSequenceBlock(0, 64));
             partitioner.partitionPage(allNullRlePage, operatorContext);
 
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes);
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(allNullRlePage));
             assertThat(outputBuffer.getEnqueued(0)).hasSize(1);
             assertThat(outputBuffer.getEnqueued(1)).hasSize(1);
             assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 1)).containsExactlyElementsOf(readLongs(Stream.of(allNullRlePage), 1));
@@ -1142,7 +1142,6 @@ public class TestPagePartitioner
     {
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
-        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
         DataSize maxMemory = DataSize.ofBytes(1000);
 
         // DictionaryBlock estimates size from the average entry, so unused large entries inflate it past the full threshold
@@ -1161,7 +1160,7 @@ public class TestPagePartitioner
             Page uncompactedDictionaryPage = new Page(DictionaryBlock.create(10, uncompactedDictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1}));
 
             partitioner.partitionPage(uncompactedDictionaryPage, operatorContext);
-            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes);
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(uncompactedDictionaryPage));
             List<Slice> enqueued = outputBuffer.getEnqueued(0);
             assertThat(enqueued).hasSize(1);
             assertThat(enqueued.getFirst().length()).isLessThan(1000);
@@ -1262,6 +1261,14 @@ public class TestPagePartitioner
     private static Block createBlockForType(Type type, int positionsPerPage)
     {
         return createRandomBlockForType(type, positionsPerPage, 0.2f);
+    }
+
+    // a serializer keeps its page output buffer for reuse
+    private static long serializerRetainedSize(Page page)
+    {
+        PageSerializer serializer = PAGES_SERDE_FACTORY.createSerializer(Optional.empty());
+        splitAndSerializePage(page, serializer, _ -> {});
+        return serializer.getRetainedSizeInBytes();
     }
 
     private static void processPages(PagePartitioner pagePartitioner, PartitioningMode partitioningMode, Page... pages)

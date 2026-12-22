@@ -61,7 +61,6 @@ public class PagePartitioner
     private final LocalMemoryContext memoryContext;
     @Nullable
     private final Block[] partitionConstantBlocks; // when null, no constants are present. Only non-null elements are constants
-    private final PageSerializer serializer;
     private final List<Type> sourceTypes;
     private final PositionsAppenderFactory positionsAppenderFactory;
     private final int maxPageSizeInBytes;
@@ -71,6 +70,8 @@ public class PagePartitioner
     private final boolean partitionProcessRleAndDictionaryBlocks;
     private final int nullChannel; // when >= 0, send the position to every partition if this channel is null
 
+    @Nullable
+    private PageSerializer serializer;
     private boolean hasAnyRowBeenReplicated;
     // outputSizeInBytes that has already been reported to the operator stats during release and should be subtracted
     // from future stats reporting to avoid double counting
@@ -543,6 +544,7 @@ public class PagePartitioner
         finally {
             // clear buffers before memory release
             Arrays.fill(positionsAppenders, null);
+            serializer = null;
             memoryContext.close();
         }
     }
