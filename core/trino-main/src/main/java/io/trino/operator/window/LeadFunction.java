@@ -35,12 +35,23 @@ public class LeadFunction
     private final int defaultChannel;
     private final boolean ignoreNulls;
 
+    // with IGNORE NULLS, the position of the recordedOffset-th non-null value after recordedPosition
+    private long recordedOffset;
+    private int recordedPosition;
+    private long recordedValuePosition;
+
     public LeadFunction(List<Integer> argumentChannels, boolean ignoreNulls)
     {
         this.valueChannel = argumentChannels.get(0);
         this.offsetChannel = (argumentChannels.size() > 1) ? argumentChannels.get(1) : -1;
         this.defaultChannel = (argumentChannels.size() > 2) ? argumentChannels.get(2) : -1;
         this.ignoreNulls = ignoreNulls;
+    }
+
+    @Override
+    public void reset()
+    {
+        recordedOffset = 0;
     }
 
     @SqlNullable
@@ -56,17 +67,35 @@ public class LeadFunction
         long valuePosition;
 
         if (ignoreNulls && (offset > 0)) {
-            long count = 0;
-            valuePosition = currentPosition + 1;
-            while (withinPartition(valuePosition)) {
-                if (!windowIndex.isNull(valueChannel, toIntExact(valuePosition))) {
-                    count++;
-                    if (count == offset) {
-                        break;
+            if (offset == recordedOffset) {
+                valuePosition = recordedValuePosition;
+                for (int position = recordedPosition + 1; position <= currentPosition && withinPartition(valuePosition); position++) {
+                    // with offset 1, the value position is the next non-null position
+                    if (position == valuePosition || (offset > 1 && !windowIndex.isNull(valueChannel, position))) {
+                        // one fewer non-null value follows the current row
+                        do {
+                            valuePosition++;
+                        }
+                        while (withinPartition(valuePosition) && windowIndex.isNull(valueChannel, toIntExact(valuePosition)));
                     }
                 }
-                valuePosition++;
             }
+            else {
+                recordedOffset = offset;
+                long count = 0;
+                valuePosition = currentPosition + 1;
+                while (withinPartition(valuePosition)) {
+                    if (!windowIndex.isNull(valueChannel, toIntExact(valuePosition))) {
+                        count++;
+                        if (count == offset) {
+                            break;
+                        }
+                    }
+                    valuePosition++;
+                }
+            }
+            recordedPosition = currentPosition;
+            recordedValuePosition = valuePosition;
         }
         else {
             valuePosition = currentPosition + offset;
