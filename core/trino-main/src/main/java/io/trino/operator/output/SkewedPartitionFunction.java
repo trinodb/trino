@@ -51,8 +51,12 @@ public class SkewedPartitionFunction
     public void flushPartitionRowCountToRebalancer()
     {
         for (int partition = 0; partition < partitionFunction.partitionCount(); partition++) {
-            skewedPartitionRebalancer.addPartitionRowCount(partition, partitionRowCount[partition]);
-            partitionRowCount[partition] = 0;
+            long rowCount = partitionRowCount[partition];
+            // skip partitions without rows on this page to avoid needless updates of the shared counters
+            if (rowCount != 0) {
+                skewedPartitionRebalancer.addPartitionRowCount(partition, rowCount);
+                partitionRowCount[partition] = 0;
+            }
         }
     }
 }

@@ -150,7 +150,11 @@ public class ScaleWriterPartitioningExchanger
         // in a single rebalancing cycle which could cause OOM error.
         if (totalMemoryUsed.get() < maxMemoryPerNode * (scaleWriterMemoryPercentage / 100.0)) {
             for (int partitionId = 0; partitionId < partitionRowCounts.length; partitionId++) {
-                partitionRebalancer.addPartitionRowCount(partitionId, partitionRowCounts[partitionId]);
+                int rowCount = partitionRowCounts[partitionId];
+                // skip partitions without rows on this page to avoid needless updates of the shared counters
+                if (rowCount != 0) {
+                    partitionRebalancer.addPartitionRowCount(partitionId, rowCount);
+                }
             }
             partitionRebalancer.addDataProcessed(page.getSizeInBytes());
         }
