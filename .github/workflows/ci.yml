@@ -382,7 +382,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/bin/cancel-merge-queue-workflow.sh "error-prone-checks"
 
-  test-jdbc-compatibility:
+  test-jdbc-compatibility-old-driver:
     permissions:
       actions: write # to dispatch cancel-merge-queue-workflow on failure
       contents: read
@@ -404,17 +404,55 @@ jobs:
         timeout-minutes: 15
         with:
           cache: restore
-          cleanup-node: 'true'
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -am -pl :trino-test-jdbc-compatibility-old-driver
       - name: Test old JDBC vs current server
         id: tests-old
         run: |
           if [ ! -f gib-impacted.log ] || grep -q testing/trino-test-jdbc-compatibility-old-driver gib-impacted.log; then
             testing/trino-test-jdbc-compatibility-old-driver/bin/run_tests.sh
           fi
+      - name: Upload test results
+        uses: $/.github/actions/process-test-results
+        if: always()
+        with:
+          has-failed-tests: ${{ steps.tests-old.outcome == 'failure' }}
+          upload-heap-dump: ${{ env.SECRETS_PRESENT == '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      - name: Cancel merge queue workflow
+        if: ${{ failure() && github.event_name == 'merge_group' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/bin/cancel-merge-queue-workflow.sh "test-jdbc-compatibility-old-driver"
+
+  test-jdbc-compatibility-old-server:
+    permissions:
+      actions: write # to dispatch cancel-merge-queue-workflow on failure
+      contents: read
+    needs: path-filters
+    if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
+    runs-on: ubuntu-latest
+    # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0 # checkout tags so version in Manifest is set properly
+          persist-credentials: false
+          ref: |
+            ${{ github.event_name == 'repository_dispatch' &&
+                github.event.client_payload.pull_request.head.sha == github.event.client_payload.slash_command.args.named.sha &&
+                format('refs/pull/{0}/head', github.event.client_payload.pull_request.number) || '' }}
+      - uses: $/.github/actions/setup
+        timeout-minutes: 15
+        with:
+          cache: restore
+          cleanup-node: true
+      - name: Maven Install
+        run: |
+          export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -am -pl :trino-test-jdbc-compatibility-old-server
       - name: Test current JDBC vs old server
         id: tests-current
         run: |
@@ -425,13 +463,13 @@ jobs:
         uses: $/.github/actions/process-test-results
         if: always()
         with:
-          has-failed-tests: ${{ steps.tests-old.outcome == 'failure' || steps.tests-current.outcome == 'failure' }}
+          has-failed-tests: ${{ steps.tests-current.outcome == 'failure' }}
           upload-heap-dump: ${{ env.SECRETS_PRESENT == '' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/bin/cancel-merge-queue-workflow.sh "test-jdbc-compatibility"
+        run: .github/bin/cancel-merge-queue-workflow.sh "test-jdbc-compatibility-old-server"
 
   test-other-modules:
     permissions:
@@ -1299,7 +1337,8 @@ jobs:
       - pt
       - test
       - test-arm
-      - test-jdbc-compatibility
+      - test-jdbc-compatibility-old-driver
+      - test-jdbc-compatibility-old-server
       - test-other-modules
       - zizmor
     steps:
@@ -1312,7 +1351,7 @@ jobs:
           gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" |
             jq -r '
               .jobs[]
-              | select(.name == "test-jdbc-compatibility" or .name == "test-other-modules" or (.name | startswith("test (")))
+              | select(.name == "test-jdbc-compatibility-old-driver" or .name == "test-jdbc-compatibility-old-server" or .name == "test-other-modules" or (.name | startswith("test (")))
               | select(.started_at and .completed_at)
               | ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) as $seconds
               | select($seconds >= 14 * 60)
@@ -1334,6 +1373,7 @@ jobs:
           echo '${{ needs.pt.result }}' | grep -xE 'success|skipped' || { echo 'Job "pt" failed' >&2; exit 1; }
           echo '${{ needs.test.result }}' | grep -xE 'success|skipped' || { echo 'Job "test" failed' >&2; exit 1; }
           echo '${{ needs.test-arm.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-arm" failed' >&2; exit 1; }
-          echo '${{ needs.test-jdbc-compatibility.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-jdbc-compatibility" failed' >&2; exit 1; }
+          echo '${{ needs.test-jdbc-compatibility-old-driver.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-jdbc-compatibility-old-driver" failed' >&2; exit 1; }
+          echo '${{ needs.test-jdbc-compatibility-old-server.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-jdbc-compatibility-old-server" failed' >&2; exit 1; }
           echo '${{ needs.test-other-modules.result }}' | grep -xE 'success|skipped' || { echo 'Job "test-other-modules" failed' >&2; exit 1; }
           echo '${{ needs.zizmor.result }}' | grep -xE 'success|skipped' || { echo 'Job "zizmor" failed' >&2; exit 1; }
