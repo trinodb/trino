@@ -169,7 +169,8 @@ public abstract class BaseTestSqlTaskManager
             assertThat(results.serializedPages()).isEmpty();
 
             // complete the task by calling destroy on it
-            TaskInfo info = sqlTaskManager.destroyTaskResults(taskId, OUT);
+            sqlTaskManager.destroyTaskResults(taskId, OUT);
+            TaskInfo info = sqlTaskManager.getTaskInfo(taskId);
             assertThat(info.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
 
             taskInfo = sqlTaskManager.getTaskInfo(taskId, taskInfo.taskStatus().version()).get();

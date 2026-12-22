@@ -215,7 +215,8 @@ public class TestSqlTask
         assertThat(results.serializedPages()).isEmpty();
 
         // complete the task by calling destroy on it
-        TaskInfo info = sqlTask.destroyTaskResults(OUT);
+        sqlTask.destroyTaskResults(OUT);
+        TaskInfo info = sqlTask.getTaskInfo();
         assertThat(info.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
 
         taskInfo = sqlTask.getTaskInfo(info.taskStatus().version()).get();
@@ -252,7 +253,8 @@ public class TestSqlTask
         assertThat(taskInfo.stats().endTime()).isNull();
 
         // a consumer that stops early closes the output before the task has finished its work
-        taskInfo = sqlTask.destroyTaskResults(OUT);
+        sqlTask.destroyTaskResults(OUT);
+        taskInfo = sqlTask.getTaskInfo();
         assertThat(taskInfo.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
 
@@ -297,7 +299,8 @@ public class TestSqlTask
             try {
                 notificationsStalled.await();
                 // the consumer closes the output, and the coordinator cancels the task before the buffer listener runs
-                taskInfo = sqlTask.destroyTaskResults(OUT);
+                sqlTask.destroyTaskResults(OUT);
+                taskInfo = sqlTask.getTaskInfo();
                 assertThat(taskInfo.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
                 assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FLUSHING);
                 assertThat(sqlTask.cancel().taskStatus().state()).isEqualTo(TaskState.FINISHED);
@@ -473,7 +476,8 @@ public class TestSqlTask
         updateTask(sqlTask, ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)), outputBuffers);
 
         // complete the task by calling destroy on it
-        TaskInfo info = sqlTask.destroyTaskResults(OUT);
+        sqlTask.destroyTaskResults(OUT);
+        TaskInfo info = sqlTask.getTaskInfo();
         assertThat(info.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
 
         assertEventually(new Duration(10, SECONDS), () -> {
