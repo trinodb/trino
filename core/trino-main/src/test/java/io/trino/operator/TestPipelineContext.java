@@ -13,11 +13,13 @@
  */
 package io.trino.operator;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.execution.StageId;
+import io.trino.execution.TaskId;
+import io.trino.execution.TaskStateMachine;
 import io.trino.operator.ResourceUsageTimeSeriesRecorder.ResourceUsageTimeSeriesSnapshot;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputInfo;
 import io.trino.plugin.base.metrics.LongCount;
@@ -38,6 +40,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -189,31 +192,6 @@ final class TestPipelineContext
     }
 
     @Test
-    void testExchangeClientStatusMergedEagerlyPerDriver()
-    {
-        TaskContext taskContext = createTaskContext(directExecutor(), scheduledExecutor, TEST_SESSION);
-        PipelineContext pipelineContext = taskContext.addPipelineContext(0, true, false, false);
-        PlanNodeId nodeId = new PlanNodeId("exchange");
-
-        // Exchange drivers share one client and report cumulative request-duration snapshots;
-        // eager one-by-one merging keeps the latest snapshot's histogram regardless of poll timing.
-        for (int i = 1; i <= 5; i++) {
-            DriverContext driver = pipelineContext.addDriverContext();
-            OperatorContext operatorContext = driver.addOperatorContext(0, nodeId, "ExchangeOperator");
-            TDigestHistogram requestDuration = TDigestHistogram.fromValue(i * 10.0, i);
-            DirectExchangeClientStatus status = new DirectExchangeClientStatus(100, 200, 50, i, 1, 0, 0, true, ImmutableList.of(), requestDuration);
-            operatorContext.setInfoSupplier(() -> status);
-            driver.finished();
-        }
-
-        OperatorStats summary = getOnlyElement(pipelineContext.getPipelineStats().getOperatorSummaries());
-        assertThat(summary.getInfo()).isInstanceOf(DirectExchangeClientStatus.class);
-        DirectExchangeClientStatus mergedStatus = (DirectExchangeClientStatus) summary.getInfo();
-        assertThat(mergedStatus.getRequestDuration().getTotal()).isEqualTo(5);
-        assertThat(mergedStatus.getRequestDuration().getMax()).isEqualTo(50.0);
-    }
-
-    @Test
     void testNonMergeableOperatorInfoPreservedForSingleDriverClearedForMultiple()
     {
         TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION);
@@ -276,6 +254,29 @@ final class TestPipelineContext
         assertThat(histogram.getMax()).isEqualTo(20.0);
 
         runningDriver.finished();
+    }
+
+    @Test
+    void testPipelineOperatorSuppliersFrozenWhenTaskDone()
+    {
+        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), directExecutor());
+        TaskContext taskContext = createTaskContext(directExecutor(), scheduledExecutor, TEST_SESSION, taskStateMachine);
+        // the first pipeline reports stats before the task is done, the second one does not
+        PipelineContext polledPipeline = taskContext.addPipelineContext(0, true, false, false);
+        PipelineContext unpolledPipeline = taskContext.addPipelineContext(1, false, true, false);
+        DriverContext polledDriver = addPipelineOperator(polledPipeline);
+        DriverContext unpolledDriver = addPipelineOperator(unpolledPipeline);
+        assertReportedCalls(polledPipeline, 1);
+
+        polledDriver.finished();
+        unpolledDriver.finished();
+        taskStateMachine.finished();
+
+        // the suppliers are called once when the task is done, and later polls report those values
+        for (int i = 0; i < 2; i++) {
+            assertReportedCalls(polledPipeline, 2);
+            assertReportedCalls(unpolledPipeline, 1);
+        }
     }
 
     @Test
@@ -413,4 +414,23 @@ final class TestPipelineContext
             assertThat(actual.getInfo()).isEqualTo(expected.getInfo());
         }
     }
+
+    private static DriverContext addPipelineOperator(PipelineContext pipelineContext)
+    {
+        AtomicInteger infoCalls = new AtomicInteger();
+        DriverContext driverContext = pipelineContext.addDriverContext();
+        OperatorContext operatorContext = driverContext.addOperatorContext(1, new PlanNodeId("shared"), "SharedSourceOperator");
+        operatorContext.setPipelineOperatorInfoSupplier(() -> new CountingInfo(infoCalls.incrementAndGet()));
+        return driverContext;
+    }
+
+    // the reported info records how many times its supplier had been called when it was created
+    private static void assertReportedCalls(PipelineContext pipelineContext, int expectedCalls)
+    {
+        OperatorStats summary = getOnlyElement(pipelineContext.getPipelineStats().getOperatorSummaries());
+        assertThat(summary.getInfo()).isEqualTo(new CountingInfo(expectedCalls));
+    }
+
+    private record CountingInfo(int calls)
+            implements OperatorInfo {}
 }

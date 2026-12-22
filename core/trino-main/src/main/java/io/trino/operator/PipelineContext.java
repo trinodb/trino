@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -44,6 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -110,6 +112,10 @@ public class PipelineContext
     private final ConcurrentMap<Integer, OperatorStatsSummary> operatorSummaries = new ConcurrentHashMap<>();
     // pre-merged metrics which are shared among instances of given operator within pipeline
     private final ConcurrentMap<Integer, Metrics> pipelineOperatorMetrics = new ConcurrentHashMap<>();
+    // info of the state shared by all instances of an operator in the pipeline, reported once rather than per driver
+    private final ConcurrentMap<Integer, Supplier<? extends OperatorInfo>> pipelineOperatorInfoSuppliers = new ConcurrentHashMap<>();
+    // once the task is done the suppliers are replaced with their final values, so they no longer keep the state they read reachable
+    private volatile boolean pipelineOperatorSuppliersFrozen;
 
     private final MemoryTrackingContext pipelineMemoryContext;
 
@@ -189,6 +195,25 @@ public class PipelineContext
     public void setPipelineOperatorMetrics(int operatorId, Metrics metrics)
     {
         pipelineOperatorMetrics.put(operatorId, metrics);
+    }
+
+    public void setPipelineOperatorInfoSupplier(int operatorId, Supplier<? extends OperatorInfo> infoSupplier)
+    {
+        pipelineOperatorInfoSuppliers.putIfAbsent(operatorId, infoSupplier);
+    }
+
+    /**
+     * Replaces the pipeline-level suppliers with their current values. Called when the task is done, so the
+     * stats reported after that keep the final values without keeping the state they read reachable. If a
+     * supplier fails, the suppliers are not marked frozen, so the next call tries again.
+     */
+    public void freezePipelineOperatorSuppliers()
+    {
+        if (pipelineOperatorSuppliersFrozen) {
+            return;
+        }
+        pipelineOperatorInfoSuppliers.replaceAll((_, supplier) -> Suppliers.ofInstance(supplier.get()));
+        pipelineOperatorSuppliersFrozen = true;
     }
 
     public void driverFinished(DriverContext driverContext)
@@ -525,6 +550,9 @@ public class PipelineContext
         };
         for (Integer operatorId : runningOperators.keySet()) {
             operatorSummaries.compute(operatorId, combineOperatorStats);
+        }
+        for (Entry<Integer, Supplier<? extends OperatorInfo>> entry : pipelineOperatorInfoSuppliers.entrySet()) {
+            operatorSummaries.computeIfPresent(entry.getKey(), (_, summary) -> summary.withInfo(entry.getValue().get()));
         }
 
         PipelineStatus pipelineStatus = pipelineStatusBuilder.build();

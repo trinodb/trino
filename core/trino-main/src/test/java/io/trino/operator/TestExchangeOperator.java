@@ -54,6 +54,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SequencePageBuilder.createSequencePage;
@@ -91,6 +92,7 @@ public class TestExchangeOperator
     private ScheduledExecutorService scheduledExecutor;
     private HttpClient httpClient;
     private DirectExchangeClientSupplier directExchangeClientSupplier;
+    private DirectExchangeClient lastExchangeClient;
     private ExecutorService pageBufferClientCallbackExecutor;
 
     @SuppressWarnings("resource")
@@ -102,20 +104,23 @@ public class TestExchangeOperator
         pageBufferClientCallbackExecutor = Executors.newSingleThreadExecutor();
         httpClient = new TestingHttpClient(new TestingExchangeHttpClientHandler(taskBuffers, SERDE_FACTORY), scheduler);
 
-        directExchangeClientSupplier = (_, _, _, memoryContext, taskFailureListener, _) -> new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
-                new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, MEGABYTE)),
-                DataSize.of(10, MEGABYTE),
-                DataSize.of(32, MEGABYTE),
-                3,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                httpClient,
-                scheduler,
-                memoryContext,
-                pageBufferClientCallbackExecutor,
-                taskFailureListener);
+        directExchangeClientSupplier = (_, _, _, memoryContext, taskFailureListener, _) -> {
+            lastExchangeClient = new DirectExchangeClient(
+                    "localhost",
+                    DataIntegrityVerification.ABORT,
+                    new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, MEGABYTE)),
+                    DataSize.of(10, MEGABYTE),
+                    DataSize.of(32, MEGABYTE),
+                    3,
+                    new Duration(1, TimeUnit.MINUTES),
+                    true,
+                    httpClient,
+                    scheduler,
+                    memoryContext,
+                    pageBufferClientCallbackExecutor,
+                    taskFailureListener);
+            return lastExchangeClient;
+        };
     }
 
     @AfterAll
@@ -271,6 +276,37 @@ public class TestExchangeOperator
     }
 
     @Test
+    public void testSharedExchangeClientStatusReportedOncePerPipeline()
+            throws Exception
+    {
+        taskBuffers.invalidateAll();
+
+        List<SourceOperator> operators = createExchangeOperators(3);
+        SourceOperator operator = operators.getFirst();
+
+        operator.addSplit(newRemoteSplit(TASK_1_ID));
+        operator.addSplit(newRemoteSplit(TASK_2_ID));
+        operator.addSplit(newRemoteSplit(TASK_3_ID));
+        for (SourceOperator sourceOperator : operators) {
+            sourceOperator.noMoreSplits();
+        }
+        taskBuffers.getUnchecked(TASK_1_ID).addPages(10, true);
+        taskBuffers.getUnchecked(TASK_2_ID).addPages(10, true);
+        taskBuffers.getUnchecked(TASK_3_ID).addPages(10, true);
+
+        waitForPages(operator, 30);
+        for (SourceOperator sourceOperator : operators) {
+            waitForFinished(sourceOperator);
+        }
+
+        // the drivers share one exchange client, so its requests must not be counted once per driver
+        DirectExchangeClientStatus clientStatus = lastExchangeClient.getStatus();
+        DirectExchangeClientStatus pipelineStatus = getExchangeClientStatus(operator);
+        assertThat(pipelineStatus.getSuccessfulRequestsCount()).isEqualTo(clientStatus.getSuccessfulRequestsCount());
+        assertThat(pipelineStatus.getRequestDuration().getTotal()).isEqualTo(clientStatus.getRequestDuration().getTotal());
+    }
+
+    @Test
     public void testMemoryReservationIncludesBufferedPages()
             throws Exception
     {
@@ -298,10 +334,16 @@ public class TestExchangeOperator
 
     private static DirectExchangeClientStatus getExchangeClientStatus(Operator operator)
     {
-        return (DirectExchangeClientStatus) requireNonNull(operator.getOperatorContext().getOperatorStats().getInfo(), "operator info is null");
+        OperatorStats exchangeStats = getOnlyElement(operator.getOperatorContext().getDriverContext().getPipelineContext().getPipelineStats().getOperatorSummaries());
+        return (DirectExchangeClientStatus) requireNonNull(exchangeStats.getInfo(), "operator info is null");
     }
 
     private SourceOperator createExchangeOperator()
+    {
+        return getOnlyElement(createExchangeOperators(1));
+    }
+
+    private List<SourceOperator> createExchangeOperators(int count)
     {
         ExchangeOperatorFactory operatorFactory = new ExchangeOperatorFactory(
                 0,
@@ -312,13 +354,15 @@ public class TestExchangeOperator
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
                 TYPES);
 
-        DriverContext driverContext = createTaskContext(scheduler, scheduledExecutor, TEST_SESSION)
-                .addPipelineContext(0, true, true, false)
-                .addDriverContext();
+        PipelineContext pipelineContext = createTaskContext(scheduler, scheduledExecutor, TEST_SESSION).addPipelineContext(0, true, true, false);
 
-        SourceOperator operator = operatorFactory.createOperator(driverContext);
+        lastExchangeClient = null;
+        ImmutableList.Builder<SourceOperator> operators = ImmutableList.builder();
+        for (int i = 0; i < count; i++) {
+            operators.add(operatorFactory.createOperator(pipelineContext.addDriverContext()));
+        }
         operatorFactory.noMoreOperators();
-        return operator;
+        return operators.build();
     }
 
     private static List<Page> waitForPages(Operator operator, int expectedPageCount)
