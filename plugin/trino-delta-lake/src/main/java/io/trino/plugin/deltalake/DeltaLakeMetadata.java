@@ -44,6 +44,7 @@ import io.trino.plugin.base.projection.ApplyProjectionUtil;
 import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepresentation;
 import io.trino.plugin.deltalake.DeltaLakeAnalyzeProperties.AnalyzeMode;
 import io.trino.plugin.deltalake.DeltaLakeTable.DeltaLakeColumn;
+import io.trino.plugin.deltalake.DeltaLakeTableProperties.CheckpointPolicy;
 import io.trino.plugin.deltalake.expression.ParsingException;
 import io.trino.plugin.deltalake.expression.SparkExpressionParser;
 import io.trino.plugin.deltalake.functions.tablechanges.TableChangesTableFunctionHandle;
@@ -258,6 +259,7 @@ import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isTableStatis
 import static io.trino.plugin.deltalake.DeltaLakeSplitManager.buildSplitPath;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.CHANGE_DATA_FEED_ENABLED_PROPERTY;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.CHECKPOINT_INTERVAL_PROPERTY;
+import static io.trino.plugin.deltalake.DeltaLakeTableProperties.CHECKPOINT_POLICY_PROPERTY;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.COLUMN_MAPPING_MODE_PROPERTY;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.DELETION_VECTORS_ENABLED_PROPERTY;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.LOCATION_PROPERTY;
@@ -265,6 +267,7 @@ import static io.trino.plugin.deltalake.DeltaLakeTableProperties.OBJECT_STORE_LA
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.PARTITIONED_BY_PROPERTY;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.getChangeDataFeedEnabled;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.getCheckpointInterval;
+import static io.trino.plugin.deltalake.DeltaLakeTableProperties.getCheckpointPolicy;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.getColumnMappingMode;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.getDeletionVectorsEnabled;
 import static io.trino.plugin.deltalake.DeltaLakeTableProperties.getLocation;
@@ -309,6 +312,7 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.se
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.serializeStatsAsJson;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.validateType;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.verifySupportedColumnMapping;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.V2_CHECKPOINT_FEATURE_NAME;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.unsupportedReaderFeatures;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.unsupportedWriterFeatures;
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_CHANGE_DATA_FEED_ENABLED_PROPERTY;
@@ -1077,6 +1081,10 @@ public class DeltaLakeMetadata
             properties.put(OBJECT_STORE_LAYOUT_ENABLED_PROPERTY, true);
         }
 
+        if (protocolEntry.writerFeaturesContains(V2_CHECKPOINT_FEATURE_NAME) && metadataEntry.isV2CheckpointPolicy()) {
+            properties.put(CHECKPOINT_POLICY_PROPERTY, CheckpointPolicy.V2.name());
+        }
+
         ColumnMappingMode columnMappingMode = getColumnMappingMode(metadataEntry, protocolEntry);
         if (columnMappingMode != NONE) {
             properties.put(COLUMN_MAPPING_MODE_PROPERTY, columnMappingMode.name());
@@ -1584,7 +1592,14 @@ public class DeltaLakeMetadata
                     protocolEntry = protocolEntryForTable(ProtocolEntry.builder(DEFAULT_READER_VERSION, DEFAULT_WRITER_VERSION), tableMetadata);
                 }
 
-                Map<String, String> configuration = configurationForNewTable(checkpointInterval, changeDataFeedEnabled, deletionVectorsEnabled, objectStoreLayoutEnabled, columnMappingMode, maxFieldId);
+                Map<String, String> configuration = configurationForNewTable(
+                        checkpointInterval,
+                        changeDataFeedEnabled,
+                        deletionVectorsEnabled,
+                        objectStoreLayoutEnabled,
+                        getCheckpointPolicy(tableMetadata.getProperties()) == CheckpointPolicy.V2,
+                        columnMappingMode,
+                        maxFieldId);
                 MetadataEntry metadataEntry = MetadataEntry.builder()
                         .setDescription(tableMetadata.getComment())
                         .setSchemaString(serializeSchemaAsJson(deltaTable.build()))
@@ -1788,6 +1803,7 @@ public class DeltaLakeMetadata
                 getChangeDataFeedEnabled(tableMetadata.getProperties()),
                 getDeletionVectorsEnabled(tableMetadata.getProperties()),
                 objectStoreLayoutEnabled,
+                getCheckpointPolicy(tableMetadata.getProperties()) == CheckpointPolicy.V2,
                 serializeSchemaAsJson(deltaTable.build()),
                 columnMappingMode,
                 maxFieldId,
@@ -1948,7 +1964,14 @@ public class DeltaLakeMetadata
                 }
                 transactionLogWriter = transactionLogWriterFactory.createFileSystemWriter(session, location, tableCredentials);
             }
-            Map<String, String> configuration = configurationForNewTable(handle.checkpointInterval(), handle.changeDataFeedEnabled(), handle.deletionVectorsEnabled(), handle.objectStoreLayoutEnabled(), columnMappingMode, handle.maxColumnId());
+            Map<String, String> configuration = configurationForNewTable(
+                    handle.checkpointInterval(),
+                    handle.changeDataFeedEnabled(),
+                    handle.deletionVectorsEnabled(),
+                    handle.objectStoreLayoutEnabled(),
+                    handle.v2CheckpointPolicy(),
+                    columnMappingMode,
+                    handle.maxColumnId());
             MetadataEntry metadataEntry = MetadataEntry.builder()
                     .setDescription(handle.comment())
                     .setSchemaString(schemaString)
@@ -2207,7 +2230,8 @@ public class DeltaLakeMetadata
                             ImmutableList.of(newColumnMetadata.getType()),
                             changeDataFeedEnabled,
                             columnMappingMode,
-                            deletionVectorEnabled),
+                            deletionVectorEnabled,
+                            false),
                     MetadataEntry.builder(handle.getMetadataEntry())
                             .setSchemaString(schemaString)
                             .setConfiguration(configuration)
@@ -3436,7 +3460,8 @@ public class DeltaLakeMetadata
                 tableMetadata.getColumns().stream().map(ColumnMetadata::getType).collect(toImmutableList()),
                 getChangeDataFeedEnabled(properties),
                 getColumnMappingMode(properties),
-                getDeletionVectorsEnabled(properties));
+                getDeletionVectorsEnabled(properties),
+                getCheckpointPolicy(properties) == CheckpointPolicy.V2);
     }
 
     private ProtocolEntry protocolEntry(
@@ -3444,7 +3469,8 @@ public class DeltaLakeMetadata
             List<Type> columnTypes,
             Optional<Boolean> changeDataFeedEnabled,
             ColumnMappingMode columnMappingMode,
-            boolean deletionVectorsEnabled)
+            boolean deletionVectorsEnabled,
+            boolean v2CheckpointEnabled)
     {
         if (changeDataFeedEnabled.isPresent() && changeDataFeedEnabled.get()) {
             protocolEntry.enableChangeDataFeed();
@@ -3460,6 +3486,9 @@ public class DeltaLakeMetadata
         }
         if (deletionVectorsEnabled) {
             protocolEntry.enableDeletionVector();
+        }
+        if (v2CheckpointEnabled) {
+            protocolEntry.enableV2Checkpoint();
         }
         return protocolEntry.build();
     }

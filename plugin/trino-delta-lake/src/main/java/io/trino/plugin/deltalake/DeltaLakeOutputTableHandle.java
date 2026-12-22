@@ -39,6 +39,7 @@ public record DeltaLakeOutputTableHandle(
         Optional<Boolean> changeDataFeedEnabled,
         boolean deletionVectorsEnabled,
         boolean objectStoreLayoutEnabled,
+        boolean v2CheckpointPolicy,
         String schemaString,
         ColumnMappingMode columnMappingMode,
         OptionalInt maxColumnId,
