@@ -437,6 +437,10 @@ public class TaskContext
 
     public void updateDomains(Map<DynamicFilterId, Domain> dynamicFilterDomains)
     {
+        // A terminating task may have read only part of its input, and with task retries the coordinator keeps the first domain it gets
+        if (isTerminatingOrDone()) {
+            return;
+        }
         dynamicFiltersCollector.updateDomains(dynamicFilterDomains);
     }
 

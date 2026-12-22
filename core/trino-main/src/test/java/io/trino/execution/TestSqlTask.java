@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.stats.CounterStat;
 import io.airlift.stats.TestingGcMonitor;
@@ -51,6 +52,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.net.URI;
 import java.util.Optional;
@@ -477,6 +480,44 @@ public class TestSqlTask
         VersionedDynamicFilterDomains versionedDynamicFilters = sqlTask.acknowledgeAndGetNewDynamicFilterDomains(INITIAL_DYNAMIC_FILTERS_VERSION);
         assertThat(versionedDynamicFilters.getVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION + 1);
         assertThat(versionedDynamicFilters.getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.none(BIGINT)));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = TaskState.class, names = {"ABORTING", "CANCELING", "FAILING"})
+    @Timeout(30)
+    public void testTerminatingTaskReportsNoDynamicFilter(TaskState terminatingState)
+            throws Exception
+    {
+        SqlTask sqlTask = createInitialTask();
+        sqlTask.updateTask(
+                TEST_SESSION,
+                Span.getInvalid(),
+                Optional.of(PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE),
+                ImmutableMap.of(),
+                // no split, so the task terminates before any driver of the dynamic filter source exists
+                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), false)),
+                PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                ImmutableMap.of(),
+                false);
+        // runs after the task execution's listener for the same state, which closes the dynamic filter source
+        SettableFuture<Void> terminatingStateNotified = SettableFuture.create();
+        sqlTask.addStateChangeListener(state -> {
+            if (state == terminatingState) {
+                terminatingStateNotified.set(null);
+            }
+        });
+
+        switch (terminatingState) {
+            case ABORTING -> sqlTask.abort();
+            case CANCELING -> sqlTask.cancel();
+            case FAILING -> sqlTask.failed(new Exception("test"));
+            default -> throw new IllegalArgumentException("Unexpected terminating state: " + terminatingState);
+        }
+        terminatingStateNotified.get();
+
+        TaskContext taskContext = sqlTask.getQueryContext().getTaskContextByTaskId(sqlTask.getTaskId());
+        assertThat(taskContext.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+        assertThat(sqlTask.getTaskStatus().dynamicFiltersVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION);
     }
 
     private SqlTask createInitialTask()
