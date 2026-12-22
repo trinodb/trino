@@ -14,6 +14,8 @@
 package io.trino.execution.buffer;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.compress.v3.Compressor;
+import io.airlift.compress.v3.lz4.Lz4JavaCompressor;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
@@ -224,6 +226,16 @@ public class TestPagesSerde
                 generatePage(types, 20, iterator),
                 generatePage(types, 3000, iterator));
         testRoundTrip(types, pages);
+    }
+
+    @Test
+    public void testRetainedSizeIncludesCompressor()
+    {
+        int blockSizeInBytes = 64 * 1024;
+        Compressor compressor = new Lz4JavaCompressor();
+        PageSerializer serializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(compressor), Optional.empty(), blockSizeInBytes);
+        // with no page in progress, the compressor is counted at the size it needs for a full block
+        assertThat(serializer.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(compressor.getRetainedSizeInBytes(blockSizeInBytes));
     }
 
     @Test
