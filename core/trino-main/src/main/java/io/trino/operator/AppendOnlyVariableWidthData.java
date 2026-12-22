@@ -21,6 +21,7 @@ import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.Arrays;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -105,28 +106,7 @@ public final class AppendOnlyVariableWidthData
 
         byte[] openChunk = chunks.isEmpty() ? EMPTY_CHUNK : chunks.getLast();
         if (openChunk.length - openChunkOffset < size) {
-            // allocate enough space for 32 values of the current size, or 1.5x the current chunk size, whichever is larger
-            int newSize = Ints.saturatedCast(max(size * 32L, nextChunkSize(openChunk.length)));
-            // constrain to be between min and max chunk size
-            newSize = clamp(newSize, MIN_CHUNK_SIZE, MAX_CHUNK_SIZE);
-            // jumbo rows get a separate allocation
-            newSize = max(newSize, size);
-
-            pendingChunkRetainedSizeInBytes = sizeOfByteArray(newSize);
-            try {
-                beforeNewChunk.run();
-            }
-            finally {
-                pendingChunkRetainedSizeInBytes = 0;
-            }
-
-            // record unused space as free bytes
-            freeBytes += (openChunk.length - openChunkOffset);
-            openChunk = new byte[newSize];
-            chunks.add(openChunk);
-            allocatedBytes += newSize;
-            chunksRetainedSizeInBytes = addExact(chunksRetainedSizeInBytes, sizeOf(openChunk));
-            openChunkOffset = 0;
+            openChunk = addChunk(openChunk, size, beforeNewChunk);
         }
 
         writePointer(
@@ -136,6 +116,70 @@ public final class AppendOnlyVariableWidthData
                 openChunkOffset);
         openChunkOffset += size;
         return openChunk;
+    }
+
+    /**
+     * Allocates a region for each of the first {@code count} sizes, exactly as that many calls to
+     * {@link #allocate(byte[], int, int)} would: back to back in the open chunk and the chunks after it, a region never
+     * straddling two chunks. Writes the chunk index and offset of region {@code i} to {@code chunkIndexes[i]} and
+     * {@code chunkOffsets[i]}; an empty region gets chunk 0 and offset 0.
+     */
+    public void allocateAll(int[] sizes, int count, int[] chunkIndexes, int[] chunkOffsets)
+    {
+        byte[] openChunk = chunks.isEmpty() ? EMPTY_CHUNK : chunks.getLast();
+        for (int i = 0; i < count; i++) {
+            int size = sizes[i];
+            checkArgument(size >= 0, "size is negative: %s", size);
+            if (size == 0) {
+                chunkIndexes[i] = 0;
+                chunkOffsets[i] = 0;
+                continue;
+            }
+            if (openChunk.length - openChunkOffset < size) {
+                openChunk = addChunk(openChunk, size, () -> {});
+            }
+            chunkIndexes[i] = chunks.size() - 1;
+            chunkOffsets[i] = openChunkOffset;
+            openChunkOffset += size;
+        }
+    }
+
+    private byte[] addChunk(byte[] openChunk, int size, Runnable beforeNewChunk)
+    {
+        // allocate enough space for 32 values of the current size, or the next chunk size, whichever is larger
+        int newSize = Ints.saturatedCast(max(size * 32L, nextChunkSize(openChunk.length)));
+        // constrain to be between min and max chunk size
+        newSize = clamp(newSize, MIN_CHUNK_SIZE, MAX_CHUNK_SIZE);
+        // jumbo rows get a separate allocation
+        newSize = max(newSize, size);
+
+        pendingChunkRetainedSizeInBytes = sizeOfByteArray(newSize);
+        try {
+            beforeNewChunk.run();
+        }
+        finally {
+            pendingChunkRetainedSizeInBytes = 0;
+        }
+
+        // record unused space as free bytes
+        freeBytes += (openChunk.length - openChunkOffset);
+        byte[] newChunk = new byte[newSize];
+        chunks.add(newChunk);
+        allocatedBytes += newSize;
+        chunksRetainedSizeInBytes = addExact(chunksRetainedSizeInBytes, sizeOf(newChunk));
+        openChunkOffset = 0;
+        return newChunk;
+    }
+
+    /**
+     * The chunk {@code chunkIndex}; while there is no chunk, every index is an empty chunk.
+     */
+    public byte[] chunk(int chunkIndex)
+    {
+        if (chunks.isEmpty()) {
+            return EMPTY_CHUNK;
+        }
+        return chunks.get(chunkIndex);
     }
 
     public byte[] getChunk(byte[] pointer, int pointerOffset)
@@ -168,6 +212,20 @@ public final class AppendOnlyVariableWidthData
             chunksRetainedSizeInBytes -= sizeOf(releaseChunk);
             releaseIndex--;
         }
+    }
+
+    /**
+     * Drops every chunk, so the retained size is that of an empty instance. Pointers written before are no longer
+     * valid; allocation starts again from the first chunk.
+     */
+    public void release()
+    {
+        chunks.clear();
+        chunks.trim();
+        openChunkOffset = 0;
+        chunksRetainedSizeInBytes = 0;
+        allocatedBytes = 0;
+        freeBytes = 0;
     }
 
     // growth factor for each chunk doubles up to 512KB, then increases by 1.5x for each chunk after that
