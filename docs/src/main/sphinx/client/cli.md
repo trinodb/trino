@@ -843,7 +843,9 @@ and `CSV` in non-interactive mode.
 * - `TSV_HEADER`
   - Tab-separated values with header row.
 * - `JSON`
-  - Output rows emitted as JSON objects with name-value pairs.
+  - Output rows emitted as JSON objects with name-value pairs. Values of type
+    `ARRAY` are emitted as JSON arrays, and values of type `MAP` and `ROW` as
+    JSON objects.
 * - `ALIGNED`
   - Output emitted as an ASCII character table with values.
 * - `VERTICAL`
