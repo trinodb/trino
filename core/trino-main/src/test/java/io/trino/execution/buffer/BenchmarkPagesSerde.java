@@ -103,7 +103,6 @@ public class BenchmarkPagesSerde
     @State(Scope.Thread)
     public static class BenchmarkData
     {
-        private static final int ROW_COUNT = 15000;
         private static final List<Type> TYPES = ImmutableList.of(VARCHAR);
         @Param({"true", "false"})
         private boolean encrypted;
@@ -112,6 +111,8 @@ public class BenchmarkPagesSerde
         // draw values from a small set, so pages compress well
         @Param({"false", "true"})
         private boolean lowCardinality;
+        @Param({"SMALL", "LARGE"})
+        private PageSize pageSize = PageSize.SMALL;
         @Param("1000")
         private int randomSeed = 1000;
 
@@ -153,10 +154,10 @@ public class BenchmarkPagesSerde
                 values = Stream.generate(() -> randomValue(random)).limit(16).collect(toImmutableList());
             }
             List<Page> pages = new ArrayList<>();
-            int remainingRows = ROW_COUNT;
+            int remainingRows = pageSize.rowCount;
             PageBuilder pageBuilder = new PageBuilder(TYPES);
             while (remainingRows > 0) {
-                int rows = 100 + random.nextInt(900); // 100 - 1000 rows per pass
+                int rows = pageSize.minRowsPerPage + random.nextInt(pageSize.maxRowsPerPage - pageSize.minRowsPerPage);
                 List<Object>[] testRows = generateTestRows(random, values, TYPES, rows);
                 remainingRows -= rows;
                 for (int i = 0; i < testRows.length; i++) {
@@ -221,6 +222,25 @@ public class BenchmarkPagesSerde
             byte[] data = new byte[random.nextInt(256)];
             random.nextBytes(data);
             return new String(data, ISO_8859_1);
+        }
+
+        public enum PageSize
+        {
+            // pages of about 15 to 150 KB, within one encryption chunk
+            SMALL(15_000, 100, 1000),
+            // pages of about 1 MB, spanning several encryption chunks
+            LARGE(150_000, 8000, 12000);
+
+            private final int rowCount;
+            private final int minRowsPerPage;
+            private final int maxRowsPerPage;
+
+            PageSize(int rowCount, int minRowsPerPage, int maxRowsPerPage)
+            {
+                this.rowCount = rowCount;
+                this.minRowsPerPage = minRowsPerPage;
+                this.maxRowsPerPage = maxRowsPerPage;
+            }
         }
     }
 

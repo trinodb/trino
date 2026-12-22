@@ -175,7 +175,14 @@ public class TestFileSingleStreamSpiller
 
             Iterator<Page> spilledPagesIterator = spiller.getSpilledPages();
             assertThat(memoryContext.getBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
-            List<Page> spilledPages = ImmutableList.copyOf(spilledPagesIterator);
+            List<Page> spilledPages = new ArrayList<>();
+            spilledPages.add(spilledPagesIterator.next());
+            // the deserializer's retained memory is counted while pages are read
+            assertThat(memoryContext.getBytes()).isGreaterThan(SpillFile.BUFFER_SIZE);
+            spilledPagesIterator.forEachRemaining(spilledPages::add);
+            assertThat(spilledPagesIterator.hasNext()).isFalse();
+            // once the stream ends, only the read buffer reserved by the constructor remains
+            assertThat(memoryContext.getBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
             // The spillers release their memory reservations when they are closed, therefore at this point
             // they will have non-zero memory reservation.
             // assertEquals(memoryContext.getBytes(), 0);
