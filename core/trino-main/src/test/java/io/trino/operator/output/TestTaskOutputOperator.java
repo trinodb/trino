@@ -43,7 +43,6 @@ import java.util.function.Function;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.threadsNamed;
-import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
@@ -81,7 +80,8 @@ public class TestTaskOutputOperator
         ArbitraryOutputBuffer outputBuffer = new ArbitraryOutputBuffer(
                 0,
                 new OutputBufferStateMachine(new TaskId(new StageId(new QueryId("query"), 0), 0, 0), directExecutor()),
-                DataSize.of(32, MEGABYTE),
+                // a buffer that is full once it holds any page
+                DataSize.ofBytes(1),
                 Lazy.from(() -> new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test")),
                 directExecutor());
         TaskOutputOperator operator = new TaskOutputOperator(operatorContext, outputBuffer, Function.identity(), serdeFactory);
@@ -93,6 +93,11 @@ public class TestTaskOutputOperator
             assertThat(operatorContext.getOperatorStats().getUserMemoryReservation().toBytes())
                     .isEqualTo(serializer.getRetainedSizeInBytes());
         }
+
+        // a finished operator releases its serializer, even while the output buffer is full
+        operator.finish();
+        assertThat(operator.isFinished()).isFalse();
+        assertThat(operatorContext.getOperatorStats().getUserMemoryReservation().toBytes()).isZero();
     }
 
     @Test
