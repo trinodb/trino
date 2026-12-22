@@ -45,6 +45,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -116,6 +117,27 @@ public class TestMetadataReader
                     assertThat(columnStatistics.genericGetMin()).isEqualTo((Integer) (int) -10);
                     assertThat(columnStatistics.genericGetMax()).isEqualTo((Integer) 42042);
                 });
+    }
+
+    @Test
+    public void testReadStatsInt96WithEqualBounds()
+    {
+        PrimitiveType type = new PrimitiveType(OPTIONAL, INT96, "Test column");
+        byte[] value = fromHex("00000000000000008C3D2500");
+        Statistics statistics = new Statistics();
+        statistics.setNull_count(13);
+        statistics.setMin(value);
+        statistics.setMax(value);
+
+        var oldWriterStatistics = MetadataReader.readStats(PARQUET_MR, Optional.of(statistics), type);
+        assertThat(oldWriterStatistics.getNumNulls()).isEqualTo(13);
+        assertThat(oldWriterStatistics.hasNonNullValue()).isFalse();
+
+        for (Optional<String> writer : List.of(PARQUET_MR_1_8, Optional.of("other writer"), NO_CREATED_BY)) {
+            var result = MetadataReader.readStats(writer, Optional.of(statistics), type);
+            assertThat(result.getMinBytes()).isEqualTo(value);
+            assertThat(result.getMaxBytes()).isEqualTo(value);
+        }
     }
 
     @ParameterizedTest
