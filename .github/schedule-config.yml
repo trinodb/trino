@@ -43,7 +43,9 @@
 - { modules: plugin/trino-cassandra }
 - { modules: plugin/trino-clickhouse }
 - { modules: plugin/trino-delta-lake, profile: test-core }
-- { modules: plugin/trino-delta-lake, profile: test-smoke-and-metastore }
+- { modules: plugin/trino-delta-lake, profile: test-connector }
+- { modules: plugin/trino-delta-lake, profile: test-smoke }
+- { modules: plugin/trino-delta-lake, profile: test-metastore }
 - { modules: plugin/trino-delta-lake, profile: cloud-tests }
 - { modules: plugin/trino-delta-lake, profile: fte-tests }
 - { modules: plugin/trino-druid }
@@ -53,7 +55,9 @@
 - { modules: plugin/trino-exasol }
 - { modules: plugin/trino-google-sheets, profile: cloud-tests }
 - { modules: plugin/trino-hive, profile: test-core }
-- { modules: plugin/trino-hive, profile: test-metastore-and-datalake }
+- { modules: plugin/trino-hive, profile: test-connector }
+- { modules: plugin/trino-hive, profile: test-metastore }
+- { modules: plugin/trino-hive, profile: test-datalake }
 - { modules: plugin/trino-hive, profile: fte-tests }
 - { modules: plugin/trino-hive, profile: test-parquet }
 - { modules: plugin/trino-hudi }
