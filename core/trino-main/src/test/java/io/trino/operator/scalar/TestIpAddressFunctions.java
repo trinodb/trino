@@ -13,6 +13,22 @@
  */
 package io.trino.operator.scalar;
 
+import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.PartialEvaluationAssertions.Typed;
+import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.type.Type;
+import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -20,8 +36,23 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.operator.scalar.PartialEvaluationAssertions.project;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
+import static io.trino.testing.TestingSession.testSession;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static io.trino.type.IpAddressOperators.castFromVarcharToIpAddress;
+import static io.trino.type.IpAddressType.IPADDRESS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -531,5 +562,108 @@ public class TestIpAddressFunctions
                 .isEqualTo(true);
         assertThat(assertions.function("contains", "'127.0.0.1/32'", "IPADDRESS '::ffff:7f00:0002'"))
                 .isEqualTo(false);
+    }
+
+    @Test
+    public void testContainsPartialEvaluation()
+    {
+        PartialEvaluationAssertions parity = new PartialEvaluationAssertions(new TestingFunctionResolution(assertions.getQueryRunner()));
+        List<String> cidrs = List.of(
+                "0.0.0.0/0",
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.1.0/24",
+                "127.0.0.1/32",
+                "::/0",
+                "::/1",
+                "8000::/1",
+                "2001:db8::/32",
+                "2001:db8:0:1::/63",
+                "2001:db8:0:1::/64",
+                "2001:db8:0:1:8000::/65",
+                "fe80::/10",
+                "ff00::/8",
+                "::ffff:0:0/96",
+                "::ffff:10.0.0.0/104",
+                "2001:db8::1/128");
+        List<String> addresses = List.of(
+                "0.0.0.0",
+                "10.1.2.3",
+                "172.16.5.4",
+                "172.32.0.1",
+                "192.168.1.42",
+                "192.168.2.1",
+                "127.0.0.1",
+                "127.0.0.2",
+                "255.255.255.255",
+                "::",
+                "2001:db8::1",
+                "2001:db8:0:1::1",
+                "2001:db8:0:1:8000::1",
+                "fe80::1",
+                "ff02::1",
+                "::ffff:10.0.0.1");
+
+        for (String cidr : cidrs) {
+            Typed cidrValue = new Typed(VARCHAR, utf8Slice(cidr));
+            for (String address : addresses) {
+                parity.assertParity("contains", Set.of(0), cidrValue, new Typed(IPADDRESS, castFromVarcharToIpAddress(utf8Slice(address))));
+            }
+            parity.assertParity("contains", Set.of(0), cidrValue, new Typed(IPADDRESS, null));
+        }
+
+        // Invalid constant CIDR must not fail at planning time when address is NULL,
+        // and must fail at runtime when evaluated on a non-NULL address
+        assertThat(assertions.expression("contains('invalid', addr)")
+                .binding("addr", "CAST(NULL AS IPADDRESS)"))
+                .isNull(BOOLEAN);
+        assertTrinoExceptionThrownBy(assertions.expression("contains('invalid', addr)")
+                .binding("addr", "IPADDRESS '10.0.0.1'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid CIDR");
+        assertTrinoExceptionThrownBy(assertions.expression("contains('10.0.0.1/24', addr)")
+                .binding("addr", "IPADDRESS '10.0.0.1'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid CIDR");
+    }
+
+    @Test
+    public void testContainsSharesTemplateAcrossDifferentCidrs()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(assertions.getQueryRunner());
+        IrExpressionOptimizer optimizer = IrExpressionOptimizer.newOptimizer(functions.getPlannerContext());
+        PageFunctionCompiler compiler = functions.getPageFunctionCompiler(100);
+
+        Reference addressColumn = new Reference(IPADDRESS, "addr");
+        Map<Symbol, Integer> layout = Map.of(new Symbol(IPADDRESS, "addr"), 0);
+        Slice address = castFromVarcharToIpAddress(utf8Slice("10.1.2.3"));
+        Block input = writeNativeValue(IPADDRESS, address);
+
+        record Case(String cidr, boolean expected) {}
+
+        List<Case> cases = List.of(
+                new Case("10.0.0.0/8", true),
+                new Case("192.168.1.0/24", false),
+                new Case("2001:db8::/32", false),
+                new Case("::/0", true));
+
+        for (Case testCase : cases) {
+            Type cidrType = createVarcharType(testCase.cidr().length());
+            ResolvedFunction contains = functions.resolveFunction("contains", fromTypes(cidrType, IPADDRESS));
+            Expression cidrArgument = new Cast(new Constant(cidrType, utf8Slice(testCase.cidr())), VARCHAR);
+            Expression expr = new Call(contains, List.of(cidrArgument, addressColumn));
+            Expression optimized = optimizer.process(expr, testSession(), emptySymbolAllocator(), ImmutableMap.of()).orElseThrow();
+            assertThat(optimized).isInstanceOfSatisfying(Call.class, call -> {
+                assertThat(call.function().neverFails()).isTrue();
+                assertThat(call.function().partialApplication())
+                        .hasValueSatisfying(partial -> assertThat(partial.boundArguments().keySet()).containsExactly(0));
+            });
+            Block result = project(compiler, optimized, layout, new Page(input));
+            assertThat(BOOLEAN.getBoolean(result, 0)).isEqualTo(testCase.expected());
+        }
+
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getProjectionTemplateCache().getRequestCount()).isEqualTo(cases.size());
+        assertThat(compiler.getProjectionTemplateCache().getHitRate()).isEqualTo(0.75);
     }
 }

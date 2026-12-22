@@ -24,6 +24,8 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.IrExpressions.Comparison;
 
+import java.util.List;
+
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
@@ -122,7 +124,10 @@ public class UnwrapAtTimeZoneInComparison
             }
             // only a constant zone that is provably valid can be dropped: a null zone makes the
             // result null and an invalid zone fails the query at runtime
-            Expression zone = call.arguments().get(1);
+            List<Expression> arguments = call.function().interleaveArguments(
+                    call.arguments(),
+                    constant -> new Constant(constant.getType(), constant.getValue()));
+            Expression zone = arguments.get(1);
             if (!(zone.type() instanceof VarcharType) ||
                     !(zone instanceof Constant constant) ||
                     !(constant.value() instanceof Slice slice)) {

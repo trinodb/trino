@@ -16,12 +16,17 @@ package io.trino.operator.scalar.timetz;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimeWithTimeZone;
+import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimeZoneNotSupportedException;
+
+import java.time.zone.ZoneRules;
 
 import static io.trino.operator.scalar.timetz.AtTimeZone.AT_TIMEZONE_FUNCTION_NAME;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -44,42 +49,77 @@ public final class AtTimeZone
 
     private AtTimeZone() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("time(p) with time zone")
     public static long atTimeZone(
             ConnectorSession session,
             @SqlType("time(p) with time zone") long packedTime,
-            @SqlType("varchar(x)") Slice zoneId)
+            @SqlType(StandardTypes.VARCHAR) Slice zoneId)
     {
-        TimeZoneKey zoneKey;
-        try {
-            zoneKey = getTimeZoneKey(zoneId.toStringUtf8());
-        }
-        catch (TimeZoneNotSupportedException e) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("'%s' is not a valid time zone", zoneId));
-        }
-
-        int offsetMinutes = getOffsetMinutes(session.getStart(), zoneKey);
-        long nanos = unpackTimeNanos(packedTime) - (unpackOffsetMinutes(packedTime) - offsetMinutes) * NANOSECONDS_PER_MINUTE;
-        return packTimeWithTimeZone(floorMod(nanos, NANOSECONDS_PER_DAY), offsetMinutes);
+        TimeZoneKey zoneKey = parseTimeZoneKey(zoneId);
+        return shiftShortTime(packedTime, getOffsetMinutes(session.getStart(), zoneKey));
     }
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("time(p) with time zone")
     public static LongTimeWithTimeZone atTimeZone(
             ConnectorSession session,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone time,
-            @SqlType("varchar(x)") Slice zoneId)
+            @SqlType(StandardTypes.VARCHAR) Slice zoneId)
     {
-        TimeZoneKey zoneKey;
+        TimeZoneKey zoneKey = parseTimeZoneKey(zoneId);
+        return shiftLongTime(time, getOffsetMinutes(session.getStart(), zoneKey));
+    }
+
+    @PartialEvaluation(neverFails = true)
+    public static final class ConstantZone
+    {
+        private final ZoneRules zoneRules;
+
+        public ConstantZone(@ConstantArgument(1) Slice zoneId)
+        {
+            this.zoneRules = parseTimeZoneKey(zoneId).getZoneId().getRules();
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p) with time zone")
+        public long atTimeZone(
+                ConnectorSession session,
+                @SqlType("time(p) with time zone") long packedTime)
+        {
+            int offsetMinutes = zoneRules.getOffset(session.getStart()).getTotalSeconds() / 60;
+            return shiftShortTime(packedTime, offsetMinutes);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p) with time zone")
+        public LongTimeWithTimeZone atTimeZone(
+                ConnectorSession session,
+                @SqlType("time(p) with time zone") LongTimeWithTimeZone time)
+        {
+            int offsetMinutes = zoneRules.getOffset(session.getStart()).getTotalSeconds() / 60;
+            return shiftLongTime(time, offsetMinutes);
+        }
+    }
+
+    private static TimeZoneKey parseTimeZoneKey(Slice zoneId)
+    {
         try {
-            zoneKey = getTimeZoneKey(zoneId.toStringUtf8());
+            return getTimeZoneKey(zoneId.toStringUtf8());
         }
         catch (TimeZoneNotSupportedException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("'%s' is not a valid time zone", zoneId));
         }
+    }
 
-        int offsetMinutes = getOffsetMinutes(session.getStart(), zoneKey);
+    private static long shiftShortTime(long packedTime, int offsetMinutes)
+    {
+        long nanos = unpackTimeNanos(packedTime) - (unpackOffsetMinutes(packedTime) - offsetMinutes) * NANOSECONDS_PER_MINUTE;
+        return packTimeWithTimeZone(floorMod(nanos, NANOSECONDS_PER_DAY), offsetMinutes);
+    }
+
+    private static LongTimeWithTimeZone shiftLongTime(LongTimeWithTimeZone time, int offsetMinutes)
+    {
         long picos = time.getPicoseconds() - (time.getOffsetMinutes() - offsetMinutes) * PICOSECONDS_PER_MINUTE;
         return new LongTimeWithTimeZone(floorMod(picos, PICOSECONDS_PER_DAY), offsetMinutes);
     }

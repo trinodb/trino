@@ -435,7 +435,9 @@ public final class ComparisonPreimages
             List<Expression> arguments;
             if (expression instanceof Call call) {
                 function = call.function();
-                arguments = call.arguments();
+                arguments = function.interleaveArguments(
+                        call.arguments(),
+                        constant -> new Constant(constant.getType(), constant.getValue()));
             }
             else if (expression instanceof Cast cast) {
                 function = metadata.getCoercion(getCharVarcharCoercion(session), cast.expression().type(), cast.type());

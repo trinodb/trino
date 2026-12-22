@@ -16,10 +16,16 @@ package io.trino.sql.gen;
 import com.google.common.base.Suppliers;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.primitives.Ints;
 import io.airlift.bytecode.ClassDefinition;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.ResolvedFunction.PartialApplication;
+import io.trino.spi.type.Type;
+import io.trino.sql.gen.CallSiteBinder.DerivedBinding;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
@@ -27,11 +33,13 @@ import io.trino.sql.ir.ExpressionTreeRewriter;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.BitSet;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -50,10 +58,13 @@ import static java.util.Objects.requireNonNull;
  * fresh class data from the current literals and defines the cached bytes directly,
  * skipping expression compilation and bytecode serialization entirely.
  *
- * <p>Compilations whose bytecode or class data derives from constant values (rather than
- * holding the literal value objects themselves) must call
- * {@link CallSiteBinder#markValueDependent()} and are never templated. A compilation
- * whose class data leaves out a literal is not templated either.
+ * <p>Class data values derived from constant arguments (such as precomputed partial
+ * evaluation state) can still be templated by registering them through
+ * {@link CallSiteBinder#bindDerived}, which records how to recompute the slot on a
+ * template hit. Compilations whose bytecode itself depends on constant values (such as
+ * switch labels derived from literals) must call {@link CallSiteBinder#markValueDependent()}
+ * and are never templated. A compilation whose class data leaves out a literal is not
+ * templated either.
  */
 public final class ClassTemplateCache<T>
 {
@@ -65,15 +76,33 @@ public final class ClassTemplateCache<T>
 
     private record TemplateKey(Expression normalized, List<Boolean> nonNullLiterals, List<?> extra) {}
 
+    private record ParameterizedLiteral(Object sourceNode, Type type, Object value)
+    {
+        boolean matches(ParameterizedLiteral other)
+        {
+            return type.equals(other.type) && Constant.constantValuesEqual(type, value, other.value);
+        }
+
+        io.trino.spi.expression.Constant toSpiConstant()
+        {
+            if (sourceNode instanceof io.trino.spi.expression.Constant spiConstant) {
+                return spiConstant;
+            }
+            return new io.trino.spi.expression.Constant(value, type);
+        }
+    }
+
     /**
      * Everything {@link #defineClass} needs from one walk of the expression: the structure
      * shared by every expression using this template, that structure's null pattern, and the
-     * parameterizable literal nodes themselves, in traversal order, for building or reading a
+     * parameterizable literals themselves, in traversal order, for building or reading a
      * template's class data.
      */
-    private record LiteralAnalysis(Expression normalized, List<Boolean> nonNullLiterals, List<Constant> parameterizableLiterals) {}
+    private record LiteralAnalysis(Expression normalized, List<Boolean> nonNullLiterals, List<ParameterizedLiteral> parameterizableLiterals) {}
 
-    private record ClassTemplate(byte[] bytecode, List<SlotRecipe> recipe) {}
+    private record ClassTemplate(byte[] bytecode, TemplateRecipe recipe) {}
+
+    private record TemplateRecipe(List<int[]> equalityGroups, List<SlotRecipe> slots) {}
 
     private sealed interface SlotRecipe {}
 
@@ -85,11 +114,11 @@ public final class ClassTemplateCache<T>
             implements SlotRecipe {}
 
     /**
-     * A class data slot holding the value of the expression literals at the given ordinals.
-     * Multiple ordinals appear when the same literal object was deduplicated into one binding,
-     * in which case a template use requires the literals at all ordinals to still be equal.
+     * A class data slot holding the value of the expression literal at {@code ordinal}.
+     * When multiple ordinals shared a binding in the initial compilation, their equality
+     * constraint is stored once in {@link TemplateRecipe#equalityGroups()}.
      */
-    private record LiteralSlot(int[] ordinals)
+    private record LiteralSlot(int ordinal)
             implements SlotRecipe {}
 
     /**
@@ -99,6 +128,25 @@ public final class ClassTemplateCache<T>
      */
     private record DescriptionSlot()
             implements SlotRecipe {}
+
+    /**
+     * A class data slot holding a value derived from one or more bound constants
+     * (for example, precomputed partial evaluation state). On a template hit, the value
+     * is recomputed from the new expression's constants.
+     */
+    private record DerivedSlot(
+            List<DerivedArgument> arguments,
+            Function<List<io.trino.spi.expression.Constant>, Optional<Object>> recomputeValue)
+            implements SlotRecipe {}
+
+    private sealed interface DerivedArgument
+    {
+        record FromLiteral(int ordinal)
+                implements DerivedArgument {}
+
+        record Fixed(io.trino.spi.expression.Constant constant)
+                implements DerivedArgument {}
+    }
 
     public ClassTemplateCache(Class<T> superType, int cacheSize)
     {
@@ -160,7 +208,7 @@ public final class ClassTemplateCache<T>
         List<Object> classData = callSiteBinder.getClassData();
         Class<? extends T> clazz = defineHiddenClassFromBytes(bytecode, superType, classData);
         if (!callSiteBinder.isValueDependent()) {
-            buildRecipe(classData, literals.parameterizableLiterals(), descriptionBinding.getBindingId())
+            buildRecipe(classData, literals.parameterizableLiterals(), callSiteBinder.getDerivedBindings(), descriptionBinding.getBindingId())
                     .ifPresent(recipe -> cache.put(templateKey, new ClassTemplate(bytecode, recipe)));
         }
         return clazz;
@@ -219,16 +267,16 @@ public final class ClassTemplateCache<T>
 
     /**
      * Walks the expression once to produce everything {@link #defineClass} needs from it: the
-     * structure shared by every expression using this template (parameterizable constants
-     * stripped; boolean constants stay because they compile to bytecode constants, and null
-     * constants stay because they compile to a different shape than bound ones), that
-     * structure's null pattern, and the parameterizable literal nodes themselves, in
-     * traversal order, for building or reading a template's class data.
+     * structure shared by every expression using this template (parameterizable constants and
+     * bound partial-evaluation constants stripped; boolean constants stay because they compile
+     * to bytecode constants, and null constants stay because they compile to a different shape
+     * than bound ones), that structure's null pattern, and the parameterizable literals
+     * themselves, in traversal order, for building or reading a template's class data.
      */
     private static LiteralAnalysis analyzeLiterals(Expression expression)
     {
         ImmutableList.Builder<Boolean> nonNullLiterals = ImmutableList.builder();
-        ImmutableList.Builder<Constant> parameterizableLiterals = ImmutableList.builder();
+        ImmutableList.Builder<ParameterizedLiteral> parameterizableLiterals = ImmutableList.builder();
         Expression normalized = ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<Void>()
         {
             @Override
@@ -242,67 +290,170 @@ public final class ClassTemplateCache<T>
                 if (!nonNull) {
                     return node;
                 }
-                parameterizableLiterals.add(node);
+                parameterizableLiterals.add(new ParameterizedLiteral(node, node.type(), node.value()));
                 return new Constant(node.type(), null);
+            }
+
+            @Override
+            public Expression rewriteCall(Call node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            {
+                ResolvedFunction function = node.function();
+                if (function.partialApplication().isPresent()) {
+                    PartialApplication application = function.partialApplication().orElseThrow();
+                    ImmutableSortedMap.Builder<Integer, io.trino.spi.expression.Constant> normalizedBounds = ImmutableSortedMap.naturalOrder();
+                    boolean changed = !application.declinedPositions().isEmpty();
+                    for (Entry<Integer, io.trino.spi.expression.Constant> entry : application.boundArguments().entrySet()) {
+                        io.trino.spi.expression.Constant bound = entry.getValue();
+                        if (bound.getType().getJavaType() == boolean.class) {
+                            normalizedBounds.put(entry.getKey(), bound);
+                            continue;
+                        }
+                        boolean nonNull = bound.getValue() != null;
+                        nonNullLiterals.add(nonNull);
+                        if (!nonNull) {
+                            normalizedBounds.put(entry.getKey(), bound);
+                            continue;
+                        }
+                        parameterizableLiterals.add(new ParameterizedLiteral(bound, bound.getType(), bound.getValue()));
+                        normalizedBounds.put(entry.getKey(), new io.trino.spi.expression.Constant(null, bound.getType()));
+                        changed = true;
+                    }
+                    if (changed) {
+                        node = new Call(function.withBoundArguments(normalizedBounds.buildOrThrow()), node.arguments());
+                    }
+                }
+                return treeRewriter.defaultRewrite(node, context);
             }
         }, expression);
         return new LiteralAnalysis(normalized, nonNullLiterals.build(), parameterizableLiterals.build());
     }
 
-    private static Optional<List<SlotRecipe>> buildRecipe(List<Object> classData, List<Constant> literals, long descriptionBindingId)
+    private static Optional<TemplateRecipe> buildRecipe(
+            List<Object> classData,
+            List<ParameterizedLiteral> literals,
+            Map<Integer, DerivedBinding> derivedBindings,
+            long descriptionBindingId)
     {
         // literal values are matched by identity: this is exactly how the binder deduplicated
         // them, so a class data slot holding a literal value maps back to its ordinals
         Map<Object, List<Integer>> literalOrdinals = new IdentityHashMap<>();
+        Map<Object, List<Integer>> sourceNodeOrdinals = derivedBindings.isEmpty() ? null : new IdentityHashMap<>();
         for (int ordinal = 0; ordinal < literals.size(); ordinal++) {
-            literalOrdinals.computeIfAbsent(literals.get(ordinal).value(), _ -> new ArrayList<>()).add(ordinal);
+            ParameterizedLiteral literal = literals.get(ordinal);
+            if (literal.sourceNode() instanceof Constant) {
+                literalOrdinals.computeIfAbsent(literal.value(), _ -> new ArrayList<>()).add(ordinal);
+            }
+            else if (sourceNodeOrdinals != null) {
+                sourceNodeOrdinals.computeIfAbsent(literal.sourceNode(), _ -> new ArrayList<>()).add(ordinal);
+            }
         }
 
-        BitSet boundOrdinals = new BitSet(literals.size());
-        ImmutableList.Builder<SlotRecipe> recipe = ImmutableList.builder();
+        boolean[] coveredOrdinals = new boolean[literals.size()];
+        Set<List<Integer>> seenEqualityGroups = Collections.newSetFromMap(new IdentityHashMap<>());
+        ImmutableList.Builder<int[]> equalityGroups = ImmutableList.builder();
+        ImmutableList.Builder<SlotRecipe> slots = ImmutableList.builder();
         for (int slot = 0; slot < classData.size(); slot++) {
             if (slot == descriptionBindingId) {
-                recipe.add(new DescriptionSlot());
+                slots.add(new DescriptionSlot());
+                continue;
+            }
+            DerivedBinding derived = derivedBindings.get(slot);
+            if (derived != null) {
+                ImmutableList.Builder<DerivedArgument> arguments = ImmutableList.builderWithExpectedSize(derived.sourceConstants().size());
+                for (io.trino.spi.expression.Constant sourceConstant : derived.sourceConstants()) {
+                    if (sourceConstant.getType().getJavaType() == boolean.class || sourceConstant.getValue() == null) {
+                        // Booleans and nulls are part of the template key and stay fixed for this template
+                        arguments.add(new DerivedArgument.Fixed(sourceConstant));
+                    }
+                    else {
+                        List<Integer> ordinals = sourceNodeOrdinals.get(sourceConstant);
+                        if (ordinals == null) {
+                            return Optional.empty();
+                        }
+                        recordOrdinals(ordinals, coveredOrdinals, seenEqualityGroups, equalityGroups);
+                        arguments.add(new DerivedArgument.FromLiteral(ordinals.getFirst()));
+                    }
+                }
+                slots.add(new DerivedSlot(arguments.build(), derived.recomputeValue()));
                 continue;
             }
             List<Integer> ordinals = literalOrdinals.get(classData.get(slot));
             if (ordinals != null) {
-                for (int ordinal : ordinals) {
-                    boundOrdinals.set(ordinal);
-                }
-                recipe.add(new LiteralSlot(Ints.toArray(ordinals)));
+                recordOrdinals(ordinals, coveredOrdinals, seenEqualityGroups, equalityGroups);
+                slots.add(new LiteralSlot(ordinals.getFirst()));
             }
             else {
-                recipe.add(new FixedSlot(classData.get(slot)));
+                slots.add(new FixedSlot(classData.get(slot)));
             }
         }
-        // a literal missing from class data keeps its first value on a template hit
-        if (boundOrdinals.cardinality() != literals.size()) {
-            return Optional.empty();
+
+        // Every parameterizable literal must be bound by at least one slot; otherwise
+        // deduplication (such as equal lambdas merged into one method) dropped a literal
+        // whose value could differ on a later template hit.
+        for (boolean covered : coveredOrdinals) {
+            if (!covered) {
+                return Optional.empty();
+            }
         }
-        return Optional.of(recipe.build());
+
+        return Optional.of(new TemplateRecipe(equalityGroups.build(), slots.build()));
     }
 
-    private static Optional<List<Object>> assembleClassData(List<SlotRecipe> recipe, List<Constant> literals, Description description)
+    private static void recordOrdinals(
+            List<Integer> ordinals,
+            boolean[] coveredOrdinals,
+            Set<List<Integer>> seenEqualityGroups,
+            ImmutableList.Builder<int[]> equalityGroups)
     {
+        for (int ordinal : ordinals) {
+            coveredOrdinals[ordinal] = true;
+        }
+        if (ordinals.size() > 1 && seenEqualityGroups.add(ordinals)) {
+            equalityGroups.add(Ints.toArray(ordinals));
+        }
+    }
+
+    private static Optional<List<Object>> assembleClassData(TemplateRecipe recipe, List<ParameterizedLiteral> literals, Description description)
+    {
+        for (int[] group : recipe.equalityGroups()) {
+            if (!allOrdinalsMatch(literals, group)) {
+                return Optional.empty();
+            }
+        }
+
         ImmutableList.Builder<Object> classData = ImmutableList.builder();
-        for (SlotRecipe slot : recipe) {
+        for (SlotRecipe slot : recipe.slots()) {
             switch (slot) {
                 case FixedSlot fixed -> classData.add(fixed.value());
                 case DescriptionSlot _ -> classData.add(description);
-                case LiteralSlot literal -> {
-                    Constant value = literals.get(literal.ordinals()[0]);
-                    for (int ordinal : literal.ordinals()) {
-                        // Equal IR literals may share a slot. Value equality alone is insufficient:
-                        // for example, JSON grouping equality ignores observable representation differences.
-                        if (!literals.get(ordinal).equals(value)) {
-                            return Optional.empty();
+                case LiteralSlot literal -> classData.add(literals.get(literal.ordinal()).value());
+                case DerivedSlot derived -> {
+                    ImmutableList.Builder<io.trino.spi.expression.Constant> derivedArguments = ImmutableList.builderWithExpectedSize(derived.arguments().size());
+                    for (DerivedArgument argument : derived.arguments()) {
+                        switch (argument) {
+                            case DerivedArgument.FromLiteral fromLiteral -> derivedArguments.add(literals.get(fromLiteral.ordinal()).toSpiConstant());
+                            case DerivedArgument.Fixed fixed -> derivedArguments.add(fixed.constant());
                         }
                     }
-                    classData.add(value.value());
+                    Optional<Object> computed = derived.recomputeValue().apply(derivedArguments.build());
+                    if (computed.isEmpty()) {
+                        return Optional.empty();
+                    }
+                    classData.add(computed.orElseThrow());
                 }
             }
         }
         return Optional.of(classData.build());
+    }
+
+    private static boolean allOrdinalsMatch(List<ParameterizedLiteral> literals, int[] ordinals)
+    {
+        ParameterizedLiteral first = literals.get(ordinals[0]);
+        for (int i = 1; i < ordinals.length; i++) {
+            if (!literals.get(ordinals[i]).matches(first)) {
+                return false;
+            }
+        }
+        return true;
     }
 }

@@ -14,7 +14,6 @@
 package io.trino.type;
 
 import com.google.inject.Inject;
-import io.trino.FeaturesConfig;
 import io.trino.metadata.TypeRegistry;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
@@ -24,7 +23,7 @@ import io.trino.spi.type.TypeOperators;
 public final class InternalTypeManager
         implements TypeManager
 {
-    public static final TypeManager TESTING_TYPE_MANAGER = new InternalTypeManager(new TypeRegistry(new TypeOperators(), new FeaturesConfig()));
+    public static final TypeManager TESTING_TYPE_MANAGER = new InternalTypeManager(new TypeRegistry(new TypeOperators()));
 
     private final TypeRegistry typeRegistry;
 

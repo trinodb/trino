@@ -15,11 +15,14 @@ package io.trino.operator.scalar.timetz;
 
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.TimeField;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimeWithTimeZone;
+import io.trino.spi.type.StandardTypes;
 
 import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackOffsetMinutes;
@@ -36,32 +39,65 @@ public final class DateTrunc
 {
     private DateTrunc() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("time(p) with time zone")
     public static long truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType("time(p) with time zone") long packedTime)
     {
-        long picos = unpackTimeNanos(packedTime) * PICOSECONDS_PER_NANOSECOND;
-        return packTimeWithTimeZone(truncate(picos, unit) / PICOSECONDS_PER_NANOSECOND, unpackOffsetMinutes(packedTime));
+        return truncate(TimeField.match(unit), packedTime);
     }
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("time(p) with time zone")
     public static LongTimeWithTimeZone truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType("time(p) with time zone") LongTimeWithTimeZone time)
     {
-        return new LongTimeWithTimeZone(truncate(time.getPicoseconds(), unit), time.getOffsetMinutes());
+        return truncate(TimeField.match(unit), time);
     }
 
-    private static long truncate(long picos, Slice unit)
+    private static long truncate(TimeField field, long packedTime)
     {
-        return switch (TimeField.match(unit)) {
+        long picos = unpackTimeNanos(packedTime) * PICOSECONDS_PER_NANOSECOND;
+        return packTimeWithTimeZone(truncatePicoseconds(picos, field) / PICOSECONDS_PER_NANOSECOND, unpackOffsetMinutes(packedTime));
+    }
+
+    private static LongTimeWithTimeZone truncate(TimeField field, LongTimeWithTimeZone time)
+    {
+        return new LongTimeWithTimeZone(truncatePicoseconds(time.getPicoseconds(), field), time.getOffsetMinutes());
+    }
+
+    private static long truncatePicoseconds(long picos, TimeField field)
+    {
+        return switch (field) {
             case MILLISECOND -> picos / PICOSECONDS_PER_MILLISECOND * PICOSECONDS_PER_MILLISECOND;
             case SECOND -> picos / PICOSECONDS_PER_SECOND * PICOSECONDS_PER_SECOND;
             case MINUTE -> picos / PICOSECONDS_PER_MINUTE * PICOSECONDS_PER_MINUTE;
             case HOUR -> picos / PICOSECONDS_PER_HOUR * PICOSECONDS_PER_HOUR;
         };
+    }
+
+    @PartialEvaluation(neverFails = true)
+    public record ConstantUnit(TimeField field)
+    {
+        public ConstantUnit(@ConstantArgument(0) Slice unit)
+        {
+            this(TimeField.match(unit));
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p) with time zone")
+        public long truncate(@SqlType("time(p) with time zone") long packedTime)
+        {
+            return DateTrunc.truncate(field, packedTime);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("time(p) with time zone")
+        public LongTimeWithTimeZone truncate(@SqlType("time(p) with time zone") LongTimeWithTimeZone time)
+        {
+            return DateTrunc.truncate(field, time);
+        }
     }
 }

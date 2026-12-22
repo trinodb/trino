@@ -1086,9 +1086,9 @@ public class TestUnwrapCastInComparison
         // value) and avoids re-evaluating an expensive one.
 
         // A deterministic but non-trivial operand.
-        ResolvedFunction dateTrunc = FUNCTIONS.resolveFunction("date_trunc", fromTypes(createVarcharType(4), createTimestampType(6)));
+        ResolvedFunction dateTrunc = FUNCTIONS.resolveFunction("date_trunc", fromTypes(VARCHAR, createTimestampType(6)));
         Expression deterministic = new Call(dateTrunc, ImmutableList.of(
-                new Constant(createVarcharType(4), Slices.utf8Slice("hour")),
+                new Constant(VARCHAR, Slices.utf8Slice("hour")),
                 new Reference(createTimestampType(6), "a")));
 
         // A non-deterministic operand of the same timestamp type (this is the case the binding exists for).

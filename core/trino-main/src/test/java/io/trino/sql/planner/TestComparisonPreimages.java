@@ -784,7 +784,7 @@ public class TestComparisonPreimages
                 values.add(DateTimes.parseTimestamp(precision, timestamp + (precision == 0 ? "" : "." + "0".repeat(precision))));
             }
             for (String unit : List.of("hour", "day", "week", "month", "quarter", "year")) {
-                Expression truncated = call("date_trunc", new Constant(VarcharType.createVarcharType(unit.length()), utf8Slice(unit)), input);
+                Expression truncated = call("date_trunc", new Constant(VarcharType.VARCHAR, utf8Slice(unit)), input);
                 for (ComparisonOperator operator : ComparisonOperator.values()) {
                     assertEquivalent(compare(operator, truncated, new Constant(type, DateTimes.parseTimestamp(precision, "2024-01-01 00:00:00" + (precision == 0 ? "" : "." + "0".repeat(precision))))), values);
                 }
@@ -820,7 +820,7 @@ public class TestComparisonPreimages
     {
         var type = TimestampType.createTimestampType(6);
         Reference input = new Reference(type, "value");
-        Expression truncated = call("date_trunc", new Constant(VarcharType.createVarcharType(4), utf8Slice("year")), input);
+        Expression truncated = call("date_trunc", new Constant(VarcharType.VARCHAR, utf8Slice("year")), input);
         for (Object bound : List.of(type.getRange().orElseThrow().getMin(), type.getRange().orElseThrow().getMax())) {
             Expression original = compare(EQUAL, truncated, new Constant(type, bound));
             Expression rewritten = unwrap(FUNCTIONS.getPlannerContext(), SESSION, emptySymbolAllocator(), original);

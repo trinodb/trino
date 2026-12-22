@@ -16,6 +16,7 @@ package io.trino.sql.ir;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
+import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.RowType;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.planner.Symbol;
@@ -121,11 +122,25 @@ public final class ExpressionFormatter
                 return "(" + process(comparison.left(), context) + " " + comparison.operator().getValue() + " " + process(comparison.right(), context) + ")";
             }
 
-            String name = isBuiltinFunctionName(node.function().name()) ?
-                    node.function().name().functionName() :
-                    node.function().name().toString();
+            if (node.function().partialApplication().isEmpty()) {
+                String name = isBuiltinFunctionName(node.function().name()) ?
+                        node.function().name().functionName() :
+                        node.function().name().toString();
+                return name + '(' + joinExpressions(node.arguments()) + ')';
+            }
 
-            return name + '(' + joinExpressions(node.arguments()) + ')';
+            CatalogSchemaFunctionName originalName = node.function().partialApplication().orElseThrow().originalSignature().getName();
+            String name = isBuiltinFunctionName(originalName) ?
+                    originalName.functionName() :
+                    originalName.toString();
+
+            List<String> formattedArguments = node.function().interleaveArguments(
+                    node.arguments().stream()
+                            .map(argument -> process(argument, context))
+                            .toList(),
+                    bound -> '[' + process(new Constant(bound.getType(), bound.getValue()), context) + ']');
+            String suffix = node.function().neverFails() ? " [neverFails]" : "";
+            return name + '(' + String.join(", ", formattedArguments) + ')' + suffix;
         }
 
         @Override

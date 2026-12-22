@@ -15,14 +15,20 @@ package io.trino.operator.scalar.timestamptz;
 
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.StandardTypes;
+import org.joda.time.DateTimeField;
 import org.joda.time.chrono.ISOChronology;
 
-import static io.trino.operator.scalar.DateTimeFunctions.getTimestampField;
+import java.util.function.Function;
+
+import static io.trino.operator.scalar.DateTimeFunctions.getTimestampFieldProvider;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DateTimeEncoding.updateMillisUtc;
@@ -36,16 +42,21 @@ public final class DateTrunc
 {
     private DateTrunc() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("timestamp(p) with time zone")
     public static long truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType("timestamp(p) with time zone") long packedEpochMillis)
+    {
+        return truncate(getTimestampFieldProvider(unit), packedEpochMillis);
+    }
+
+    private static long truncate(Function<ISOChronology, DateTimeField> fieldProvider, long packedEpochMillis)
     {
         ISOChronology chronology = unpackChronology(packedEpochMillis);
         long epochMillis = unpackMillisUtc(packedEpochMillis);
 
-        epochMillis = getTimestampField(chronology, unit).roundFloor(epochMillis);
+        epochMillis = fieldProvider.apply(chronology).roundFloor(epochMillis);
 
         try {
             return updateMillisUtc(epochMillis, packedEpochMillis);
@@ -55,16 +66,21 @@ public final class DateTrunc
         }
     }
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("timestamp(p) with time zone")
     public static LongTimestampWithTimeZone truncate(
-            @SqlType("varchar(x)") Slice unit,
+            @SqlType(StandardTypes.VARCHAR) Slice unit,
             @SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
+    {
+        return truncate(getTimestampFieldProvider(unit), timestamp);
+    }
+
+    private static LongTimestampWithTimeZone truncate(Function<ISOChronology, DateTimeField> fieldProvider, LongTimestampWithTimeZone timestamp)
     {
         ISOChronology chronology = getChronology(getTimeZoneKey(timestamp.getTimeZoneKey()));
         long epochMillis = timestamp.getEpochMillis();
 
-        epochMillis = getTimestampField(chronology, unit).roundFloor(epochMillis);
+        epochMillis = fieldProvider.apply(chronology).roundFloor(epochMillis);
 
         try {
             // smallest unit of truncation is "millisecond", so the fraction is always 0
@@ -72,6 +88,29 @@ public final class DateTrunc
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+        }
+    }
+
+    @PartialEvaluation
+    public record ConstantUnit(Function<ISOChronology, DateTimeField> fieldProvider)
+    {
+        public ConstantUnit(@ConstantArgument(0) Slice unit)
+        {
+            this(getTimestampFieldProvider(unit));
+        }
+
+        @LiteralParameters("p")
+        @SqlType("timestamp(p) with time zone")
+        public long truncate(@SqlType("timestamp(p) with time zone") long packedEpochMillis)
+        {
+            return DateTrunc.truncate(fieldProvider, packedEpochMillis);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("timestamp(p) with time zone")
+        public LongTimestampWithTimeZone truncate(@SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
+        {
+            return DateTrunc.truncate(fieldProvider, timestamp);
         }
     }
 }

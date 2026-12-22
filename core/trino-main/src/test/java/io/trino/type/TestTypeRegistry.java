@@ -13,7 +13,6 @@
  */
 package io.trino.type;
 
-import io.trino.FeaturesConfig;
 import io.trino.metadata.TypeRegistry;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeNotFoundException;
@@ -32,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestTypeRegistry
 {
-    private final TypeRegistry typeRegistry = new TypeRegistry(new TypeOperators(), new FeaturesConfig());
+    private final TypeRegistry typeRegistry = new TypeRegistry(new TypeOperators());
 
     @Test
     public void testNonexistentType()

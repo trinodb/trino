@@ -14,18 +14,21 @@
 package io.trino.operator.scalar;
 
 import com.google.common.primitives.Ints;
+import com.google.common.primitives.Longs;
 import io.airlift.slice.Slice;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.Description;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 
-import java.math.BigInteger;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.regex.Pattern;
 
+import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 
 public final class IpAddressFunctions
@@ -38,6 +41,36 @@ public final class IpAddressFunctions
     @ScalarFunction
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean contains(@SqlType(StandardTypes.VARCHAR) Slice network, @SqlType(StandardTypes.IPADDRESS) Slice address)
+    {
+        return parseCidr(network).contains(address);
+    }
+
+    @ScalarFunction("contains")
+    @PartialEvaluation(neverFails = true)
+    public static final class ConstantContains
+    {
+        private final long highMask;
+        private final long lowMask;
+        private final long cidrHigh;
+        private final long cidrLow;
+
+        public ConstantContains(@ConstantArgument(0) Slice network)
+        {
+            Cidr cidr = parseCidr(network);
+            this.highMask = cidr.highMask();
+            this.lowMask = cidr.lowMask();
+            this.cidrHigh = cidr.cidrHigh();
+            this.cidrLow = cidr.cidrLow();
+        }
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public boolean contains(@SqlType(StandardTypes.IPADDRESS) Slice address)
+        {
+            return matches(address, highMask, lowMask, cidrHigh, cidrLow);
+        }
+    }
+
+    private static Cidr parseCidr(Slice network)
     {
         String cidr = network.toStringUtf8();
 
@@ -75,15 +108,47 @@ public final class IpAddressFunctions
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid CIDR");
         }
 
-        if (prefixLength == 0) {
-            return true;
+        long highMaskBigEndian = prefixLength == 0 ? 0L : (prefixLength >= 64 ? -1L : (-1L << (64 - prefixLength)));
+        long lowMaskBigEndian = prefixLength <= 64 ? 0L : (-1L << (128 - prefixLength));
+        long cidrHighBigEndian = Longs.fromBytes(
+                cidrBytes[0],
+                cidrBytes[1],
+                cidrBytes[2],
+                cidrBytes[3],
+                cidrBytes[4],
+                cidrBytes[5],
+                cidrBytes[6],
+                cidrBytes[7]);
+        long cidrLowBigEndian = Longs.fromBytes(
+                cidrBytes[8],
+                cidrBytes[9],
+                cidrBytes[10],
+                cidrBytes[11],
+                cidrBytes[12],
+                cidrBytes[13],
+                cidrBytes[14],
+                cidrBytes[15]);
+
+        // IPADDRESS slices store 16 bytes in big-endian network order, while Slice.getLong reads little-endian
+        return new Cidr(
+                Long.reverseBytes(highMaskBigEndian),
+                Long.reverseBytes(lowMaskBigEndian),
+                Long.reverseBytes(cidrHighBigEndian & highMaskBigEndian),
+                Long.reverseBytes(cidrLowBigEndian & lowMaskBigEndian));
+    }
+
+    private static boolean matches(Slice address, long highMask, long lowMask, long cidrHigh, long cidrLow)
+    {
+        return (address.getLong(0) & highMask) == cidrHigh
+                && (address.getLong(SIZE_OF_LONG) & lowMask) == cidrLow;
+    }
+
+    private record Cidr(long highMask, long lowMask, long cidrHigh, long cidrLow)
+    {
+        boolean contains(Slice address)
+        {
+            return matches(address, highMask, lowMask, cidrHigh, cidrLow);
         }
-
-        byte[] ipAddress = address.getBytes();
-        BigInteger cidrPrefix = new BigInteger(cidrBytes).shiftRight(cidrBytes.length * Byte.SIZE - prefixLength);
-        BigInteger addressPrefix = new BigInteger(ipAddress).shiftRight(ipAddress.length * Byte.SIZE - prefixLength);
-
-        return cidrPrefix.equals(addressPrefix);
     }
 
     private static boolean isValidIpV6Cidr(int prefixLength)

@@ -37,6 +37,11 @@ public abstract class SqlScalarFunction
         return functionMetadata;
     }
 
+    public boolean supportsPartialEvaluation()
+    {
+        return false;
+    }
+
     public abstract SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies);
 
     public Optional<ColumnarScalarFunction> getColumnarScalarFunction(BoundSignature boundSignature, FunctionDependencies functionDependencies)

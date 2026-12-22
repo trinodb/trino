@@ -16,11 +16,15 @@ package io.trino.operator.scalar.timestamptz;
 import io.airlift.slice.Slice;
 import io.trino.operator.scalar.preimage.AtTimeZonePreimage;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.ConstantArgument;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.PartialEvaluation;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimeZoneNotSupportedException;
 
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -35,24 +39,49 @@ public final class AtTimeZone
 {
     private AtTimeZone() {}
 
-    @LiteralParameters({"x", "p"})
+    @LiteralParameters("p")
     @SqlType("timestamp(p) with time zone")
-    public static long atTimeZone(@SqlType("timestamp(p) with time zone") long packedEpochMillis, @SqlType("varchar(x)") Slice zoneId)
+    public static long atTimeZone(@SqlType("timestamp(p) with time zone") long packedEpochMillis, @SqlType(StandardTypes.VARCHAR) Slice zoneId)
     {
-        try {
-            return packDateTimeWithZone(unpackMillisUtc(packedEpochMillis), zoneId.toStringUtf8());
+        return packDateTimeWithZone(unpackMillisUtc(packedEpochMillis), parseTimeZoneKey(zoneId));
+    }
+
+    @LiteralParameters("p")
+    @SqlType("timestamp(p) with time zone")
+    public static LongTimestampWithTimeZone atTimeZone(@SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp, @SqlType(StandardTypes.VARCHAR) Slice zoneId)
+    {
+        return LongTimestampWithTimeZone.fromEpochMillisAndFraction(timestamp.getEpochMillis(), timestamp.getPicosOfMilli(), parseTimeZoneKey(zoneId));
+    }
+
+    @PartialEvaluation(neverFails = true)
+    public static final class ConstantZone
+    {
+        private final TimeZoneKey timeZoneKey;
+
+        public ConstantZone(@ConstantArgument(1) Slice zoneId)
+        {
+            this.timeZoneKey = parseTimeZoneKey(zoneId);
         }
-        catch (TimeZoneNotSupportedException e) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("'%s' is not a valid time zone", zoneId.toStringUtf8()));
+
+        @LiteralParameters("p")
+        @SqlType("timestamp(p) with time zone")
+        public long atTimeZone(@SqlType("timestamp(p) with time zone") long packedEpochMillis)
+        {
+            return packDateTimeWithZone(unpackMillisUtc(packedEpochMillis), timeZoneKey);
+        }
+
+        @LiteralParameters("p")
+        @SqlType("timestamp(p) with time zone")
+        public LongTimestampWithTimeZone atTimeZone(@SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp)
+        {
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(timestamp.getEpochMillis(), timestamp.getPicosOfMilli(), timeZoneKey);
         }
     }
 
-    @LiteralParameters({"x", "p"})
-    @SqlType("timestamp(p) with time zone")
-    public static LongTimestampWithTimeZone atTimeZone(@SqlType("timestamp(p) with time zone") LongTimestampWithTimeZone timestamp, @SqlType("varchar(x)") Slice zoneId)
+    private static TimeZoneKey parseTimeZoneKey(Slice zoneId)
     {
         try {
-            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(timestamp.getEpochMillis(), timestamp.getPicosOfMilli(), getTimeZoneKey(zoneId.toStringUtf8()));
+            return getTimeZoneKey(zoneId.toStringUtf8());
         }
         catch (TimeZoneNotSupportedException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("'%s' is not a valid time zone", zoneId.toStringUtf8()));

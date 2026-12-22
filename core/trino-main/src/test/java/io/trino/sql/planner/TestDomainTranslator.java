@@ -15,9 +15,11 @@ package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlMap;
@@ -2411,11 +2413,20 @@ public class TestDomainTranslator
                 and(greaterThanOrEqual(atTimeZone, lowLiteral), lessThanOrEqual(atTimeZone, highLiteral)));
 
         // nested at_timezone calls unwrap down to the underlying column
-        Expression nested = atTimeZone(atTimeZone, stringLiteral("UTC"));
+        Expression nested = atTimeZone(atTimeZone, new Constant(VARCHAR, utf8Slice("UTC")));
         assertPredicateTranslates(
                 greaterThan(nested, lowLiteral),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
                 greaterThan(nested, lowLiteral));
+
+        // partially evaluated at_timezone with a valid constant zone translates exactly via AtTimeZonePreimage
+        ResolvedFunction partialAtTimeZoneFunction = functionResolution.resolveFunction("at_timezone", fromTypes(TIMESTAMP_TZ_MILLIS, VARCHAR))
+                .withPartialEvaluation(ImmutableMap.of(1, new io.trino.spi.expression.Constant(utf8Slice("UTC"), VARCHAR)), ImmutableSet.of(), true);
+        Expression partialAtTimeZone = new Call(partialAtTimeZoneFunction, ImmutableList.of(C_TIMESTAMP_TZ.toSymbolReference()));
+        assertPredicateTranslates(
+                greaterThan(partialAtTimeZone, lowLiteral),
+                tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
+                TRUE);
 
         // complement and null-constant comparisons are not translated
         assertUnsupportedPredicate(not(greaterThan(atTimeZone, lowLiteral)));
