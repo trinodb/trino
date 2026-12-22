@@ -18,9 +18,11 @@ import io.airlift.slice.Slices;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Random;
 
 import static io.trino.spi.block.Bitmap.compactBitmap;
+import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.ByteArrayBlockEncoding.compactBytesWithNulls;
 import static io.trino.spi.block.ByteArrayBlockEncoding.compactBytesWithNullsVectorized;
@@ -29,6 +31,7 @@ import static io.trino.spi.block.ByteArrayBlockEncoding.expandBytesWithNullsVect
 import static io.trino.spi.block.TestEncoderUtil.assertBlockEquals;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestByteArrayBlockEncoding
         extends BaseBlockEncodingTest<Byte>
@@ -72,6 +75,26 @@ final class TestByteArrayBlockEncoding
                     ByteArrayBlock vectorizedActualBlock = expandBytesWithNullsVectorized(Slices.wrappedBuffer(vectorizedCompactedValues).getInput(), length, compactedValidity);
                     assertBlockEquals(TINYINT, vectorizedActualBlock, expectedBlock);
                 }
+            }
+        }
+    }
+
+    @Test
+    void testExpandBytesWithNullsRejectsMismatchedNonNullCount()
+    {
+        int length = 530;
+        for (long[] validity : TestEncoderUtil.getValidityArrays(length)) {
+            if (!hasSetBit(validity, 0, length) || !hasUnsetBit(validity, 0, length)) {
+                continue;
+            }
+            int nonNullCount = Arrays.stream(validity).mapToInt(Long::bitCount).sum();
+            for (int count : new int[] {nonNullCount - 1, nonNullCount + 1}) {
+                DynamicSliceOutput out = new DynamicSliceOutput(Integer.BYTES + count * Byte.BYTES);
+                out.writeInt(count);
+                out.writeBytes(randomBytes(count));
+                assertThatThrownBy(() -> expandBytesWithNulls(out.slice().getInput(), length, validity))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("nonNullPositionCount must match the number of non-null positions, found: " + count);
             }
         }
     }

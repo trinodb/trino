@@ -86,4 +86,13 @@ final class EncoderUtil
         sliceInput.readLongs(bitmap);
         return bitmap;
     }
+
+    /// Verifies the in-place expansion of null-suppressed values consumed exactly the encoded non-null values. A count
+    /// that matches the null flags consumes every value down to the one just before the first null.
+    static void checkNonNullPositionCount(int compactedIndex, int firstNull, int nonNullPositionCount)
+    {
+        if (compactedIndex != firstNull - 1) {
+            throw new IllegalArgumentException("nonNullPositionCount must match the number of non-null positions, found: %s".formatted(nonNullPositionCount));
+        }
+    }
 }
