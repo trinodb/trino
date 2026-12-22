@@ -139,8 +139,8 @@ public class ColumnarFilterCompiler
         return generateFilter(charVarcharCoercion, filter, layout, false);
     }
 
-    // dynamicFilter=true routes IN predicates to a separate per-type class, bypassing filterCache so
-    // their large value lists are not retained in the cache.
+    // dynamicFilter=true keeps large IN value lists out of filterCache. A positive IN that is eligible for
+    // InSetDynamicFilterGenerator uses a separate per-type class, and a negated IN is compiled without being cached.
     public Optional<Supplier<ColumnarFilter>> generateFilter(CharVarcharCoercion charVarcharCoercion, Expression filter, Map<Symbol, Integer> layout, boolean dynamicFilter)
     {
         // Compact the layout to consecutive indices (0, 1, 2, ...). The compiled filter uses these
@@ -160,7 +160,7 @@ public class ColumnarFilterCompiler
         }
 
         Optional<Class<? extends ColumnarFilter>> filterClass;
-        if (filterCache == null) {
+        if (filterCache == null || (dynamicFilter && filter instanceof Call call && isNotExpression(call) && call.arguments().getFirst() instanceof In)) {
             filterClass = generateFilterInternal(charVarcharCoercion, filter, compactLayout);
         }
         else {
@@ -235,26 +235,17 @@ public class ColumnarFilterCompiler
     private Optional<Class<? extends ColumnarFilter>> generateFilterInternal(CharVarcharCoercion charVarcharCoercion, Expression filter, Map<Symbol, Integer> layout)
     {
         try {
-            return switch (filter) {
-                case Call call -> {
-                    if (isNotExpression(call)) {
-                        // "not(is_null(reference))" is handled explicitly as it is easy.
-                        // more generic cases like "not(equal(reference, constant))" are not handled yet
-                        if (call.arguments().getFirst() instanceof IsNull isNull) {
-                            yield Optional.of(createIsNotNullColumnarFilter(isNull));
-                        }
-                        if (call.arguments().getFirst() instanceof Reference reference && reference.type().equals(BOOLEAN)) {
-                            yield Optional.of(BooleanColumnarFilter.Negated.class);
-                        }
-                        yield Optional.empty();
-                    }
-                    yield Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), layout, functionManager).generateColumnarFilter(filterTemplates, call));
-                }
-                case IsNull isNull -> Optional.of(createIsNullColumnarFilter(isNull));
+            boolean negated = filter instanceof Call call && isNotExpression(call);
+            Expression operand = negated ? ((Call) filter).arguments().getFirst() : filter;
+            // Generators receive the whole filter as the template key, so a negated filter never shares a template with its argument
+            return switch (operand) {
+                case Call call when !isNotExpression(call) -> Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), negated, layout, functionManager).generateColumnarFilter(filterTemplates, filter));
+                case IsNull isNull -> Optional.of(negated ? createIsNotNullColumnarFilter(isNull) : createIsNullColumnarFilter(isNull));
                 // a lower and an upper bound on one column, paired by SameColumnRange.fuseTerms, run as one kernel
-                case Logical logical when SameColumnRange.matchFusedRange(logical) instanceof SameColumnRange.Range range -> Optional.of(new RangeColumnarFilterGenerator(range, layout).generateColumnarFilter(filterTemplates, logical));
-                case In in -> Optional.of(new InColumnarFilterGenerator(in, layout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators()).generateColumnarFilter(filterTemplates, in));
-                case Reference reference when reference.type().equals(BOOLEAN) -> Optional.of(BooleanColumnarFilter.class);
+                // The kernel has no negated form, because FilterEvaluator turns NOT over an AND into an OR of negated terms
+                case Logical logical when !negated && SameColumnRange.matchFusedRange(logical) instanceof SameColumnRange.Range range -> Optional.of(new RangeColumnarFilterGenerator(range, layout).generateColumnarFilter(filterTemplates, filter));
+                case In in -> Optional.of(new InColumnarFilterGenerator(in, negated, layout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators()).generateColumnarFilter(filterTemplates, filter));
+                case Reference reference when reference.type().equals(BOOLEAN) -> Optional.of(negated ? BooleanColumnarFilter.Negated.class : BooleanColumnarFilter.class);
                 default -> Optional.empty();
             };
         }

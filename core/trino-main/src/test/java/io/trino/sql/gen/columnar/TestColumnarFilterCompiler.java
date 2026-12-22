@@ -176,6 +176,10 @@ public class TestColumnarFilterCompiler
         int[] output = new int[10];
         // matches values 1, 3, 5, 7, 9
         assertThat(filter1.filterPositionsRange(SESSION, output, 0, 10, page)).isEqualTo(5);
+
+        // A negated IN has no shared class, and stays out of the shared cache as well
+        assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, IrExpressions.not(FUNCTION_RESOLUTION.getMetadata(), CHAR_VARCHAR_COERCION, in1), layout, true)).isPresent();
+        assertThat(compiler.getFilterCache().getLoadCount()).isEqualTo(0);
     }
 
     @Test
@@ -302,6 +306,12 @@ public class TestColumnarFilterCompiler
         assertThat(compiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
         assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(1);
         assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+
+        // the negation of the same comparison compiles its own template, which also serves different constants
+        assertThat(filterPositions(compiler, layout, IrExpressions.not(FUNCTION_RESOLUTION.getMetadata(), CHAR_VARCHAR_COERCION, FILTER))).isEqualTo(3);
+        Expression greaterThanZero = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 0L));
+        assertThat(filterPositions(compiler, layout, IrExpressions.not(FUNCTION_RESOLUTION.getMetadata(), CHAR_VARCHAR_COERCION, greaterThanZero))).isEqualTo(1);
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(2);
     }
 
     @Test

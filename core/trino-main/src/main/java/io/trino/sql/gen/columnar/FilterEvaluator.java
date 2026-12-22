@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen.columnar;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -23,11 +24,13 @@ import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.type.CharVarcharCoercion;
 
 import java.util.List;
@@ -36,11 +39,13 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.columnar.AndFilterEvaluator.createAndExpressionEvaluator;
 import static io.trino.sql.gen.columnar.OrFilterEvaluator.createOrExpressionEvaluator;
 import static io.trino.sql.ir.IrExpressions.mayFail;
+import static io.trino.sql.ir.IrUtils.preOrder;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
 
 /**
@@ -83,25 +88,34 @@ public sealed interface FilterEvaluator
             case Reference reference when reference.type().equals(BOOLEAN) -> createReferenceExpressionEvaluator(charVarcharCoercion, compiler, reference, layout, dynamicFilter);
             case Call call -> {
                 if (isNotExpression(call)) {
-                    // "not(is_null(reference))" is handled explicitly as it is easy.
-                    // more generic cases like "not(equal(reference, constant))" are not handled yet
-                    if (call.arguments().getFirst() instanceof IsNull) {
-                        yield createIsNotNullExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
-                    }
-                    if (call.arguments().getFirst() instanceof Reference reference && reference.type().equals(BOOLEAN)) {
-                        yield createReferenceExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
-                    }
-                    yield Optional.empty();
+                    yield createNotExpressionEvaluator(charVarcharCoercion, compiler, call, layout, filterReorderingEnabled, dynamicFilter);
                 }
                 yield createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
             }
             case IsNull isNull -> createIsNullExpressionEvaluator(charVarcharCoercion, compiler, isNull, layout, dynamicFilter);
             case Logical logical when SameColumnRange.isFusedRange(logical) -> createReferenceExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, dynamicFilter);
+            // Columnar evaluation reads the column once per term, while row-wise evaluation tests all terms in a single loop.
+            // A dynamic filter has no row-wise evaluation and would not be applied at all.
+            // TODO the same holds for an OR without NOT, such as x < 1 OR x > 5
+            case Logical logical when !dynamicFilter && readsSingleColumn(logical) && containsNegatedPredicate(logical) -> Optional.empty();
             case Logical logical when logical.operator() == Logical.Operator.AND -> createAndExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, filterReorderingEnabled, dynamicFilter);
             case Logical logical when logical.operator() == Logical.Operator.OR -> createOrExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, filterReorderingEnabled, dynamicFilter);
             case In in -> createInExpressionEvaluator(charVarcharCoercion, compiler, in, layout, dynamicFilter);
             default -> Optional.empty();
         };
+    }
+
+    private static boolean readsSingleColumn(Expression expression)
+    {
+        return SymbolsExtractor.extractUnique(expression).size() == 1;
+    }
+
+    // IS NOT NULL and NOT over a boolean column do not count
+    private static boolean containsNegatedPredicate(Expression expression)
+    {
+        return preOrder(expression).anyMatch(node -> node instanceof Call call
+                && isNotExpression(call)
+                && !(call.arguments().getFirst() instanceof IsNull || call.arguments().getFirst() instanceof Reference));
     }
 
     static boolean isNotExpression(Call call)
@@ -147,12 +161,27 @@ public sealed interface FilterEvaluator
         });
     }
 
-    private static Optional<Supplier<FilterEvaluator>> createIsNotNullExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Call call, Map<Symbol, Integer> layout, boolean dynamicFilter)
+    // Selects the rows where the argument is FALSE. Rows where it is NULL are not selected.
+    private static Optional<Supplier<FilterEvaluator>> createNotExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Call notCall, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
     {
-        checkArgument(isNotExpression(call), "call %s should be not", call);
-        checkArgument(call.arguments().size() == 1);
-        Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateFilter(charVarcharCoercion, call, layout, dynamicFilter);
-        return compiledFilter.map(filterSupplier -> () -> createDictionaryAwareEvaluator(filterSupplier.get()));
+        checkArgument(isNotExpression(notCall), "call %s should be not", notCall);
+        return switch (notCall.arguments().getFirst()) {
+            case Constant constant -> Boolean.FALSE.equals(constant.value()) ? Optional.of(SelectAllEvaluator::new) : Optional.of(SelectNoneEvaluator::new);
+            case Call innerNot when isNotExpression(innerNot) -> createColumnarFilterEvaluator(charVarcharCoercion, innerNot.arguments().getFirst(), layout, compiler, filterReorderingEnabled, dynamicFilter);
+            case Logical logical -> {
+                // De Morgan's laws hold in three-valued logic
+                List<Expression> negatedTerms = logical.terms().stream()
+                        .map(term -> new Call(notCall.function(), ImmutableList.of(term)))
+                        .collect(toImmutableList());
+                yield createColumnarFilterEvaluator(charVarcharCoercion, new Logical(logical.operator().flip(), negatedTerms), layout, compiler, filterReorderingEnabled, dynamicFilter);
+            }
+            // NOT IN over constants is never true when the list contains a NULL
+            case In in when in.value() instanceof Reference
+                    && in.valueList().stream().allMatch(Constant.class::isInstance)
+                    && in.valueList().stream().anyMatch(IrExpressions::isConstantNull) -> Optional.of(SelectNoneEvaluator::new);
+            case Call _, IsNull _, In _, Reference _ -> createCallExpressionEvaluator(charVarcharCoercion, compiler, notCall, layout, dynamicFilter);
+            default -> Optional.empty();
+        };
     }
 
     private static Optional<Supplier<FilterEvaluator>> createIsNullExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, IsNull isNull, Map<Symbol, Integer> layout, boolean dynamicFilter)

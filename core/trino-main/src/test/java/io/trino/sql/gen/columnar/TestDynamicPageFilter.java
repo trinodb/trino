@@ -250,6 +250,34 @@ public class TestDynamicPageFilter
     }
 
     @Test
+    public void testExcludedValueFilter()
+    {
+        // An integer column joined to decimal ranges [1.0, 4.6] and [5.4, 9.0] gets this domain
+        Domain domain = Domain.create(
+                ValueSet.ofRanges(
+                        Range.range(INTEGER, 1L, true, 5L, false),
+                        Range.range(INTEGER, 5L, false, 9L, true)),
+                false);
+        FilterEvaluator filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, domain)),
+                ImmutableMap.of(COLUMN, 0));
+        SourcePage page = SourcePage.create(new Page(createTypedLongsBlock(INTEGER, 0L, 1L, 4L, 5L, 6L, null, 9L, 10L)));
+        verifySelectedPositions(filterPage(page, filterEvaluator), new int[] {1, 2, 4, 6});
+
+        // Two consecutive excluded values are optimized to a negated range
+        domain = Domain.create(
+                ValueSet.ofRanges(
+                        Range.range(INTEGER, 1L, true, 5L, false),
+                        Range.range(INTEGER, 5L, false, 6L, false),
+                        Range.range(INTEGER, 6L, false, 9L, true)),
+                false);
+        filterEvaluator = createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, domain)),
+                ImmutableMap.of(COLUMN, 0));
+        verifySelectedPositions(filterPage(page, filterEvaluator), new int[] {1, 2, 6});
+    }
+
+    @Test
     public void testStructuralTypeFilter()
     {
         ColumnHandle column = new TestingColumnHandle("column");

@@ -61,9 +61,12 @@ import static io.airlift.bytecode.Access.PUBLIC;
 import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
+import static io.airlift.bytecode.expression.BytecodeExpressions.and;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantBoolean;
 import static io.airlift.bytecode.expression.BytecodeExpressions.defaultValue;
 import static io.airlift.bytecode.expression.BytecodeExpressions.inlineIf;
+import static io.airlift.bytecode.expression.BytecodeExpressions.isNotNull;
+import static io.airlift.bytecode.expression.BytecodeExpressions.not;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.OperatorNameUtil.isOperatorName;
 import static io.trino.metadata.OperatorNameUtil.unmangleOperator;
@@ -73,6 +76,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationArgumentConve
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
 import static io.trino.sql.gen.BytecodeUtils.loadBindingHandle;
@@ -90,10 +94,12 @@ public class CallColumnarFilterGenerator
 {
     private final ResolvedFunction function;
     private final List<Expression> arguments;
+    private final boolean negated;
     private final Map<Symbol, Integer> layout;
     private final FunctionManager functionManager;
 
-    public CallColumnarFilterGenerator(ResolvedFunction function, List<Expression> arguments, Map<Symbol, Integer> layout, FunctionManager functionManager)
+    // A negated filter selects the rows where the call returns false, and never a row where it returns null
+    public CallColumnarFilterGenerator(ResolvedFunction function, List<Expression> arguments, boolean negated, Map<Symbol, Integer> layout, FunctionManager functionManager)
     {
         arguments.forEach(expression -> {
             if (!(expression instanceof Reference) && !(expression instanceof Constant)) {
@@ -112,6 +118,7 @@ public class CallColumnarFilterGenerator
         });
         this.function = requireNonNull(function, "function is null");
         this.arguments = ImmutableList.copyOf(requireNonNull(arguments, "arguments is null"));
+        this.negated = negated;
         this.layout = requireNonNull(layout, "layout is null");
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
     }
@@ -139,7 +146,10 @@ public class CallColumnarFilterGenerator
         Optional<BinaryOperator<BytecodeExpression>> directLongComparison = directLongComparison(argumentNullable);
         if (directLongComparison.isPresent()) {
             BinaryOperator<BytecodeExpression> comparison = directLongComparison.get();
-            evaluator = (scope, row, result) -> result.set(comparison.apply(argumentValue(0, scope, row), argumentValue(1, scope, row)));
+            evaluator = (scope, row, result) -> {
+                BytecodeExpression matches = comparison.apply(argumentValue(0, scope, row), argumentValue(1, scope, row));
+                return result.set(negated ? not(matches) : matches);
+            };
         }
         else {
             evaluator = functionCallEvaluator(argumentNullable, cachedInstanceBinder, callSiteBinder);
@@ -190,11 +200,15 @@ public class CallColumnarFilterGenerator
             }
         }
         InvocationReturnConvention returnConvention;
-        if (function.functionNullability().isReturnNullable()) {
-            returnConvention = DEFAULT_ON_NULL;
+        if (!function.functionNullability().isReturnNullable()) {
+            returnConvention = FAIL_ON_NULL;
+        }
+        else if (negated) {
+            // The default for null is false, which a negated filter would select
+            returnConvention = NULLABLE_RETURN;
         }
         else {
-            returnConvention = FAIL_ON_NULL;
+            returnConvention = DEFAULT_ON_NULL;
         }
         return new InvocationConvention(conventions.build(), returnConvention, true, true);
     }
@@ -289,7 +303,18 @@ public class CallColumnarFilterGenerator
         else {
             block.append(invoke(binding, functionName));
         }
-        return block.putVariable(result);
+        if (convention.getReturnConvention() == NULLABLE_RETURN) {
+            Variable returnValue = scope.getOrCreateTempVariable(Boolean.class);
+            block.putVariable(returnValue);
+            block.append(result.set(and(isNotNull(returnValue), not(returnValue.cast(boolean.class)))));
+            scope.releaseTempVariableForReuse(returnValue);
+            return block;
+        }
+        block.putVariable(result);
+        if (negated) {
+            block.append(result.set(not(result)));
+        }
+        return block;
     }
 
     private BytecodeExpression argumentValue(int index, Scope scope, RowAccess row)
