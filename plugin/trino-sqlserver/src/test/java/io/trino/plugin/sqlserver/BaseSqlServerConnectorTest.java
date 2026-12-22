@@ -66,7 +66,6 @@ public abstract class BaseSqlServerConnectorTest
                  SUPPORTS_CREATE_TABLE_WITH_TABLE_COMMENT,
                  SUPPORTS_DROP_NOT_NULL_CONSTRAINT,
                  SUPPORTS_DROP_SCHEMA_CASCADE,
-                 SUPPORTS_JOIN_PUSHDOWN_WITH_DISTINCT_FROM,
                  SUPPORTS_MAP_TYPE,
                  SUPPORTS_NEGATIVE_DATE,
                  // varchar equality/inequality are pushed only as a superset pre-filter (or not at all) under SQL Server's
