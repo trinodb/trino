@@ -277,6 +277,10 @@ public class DirectExchangeClient
     @VisibleForTesting
     synchronized int scheduleRequestIfNecessary()
     {
+        if (queuedClients.isEmpty()) {
+            return 0;
+        }
+
         if ((buffer.isFinished() || buffer.isFailed()) && completedClients.size() == allClients.size()) {
             return 0;
         }
