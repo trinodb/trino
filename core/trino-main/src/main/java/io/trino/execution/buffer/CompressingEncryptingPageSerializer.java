@@ -383,15 +383,16 @@ public class CompressingEncryptingPageSerializer
             if (buffer.remainingCapacity() >= bytes) {
                 return;
             }
-            if (hasBlockBuffer) {
-                buffer.growTo(buffer.getPosition() + bytes, blockSizeInBytes);
-                if (buffer.remainingCapacity() >= bytes) {
-                    return;
-                }
+            if (!hasBlockBuffer) {
+                // without block buffers, buffers[0] is the page output buffer
+                buffer.ensureCapacityFor(bytes);
+                return;
             }
-            // expand page output buffer
-            buffers[buffers.length - 1].ensureCapacityFor(bytes);
-
+            buffer.growTo(buffer.getPosition() + bytes, blockSizeInBytes);
+            if (buffer.remainingCapacity() >= bytes) {
+                return;
+            }
+            // flush the full block into the page output buffer
             compress();
             encrypt();
         }
@@ -459,7 +460,7 @@ public class CompressingEncryptingPageSerializer
             WriteBuffer sourceBuffer = buffers[buffers.length - 2];
             WriteBuffer sinkBuffer = buffers[buffers.length - 1];
 
-            int maxEncryptedSize = cipher.getOutputSize(sourceBuffer.getPosition()) + iv.length;
+            int maxEncryptedSize = cipher.getOutputSize(sourceBuffer.getPosition());
             sinkBuffer.ensureCapacityFor(maxEncryptedSize
                     // to store encrypted block length
                     + Integer.BYTES
@@ -511,7 +512,7 @@ public class CompressingEncryptingPageSerializer
         {
             long size = INSTANCE_SIZE;
             size += sizeOf(compressor, compressor -> instanceSize(compressor.getClass())
-                    + compressor.getRetainedSizeInBytes(uncompressedSize));
+                    + compressor.getRetainedSizeInBytes(blockSizeInBytes));
             size += sizeOf(encryptionKey, _ -> ENCRYPTION_KEY_RETAINED_SIZE);
             size += sizeOf(cipher, _ -> ESTIMATED_AES_CIPHER_RETAINED_SIZE);
             for (WriteBuffer buffer : buffers) {
