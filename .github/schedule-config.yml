@@ -100,7 +100,8 @@
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-hive-adaptive }
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-iceberg }
 - { modules: testing/trino-tests, profile: test-core }
-- { modules: testing/trino-tests, profile: test-execution-and-joins }
+- { modules: testing/trino-tests, profile: test-execution }
+- { modules: testing/trino-tests, profile: test-queries }
 - { modules: testing/trino-tests, profile: test-protocol }
 - { modules: testing/trino-tests, profile: test-protocol-retrieval }
 - { modules: testing/trino-tests, profile: test-tpc }
