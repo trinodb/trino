@@ -1268,7 +1268,9 @@ connector using a {doc}`WITH </sql/create-table-as>` clause.
     writer configuration property.
 * - `gc_enabled`
   - Allows garbage collection operations such as expiring snapshots and
-    removing orphan files. Defaults to `true`. See Iceberg's
+    removing orphan files. Defaults to `true`. When set to `false`,
+    [dropping the table](iceberg-drop-table) preserves data files, except on
+    AWS S3 Tables, which always purges them. See Iceberg's
     [`gc.enabled`](https://iceberg.apache.org/docs/latest/configuration/?h=gc.enabled#table-behavior-properties)
     for details.
 * - `extra_properties`
@@ -1983,14 +1985,20 @@ SELECT * FROM example.system.iceberg_tables;
  tpch         | orders      |       
 ```
 
+(iceberg-drop-table)=
 #### DROP TABLE
 
-The Iceberg connector supports dropping a table by using the
-{doc}`/sql/drop-table` syntax. When the command succeeds, both the data of the
-Iceberg table and also the information related to the table in the metastore
-service are removed. Dropping tables that have their data/metadata stored in a
-different location than the table's corresponding base directory on the object
-store is not supported.
+{doc}`/sql/drop-table` removes the table from the catalog and, by default,
+deletes its data files. Set the `gc_enabled` table property to `false` to
+preserve the data files when dropping the table.
+
+For REST catalogs, the server determines which files to retain when
+`gc_enabled` is `false`. The Iceberg reference REST server retains both data
+and metadata files. AWS S3 Tables always purges data files on drop, regardless
+of the `gc_enabled` setting.
+
+Dropping tables with data or metadata stored outside the table's base
+directory on the object store is not supported.
 
 (iceberg-comment)=
 #### COMMENT
