@@ -44,6 +44,11 @@ public final class DeltaBinaryPackedDecoders
     {
         private int[] intValues = new int[0];
 
+        public DeltaBinaryPackedByteDecoder(boolean vectorizedDecodingEnabled)
+        {
+            super(vectorizedDecodingEnabled);
+        }
+
         @Override
         protected byte[] createMiniBlockBuffer(int size)
         {
@@ -75,7 +80,7 @@ public final class DeltaBinaryPackedDecoders
                 if (intValues.length < length) {
                     intValues = new int[length];
                 }
-                IntBitUnpackers.getIntBitUnpacker(bitWidth).unpack(intValues, 0, input, length);
+                DeltaPackingUtils.getDeltaIntBitUnpacker(bitWidth, vectorized).unpack(intValues, 0, input, length);
                 int delta = (int) minDelta;
                 int value = output[outputOffset - 1];
                 int outOfRange = 0;
@@ -97,6 +102,11 @@ public final class DeltaBinaryPackedDecoders
             extends DeltaBinaryPackedDecoder<short[]>
     {
         private int[] intValues = new int[0];
+
+        public DeltaBinaryPackedShortDecoder(boolean vectorizedDecodingEnabled)
+        {
+            super(vectorizedDecodingEnabled);
+        }
 
         @Override
         protected short[] createMiniBlockBuffer(int size)
@@ -129,7 +139,7 @@ public final class DeltaBinaryPackedDecoders
                 if (intValues.length < length) {
                     intValues = new int[length];
                 }
-                IntBitUnpackers.getIntBitUnpacker(bitWidth).unpack(intValues, 0, input, length);
+                DeltaPackingUtils.getDeltaIntBitUnpacker(bitWidth, vectorized).unpack(intValues, 0, input, length);
                 int delta = (int) minDelta;
                 int value = output[outputOffset - 1];
                 int outOfRange = 0;
@@ -150,6 +160,11 @@ public final class DeltaBinaryPackedDecoders
     public static class DeltaBinaryPackedIntDecoder
             extends DeltaBinaryPackedDecoder<int[]>
     {
+        public DeltaBinaryPackedIntDecoder(boolean vectorizedDecodingEnabled)
+        {
+            super(vectorizedDecodingEnabled);
+        }
+
         @Override
         protected int[] createMiniBlockBuffer(int size)
         {
@@ -171,7 +186,7 @@ public final class DeltaBinaryPackedDecoders
         @Override
         protected long unpack(int[] output, int outputOffset, int length, SimpleSliceInputStream input, long minDelta, byte bitWidth, int deltaCount)
         {
-            DeltaPackingUtils.unpackDelta(output, outputOffset, length, input, minDelta, bitWidth);
+            DeltaPackingUtils.unpackDelta(output, outputOffset, length, input, minDelta, bitWidth, vectorized);
             return output[outputOffset + length - 1];
         }
     }
@@ -179,6 +194,11 @@ public final class DeltaBinaryPackedDecoders
     public static class DeltaBinaryPackedLongDecoder
             extends DeltaBinaryPackedDecoder<long[]>
     {
+        public DeltaBinaryPackedLongDecoder(boolean vectorizedDecodingEnabled)
+        {
+            super(vectorizedDecodingEnabled);
+        }
+
         @Override
         protected long[] createMiniBlockBuffer(int size)
         {
@@ -200,7 +220,7 @@ public final class DeltaBinaryPackedDecoders
         @Override
         protected long unpack(long[] output, int outputOffset, int length, SimpleSliceInputStream input, long minDelta, byte bitWidth, int deltaCount)
         {
-            DeltaPackingUtils.unpackDelta(output, outputOffset, length, input, minDelta, bitWidth);
+            DeltaPackingUtils.unpackDelta(output, outputOffset, length, input, minDelta, bitWidth, vectorized);
             return output[outputOffset + length - 1];
         }
     }
@@ -208,6 +228,8 @@ public final class DeltaBinaryPackedDecoders
     private abstract static class DeltaBinaryPackedDecoder<ValuesType>
             implements ValueDecoder<ValuesType>
     {
+        protected final boolean vectorized;
+
         private SimpleSliceInputStream input;
 
         private int blockSize;
@@ -225,6 +247,11 @@ public final class DeltaBinaryPackedDecoders
         private long blockMinDelta;
         // Deltas not unpacked yet, the last mini block is padded past them
         private int deltasRemaining;
+
+        protected DeltaBinaryPackedDecoder(boolean vectorizedDecodingEnabled)
+        {
+            this.vectorized = DeltaPackingUtils.useVectorizedDeltaDecoding(vectorizedDecodingEnabled);
+        }
 
         @Override
         public void init(SimpleSliceInputStream input)

@@ -37,6 +37,7 @@ import java.util.Random;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
@@ -74,9 +75,15 @@ public final class TestByteArrayValueDecoders
     {
         return DataProviders.concat(
                 testArgs(
-                        createVarbinaryTestType(),
+                        createVarbinaryTestType(false),
                         ENCODINGS,
                         generateUnboundedBinaryInputs()),
+                testArgs(
+                        createVarbinaryTestType(true),
+                        ImmutableList.of(DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY),
+                        Stream.of(createRandomBinaryInputProvider(100), createRepeatBinaryInputProvider(10))
+                                .map(AbstractValueDecodersTest::createVectorizedInputDataProvider)
+                                .toArray(InputDataProvider[]::new)),
                 testArgs(
                         createUnboundedVarcharTestType(),
                         ENCODINGS,
@@ -86,10 +93,10 @@ public final class TestByteArrayValueDecoders
                 testArgs(createShortDecimalTestType(), ENCODINGS, generateShortDecimalInputs()));
     }
 
-    private static TestType<BinaryBuffer> createVarbinaryTestType()
+    private static TestType<BinaryBuffer> createVarbinaryTestType(boolean vectorizedDecodingEnabled)
     {
         PrimitiveField field = createField(BINARY, OptionalInt.empty(), VARBINARY);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, vectorizedDecodingEnabled);
         return new TestType<>(
                 createField(BINARY, OptionalInt.empty(), VARBINARY),
                 valueDecoders::getBinaryDecoder,
@@ -101,7 +108,7 @@ public final class TestByteArrayValueDecoders
     private static TestType<BinaryBuffer> createUnboundedVarcharTestType()
     {
         PrimitiveField field = createField(BINARY, OptionalInt.empty(), createUnboundedVarcharType());
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 createField(BINARY, OptionalInt.empty(), createUnboundedVarcharType()),
                 valueDecoders::getBinaryDecoder,
@@ -114,7 +121,7 @@ public final class TestByteArrayValueDecoders
     {
         VarcharType varcharType = createVarcharType(5);
         PrimitiveField field = createField(BINARY, OptionalInt.empty(), varcharType);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getBoundedVarcharBinaryDecoder,
@@ -127,7 +134,7 @@ public final class TestByteArrayValueDecoders
     {
         CharType charType = createCharType(5);
         PrimitiveField field = createField(BINARY, OptionalInt.empty(), charType);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getCharBinaryDecoder,
@@ -139,7 +146,7 @@ public final class TestByteArrayValueDecoders
     private static TestType<long[]> createShortDecimalTestType()
     {
         PrimitiveField field = createField(BINARY, OptionalInt.empty(), createDecimalType(18, 2));
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getShortDecimalDecoder,

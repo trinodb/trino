@@ -156,7 +156,7 @@ public final class TestFixedWidthByteArrayValueDecoders
     {
         DecimalType decimalType = DecimalType.createDecimalType(precision, 2);
         PrimitiveField primitiveField = createField(FIXED_LEN_BYTE_ARRAY, OptionalInt.of(typeLength), decimalType);
-        ValueDecoders valueDecoders = new ValueDecoders(primitiveField);
+        ValueDecoders valueDecoders = new ValueDecoders(primitiveField, false);
         return new TestType<>(
                 primitiveField,
                 valueDecoders::getFixedWidthShortDecimalDecoder,
@@ -170,7 +170,7 @@ public final class TestFixedWidthByteArrayValueDecoders
         int precision = maxPrecision(typeLength);
         DecimalType decimalType = DecimalType.createDecimalType(precision, 2);
         PrimitiveField field = createField(FIXED_LEN_BYTE_ARRAY, OptionalInt.of(typeLength), decimalType);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getFixedWidthLongDecimalDecoder,
@@ -182,7 +182,7 @@ public final class TestFixedWidthByteArrayValueDecoders
     private static TestType<long[]> createUuidTestType()
     {
         PrimitiveField field = createField(FIXED_LEN_BYTE_ARRAY, OptionalInt.of(16), UuidType.UUID);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getUuidDecoder,
@@ -194,7 +194,7 @@ public final class TestFixedWidthByteArrayValueDecoders
     private static TestType<BinaryBuffer> createVarbinaryTestType(int typeLength)
     {
         PrimitiveField field = createField(FIXED_LEN_BYTE_ARRAY, OptionalInt.of(typeLength), VARBINARY);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getFixedWidthBinaryDecoder,
@@ -206,7 +206,7 @@ public final class TestFixedWidthByteArrayValueDecoders
     private static TestType<BinaryBuffer> createVarcharTestType(int typeLength)
     {
         PrimitiveField field = createField(FIXED_LEN_BYTE_ARRAY, OptionalInt.of(typeLength), VARCHAR);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getFixedWidthBinaryDecoder,

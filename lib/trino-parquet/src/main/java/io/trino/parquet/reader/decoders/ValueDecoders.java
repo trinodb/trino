@@ -103,10 +103,12 @@ import static java.util.Objects.requireNonNull;
 public final class ValueDecoders
 {
     private final PrimitiveField field;
+    private final boolean vectorizedDecodingEnabled;
 
-    public ValueDecoders(PrimitiveField field)
+    public ValueDecoders(PrimitiveField field, boolean vectorizedDecodingEnabled)
     {
         this.field = requireNonNull(field, "field is null");
+        this.vectorizedDecodingEnabled = vectorizedDecodingEnabled;
     }
 
     public ValueDecoder<long[]> getDoubleDecoder(ParquetEncoding encoding)
@@ -166,7 +168,7 @@ public final class ValueDecoders
     {
         return switch (encoding) {
             case PLAIN -> new LongPlainValueDecoder();
-            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedLongDecoder();
+            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedLongDecoder(vectorizedDecodingEnabled);
             case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new LongPlainValueDecoder(), Long.BYTES);
             default -> throw wrongEncoding(encoding);
         };
@@ -249,7 +251,7 @@ public final class ValueDecoders
         int typeLength = field.getDescriptor().getPrimitiveType().getTypeLength();
         return switch (encoding) {
             case PLAIN -> new FixedLengthPlainValueDecoder(typeLength);
-            case DELTA_BYTE_ARRAY -> new BinaryDeltaByteArrayDecoder();
+            case DELTA_BYTE_ARRAY -> new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
             case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new FixedLengthPlainValueDecoder(typeLength), typeLength);
             default -> throw wrongEncoding(encoding);
         };
@@ -264,8 +266,8 @@ public final class ValueDecoders
                 trinoType);
         return switch (encoding) {
             case PLAIN -> new BoundedVarcharPlainValueDecoder((VarcharType) trinoType);
-            case DELTA_LENGTH_BYTE_ARRAY -> new BoundedVarcharDeltaLengthDecoder((VarcharType) trinoType);
-            case DELTA_BYTE_ARRAY -> new BoundedVarcharDeltaByteArrayDecoder((VarcharType) trinoType);
+            case DELTA_LENGTH_BYTE_ARRAY -> new BoundedVarcharDeltaLengthDecoder((VarcharType) trinoType, vectorizedDecodingEnabled);
+            case DELTA_BYTE_ARRAY -> new BoundedVarcharDeltaByteArrayDecoder((VarcharType) trinoType, vectorizedDecodingEnabled);
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -279,8 +281,8 @@ public final class ValueDecoders
                 trinoType);
         return switch (encoding) {
             case PLAIN -> new CharPlainValueDecoder((CharType) trinoType);
-            case DELTA_LENGTH_BYTE_ARRAY -> new CharDeltaLengthDecoder((CharType) trinoType);
-            case DELTA_BYTE_ARRAY -> new CharDeltaByteArrayDecoder((CharType) trinoType);
+            case DELTA_LENGTH_BYTE_ARRAY -> new CharDeltaLengthDecoder((CharType) trinoType, vectorizedDecodingEnabled);
+            case DELTA_BYTE_ARRAY -> new CharDeltaByteArrayDecoder((CharType) trinoType, vectorizedDecodingEnabled);
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -289,8 +291,8 @@ public final class ValueDecoders
     {
         return switch (encoding) {
             case PLAIN -> new BinaryPlainValueDecoder();
-            case DELTA_LENGTH_BYTE_ARRAY -> new BinaryDeltaLengthDecoder();
-            case DELTA_BYTE_ARRAY -> new BinaryDeltaByteArrayDecoder();
+            case DELTA_LENGTH_BYTE_ARRAY -> new BinaryDeltaLengthDecoder(vectorizedDecodingEnabled);
+            case DELTA_BYTE_ARRAY -> new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -299,7 +301,7 @@ public final class ValueDecoders
     {
         return switch (encoding) {
             case PLAIN -> new IntPlainValueDecoder();
-            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedIntDecoder();
+            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedIntDecoder(vectorizedDecodingEnabled);
             case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new IntPlainValueDecoder(), Integer.BYTES);
             default -> throw wrongEncoding(encoding);
         };
@@ -309,7 +311,7 @@ public final class ValueDecoders
     {
         return switch (encoding) {
             case PLAIN -> new IntToShortPlainValueDecoder();
-            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedShortDecoder();
+            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedShortDecoder(vectorizedDecodingEnabled);
             case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new IntToShortPlainValueDecoder(), Integer.BYTES);
             default -> throw wrongEncoding(encoding);
         };
@@ -319,7 +321,7 @@ public final class ValueDecoders
     {
         return switch (encoding) {
             case PLAIN -> new IntToBytePlainValueDecoder();
-            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedByteDecoder();
+            case DELTA_BINARY_PACKED -> new DeltaBinaryPackedByteDecoder(vectorizedDecodingEnabled);
             case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new IntToBytePlainValueDecoder(), Integer.BYTES);
             default -> throw wrongEncoding(encoding);
         };
@@ -927,7 +929,7 @@ public final class ValueDecoders
                         && decimalAnnotation.getPrecision() > Decimals.MAX_SHORT_PRECISION,
                 "Column %s is not a long decimal",
                 descriptor);
-        return new BinaryToLongDecimalTransformDecoder(new BinaryDeltaByteArrayDecoder());
+        return new BinaryToLongDecimalTransformDecoder(new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled));
     }
 
     public ValueDecoder<long[]> getBinaryShortDecimalDecoder(ParquetEncoding encoding)
@@ -985,7 +987,7 @@ public final class ValueDecoders
         checkArgument(typeLength > 0 && typeLength <= 16, "Expected column %s to have type length in range (1-16)", descriptor);
         return new ValueDecoder<>()
         {
-            private final ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder();
+            private final ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
 
             @Override
             public void init(SimpleSliceInputStream input)
@@ -1233,7 +1235,7 @@ public final class ValueDecoders
     public ValueDecoder<long[]> getDeltaUuidDecoder(ParquetEncoding encoding)
     {
         checkArgument(encoding.equals(DELTA_BYTE_ARRAY), "encoding %s is not DELTA_BYTE_ARRAY", encoding);
-        ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder();
+        ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
         return new ValueDecoder<>()
         {
             @Override

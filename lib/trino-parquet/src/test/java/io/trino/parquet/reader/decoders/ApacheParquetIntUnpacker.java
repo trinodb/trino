@@ -42,7 +42,7 @@ class ApacheParquetIntUnpacker
         }
     }
 
-    public void unpackDelta(int[] output, int outputOffset, SimpleSliceInputStream input, int length)
+    public void unpackDelta(int[] output, int outputOffset, SimpleSliceInputStream input, int length, int minDelta)
     {
         int byteWidth = bitWidth * 32 / Byte.SIZE;
         byte[] buffer = new byte[byteWidth];
@@ -50,7 +50,7 @@ class ApacheParquetIntUnpacker
             input.readBytes(buffer, 0, byteWidth);
             delegate.unpack32Values(buffer, 0, outputBuffer, 0);
             for (int j = 0; j < 32; j++) {
-                output[i + j] += output[i + j - 1] + outputBuffer[j];
+                output[i + j] += output[i + j - 1] + outputBuffer[j] + minDelta;
             }
         }
     }

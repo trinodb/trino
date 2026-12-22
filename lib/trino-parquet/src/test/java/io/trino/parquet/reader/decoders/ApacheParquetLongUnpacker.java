@@ -34,13 +34,13 @@ class ApacheParquetLongUnpacker
         delegate = Packer.LITTLE_ENDIAN.newBytePackerForLong(bitWidth);
     }
 
-    public void unpackDelta(long[] output, int outputOffset, SimpleSliceInputStream input, int length)
+    public void unpackDelta(long[] output, int outputOffset, SimpleSliceInputStream input, int length, long minDelta)
     {
         for (int i = outputOffset; i < outputOffset + length; i += 32) {
             input.readBytes(buffer, 0, byteWidth);
             delegate.unpack32Values(buffer, 0, outputBuffer, 0);
             for (int j = 0; j < 32; j++) {
-                output[i + j] += output[i + j - 1] + outputBuffer[j];
+                output[i + j] += output[i + j - 1] + outputBuffer[j] + minDelta;
             }
         }
     }

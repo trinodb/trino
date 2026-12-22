@@ -57,6 +57,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.PLAIN_DICTIONARY;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
@@ -217,6 +218,60 @@ public abstract class AbstractValueDecodersTest
                 Arrays.stream(inputDataProviders).collect(toDataProvider()));
     }
 
+    /// Delta binary packed rows with vectorized decoding enabled, which takes effect only where the hardware supports it, in the default blocks
+    /// of 4 miniblocks of 32 values, in blocks of 16 miniblocks of 32 values, so the last block holds several miniblocks, and in blocks of one
+    /// miniblock of 128 values
+    static <T> Object[][] vectorizedDeltaTestArgs(TestType<T> vectorizedTestType, InputDataProvider[] inputDataProviders)
+    {
+        PrimitiveTypeName typeName = vectorizedTestType.field().getDescriptor().getPrimitiveType().getPrimitiveTypeName();
+        InputDataProvider[] blockShapes = Arrays.stream(inputDataProviders)
+                .flatMap(inputDataProvider -> Stream.of(
+                        inputDataProvider,
+                        createDeltaBlockShapeInputDataProvider(inputDataProvider, typeName, 512, 16),
+                        createDeltaBlockShapeInputDataProvider(inputDataProvider, typeName, 128, 1)))
+                .map(AbstractValueDecodersTest::createVectorizedInputDataProvider)
+                .toArray(InputDataProvider[]::new);
+        return testArgs(vectorizedTestType, ImmutableList.of(DELTA_BINARY_PACKED), blockShapes);
+    }
+
+    /// Labels the input of rows with vectorized decoding enabled, so their names differ from the rows without it
+    static InputDataProvider createVectorizedInputDataProvider(InputDataProvider inputDataProvider)
+    {
+        return new InputDataProvider()
+        {
+            @Override
+            public DataBuffer write(ValuesWriter valuesWriter, int dataSize)
+            {
+                return inputDataProvider.write(valuesWriter, dataSize);
+            }
+
+            @Override
+            public String toString()
+            {
+                return "vectorized " + inputDataProvider;
+            }
+        };
+    }
+
+    private static InputDataProvider createDeltaBlockShapeInputDataProvider(InputDataProvider inputDataProvider, PrimitiveTypeName typeName, int blockSize, int miniBlockCount)
+    {
+        return new InputDataProvider()
+        {
+            @Override
+            public DataBuffer write(ValuesWriter valuesWriter, int dataSize)
+            {
+                // Replaces the default delta writer to choose the block shape
+                return inputDataProvider.write(TestingValuesWriters.getDeltaBinaryPackingValuesWriter(typeName, blockSize, miniBlockCount), dataSize);
+            }
+
+            @Override
+            public String toString()
+            {
+                return inputDataProvider + " block(" + blockSize + "/" + miniBlockCount + ")";
+            }
+        };
+    }
+
     static ValuesReader getApacheParquetReader(ParquetEncoding encoding, PrimitiveField field, Optional<Dictionary> dictionary)
     {
         if (encoding == RLE_DICTIONARY || encoding == PLAIN_DICTIONARY) {
@@ -280,7 +335,7 @@ public abstract class AbstractValueDecodersTest
             @Override
             public void run(ValueDecoder<T> decoder, T data, int size)
             {
-                // The skip ends where the second block of the delta encoding starts
+                // With the default delta blocks of 128 values, the skip ends where the second block starts
                 decoder.read(data, 0, 1);
                 decoder.skip(128);
                 decoder.read(data, 129, size - 129);

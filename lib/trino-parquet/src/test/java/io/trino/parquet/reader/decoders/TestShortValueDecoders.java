@@ -35,6 +35,7 @@ import static io.trino.parquet.reader.TestData.randomInt;
 import static io.trino.parquet.reader.TestingValuesWriters.getValuesWriter;
 import static io.trino.parquet.reader.flat.ShortColumnAdapter.SHORT_ADAPTER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.testing.DataProviders.concat;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,17 +47,24 @@ public final class TestShortValueDecoders
     @Override
     protected Object[][] tests()
     {
+        return concat(
+                testArgs(
+                        createTestType(false),
+                        ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT),
+                        generateInputDataProviders()),
+                vectorizedDeltaTestArgs(createTestType(true), vectorizedInputDataProviders()));
+    }
+
+    private static TestType<short[]> createTestType(boolean vectorizedDecodingEnabled)
+    {
         PrimitiveField field = createField(INT32, OptionalInt.empty(), SMALLINT);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
-        return testArgs(
-                new TestType<>(
-                        field,
-                        valueDecoders::getShortDecoder,
-                        ShortApacheParquetValueDecoder::new,
-                        SHORT_ADAPTER,
-                        (actual, expected) -> assertThat(actual).isEqualTo(expected)),
-                ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT),
-                generateInputDataProviders());
+        ValueDecoders valueDecoders = new ValueDecoders(field, vectorizedDecodingEnabled);
+        return new TestType<>(
+                field,
+                valueDecoders::getShortDecoder,
+                ShortApacheParquetValueDecoder::new,
+                SHORT_ADAPTER,
+                (actual, expected) -> assertThat(actual).isEqualTo(expected));
     }
 
     @Test
@@ -115,7 +123,7 @@ public final class TestShortValueDecoders
     private static ValueDecoder<short[]> createDeltaDecoder(DataBuffer dataBuffer)
     {
         PrimitiveField field = createField(INT32, OptionalInt.empty(), SMALLINT);
-        ValueDecoder<short[]> decoder = new ValueDecoders(field).getShortDecoder(DELTA_BINARY_PACKED);
+        ValueDecoder<short[]> decoder = new ValueDecoders(field, false).getShortDecoder(DELTA_BINARY_PACKED);
         decoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
         return decoder;
     }
@@ -125,6 +133,15 @@ public final class TestShortValueDecoders
         return Stream.concat(
                         Arrays.stream(ShortInputProvider.values()),
                         IntStream.range(1, 17)
+                                .mapToObj(TestShortValueDecoders::createRandomInputDataProvider))
+                .toArray(InputDataProvider[]::new);
+    }
+
+    private static InputDataProvider[] vectorizedInputDataProviders()
+    {
+        return Stream.concat(
+                        Arrays.stream(ShortInputProvider.values()),
+                        IntStream.of(1, 9, 16)
                                 .mapToObj(TestShortValueDecoders::createRandomInputDataProvider))
                 .toArray(InputDataProvider[]::new);
     }

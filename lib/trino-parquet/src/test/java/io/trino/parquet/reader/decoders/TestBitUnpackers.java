@@ -95,17 +95,21 @@ public class TestBitUnpackers
             random.nextBytes(buffer);
 
             int[] parquetUnpackerOutput = new int[length + 1];
-            int[] optimizedUnpackerOutput = new int[length + 1];
             int firstValue = random.nextInt();
+            int minDelta = random.nextInt();
             parquetUnpackerOutput[0] = firstValue;
-            optimizedUnpackerOutput[0] = firstValue;
             ApacheParquetIntUnpacker parquetUnpacker = new ApacheParquetIntUnpacker(bitWidth);
-            parquetUnpacker.unpackDelta(parquetUnpackerOutput, 1, asSliceStream(buffer), length);
-            DeltaPackingUtils.unpackDelta(optimizedUnpackerOutput, 1, length, asSliceStream(buffer), 0, (byte) bitWidth);
+            parquetUnpacker.unpackDelta(parquetUnpackerOutput, 1, asSliceStream(buffer), length, minDelta);
 
-            assertThat(optimizedUnpackerOutput)
-                    .as("Error at bit width %d", bitWidth)
-                    .isEqualTo(parquetUnpackerOutput);
+            for (boolean vectorized : new boolean[] {false, true}) {
+                int[] optimizedUnpackerOutput = new int[length + 1];
+                optimizedUnpackerOutput[0] = firstValue;
+                DeltaPackingUtils.unpackDelta(optimizedUnpackerOutput, 1, length, asSliceStream(buffer), minDelta, (byte) bitWidth, vectorized);
+
+                assertThat(optimizedUnpackerOutput)
+                        .as("Error at bit width %d, vectorized %s", bitWidth, vectorized)
+                        .isEqualTo(parquetUnpackerOutput);
+            }
         }
     }
 
@@ -119,17 +123,21 @@ public class TestBitUnpackers
             random.nextBytes(buffer);
 
             long[] parquetUnpackerOutput = new long[length + 1];
-            long[] optimizedUnpackerOutput = new long[length + 1];
             long firstValue = random.nextLong();
+            long minDelta = random.nextLong();
             parquetUnpackerOutput[0] = firstValue;
-            optimizedUnpackerOutput[0] = firstValue;
             ApacheParquetLongUnpacker parquetUnpacker = new ApacheParquetLongUnpacker(bitWidth);
-            parquetUnpacker.unpackDelta(parquetUnpackerOutput, 1, asSliceStream(buffer), length);
-            DeltaPackingUtils.unpackDelta(optimizedUnpackerOutput, 1, length, asSliceStream(buffer), 0, (byte) bitWidth);
+            parquetUnpacker.unpackDelta(parquetUnpackerOutput, 1, asSliceStream(buffer), length, minDelta);
 
-            assertThat(optimizedUnpackerOutput)
-                    .as("Error at bit width %d", bitWidth)
-                    .isEqualTo(parquetUnpackerOutput);
+            for (boolean vectorized : new boolean[] {false, true}) {
+                long[] optimizedUnpackerOutput = new long[length + 1];
+                optimizedUnpackerOutput[0] = firstValue;
+                DeltaPackingUtils.unpackDelta(optimizedUnpackerOutput, 1, length, asSliceStream(buffer), minDelta, (byte) bitWidth, vectorized);
+
+                assertThat(optimizedUnpackerOutput)
+                        .as("Error at bit width %d, vectorized %s", bitWidth, vectorized)
+                        .isEqualTo(parquetUnpackerOutput);
+            }
         }
     }
 
