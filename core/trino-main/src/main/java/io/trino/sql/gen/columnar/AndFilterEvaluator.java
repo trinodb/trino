@@ -13,7 +13,7 @@
  */
 package io.trino.sql.gen.columnar;
 
-import com.google.common.collect.ImmutableList;
+import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -22,34 +22,33 @@ import io.trino.sql.ir.Logical;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isReorderingSafe;
+import static io.trino.sql.gen.columnar.LogicalTermEvaluators.createTermEvaluators;
 import static java.util.Objects.requireNonNull;
 
 public final class AndFilterEvaluator
         implements FilterEvaluator
 {
-    public static Optional<Supplier<FilterEvaluator>> createAndExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
+    public static Optional<Supplier<FilterEvaluator>> createAndExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<Function<Expression, Supplier<PageFilter>>> pageFilterCompiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
     {
         checkArgument(logical.operator() == Logical.Operator.AND, "logical %s should be AND", logical);
         checkArgument(logical.terms().size() >= 2, "AND expression %s should have at least 2 arguments", logical);
 
         // both bounds of a range on one column become a single kernel, see SameColumnRange
         List<Expression> terms = SameColumnRange.fuseTerms(logical.terms());
-        ImmutableList.Builder<Supplier<FilterEvaluator>> builder = ImmutableList.builderWithExpectedSize(terms.size());
-        for (Expression expression : terms) {
-            Optional<Supplier<FilterEvaluator>> subExpressionEvaluator = FilterEvaluator.createColumnarFilterEvaluator(charVarcharCoercion, expression, layout, compiler, filterReorderingEnabled, dynamicFilter);
-            if (subExpressionEvaluator.isEmpty()) {
-                return Optional.empty();
-            }
-            builder.add(subExpressionEvaluator.get());
+        Optional<List<Supplier<FilterEvaluator>>> termEvaluators = createTermEvaluators(charVarcharCoercion, compiler, pageFilterCompiler, logical.operator(), terms, layout, filterReorderingEnabled, dynamicFilter);
+        if (termEvaluators.isEmpty()) {
+            return Optional.empty();
         }
-        List<Supplier<FilterEvaluator>> subExpressionEvaluators = builder.build();
+        List<Supplier<FilterEvaluator>> subExpressionEvaluators = termEvaluators.get();
         if (subExpressionEvaluators.size() == 1) {
             return Optional.of(subExpressionEvaluators.getFirst());
         }
@@ -70,7 +69,13 @@ public final class AndFilterEvaluator
     {
         checkArgument(subFilterEvaluators.length >= 2, "must have at least 2 subexpressions to AND");
         this.subFilterEvaluators = subFilterEvaluators;
-        this.profiler = new FilterReorderingProfiler(subFilterEvaluators.length, filterReorderingEnabled);
+        this.profiler = new FilterReorderingProfiler(subFilterEvaluators.length, filterReorderingEnabled && !hasRowWiseTerm());
+    }
+
+    @Override
+    public boolean hasRowWiseTerm()
+    {
+        return Arrays.stream(subFilterEvaluators).anyMatch(FilterEvaluator::hasRowWiseTerm);
     }
 
     @Override

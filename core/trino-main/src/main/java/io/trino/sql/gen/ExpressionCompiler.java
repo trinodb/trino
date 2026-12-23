@@ -93,9 +93,17 @@ public class ExpressionCompiler
             OptionalInt initialBatchSize)
     {
         Optional<Supplier<PageFilter>> filterFunctionSupplier = Optional.empty();
-        Optional<Supplier<FilterEvaluator>> columnarFilterEvaluatorSupplier = createColumnarFilterEvaluator(charVarcharCoercion, columnarFilterEvaluationEnabled, filter, layout, columnarFilterCompiler, filterReorderingEnabled);
+        Function<Expression, Supplier<PageFilter>> pageFilterCompiler = expression -> pageFunctionCompiler.compileFilter(expression, layout, charVarcharCoercion, classNameSuffix);
+        Optional<Supplier<FilterEvaluator>> columnarFilterEvaluatorSupplier = createColumnarFilterEvaluator(
+                charVarcharCoercion,
+                columnarFilterEvaluationEnabled,
+                filter,
+                layout,
+                columnarFilterCompiler,
+                pageFilterCompiler,
+                filterReorderingEnabled);
         if (columnarFilterEvaluatorSupplier.isEmpty()) {
-            filterFunctionSupplier = filter.map(expression -> pageFunctionCompiler.compileFilter(expression, layout, charVarcharCoercion, classNameSuffix));
+            filterFunctionSupplier = filter.map(pageFilterCompiler);
         }
 
         List<Supplier<PageProjection>> pageProjectionSuppliers = projections.stream()

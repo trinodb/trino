@@ -26,6 +26,7 @@ import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TestingSourcePage;
 import io.trino.operator.WorkProcessor;
+import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProcessorMetrics;
 import io.trino.operator.project.SelectedPositions;
@@ -68,6 +69,8 @@ import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.gen.columnar.ColumnarFilterEvaluator;
 import io.trino.sql.gen.columnar.FilterEvaluator;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -84,6 +87,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -104,6 +108,7 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.project.SelectedPositions.positionsList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
@@ -113,12 +118,16 @@ import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -129,8 +138,10 @@ import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.IrExpressions.constantNull;
+import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -162,6 +173,7 @@ public class TestColumnarFilters
     private static final int REAL_CHANNEL = 7;
     private static final int BOOLEAN_CHANNEL = 8;
     private static final int UNKNOWN_CHANNEL = 9;
+    private static final int DATE_CHANNEL = 10;
 
     private static final String COL_ROW_NUM = "$col_" + ROW_NUM_CHANNEL;
     private static final String COL_DOUBLE = "$col_" + DOUBLE_CHANNEL;
@@ -173,6 +185,7 @@ public class TestColumnarFilters
     private static final String COL_REAL = "$col_" + REAL_CHANNEL;
     private static final String COL_BOOLEAN = "$col_" + BOOLEAN_CHANNEL;
     private static final String COL_UNKNOWN = "$col_" + UNKNOWN_CHANNEL;
+    private static final String COL_DATE = "$col_" + DATE_CHANNEL;
 
     private static final Type ARRAY_CHANNEL_TYPE = new ArrayType(INTEGER);
     private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.<Symbol, Integer>builder()
@@ -186,6 +199,7 @@ public class TestColumnarFilters
             .put(new Symbol(REAL, COL_REAL), REAL_CHANNEL)
             .put(new Symbol(BOOLEAN, COL_BOOLEAN), BOOLEAN_CHANNEL)
             .put(new Symbol(UNKNOWN, COL_UNKNOWN), UNKNOWN_CHANNEL)
+            .put(new Symbol(DATE, COL_DATE), DATE_CHANNEL)
             .buildOrThrow();
     private static final FullConnectorSession FULL_CONNECTOR_SESSION = new FullConnectorSession(
             TestingSession.testSessionBuilder().build(),
@@ -793,6 +807,147 @@ public class TestColumnarFilters
         verifyFilter(inputPages, andFilter);
     }
 
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testLogicalWithRowWiseTerms(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression columnarA = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5));
+        Expression columnarC = comparison(GREATER_THAN, new Reference(INTEGER, COL_INT_C), new Constant(INTEGER, CONSTANT - 5));
+        Expression rowWiseB = createRowWiseTerm(new Reference(INTEGER, COL_INT_B), CONSTANT - 5);
+        Expression rowWiseC = createRowWiseTerm(new Reference(INTEGER, COL_INT_C), CONSTANT);
+
+        ImmutableList.Builder<Expression> filters = ImmutableList.builder();
+        for (Logical.Operator operator : Logical.Operator.values()) {
+            Expression rowWiseLast = new Logical(operator, ImmutableList.of(columnarA, rowWiseB));
+            filters.add(
+                    rowWiseLast,
+                    createNotExpression(rowWiseLast),
+                    new Logical(operator, ImmutableList.of(rowWiseB, columnarA)),
+                    new Logical(operator, ImmutableList.of(columnarA, rowWiseB, columnarC)),
+                    new Logical(operator, ImmutableList.of(columnarA, rowWiseB, rowWiseC)),
+                    new Logical(operator, ImmutableList.of(columnarA, columnarC, rowWiseC)));
+        }
+        filters.add(Logical.and(columnarA, Logical.or(columnarC, rowWiseB)));
+
+        // a <> CONSTANT AND 10 / (a - CONSTANT) > b fails if the division sees the rows removed by the first term
+        List<Type> integers = ImmutableList.of(INTEGER, INTEGER);
+        Expression difference = call(FUNCTION_RESOLUTION.resolveOperator(SUBTRACT, integers), new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression quotient = call(FUNCTION_RESOLUTION.resolveOperator(DIVIDE, integers), new Constant(INTEGER, 10L), difference);
+        filters.add(Logical.and(
+                comparison(NOT_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)),
+                comparison(GREATER_THAN, quotient, new Reference(INTEGER, COL_INT_B))));
+
+        Function<Expression, Supplier<PageFilter>> pageFilterCompiler = expression -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, LAYOUT, CHAR_VARCHAR_COERCION, Optional.empty());
+        for (Expression filter : filters.build()) {
+            assertThatColumnarFilterEvaluationIsNotSupported(filter);
+            assertThat(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, true, Optional.of(filter), LAYOUT, COMPILER, pageFilterCompiler, true)).isPresent();
+            verifyFilter(inputPages, filter);
+        }
+    }
+
+    @Test
+    public void testRowWiseTermsKeepOrder()
+    {
+        Expression guard = comparison(EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, 1L));
+        Expression alternative = comparison(EQUAL, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, 2L));
+        // CAST(date AS timestamp(6)) fails for a date millions of years out, but mayFail does not report it
+        Expression rowWise = comparison(GREATER_THAN, new Cast(new Reference(DATE, COL_DATE), TIMESTAMP_MICROS), new Constant(TIMESTAMP_MICROS, 0L));
+        assertThat(mayFail(FUNCTION_RESOLUTION.getPlannerContext(), CHAR_VARCHAR_COERCION, rowWise)).isFalse();
+
+        // The cast term drops half of these rows and selects the other half, while the guard drops none and the alternative
+        // selects none, so both an AND and an OR that reorder their terms move the cast first
+        int positionCount = 8192;
+        int[] guards = new int[positionCount];
+        Arrays.fill(guards, 1);
+        int[] dates = new int[positionCount];
+        Arrays.setAll(dates, position -> position % 2 == 0 ? 1 : -1);
+        List<Page> profiledPages = nCopies(10, createIntsAndDatesPage(guards, new int[positionCount], dates));
+
+        // guard AND cast: the guard drops the rows that fail
+        verifyFilter(
+                ImmutableList.<Page>builder()
+                        .addAll(profiledPages)
+                        .add(createIntsAndDatesPage(new int[] {1, 0, 1}, new int[] {0, 0, 0}, new int[] {1, Integer.MAX_VALUE, -1}))
+                        .build(),
+                Logical.and(guard, rowWise));
+
+        // guard AND (alternative OR cast): the guard drops one row that fails, and the alternative selects the other
+        verifyFilter(
+                ImmutableList.<Page>builder()
+                        .addAll(profiledPages)
+                        .add(createIntsAndDatesPage(new int[] {1, 0, 1}, new int[] {0, 0, 2}, new int[] {1, Integer.MAX_VALUE, Integer.MAX_VALUE}))
+                        .build(),
+                Logical.and(guard, Logical.or(alternative, rowWise)));
+    }
+
+    @Test
+    public void testRowWiseTermsCompiledTogether()
+    {
+        Expression columnar = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression otherColumnar = comparison(NOT_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression columnarB = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT));
+        Expression first = createRowWiseTerm(new Reference(INTEGER, COL_INT_A), CONSTANT);
+        Expression second = createRowWiseTerm(new Reference(INTEGER, COL_INT_B), CONSTANT);
+        Expression twoColumns = comparison(LESS_THAN, new Coalesce(new Reference(INTEGER, COL_INT_A), new Reference(INTEGER, COL_INT_B)), new Constant(INTEGER, CONSTANT));
+        Expression otherTwoColumns = comparison(LESS_THAN, new Coalesce(new Reference(INTEGER, COL_INT_B), new Reference(INTEGER, COL_INT_C)), new Constant(INTEGER, CONSTANT));
+
+        for (Logical.Operator operator : Logical.Operator.values()) {
+            // Terms on both sides that read only the column of a row-wise term join it
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, first, otherColumnar, columnarB))))
+                    .hasValue(ImmutableList.of(new Logical(operator, ImmutableList.of(columnar, first, otherColumnar))));
+
+            // Each column keeps its own filter, which can use the dictionary of the column
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, first, second))))
+                    .hasValue(ImmutableList.of(new Logical(operator, ImmutableList.of(columnar, first)), second));
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, first, columnarB, second))))
+                    .hasValue(ImmutableList.of(new Logical(operator, ImmutableList.of(columnar, first)), new Logical(operator, ImmutableList.of(columnarB, second))));
+
+            // Terms that read several columns share a filter, which does not take in the terms that read only one of them
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(first, twoColumns, otherTwoColumns, columnarB))))
+                    .hasValue(ImmutableList.of(first, new Logical(operator, ImmutableList.of(twoColumns, otherTwoColumns))));
+
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, otherColumnar, first)))).isEmpty();
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(twoColumns, otherTwoColumns)))).isEmpty();
+        }
+
+        // Both bounds of column A are one columnar filter, although a row-wise term of column B stands between them
+        List<Expression> columnarFilters = new ArrayList<>();
+        ColumnarFilterCompiler recordingCompiler = new ColumnarFilterCompiler(FUNCTION_RESOLUTION.getPlannerContext(), 0)
+        {
+            @Override
+            public Optional<Supplier<ColumnarFilter>> generateFilter(CharVarcharCoercion charVarcharCoercion, Expression filter, Map<Symbol, Integer> layout, boolean dynamicFilter)
+            {
+                Optional<Supplier<ColumnarFilter>> columnarFilter = super.generateFilter(charVarcharCoercion, filter, layout, dynamicFilter);
+                columnarFilter.ifPresent(_ -> columnarFilters.add(filter));
+                return columnarFilter;
+            }
+        };
+        Expression lowerBound = comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT - 5));
+        assertThat(compiledPageFilters(and(lowerBound, second, columnar), recordingCompiler)).hasValue(ImmutableList.of(second));
+        assertThat(columnarFilters).containsExactly(and(lowerBound, columnar));
+    }
+
+    @Test
+    public void testRowWiseTermLazyColumnLoading()
+    {
+        Reference colA = new Reference(BIGINT, "$col_0");
+        Reference colB = new Reference(BIGINT, "$col_1");
+        Map<Symbol, Integer> layout = ImmutableMap.of(Symbol.from(colA), 0, Symbol.from(colB), 1);
+        Expression filter = Logical.and(comparison(EQUAL, colA, new Constant(BIGINT, CONSTANT)), createRowWiseTerm(colB, CONSTANT));
+        PageProcessor processor = FUNCTION_RESOLUTION.getExpressionCompiler()
+                .compilePageProcessor(TEST_SESSION, Optional.of(filter), ImmutableList.of(colA), layout)
+                .get();
+
+        // A row-wise AND reads its second term when the first one is NULL
+        TestingSourcePage page = new TestingSourcePage(3, createLongsBlock(1L, null, 2L), createLongsBlock(1L, 2L, 3L));
+        LocalMemoryContext context = newSimpleAggregatedMemoryContext().newLocalMemoryContext(PageProcessor.class.getSimpleName());
+        assertThat(processor.createWorkProcessor(FULL_CONNECTOR_SESSION, context, new PageProcessorMetrics(), page).iterator()).isExhausted();
+
+        assertThat(page.wasLoaded(0)).isTrue();
+        assertThat(page.wasLoaded(1)).isFalse();
+    }
+
     @Test
     public void testAndLazyColumnLoading()
     {
@@ -1078,6 +1233,33 @@ public class TestColumnarFilters
         return call(FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)), expression);
     }
 
+    // The expressions compiled to page filters for the filter, or empty when it is not evaluated columnarly
+    private static Optional<List<Expression>> compiledPageFilters(Expression filter)
+    {
+        return compiledPageFilters(filter, COMPILER);
+    }
+
+    private static Optional<List<Expression>> compiledPageFilters(Expression filter, ColumnarFilterCompiler columnarFilterCompiler)
+    {
+        List<Expression> compiled = new ArrayList<>();
+        Function<Expression, Supplier<PageFilter>> pageFilterCompiler = expression -> {
+            compiled.add(expression);
+            return FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, LAYOUT, CHAR_VARCHAR_COERCION, Optional.empty());
+        };
+        Optional<Supplier<FilterEvaluator>> evaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, true, Optional.of(filter), LAYOUT, columnarFilterCompiler, pageFilterCompiler, true);
+        if (evaluator.isEmpty()) {
+            assertThat(compiled).isEmpty();
+        }
+        return evaluator.map(_ -> compiled);
+    }
+
+    // COALESCE(reference, defaultValue) < CONSTANT, which is not evaluated columnarly
+    private static Expression createRowWiseTerm(Reference reference, long defaultValue)
+    {
+        Type type = reference.type();
+        return comparison(LESS_THAN, new Coalesce(reference, new Constant(type, defaultValue)), new Constant(type, CONSTANT));
+    }
+
     private static List<Page> processFilter(List<Page> inputPages, boolean columnarEvaluationEnabled, boolean filterReorderingEnabled, Expression filter)
     {
         PageProcessor compiledProcessor = FUNCTION_RESOLUTION.getExpressionCompiler().compilePageProcessor(
@@ -1125,10 +1307,24 @@ public class TestColumnarFilters
                     createArraysBlock(positionsCount, nullsProvider),
                     createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded),
                     createBooleansBlock(positionsCount, nullsProvider, dictionaryEncoded),
-                    createUnknownBlock(positionsCount, dictionaryEncoded)));
+                    createUnknownBlock(positionsCount, dictionaryEncoded),
+                    createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded)));
             rowCount += positionsCount;
         }
         return builder.build();
+    }
+
+    // A page with only the row number, the integer columns A and B, and the date column
+    private static Page createIntsAndDatesPage(int[] intsA, int[] intsB, int[] dates)
+    {
+        int positionsCount = intsA.length;
+        Block[] blocks = new Block[LAYOUT.size()];
+        Arrays.fill(blocks, createUnknownBlock(positionsCount, true));
+        blocks[ROW_NUM_CHANNEL] = createRowNumberBlock(0, positionsCount);
+        blocks[INT_CHANNEL_A] = new IntArrayBlock(positionsCount, Optional.empty(), intsA);
+        blocks[INT_CHANNEL_B] = new IntArrayBlock(positionsCount, Optional.empty(), intsB);
+        blocks[DATE_CHANNEL] = new IntArrayBlock(positionsCount, Optional.empty(), dates);
+        return new Page(blocks);
     }
 
     private static Block createUnknownBlock(int positionsCount, boolean rle)
