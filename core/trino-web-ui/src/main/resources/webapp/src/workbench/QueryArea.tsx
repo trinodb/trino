@@ -21,6 +21,7 @@ import {
     DialogContent,
     DialogTitle,
     IconButton,
+    Menu,
     MenuItem,
     Stack,
     Tab,
@@ -30,6 +31,7 @@ import {
     Typography,
     useMediaQuery,
 } from '@mui/material'
+import AccountTreeOutlinedIcon from '@mui/icons-material/AccountTreeOutlined'
 import AddIcon from '@mui/icons-material/Add'
 import CloseIcon from '@mui/icons-material/Close'
 import FormatAlignLeftIcon from '@mui/icons-material/FormatAlignLeft'
@@ -44,14 +46,17 @@ import { Theme as ThemeStore, useConfigStore } from '../store'
 import './monacoFeatures'
 import { registerCompletion } from './completion'
 import { NameDialog } from './NameDialog'
-import { ResultsPanel } from './ResultsPanel'
+import { explainStatement, parsePlan } from './plan'
+import { ResultsPanel, ResultsTab } from './ResultsPanel'
+import { Splitter } from './Splitter'
 import { isDestructive, splitStatements, statementAt } from './sql'
 import { queryAll, Session } from './statementClient'
-import { cancelRun, executeStatement, PlanState, Position, useRunStore, useWorkbenchStore } from './store'
+import { cancelRun, executeStatement, isDirty, PlanState, Position, useRunStore, useWorkbenchStore } from './store'
 
 const ROW_LIMITS = [100, 1_000, 10_000, 100_000, 1_000_000]
 const MARKER_OWNER = 'trino'
 const MIN_RESULTS_HEIGHT = 120
+const RESULTS_HEADER_HEIGHT = 33
 
 // the completion provider is global to Monaco, so it reads the session of whichever tab is active
 let activeSession: Session = {}
@@ -66,8 +71,20 @@ export const QueryArea = () => {
     const { showSnackbar } = useSnackbar()
     const config = useConfigStore()
     const prefersDarkMode = useMediaQuery('(prefers-color-scheme: dark)')
-    const { tabs, activeTabId, preferences, openTab, closeTab, updateTab, setActiveTab, saveQuery, setPreferences } =
-        useWorkbenchStore()
+    const {
+        tabs,
+        activeTabId,
+        saved,
+        preferences,
+        openTab,
+        closeTab,
+        closeOtherTabs,
+        duplicateTab,
+        updateTab,
+        setActiveTab,
+        saveQuery,
+        setPreferences,
+    } = useWorkbenchStore()
     const tab = tabs.find((item) => item.id === activeTabId) ?? tabs[0]
     const run = useRunStore((state) => state.runs[tab.id])
 
@@ -76,6 +93,12 @@ export const QueryArea = () => {
     const container = useRef<HTMLDivElement>(null)
     const [confirm, setConfirm] = useState<PendingStatement | null>(null)
     const [naming, setNaming] = useState<'save' | 'rename' | null>(null)
+    const [tabMenu, setTabMenu] = useState<{ id: string; anchor: { left: number; top: number } } | null>(null)
+    const [resultsTab, setResultsTab] = useState<ResultsTab>('results')
+    const [hasSelection, setHasSelection] = useState(false)
+    // the drag handlers are captured when a drag starts, so they share state through a ref
+    const drag = useRef({ origin: preferences.resultsHeight, height: preferences.resultsHeight })
+    const mode = preferences.resultsMode
     const [plans, setPlans] = useState<Record<string, PlanState>>({})
     const [resultsHeight, setResultsHeight] = useState(preferences.resultsHeight)
 
@@ -104,6 +127,8 @@ export const QueryArea = () => {
 
     const execute = ({ sql, origin }: PendingStatement) => {
         saveSql.flush()
+        setResultsTab('results')
+        if (mode === 'collapsed') setPreferences({ resultsMode: 'split' })
         executeStatement(tab.id, sql, { lineNumber: origin.lineNumber, column: origin.column })
     }
 
@@ -118,17 +143,17 @@ export const QueryArea = () => {
         }
     }
     // the editor keeps the command registered at mount, so it calls through a ref to the latest closure
-    const runRef = useRef(runCurrent)
-    runRef.current = runCurrent
 
     const explain = async () => {
         const statement = currentStatement()
         if (!statement) return
         const id = tab.id
+        setResultsTab('plan')
+        if (mode === 'collapsed') setPreferences({ resultsMode: 'split' })
         setPlans((state) => ({ ...state, [id]: { loading: true } }))
         try {
-            const rows = await queryAll(`EXPLAIN ${statement.sql}`, tab.session)
-            setPlans((state) => ({ ...state, [id]: { loading: false, text: rows.map((row) => row[0]).join('\n') } }))
+            const rows = await queryAll(explainStatement(statement.sql), tab.session)
+            setPlans((state) => ({ ...state, [id]: { loading: false, stages: parsePlan(String(rows[0][0])) } }))
         } catch (error) {
             setPlans((state) => ({ ...state, [id]: { loading: false, error: (error as Error).message } }))
         }
@@ -148,10 +173,19 @@ export const QueryArea = () => {
         }
     }
 
+    // the editor keeps the commands registered at mount, so they call through a ref to the latest closures
+    const actions = useRef({ runCurrent, explain, format, save: () => setNaming('save') })
+    actions.current = { runCurrent, explain, format, save: () => setNaming('save') }
+
     const handleMount: OnMount = (editor, monaco) => {
         editorRef.current = editor
         monacoRef.current = monaco
-        editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => runRef.current())
+        const { CtrlCmd, Shift, Alt } = monaco.KeyMod
+        editor.addCommand(CtrlCmd | monaco.KeyCode.Enter, () => actions.current.runCurrent())
+        editor.addCommand(CtrlCmd | Shift | monaco.KeyCode.KeyE, () => actions.current.explain())
+        editor.addCommand(Shift | Alt | monaco.KeyCode.KeyF, () => actions.current.format())
+        editor.addCommand(CtrlCmd | monaco.KeyCode.KeyS, () => actions.current.save())
+        editor.onDidChangeCursorSelection((event) => setHasSelection(!event.selection.isEmpty()))
         if (!completionRegistered) {
             completionRegistered = true
             registerCompletion(monaco, () => activeSession)
@@ -186,10 +220,14 @@ export const QueryArea = () => {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [tab.id, run?.startedAt, run?.error])
 
-    const close = (id: string) => {
+    const disposeModel = (id: string) => {
         const monaco = monacoRef.current
-        closeTab(id)
         monaco?.editor.getModel(monaco.Uri.parse(id))?.dispose()
+    }
+
+    const close = (id: string) => {
+        closeTab(id)
+        disposeModel(id)
         setPlans((state) => {
             const next = { ...state }
             delete next[id]
@@ -197,32 +235,39 @@ export const QueryArea = () => {
         })
     }
 
-    const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
-        event.preventDefault()
-        const startY = event.clientY
-        const startHeight = resultsHeight
-        const max = (container.current?.clientHeight ?? 800) - 160
-        let height = startHeight
-        const move = (moveEvent: PointerEvent) => {
-            height = Math.max(MIN_RESULTS_HEIGHT, Math.min(max, startHeight + startY - moveEvent.clientY))
-            setResultsHeight(height)
-        }
-        const stop = () => {
-            window.removeEventListener('pointermove', move)
-            window.removeEventListener('pointerup', stop)
-            setPreferences({ resultsHeight: height })
-        }
-        window.addEventListener('pointermove', move)
-        window.addEventListener('pointerup', stop)
-    }
-
     const dark = config.theme === ThemeStore.Dark || (config.theme === ThemeStore.Auto && prefersDarkMode)
     const running = run?.status === 'running'
     const schemaLabel = [tab.session.catalog, tab.session.schema].filter(Boolean).join('.')
 
+    const tabAction = (label: string, action: (id: string) => void) => (
+        <MenuItem
+            key={label}
+            dense
+            onClick={() => {
+                const id = tabMenu!.id
+                setTabMenu(null)
+                saveSql.flush()
+                action(id)
+            }}
+        >
+            {label}
+        </MenuItem>
+    )
+    const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+'
+    const toolButton = (label: string, shortcut: string, icon: React.ReactNode, onClick: () => void) => (
+        <Tooltip title={`${label} (${shortcut})`}>
+            <Button size="small" startIcon={icon} onClick={onClick} sx={{ textTransform: 'none', minWidth: 0 }}>
+                {label}
+            </Button>
+        </Tooltip>
+    )
+
     return (
         <Box ref={container} sx={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0, minHeight: 0 }}>
-            <Stack direction="row" sx={{ alignItems: 'center', borderBottom: 1, borderColor: 'divider' }}>
+            <Stack
+                direction="row"
+                sx={{ alignItems: 'center', borderBottom: 1, borderColor: 'divider', flexShrink: 0 }}
+            >
                 <Tabs
                     value={tab.id}
                     onChange={(_, id) => {
@@ -231,19 +276,32 @@ export const QueryArea = () => {
                     }}
                     variant="scrollable"
                     scrollButtons="auto"
-                    sx={{ minHeight: 36 }}
+                    sx={{ minHeight: 32 }}
                 >
                     {tabs.map((item) => (
                         <Tab
                             key={item.id}
                             value={item.id}
                             onDoubleClick={() => setNaming('rename')}
-                            sx={{ minHeight: 36, py: 0, textTransform: 'none' }}
+                            onContextMenu={(event) => {
+                                event.preventDefault()
+                                setTabMenu({ id: item.id, anchor: { left: event.clientX, top: event.clientY } })
+                            }}
+                            sx={{ minHeight: 32, py: 0, px: 1, textTransform: 'none' }}
                             label={
                                 <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
-                                    <Box component="span" title="Double-click to rename">
+                                    <Box component="span" title="Double-click to rename, right-click for more">
                                         {item.name}
                                     </Box>
+                                    {isDirty(item, saved) && (
+                                        <Box
+                                            component="span"
+                                            role="img"
+                                            aria-label="Unsaved changes"
+                                            title="Not saved as a query. The text is still kept in this browser."
+                                            sx={{ width: 6, height: 6, borderRadius: '50%', bgcolor: 'warning.main' }}
+                                        />
+                                    )}
                                     <Box
                                         component="span"
                                         role="button"
@@ -271,8 +329,35 @@ export const QueryArea = () => {
                     </IconButton>
                 </Tooltip>
             </Stack>
+            <Menu
+                open={Boolean(tabMenu)}
+                onClose={() => setTabMenu(null)}
+                anchorReference="anchorPosition"
+                anchorPosition={tabMenu?.anchor}
+            >
+                {tabAction('Rename', (id) => {
+                    setActiveTab(id)
+                    setNaming('rename')
+                })}
+                {tabAction('Duplicate', duplicateTab)}
+                {tabAction('Close', close)}
+                {tabAction('Close other tabs', (id) => {
+                    tabs.filter((item) => item.id !== id).forEach((item) => disposeModel(item.id))
+                    closeOtherTabs(id)
+                })}
+            </Menu>
 
-            <Stack direction="row" spacing={1} sx={{ p: 0.75, alignItems: 'center' }}>
+            <Stack
+                direction="row"
+                spacing={0.5}
+                sx={{
+                    px: 0.75,
+                    py: 0.25,
+                    alignItems: 'center',
+                    flexShrink: 0,
+                    display: mode === 'maximized' ? 'none' : 'flex',
+                }}
+            >
                 {running ? (
                     <Button
                         size="small"
@@ -280,51 +365,86 @@ export const QueryArea = () => {
                         color="error"
                         startIcon={<StopIcon />}
                         onClick={() => cancelRun(tab.id)}
+                        sx={{ textTransform: 'none' }}
                     >
                         Cancel
                     </Button>
                 ) : (
-                    <Tooltip title="Run the selection, or the statement at the cursor (Ctrl/Cmd+Enter)">
+                    <Tooltip
+                        title={`${hasSelection ? 'Run the selected SQL' : 'Run the statement at the cursor'} (${mod}Enter)`}
+                    >
                         <Button
                             size="small"
                             variant="contained"
                             color="secondary"
                             startIcon={<PlayArrowIcon />}
                             onClick={runCurrent}
+                            sx={{ textTransform: 'none' }}
                         >
-                            Run
+                            {hasSelection ? 'Run selection' : 'Run'}
                         </Button>
                     </Tooltip>
                 )}
-                <Button size="small" startIcon={<FormatAlignLeftIcon />} onClick={format}>
-                    Format
-                </Button>
-                <Button size="small" startIcon={<SaveOutlinedIcon />} onClick={() => setNaming('save')}>
-                    Save
-                </Button>
+                {toolButton('Explain', `${mod}Shift+E`, <AccountTreeOutlinedIcon />, explain)}
+                {toolButton('Format', 'Shift+Alt+F', <FormatAlignLeftIcon />, format)}
+                {toolButton('Save', `${mod}S`, <SaveOutlinedIcon />, () => setNaming('save'))}
                 <Box sx={{ flexGrow: 1 }} />
-                <Tooltip title="Default catalog and schema of this tab. Change it with USE catalog.schema">
-                    <Chip size="small" variant="outlined" label={schemaLabel || 'No default schema'} />
+                <Tooltip title="Default catalog and schema of this tab. Change it with USE catalog.schema, or from a schema in the data explorer.">
+                    <Chip
+                        size="small"
+                        variant="outlined"
+                        color={schemaLabel ? 'secondary' : 'default'}
+                        label={schemaLabel || 'No default schema'}
+                        onDelete={
+                            schemaLabel
+                                ? () =>
+                                      updateTab(tab.id, {
+                                          session: { ...tab.session, catalog: undefined, schema: undefined },
+                                      })
+                                : undefined
+                        }
+                    />
                 </Tooltip>
-                <TextField
-                    select
-                    size="small"
-                    label="Row limit"
-                    value={preferences.rowLimit}
-                    onChange={(event) => setPreferences({ rowLimit: Number(event.target.value) })}
-                    sx={{ width: 130 }}
-                >
-                    {[...new Set([...ROW_LIMITS, preferences.rowLimit])]
-                        .sort((a, b) => a - b)
-                        .map((limit) => (
-                            <MenuItem key={limit} value={limit}>
-                                {limit.toLocaleString()}
-                            </MenuItem>
-                        ))}
-                </TextField>
+                <Tooltip title="Fetching stops, and the query is canceled, at this many rows" placement="left">
+                    <TextField
+                        select
+                        size="small"
+                        variant="standard"
+                        value={preferences.rowLimit}
+                        onChange={(event) => setPreferences({ rowLimit: Number(event.target.value) })}
+                        slotProps={{
+                            htmlInput: { 'aria-label': 'Result row limit' },
+                            input: {
+                                startAdornment: (
+                                    <Box sx={{ mr: 0.5, color: 'text.secondary', fontSize: 12, whiteSpace: 'nowrap' }}>
+                                        Limit
+                                    </Box>
+                                ),
+                            },
+                        }}
+                        sx={{ width: 140, '& .MuiSelect-select': { fontSize: 13, py: 0.25 } }}
+                    >
+                        {[...new Set([...ROW_LIMITS, preferences.rowLimit])]
+                            .sort((a, b) => a - b)
+                            .map((limit) => (
+                                <MenuItem key={limit} value={limit} dense>
+                                    {limit.toLocaleString()} rows
+                                </MenuItem>
+                            ))}
+                    </TextField>
+                </Tooltip>
             </Stack>
 
-            <Box sx={{ flex: 1, minHeight: 80, borderTop: 1, borderColor: 'divider' }}>
+            {/* hidden rather than unmounted when the results are maximized, so the editor keeps its state */}
+            <Box
+                sx={{
+                    flex: 1,
+                    minHeight: 80,
+                    borderTop: 1,
+                    borderColor: 'divider',
+                    display: mode === 'maximized' ? 'none' : 'block',
+                }}
+            >
                 <Editor
                     path={tab.id}
                     defaultValue={tab.sql}
@@ -344,22 +464,41 @@ export const QueryArea = () => {
                 />
             </Box>
 
+            {mode === 'split' && (
+                <Splitter
+                    orientation="horizontal"
+                    label="Resize results"
+                    onStart={() => (drag.current.origin = resultsHeight)}
+                    onDrag={(delta) => {
+                        const max = (container.current?.clientHeight ?? 800) - 160
+                        const height = Math.max(MIN_RESULTS_HEIGHT, Math.min(max, drag.current.origin - delta))
+                        drag.current.height = height
+                        setResultsHeight(height)
+                    }}
+                    onEnd={() => setPreferences({ resultsHeight: drag.current.height })}
+                />
+            )}
             <Box
-                role="separator"
-                aria-orientation="horizontal"
-                aria-label="Resize results"
-                onPointerDown={startResize}
                 sx={{
-                    height: 6,
                     flexShrink: 0,
-                    cursor: 'row-resize',
-                    bgcolor: 'divider',
-                    touchAction: 'none',
-                    '&:hover': { bgcolor: 'secondary.main' },
+                    minHeight: 0,
+                    borderTop: mode === 'split' ? 0 : 1,
+                    borderColor: 'divider',
+                    ...(mode === 'maximized'
+                        ? { flex: 1 }
+                        : { height: mode === 'collapsed' ? RESULTS_HEADER_HEIGHT : resultsHeight }),
                 }}
-            />
-            <Box sx={{ height: resultsHeight, flexShrink: 0, minHeight: 0 }}>
-                <ResultsPanel run={run} plan={plans[tab.id]} pageSize={preferences.pageSize} onExplain={explain} />
+            >
+                <ResultsPanel
+                    run={run}
+                    plan={plans[tab.id]}
+                    pageSize={preferences.pageSize}
+                    tab={resultsTab}
+                    onTabChange={setResultsTab}
+                    mode={mode}
+                    onModeChange={(resultsMode) => setPreferences({ resultsMode })}
+                    onExplain={explain}
+                />
             </Box>
 
             <Dialog open={Boolean(confirm)} onClose={() => setConfirm(null)} maxWidth="md">

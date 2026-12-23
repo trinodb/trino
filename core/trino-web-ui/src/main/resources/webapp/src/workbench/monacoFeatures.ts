@@ -16,6 +16,8 @@
 // which is all the read-only views of the monitoring UI need. The workbench edits SQL,
 // so it adds the features an editor is expected to have. Importing them here keeps
 // them in the lazily loaded workbench chunk.
+// the suggest feature module only registers inline completions; the suggestion list is this controller
+import 'monaco-editor/editor/contrib/suggest/browser/suggestController'
 import 'monaco-editor/features/suggest/register'
 import 'monaco-editor/features/hover/register'
 import 'monaco-editor/features/find/register'

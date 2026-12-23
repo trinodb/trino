@@ -105,6 +105,8 @@ export function toCsv(columns: string[], rows: unknown[][]): string {
     return [columns, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n')
 }
 
+export const rowsText = (count: number) => `${count.toLocaleString()} ${count === 1 ? 'row' : 'rows'}`
+
 export function cellText(value: unknown): string {
     if (value === null || value === undefined) return 'NULL'
     return typeof value === 'object' ? JSON.stringify(value) : String(value)

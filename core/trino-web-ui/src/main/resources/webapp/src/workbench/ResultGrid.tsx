@@ -11,18 +11,20 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { useDeferredValue, useMemo, useState } from 'react'
 import { Box, Button, InputBase, Stack, TablePagination, Typography } from '@mui/material'
 import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward'
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward'
 import { useSnackbar } from '../components/SnackbarContext'
-import { cellText, toCsv } from './sql'
+import { cellText, rowsText, toCsv } from './sql'
 import { Column } from './statementClient'
+import { useViewport } from './virtual'
+import { toXlsx } from './xlsx'
 
 const ROW_HEIGHT = 26
 const COLUMN_WIDTH = 190
 const INDEX_WIDTH = 64
-const OVERSCAN = 12
+const MIN_COLUMN_WIDTH = 60
 
 interface ResultGridProps {
     columns: Column[]
@@ -46,7 +48,7 @@ function compare(left: unknown, right: unknown): number {
     return cellText(left).localeCompare(cellText(right), undefined, { numeric: true })
 }
 
-function download(name: string, type: string, content: string) {
+function download(name: string, type: string, content: string | ArrayBuffer) {
     const url = URL.createObjectURL(new Blob([content], { type }))
     const link = document.createElement('a')
     link.href = url
@@ -57,22 +59,14 @@ function download(name: string, type: string, content: string) {
 
 export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProps) => {
     const { showSnackbar } = useSnackbar()
-    const viewport = useRef<HTMLDivElement>(null)
-    const [scrollTop, setScrollTop] = useState(0)
-    const [viewportHeight, setViewportHeight] = useState(400)
+    const viewport = useViewport<HTMLDivElement>()
+    // widths the user dragged columns to, by column index
+    const [widths, setWidths] = useState<Record<number, number>>({})
     const [sort, setSort] = useState<Sort | null>(null)
     const [filters, setFilters] = useState<Record<number, string>>({})
     const [page, setPage] = useState(0)
     const [selected, setSelected] = useState<{ row: number; column: number } | null>(null)
     const deferredFilters = useDeferredValue(filters)
-
-    useEffect(() => {
-        const element = viewport.current
-        if (!element) return
-        const observer = new ResizeObserver(() => setViewportHeight(element.clientHeight))
-        observer.observe(element)
-        return () => observer.disconnect()
-    }, [])
 
     // Indexes into rows after filtering and sorting, or null when rows are shown as they
     // arrived, so that appending pages to a large unfiltered result costs nothing here.
@@ -108,8 +102,7 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
     const pageStart = currentPage * pageSize
     const pageLength = Math.min(pageSize, viewLength - pageStart)
 
-    const first = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
-    const last = Math.min(pageLength, Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + OVERSCAN)
+    const { first, last } = viewport.range(ROW_HEIGHT, pageLength)
     const visible = []
     for (let i = first; i < last; i++) visible.push(i)
 
@@ -145,7 +138,26 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
             )
         )
 
-    const width = INDEX_WIDTH + columns.length * COLUMN_WIDTH
+    const widthOf = (column: number) => widths[column] ?? COLUMN_WIDTH
+    const width = INDEX_WIDTH + columns.reduce((total, _, column) => total + widthOf(column), 0)
+
+    const startColumnResize = (event: React.PointerEvent, column: number) => {
+        event.preventDefault()
+        event.stopPropagation()
+        const startX = event.clientX
+        const startWidth = widthOf(column)
+        const move = (moveEvent: PointerEvent) =>
+            setWidths((state) => ({
+                ...state,
+                [column]: Math.max(MIN_COLUMN_WIDTH, startWidth + moveEvent.clientX - startX),
+            }))
+        const stop = () => {
+            window.removeEventListener('pointermove', move)
+            window.removeEventListener('pointerup', stop)
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', stop)
+    }
     const cell = { px: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }
 
     return (
@@ -153,8 +165,8 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
             <Stack direction="row" spacing={1} sx={{ px: 1, py: 0.5, alignItems: 'center', flexShrink: 0 }}>
                 <Typography variant="caption" sx={{ flexGrow: 1 }}>
                     {viewLength === rowCount
-                        ? `${rowCount.toLocaleString()} rows`
-                        : `${viewLength.toLocaleString()} of ${rowCount.toLocaleString()} rows`}
+                        ? rowsText(rowCount)
+                        : `${viewLength.toLocaleString()} of ${rowsText(rowCount)}`}
                 </Typography>
                 <Button size="small" disabled={!selectedRow} onClick={copyCell}>
                     Copy cell
@@ -171,11 +183,23 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
                 <Button size="small" onClick={exportJson}>
                     JSON
                 </Button>
+                <Button
+                    size="small"
+                    onClick={() =>
+                        download(
+                            'result.xlsx',
+                            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                            toXlsx(names, viewRows()).buffer as ArrayBuffer
+                        )
+                    }
+                >
+                    Excel
+                </Button>
             </Stack>
             <Box
-                ref={viewport}
+                ref={viewport.ref}
                 tabIndex={0}
-                onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+                onScroll={viewport.onScroll}
                 onKeyDown={(event) => {
                     if ((event.ctrlKey || event.metaKey) && event.key === 'c' && !window.getSelection()?.toString()) {
                         copyCell()
@@ -197,7 +221,26 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
                     >
                         <Box sx={{ ...cell, width: INDEX_WIDTH, color: 'text.secondary' }}>#</Box>
                         {columns.map((column, index) => (
-                            <Box key={index} sx={{ ...cell, width: COLUMN_WIDTH, py: 0.5 }}>
+                            <Box key={index} sx={{ ...cell, width: widthOf(index), py: 0.5, position: 'relative' }}>
+                                <Box
+                                    role="separator"
+                                    aria-orientation="vertical"
+                                    aria-label={`Resize column ${column.name}`}
+                                    onPointerDown={(event) => startColumnResize(event, index)}
+                                    onDoubleClick={() => setWidths((state) => ({ ...state, [index]: COLUMN_WIDTH }))}
+                                    sx={{
+                                        position: 'absolute',
+                                        top: 0,
+                                        bottom: 0,
+                                        right: 0,
+                                        width: 5,
+                                        cursor: 'col-resize',
+                                        touchAction: 'none',
+                                        borderRight: 1,
+                                        borderColor: 'divider',
+                                        '&:hover': { bgcolor: 'secondary.main' },
+                                    }}
+                                />
                                 <Box
                                     onClick={() => toggleSort(index)}
                                     title={`${column.name} (${column.type})`}
@@ -271,7 +314,7 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
                                                 onClick={() => setSelected({ row: rowIndex, column })}
                                                 sx={{
                                                     ...cell,
-                                                    width: COLUMN_WIDTH,
+                                                    width: widthOf(column),
                                                     color: isNull ? 'text.disabled' : undefined,
                                                     fontStyle: isNull ? 'italic' : undefined,
                                                     textAlign: typeof value === 'number' ? 'right' : undefined,
@@ -299,7 +342,7 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
                 rowsPerPageOptions={[]}
                 onPageChange={(_, next) => {
                     setPage(next)
-                    viewport.current?.scrollTo({ top: 0 })
+                    viewport.ref.current?.scrollTo({ top: 0 })
                 }}
             />
         </Box>

@@ -258,12 +258,19 @@ export async function* runStatement(sql: string, session: Session, options: RunO
     }
 }
 
+/** The server ran the statement and reported that it failed. */
+export class QueryFailedError extends Error {
+    constructor(readonly error: StatementError) {
+        super(error.message)
+    }
+}
+
 /** Runs a statement and collects all rows. Only for small, bounded results such as metadata. */
 export async function queryAll(sql: string, session: Session = {}, options: RunOptions = {}): Promise<unknown[][]> {
     const rows: unknown[][] = []
     for await (const page of runStatement(sql, session, options)) {
         if (page.error) {
-            throw new Error(page.error.message)
+            throw new QueryFailedError(page.error)
         }
         if (page.data) {
             for (const row of page.data) rows.push(row)

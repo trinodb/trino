@@ -41,14 +41,17 @@ The code is in `src/workbench`:
 | File | Responsibility |
 | --- | --- |
 | `statementClient.ts` | Trino client protocol: submit, follow `nextUri`, cancel, retries, session headers |
-| `metadataCache.ts` | Bounded, expiring cache of `SHOW` and `DESCRIBE` lookups that shares in-flight requests |
-| `store.ts` | Tabs, saved queries, history and settings persisted in local storage; query execution and limits |
+| `metadataCache.ts` | Bounded, expiring cache of metadata lookups (catalogs, schemas, tables with types, columns, table access) that shares in-flight requests |
+| `store.ts` | Tabs, saved queries, favorites, history, layout and settings persisted in local storage; query execution and limits |
 | `sql.ts` | Statement splitting, destructive statement detection, identifier quoting, CSV |
 | `completion.ts` | Monaco completion provider backed by the metadata cache |
-| `Workbench.tsx` | Top bar, sidebar with data explorer, saved queries and history, settings |
-| `Explorer.tsx` | Lazily loaded catalog, schema, table and column tree |
-| `QueryArea.tsx` | Query tabs, editor, toolbar and resizable results |
-| `ResultsPanel.tsx`, `ResultGrid.tsx` | Result tabs and the virtualized result grid |
+| `Workbench.tsx` | Top bar with cluster status and theme, collapsible and resizable sidebar, settings |
+| `QueryLists.tsx` | Searchable saved queries and query history |
+| `Explorer.tsx`, `explorerTree.ts` | Virtualized catalog, schema, table and column tree with context menus, favorites and recent tables; hides tables that cannot be queried |
+| `QueryArea.tsx`, `Splitter.tsx` | Query tabs, editor, toolbar, keyboard shortcuts, and the resizable, collapsible results |
+| `ResultsPanel.tsx`, `ResultGrid.tsx` | Result tabs, result states, and the virtualized result grid with column resizing and exports |
+| `PlanView.tsx`, `plan.ts` | Stages and operators of `EXPLAIN (TYPE DISTRIBUTED, FORMAT JSON)` |
+| `xlsx.ts` | Excel export without a spreadsheet dependency |
 
 ### How statements run
 
@@ -68,5 +71,9 @@ cross-site request, as protection against cross-site request forgery.
 
 ### Tests
 
-`bun test` runs the unit tests in `src/workbench/workbench.test.ts`. The server
-side is covered by `TestUiStatementResource` and `TestWebUi` in `trino-main`.
+`bun test` runs the unit tests in `src/workbench/workbench.test.ts` and the
+component tests in `src/workbench/components.test.tsx`. Component tests render
+to markup and assert what each state shows, so they need no browser. The server
+side of the lifecycle (discovery, execution, paging, cancellation, errors,
+access control, plans) is covered by `TestUiStatementResource` and `TestWebUi`
+in `trino-main`. There is no browser-driven end-to-end suite.

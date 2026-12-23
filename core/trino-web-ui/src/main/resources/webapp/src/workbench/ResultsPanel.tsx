@@ -11,11 +11,36 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { useState } from 'react'
-import { Alert, Box, Button, Chip, LinearProgress, Link, Stack, Tab, Tabs, Typography } from '@mui/material'
+import { ReactNode } from 'react'
+import {
+    Alert,
+    Box,
+    Button,
+    Chip,
+    IconButton,
+    LinearProgress,
+    Link,
+    Stack,
+    Tab,
+    Tabs,
+    Tooltip,
+    Typography,
+} from '@mui/material'
+import BlockIcon from '@mui/icons-material/Block'
+import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutlined'
+import CloudOffIcon from '@mui/icons-material/CloudOff'
+import ErrorOutlineIcon from '@mui/icons-material/ErrorOutlineOutlined'
+import FullscreenIcon from '@mui/icons-material/Fullscreen'
+import FullscreenExitIcon from '@mui/icons-material/FullscreenExit'
+import HourglassEmptyIcon from '@mui/icons-material/HourglassEmpty'
+import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown'
+import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp'
+import TableRowsOutlinedIcon from '@mui/icons-material/TableRowsOutlined'
 import { formatCount, formatDataSize, formatDuration } from '../utils/utils'
+import { PlanView } from './PlanView'
+import { rowsText } from './sql'
 import { ResultGrid } from './ResultGrid'
-import { PlanState, Run, RunStatus } from './store'
+import { PlanState, Preferences, Run, RunStatus } from './store'
 
 const STATUS_COLOR: Record<RunStatus, 'info' | 'success' | 'error' | 'warning'> = {
     running: 'info',
@@ -24,10 +49,16 @@ const STATUS_COLOR: Record<RunStatus, 'info' | 'success' | 'error' | 'warning'> 
     canceled: 'warning',
 }
 
+export type ResultsTab = 'results' | 'statistics' | 'errors' | 'plan'
+
 interface ResultsPanelProps {
     run?: Run
     plan?: PlanState
     pageSize: number
+    tab: ResultsTab
+    onTabChange: (tab: ResultsTab) => void
+    mode: Preferences['resultsMode']
+    onModeChange: (mode: Preferences['resultsMode']) => void
     onExplain: () => void
 }
 
@@ -40,23 +71,69 @@ const Pre = ({ children }: { children: string }) => (
     </Box>
 )
 
-const Message = ({ children }: { children: string }) => (
-    <Typography color="text.secondary" sx={{ p: 2 }}>
-        {children}
-    </Typography>
+interface StateProps {
+    icon: ReactNode
+    title: string
+    detail?: string
+    action?: ReactNode
+}
+
+// every state without a grid (nothing run, running, failed, canceled, empty) is shown the same way
+const State = ({ icon, title, detail, action }: StateProps) => (
+    <Stack spacing={0.5} sx={{ p: 2, alignItems: 'flex-start', overflow: 'auto' }}>
+        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
+            {icon}
+            <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                {title}
+            </Typography>
+        </Stack>
+        {detail && (
+            <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: 'pre-wrap', pl: 3.5 }}>
+                {detail}
+            </Typography>
+        )}
+        {action && <Box sx={{ pl: 3 }}>{action}</Box>}
+    </Stack>
 )
 
 // links to the query in the cluster monitoring UI, which shares this page's origin and session
 const queryLink = (queryId: string, tab = '') => `./#/queries/${queryId}${tab}`
 
-export const ResultsPanel = ({ run, plan, pageSize, onExplain }: ResultsPanelProps) => {
-    const [tab, setTab] = useState('results')
+export const ResultsPanel = ({
+    run,
+    plan,
+    pageSize,
+    tab,
+    onTabChange,
+    mode,
+    onModeChange,
+    onExplain,
+}: ResultsPanelProps) => {
     const stats = run?.stats
     const elapsed = stats?.elapsedTimeMillis ?? run?.elapsedMillis
+    const running = run?.status === 'running'
+
+    // once fetching has stopped, the last state the server reported may be stale (for example
+    // RUNNING for a query canceled at the row limit), so only a terminal server state is shown
+    const serverState = stats?.state
+    const statusLabel =
+        serverState && (running || serverState === 'FINISHED' || serverState === 'FAILED')
+            ? serverState
+            : (run?.status.toUpperCase() ?? '')
+
+    const iconSx = { fontSize: 20 }
 
     const results = () => {
-        if (!run) return <Message>Run a query to see results. Press Ctrl+Enter or Cmd+Enter in the editor.</Message>
-        if (run.columns?.length && (run.rowCount > 0 || run.status !== 'failed')) {
+        if (!run) {
+            return (
+                <State
+                    icon={<TableRowsOutlinedIcon sx={iconSx} color="disabled" />}
+                    title="No results yet"
+                    detail="Run a query with Ctrl+Enter or Cmd+Enter. With a selection, only the selected statement runs."
+                />
+            )
+        }
+        if (run.columns?.length && run.rowCount > 0) {
             // the key resets sorting, filtering and scrolling when a new query starts
             return (
                 <ResultGrid
@@ -68,23 +145,78 @@ export const ResultsPanel = ({ run, plan, pageSize, onExplain }: ResultsPanelPro
                 />
             )
         }
-        if (run.status === 'running') return <Message>Running…</Message>
-        if (run.status === 'failed') return <Message>The query failed. See the Errors tab.</Message>
-        if (run.status === 'canceled') return <Message>The query was canceled.</Message>
+        if (running) {
+            return (
+                <State
+                    icon={<HourglassEmptyIcon sx={iconSx} color="info" />}
+                    title={stats?.queued ? 'Queued' : 'Running'}
+                    detail="Rows appear here as soon as the first page of results arrives."
+                />
+            )
+        }
+        if (run.connectionLost) {
+            return (
+                <State
+                    icon={<CloudOffIcon sx={iconSx} color="error" />}
+                    title="Connection failed"
+                    detail={run.error?.message}
+                />
+            )
+        }
+        if (run.status === 'failed') {
+            return (
+                <State
+                    icon={<ErrorOutlineIcon sx={iconSx} color="error" />}
+                    title={run.error?.errorName ? `Query failed: ${run.error.errorName}` : 'Query failed'}
+                    detail={run.error?.message}
+                    action={
+                        <Button size="small" onClick={() => onTabChange('errors')}>
+                            Error details
+                        </Button>
+                    }
+                />
+            )
+        }
+        if (run.status === 'canceled') {
+            return (
+                <State
+                    icon={<BlockIcon sx={iconSx} color="warning" />}
+                    title="Query canceled"
+                    detail={run.truncated ?? 'The query was canceled before it returned rows.'}
+                />
+            )
+        }
         return (
-            <Message>
-                {run.updateType
-                    ? `${run.updateType} completed${run.updateCount !== undefined ? `: ${run.updateCount.toLocaleString()} rows` : ''}`
-                    : 'The query returned no rows.'}
-            </Message>
+            <State
+                icon={<CheckCircleOutlineIcon sx={iconSx} color="success" />}
+                title={run.updateType ? `${run.updateType} completed` : 'No rows'}
+                detail={
+                    run.updateType
+                        ? run.updateCount !== undefined
+                            ? `${run.updateCount.toLocaleString()} rows affected.`
+                            : undefined
+                        : `The query finished and returned no rows${run.columns?.length ? ` (${run.columns.length} columns)` : ''}.`
+                }
+            />
         )
     }
 
     const statistics = () => {
-        if (!run) return <Message>No query has run in this tab.</Message>
+        if (!run) {
+            return (
+                <State
+                    icon={<TableRowsOutlinedIcon sx={iconSx} color="disabled" />}
+                    title="No query has run in this tab"
+                />
+            )
+        }
         const items: [string, string | undefined][] = [
             ['Query ID', run.queryId],
-            ['State', stats?.state],
+            ['State', statusLabel || undefined],
+            [
+                'Progress',
+                stats?.progressPercentage !== undefined ? `${stats.progressPercentage.toFixed(0)}%` : undefined,
+            ],
             ['Elapsed time', elapsed !== undefined ? formatDuration(elapsed) : undefined],
             ['Queued time', stats ? formatDuration(stats.queuedTimeMillis) : undefined],
             ['CPU time', stats ? formatDuration(stats.cpuTimeMillis) : undefined],
@@ -95,27 +227,56 @@ export const ResultsPanel = ({ run, plan, pageSize, onExplain }: ResultsPanelPro
             ['Written data', stats ? formatDataSize(stats.physicalWrittenBytes) : undefined],
             ['Peak memory', stats ? formatDataSize(stats.peakMemoryBytes) : undefined],
             ['Spilled data', stats ? formatDataSize(stats.spilledBytes) : undefined],
-            ['Splits', stats ? `${stats.completedSplits} / ${stats.totalSplits}` : undefined],
+            [
+                'Splits',
+                stats
+                    ? `${stats.completedSplits} done · ${stats.runningSplits} running · ${stats.queuedSplits} queued`
+                    : undefined,
+            ],
             ['Nodes', stats ? String(stats.nodes) : undefined],
             ['Rows fetched', run.rowCount.toLocaleString()],
             ['Result size fetched', formatDataSize(run.bytes)],
         ]
         return (
-            <Box sx={{ p: 2, overflow: 'auto', flex: 1, minHeight: 0 }}>
-                <Box sx={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', columnGap: 3, rowGap: 0.5 }}>
+            <Box sx={{ p: 1.5, overflow: 'auto', flex: 1, minHeight: 0 }}>
+                <Box
+                    sx={{
+                        display: 'grid',
+                        gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+                        columnGap: 3,
+                        rowGap: 0.25,
+                    }}
+                >
                     {items
                         .filter(([, value]) => value !== undefined)
-                        .flatMap(([label, value]) => [
-                            <Typography key={label} variant="body2" color="text.secondary">
-                                {label}
-                            </Typography>,
-                            <Typography key={label + 'v'} variant="body2" sx={{ fontFamily: 'monospace' }}>
-                                {value}
-                            </Typography>,
-                        ])}
+                        .map(([label, value]) => (
+                            <Stack
+                                key={label}
+                                direction="row"
+                                sx={{
+                                    justifyContent: 'space-between',
+                                    borderBottom: 1,
+                                    borderColor: 'divider',
+                                    py: 0.25,
+                                }}
+                            >
+                                <Typography variant="body2" color="text.secondary">
+                                    {label}
+                                </Typography>
+                                <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
+                                    {value}
+                                </Typography>
+                            </Stack>
+                        ))}
                 </Box>
                 {run.queryId && (
-                    <Link href={queryLink(run.queryId)} target="_blank" rel="noopener" sx={{ display: 'block', mt: 2 }}>
+                    <Link
+                        href={queryLink(run.queryId)}
+                        target="_blank"
+                        rel="noopener"
+                        variant="body2"
+                        sx={{ display: 'block', mt: 1.5 }}
+                    >
                         Open query details in the cluster UI
                     </Link>
                 )}
@@ -124,11 +285,13 @@ export const ResultsPanel = ({ run, plan, pageSize, onExplain }: ResultsPanelPro
     }
 
     const errors = () => {
-        if (!run?.error && !run?.warnings.length) return <Message>No errors or warnings.</Message>
+        if (!run?.error && !run?.warnings.length) {
+            return <State icon={<CheckCircleOutlineIcon sx={iconSx} color="success" />} title="No errors or warnings" />
+        }
         const error = run.error
         const location = error?.errorLocation
         return (
-            <Box sx={{ p: 2, overflow: 'auto', flex: 1, minHeight: 0 }}>
+            <Box sx={{ p: 1.5, overflow: 'auto', flex: 1, minHeight: 0 }}>
                 {error && (
                     <Alert severity="error" sx={{ mb: 1 }}>
                         <Typography variant="body2" sx={{ fontWeight: 700 }}>
@@ -167,36 +330,71 @@ export const ResultsPanel = ({ run, plan, pageSize, onExplain }: ResultsPanelPro
 
     const planTab = () => (
         <Box sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-            <Stack direction="row" spacing={2} sx={{ p: 1, alignItems: 'center' }}>
+            <Stack direction="row" spacing={2} sx={{ px: 1, py: 0.5, alignItems: 'center', flexShrink: 0 }}>
                 <Button size="small" variant="outlined" onClick={onExplain} disabled={plan?.loading}>
                     Explain current statement
                 </Button>
                 {run?.queryId && (
-                    <Link href={queryLink(run.queryId, '?tab=livePlan')} target="_blank" rel="noopener">
+                    <Link href={queryLink(run.queryId, '?tab=livePlan')} target="_blank" rel="noopener" variant="body2">
                         Live plan of the last query
                     </Link>
                 )}
+                {plan?.stages && (
+                    <Typography variant="caption" color="text.secondary">
+                        {plan.stages.length} stage{plan.stages.length === 1 ? '' : 's'}. Select an operator for its
+                        outputs and details.
+                    </Typography>
+                )}
             </Stack>
             {plan?.loading && <LinearProgress />}
-            {plan?.error && <Alert severity="error">{plan.error}</Alert>}
-            {plan?.text && <Pre>{plan.text}</Pre>}
+            {plan?.error && (
+                <State
+                    icon={<ErrorOutlineIcon sx={iconSx} color="error" />}
+                    title="Unable to explain the statement"
+                    detail={plan.error}
+                />
+            )}
+            {plan?.stages && <PlanView stages={plan.stages} />}
+            {!plan && (
+                <State
+                    icon={<TableRowsOutlinedIcon sx={iconSx} color="disabled" />}
+                    title="No plan yet"
+                    detail="Explain shows the stages and operators Trino would use, without running the statement."
+                />
+            )}
         </Box>
     )
 
-    // once fetching has stopped, the last state the server reported may be stale (for example
-    // RUNNING for a query canceled at the row limit), so only a terminal server state is shown
-    const serverState = stats?.state
-    const statusLabel =
-        serverState && (run?.status === 'running' || serverState === 'FINISHED' || serverState === 'FAILED')
-            ? serverState
-            : (run?.status.toUpperCase() ?? '')
-
     const issues = (run?.error ? 1 : 0) + (run?.warnings.length ?? 0)
+    const progress = stats?.progressPercentage
+    const toggle = (target: Preferences['resultsMode'], label: string, icon: ReactNode) => (
+        <Tooltip title={label}>
+            <IconButton
+                size="small"
+                aria-label={label}
+                onClick={() => onModeChange(mode === target ? 'split' : target)}
+            >
+                {icon}
+            </IconButton>
+        </Tooltip>
+    )
 
     return (
-        <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
-            <Stack direction="row" sx={{ alignItems: 'center', borderBottom: 1, borderColor: 'divider', pr: 1 }}>
-                <Tabs value={tab} onChange={(_, value) => setTab(value)} sx={{ minHeight: 36, flexGrow: 1 }}>
+        <Box
+            sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, bgcolor: 'background.paper' }}
+        >
+            <Stack
+                direction="row"
+                sx={{ alignItems: 'center', borderBottom: 1, borderColor: 'divider', pr: 0.5, flexShrink: 0 }}
+            >
+                <Tabs
+                    value={tab}
+                    onChange={(_, value) => {
+                        onTabChange(value)
+                        if (mode === 'collapsed') onModeChange('split')
+                    }}
+                    sx={{ minHeight: 32, flexGrow: 1 }}
+                >
                     {[
                         ['results', 'Results'],
                         ['statistics', 'Statistics'],
@@ -207,46 +405,73 @@ export const ResultsPanel = ({ run, plan, pageSize, onExplain }: ResultsPanelPro
                             key={value}
                             value={value}
                             label={label}
-                            sx={{ minHeight: 36, py: 0, textTransform: 'none' }}
+                            sx={{ minHeight: 32, py: 0, px: 1.5, minWidth: 0, textTransform: 'none' }}
                         />
                     ))}
                 </Tabs>
                 {run && (
-                    <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center' }}>
+                    <Stack direction="row" spacing={1.5} sx={{ alignItems: 'center', mr: 1, whiteSpace: 'nowrap' }}>
                         {run.truncated && (
                             <Chip size="small" color="warning" variant="outlined" label={run.truncated} />
                         )}
                         {run.queryId && (
-                            <Link href={queryLink(run.queryId)} target="_blank" rel="noopener" variant="caption">
+                            <Link
+                                href={queryLink(run.queryId)}
+                                target="_blank"
+                                rel="noopener"
+                                variant="caption"
+                                title="Query ID"
+                            >
                                 {run.queryId}
                             </Link>
                         )}
-                        {elapsed !== undefined && <Typography variant="caption">{formatDuration(elapsed)}</Typography>}
-                        {stats && (
-                            <Typography variant="caption">
-                                {formatCount(stats.processedRows)} rows · {formatDataSize(stats.physicalInputBytes)}{' '}
-                                scanned
+                        {elapsed !== undefined && (
+                            <Typography variant="caption" title="Execution time">
+                                {formatDuration(elapsed)}
                             </Typography>
                         )}
-                        <Chip size="small" color={STATUS_COLOR[run.status]} label={statusLabel} />
+                        <Typography variant="caption" title="Rows returned">
+                            {rowsText(run.rowCount)}
+                        </Typography>
+                        {stats && (
+                            <Typography variant="caption" title="Data scanned">
+                                {formatDataSize(stats.physicalInputBytes)} scanned
+                            </Typography>
+                        )}
+                        {running && stats && (
+                            <Typography variant="caption" title="Splits completed">
+                                {progress !== undefined && `${progress.toFixed(0)}% · `}
+                                {stats.completedSplits}/{stats.totalSplits} splits
+                            </Typography>
+                        )}
+                        <Chip size="small" color={STATUS_COLOR[run.status]} label={statusLabel} sx={{ height: 20 }} />
                     </Stack>
                 )}
+                {mode === 'collapsed'
+                    ? toggle('collapsed', 'Show results', <KeyboardArrowUpIcon fontSize="small" />)
+                    : toggle('collapsed', 'Hide results', <KeyboardArrowDownIcon fontSize="small" />)}
+                {mode === 'maximized'
+                    ? toggle('maximized', 'Show editor', <FullscreenExitIcon fontSize="small" />)
+                    : toggle('maximized', 'Maximize results', <FullscreenIcon fontSize="small" />)}
             </Stack>
-            {run?.status === 'running' && (
+            {running && (
                 <LinearProgress
-                    variant={stats?.progressPercentage ? 'determinate' : 'indeterminate'}
-                    value={stats?.progressPercentage ?? 0}
+                    variant={progress ? 'determinate' : 'indeterminate'}
+                    value={progress ?? 0}
+                    sx={{ flexShrink: 0 }}
                 />
             )}
-            <Box sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-                {tab === 'results'
-                    ? results()
-                    : tab === 'statistics'
-                      ? statistics()
-                      : tab === 'errors'
-                        ? errors()
-                        : planTab()}
-            </Box>
+            {mode !== 'collapsed' && (
+                <Box sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+                    {tab === 'results'
+                        ? results()
+                        : tab === 'statistics'
+                          ? statistics()
+                          : tab === 'errors'
+                            ? errors()
+                            : planTab()}
+                </Box>
+            )}
         </Box>
     )
 }
