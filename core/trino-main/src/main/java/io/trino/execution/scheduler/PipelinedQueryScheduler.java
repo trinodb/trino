@@ -1274,6 +1274,18 @@ public class PipelinedQueryScheduler
             Set<StageId> finishedStages = ConcurrentHashMap.newKeySet();
             for (StageExecution stageExecution : stageExecutions.values()) {
                 stageExecution.addStateChangeListener(state -> {
+                    // A stage that finished without tasks never delivers its dynamic filters, so they resolve as all.
+                    // A stage that finished with tasks may still deliver them, because the coordinator fetches them after
+                    // the tasks finish. A stage that failed, was aborted or was canceled leaves its dynamic filters pending:
+                    // a failure ends the attempt, and a canceled stage cancels itself and every stage below it, where every
+                    // scan consuming its filters runs, so the scans stop waiting when their split sources close, without
+                    // enumerating splits.
+                    if (state == FINISHED && stageExecution.getAllTasks().isEmpty()) {
+                        dynamicFilterService.abandonStageDynamicFilters(
+                                queryStateMachine.getQueryId(),
+                                stageExecution.getAttemptId(),
+                                stageExecution.getFragment().getId());
+                    }
                     if (stateMachine.getState().isDone()) {
                         return;
                     }

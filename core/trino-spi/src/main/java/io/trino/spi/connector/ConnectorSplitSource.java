@@ -45,9 +45,9 @@ public interface ConnectorSplitSource
      * future. Since close may race with a batch request, it is also acceptable to return
      * a normal batch result.
      * {@code dynamicFilterSnapshot} contains a snapshot of the engine's dynamic filter state captured
-     * immediately before this call. The engine waits up to
-     * {@link #getRequestedDynamicFilterWaitTimeoutMillis()} before the <em>first</em> call;
-     * subsequent calls receive the current state without additional waiting.
+     * immediately before this call. The engine waits for dynamic filters before the <em>first</em>
+     * call, as {@link #getRequestedDynamicFilterWaitTimeoutMillis()} describes; subsequent calls
+     * receive the current state without additional waiting.
      * <p>
      * When the returned list is empty and {@link #isFinished()} returns {@code false}, the caller
      * should retry. No more batches will be produced once {@link #isFinished()} returns {@code true}.
@@ -73,13 +73,17 @@ public interface ConnectorSplitSource
     }
 
     /**
-     * Hints to the engine the maximum time in milliseconds to wait for dynamic filters to be
-     * collected before the first call to {@link #getNextBatch(int, DynamicFilterSnapshot)}.
-     * The engine may wait up to this timeout, or until the dynamic filter is fully resolved,
-     * whichever comes first.
+     * Hints to the engine how long in milliseconds to wait for dynamic filters to be collected
+     * before the first call to {@link #getNextBatch(int, DynamicFilterSnapshot)}. The engine waits
+     * until the dynamic filter is fully resolved or this timeout passes, and may wait longer, as
+     * described below.
      * <p>
      * The engine reads this value once when the split source is constructed; it is treated as
      * fixed for the lifetime of the source (per table scan).
+     * <p>
+     * The engine may wait longer than this timeout when the query plan shows that waiting does not
+     * delay the query. A timeout of {@code 0} opts out: the engine then never waits for dynamic
+     * filters before the first call.
      */
     default long getRequestedDynamicFilterWaitTimeoutMillis()
     {

@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.CompressionCodec;
@@ -147,6 +148,8 @@ public final class SystemSessionProperties
     public static final String ENABLE_DYNAMIC_FILTERING = "enable_dynamic_filtering";
     public static final String ENABLE_DYNAMIC_ROW_FILTERING = "enable_dynamic_row_filtering";
     public static final String DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD = "dynamic_row_filtering_selectivity_threshold";
+    public static final String DYNAMIC_FILTERING_WAIT_POLICY = "dynamic_filtering_wait_policy";
+    public static final String DYNAMIC_FILTERING_MAX_WAIT = "dynamic_filtering_max_wait";
     public static final String QUERY_MAX_MEMORY_PER_NODE = "query_max_memory_per_node";
     public static final String IGNORE_DOWNSTREAM_PREFERENCES = "ignore_downstream_preferences";
     public static final String FILTERING_SEMI_JOIN_TO_INNER = "rewrite_filtering_semi_join_to_inner_join";
@@ -727,6 +730,17 @@ public final class SystemSessionProperties
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be in the range [0, 1]: %s", DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, value));
                             }
                         },
+                        false),
+                enumProperty(
+                        DYNAMIC_FILTERING_WAIT_POLICY,
+                        "How long table scans wait for dynamic filters before enumerating splits: FIXED waits for the time the connector requests, ADAPTIVE also uses the query plan",
+                        DynamicFilterWaitPolicy.class,
+                        dynamicFilterConfig.getWaitPolicy(),
+                        false),
+                durationProperty(
+                        DYNAMIC_FILTERING_MAX_WAIT,
+                        "Under the ADAPTIVE wait policy, maximum time from its first split request that a table scan whose path to the join has only streaming operators waits for a dynamic filter. The scan still waits at least for the time its connector requests",
+                        dynamicFilterConfig.getMaxWait(),
                         false),
                 dataSizeProperty(
                         QUERY_MAX_MEMORY_PER_NODE,
@@ -1734,6 +1748,16 @@ public final class SystemSessionProperties
     public static double getDynamicRowFilterSelectivityThreshold(Session session)
     {
         return session.getSystemProperty(DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, Double.class);
+    }
+
+    public static DynamicFilterWaitPolicy getDynamicFilteringWaitPolicy(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_WAIT_POLICY, DynamicFilterWaitPolicy.class);
+    }
+
+    public static Duration getDynamicFilteringMaxWait(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_MAX_WAIT, Duration.class);
     }
 
     public static DataSize getQueryMaxMemoryPerNode(Session session)

@@ -156,14 +156,14 @@ public class SplitSourceFactory
         @Override
         public Map<PlanNodeId, SplitSource> visitTableScan(TableScanNode node, Void context)
         {
-            SplitSource splitSource = createSplitSource(node.getTable(), node.getAssignments(), Optional.empty());
+            SplitSource splitSource = createSplitSource(node.getId(), node.getTable(), node.getAssignments(), Optional.empty());
 
             splitSources.add(splitSource);
 
             return ImmutableMap.of(node.getId(), splitSource);
         }
 
-        private SplitSource createSplitSource(TableHandle table, Map<Symbol, ColumnHandle> assignments, Optional<Expression> filterPredicate)
+        private SplitSource createSplitSource(PlanNodeId tableScanNodeId, TableHandle table, Map<Symbol, ColumnHandle> assignments, Optional<Expression> filterPredicate)
         {
             List<DynamicFilters.Descriptor> dynamicFilters = filterPredicate
                     .map(DynamicFilters::extractDynamicFilters)
@@ -173,7 +173,7 @@ public class SplitSourceFactory
             DynamicFilter dynamicFilter = EMPTY;
             if (!dynamicFilters.isEmpty()) {
                 log.debug("Dynamic filters: %s", dynamicFilters);
-                dynamicFilter = dynamicFilterService.createDynamicFilter(session.getQueryId(), dynamicFilters, assignments);
+                dynamicFilter = dynamicFilterService.createDynamicFilter(session.getQueryId(), tableScanNodeId, dynamicFilters, assignments);
             }
 
             Expression nonDynamicFilter = filterConjuncts(filterPredicate.orElse(TRUE), expression -> !DynamicFilters.isDynamicFilter(expression));
@@ -260,7 +260,7 @@ public class SplitSourceFactory
         public Map<PlanNodeId, SplitSource> visitFilter(FilterNode node, Void context)
         {
             if (node.getSource() instanceof TableScanNode scan) {
-                SplitSource splitSource = createSplitSource(scan.getTable(), scan.getAssignments(), Optional.of(node.getPredicate()));
+                SplitSource splitSource = createSplitSource(scan.getId(), scan.getTable(), scan.getAssignments(), Optional.of(node.getPredicate()));
 
                 splitSources.add(splitSource);
 
