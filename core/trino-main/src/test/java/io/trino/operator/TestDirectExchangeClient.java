@@ -1108,6 +1108,55 @@ public class TestDirectExchangeClient
         assertThat(exchangeClient.getRunningClients()).hasSize(1);
     }
 
+    @Test
+    public void testScheduleWhenBufferIsUnbounded()
+    {
+        DataSize maxResponseSize = DataSize.of(8, Unit.MEGABYTE);
+
+        URI locationOne = URI.create("http://localhost:8080");
+        URI locationTwo = URI.create("http://localhost:8081");
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+
+        HttpPageBufferClient firstClient = createHttpPageBufferClient(processor, maxResponseSize, locationOne, new MockClientCallback());
+        HttpPageBufferClient secondClient = createHttpPageBufferClient(processor, maxResponseSize, locationTwo, new MockClientCallback());
+
+        // a large first response would use up any bounded budget, so the second client is scheduled only if the budget stays unlimited
+        firstClient.requestSucceeded(DataSize.of(1, Unit.PETABYTE).toBytes());
+        // an unlimited capacity times an even multiplier is the product that used to wrap negative
+        int evenMultiplier = 2;
+
+        // the query retry buffer always reports unlimited free capacity
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                new DeduplicatingDirectExchangeBuffer(
+                        scheduler,
+                        DataSize.of(1, Unit.MEGABYTE),
+                        RetryPolicy.QUERY,
+                        new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                        Optional.empty(),
+                        new QueryId("query"),
+                        Span.getInvalid(),
+                        createRandomExchangeId()),
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                evenMultiplier,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(processor, scheduler),
+                scheduler,
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {});
+        exchangeClient.getAllClients().putAll(Map.of(locationOne, firstClient, locationTwo, secondClient));
+        exchangeClient.getQueuedClients().addAll(ImmutableList.of(firstClient, secondClient));
+
+        int clientCount = exchangeClient.scheduleRequestIfNecessary();
+        assertThat(clientCount).isEqualTo(2);
+        assertThat(exchangeClient.getRunningClients()).hasSize(2);
+    }
+
     private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, HttpPageBufferClient.ClientCallback callback)
     {
         return new HttpPageBufferClient(
