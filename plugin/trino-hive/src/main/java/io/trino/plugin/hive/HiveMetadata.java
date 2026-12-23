@@ -594,8 +594,10 @@ public class HiveMetadata
                 }
             }
 
-            handle = handle.withAnalyzePartitionValues(list);
-            HivePartitionResult partitions = partitionManager.getPartitions(handle, list);
+            HivePartitionResult partitions = partitionManager.getPartitions(metastore, handle, list);
+            handle = handle.withAnalyzePartitionValues(partitions.getPartitionNames().orElseThrow().stream()
+                    .map(HivePartitionManager::extractPartitionValues)
+                    .collect(toImmutableList()));
             handle = partitionManager.applyPartitionResult(handle, partitions, alwaysTrue(), partitions.getPrepared());
         }
 
@@ -1719,7 +1721,6 @@ public class HiveMetadata
             if (handle.getAnalyzePartitionValues().isPresent()) {
                 partitionValuesList = handle.getAnalyzePartitionValues().get();
                 partitionNames = partitionValuesList.stream()
-                        // TODO (https://github.com/trinodb/trino/issues/15998) fix selective ANALYZE for table with non-canonical partition values
                         .map(partitionValues -> makePartitionName(partitionColumns, partitionValues))
                         .collect(toImmutableList());
             }

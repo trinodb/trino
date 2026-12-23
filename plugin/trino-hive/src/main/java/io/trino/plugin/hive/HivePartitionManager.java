@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.hive;
 
-import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -22,6 +21,7 @@ import com.google.inject.Inject;
 import io.trino.metastore.HivePartition;
 import io.trino.plugin.hive.metastore.SemiTransactionalHiveMetastore;
 import io.trino.plugin.hive.util.HiveBucketing.HiveBucketFilter;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
 import io.trino.spi.connector.ConnectorExpressionEvaluator.EvaluationResult;
@@ -35,18 +35,23 @@ import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.metastore.Partitions.unescapePathName;
 import static io.trino.plugin.hive.metastore.MetastoreUtil.computePartitionKeyFilter;
 import static io.trino.plugin.hive.metastore.MetastoreUtil.toPartitionName;
 import static io.trino.plugin.hive.util.HiveBucketing.getHiveBucketFilter;
 import static io.trino.plugin.hive.util.HiveUtil.parsePartitionValue;
+import static io.trino.spi.StandardErrorCode.INVALID_ANALYZE_PROPERTY;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public class HivePartitionManager
@@ -152,7 +157,7 @@ public class HivePartitionManager
         return new HivePartitionResult(partitionColumns, partitionNames, partitionsIterable, effectivePredicate, compactEffectivePredicate, tablePartitioning, bucketFilter, prepared);
     }
 
-    public HivePartitionResult getPartitions(ConnectorTableHandle tableHandle, List<List<String>> partitionValuesList)
+    public HivePartitionResult getPartitions(SemiTransactionalHiveMetastore metastore, ConnectorTableHandle tableHandle, List<List<String>> partitionValuesList)
     {
         HiveTableHandle hiveTableHandle = (HiveTableHandle) tableHandle;
         SchemaTableName tableName = hiveTableHandle.getSchemaTableName();
@@ -163,13 +168,38 @@ public class HivePartitionManager
                 .map(HiveColumnHandle::getName)
                 .collect(toImmutableList());
 
-        List<HivePartition> partitionList = partitionValuesList.stream()
-                .map(partitionValues -> toPartitionName(partitionColumnNames, partitionValues))
-                .map(partitionName -> parseValuesAndFilterPartition(tableName, partitionName, partitionColumns, TupleDomain.all(), _ -> true))
-                .map(partition -> partition.orElseThrow(() -> new VerifyException("partition must exist")))
-                .collect(toImmutableList());
+        // Stored partition names may be non-canonical (e.g. month=01 for an integer column), so requested partitions are matched by value
+        Map<Map<ColumnHandle, NullableValue>, String> requestedPartitions = new LinkedHashMap<>();
+        for (List<String> partitionValues : partitionValuesList) {
+            String partitionName = toPartitionName(partitionColumnNames, partitionValues);
+            requestedPartitions.putIfAbsent(parsePartition(tableName, partitionName, partitionColumns).getKeys(), partitionName);
+        }
 
-        return new HivePartitionResult(partitionColumns, Optional.empty(), partitionList, TupleDomain.all(), TupleDomain.all(), tablePartitioning, Optional.empty(), _ -> new EvaluationResult.NoResult());
+        List<HivePartition> partitionList = ImmutableList.of();
+        if (!requestedPartitions.isEmpty()) {
+            TupleDomain<HiveColumnHandle> requestedDomain = TupleDomain.columnWiseUnion(requestedPartitions.keySet().stream()
+                            .map(keys -> TupleDomain.fromFixedValues(keys).transformKeys(HiveColumnHandle.class::cast))
+                            .collect(toImmutableList()))
+                    .simplify(domainCompactionThreshold);
+            partitionList = getFilteredPartitionNames(metastore, tableName, partitionColumns, requestedDomain).stream()
+                    .map(partitionName -> parsePartition(tableName, partitionName, partitionColumns))
+                    .filter(partition -> requestedPartitions.containsKey(partition.getKeys()))
+                    .collect(toImmutableList());
+        }
+
+        Set<Map<ColumnHandle, NullableValue>> foundPartitions = partitionList.stream()
+                .map(HivePartition::getKeys)
+                .collect(toImmutableSet());
+        requestedPartitions.forEach((keys, partitionName) -> {
+            if (!foundPartitions.contains(keys)) {
+                throw new TrinoException(INVALID_ANALYZE_PROPERTY, format("Partition %s not found for %s", partitionName, tableName));
+            }
+        });
+
+        List<String> partitionNames = partitionList.stream()
+                .map(HivePartition::getPartitionId)
+                .collect(toImmutableList());
+        return new HivePartitionResult(partitionColumns, Optional.of(partitionNames), partitionList, TupleDomain.all(), TupleDomain.all(), tablePartitioning, Optional.empty(), _ -> new EvaluationResult.NoResult());
     }
 
     public HiveTableHandle applyPartitionResult(HiveTableHandle handle, HivePartitionResult partitions, Constraint constraint, ConnectorExpressionEvaluator.Prepared prepared)
