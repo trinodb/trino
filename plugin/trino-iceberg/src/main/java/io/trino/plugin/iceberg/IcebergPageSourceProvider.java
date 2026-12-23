@@ -33,7 +33,6 @@ import io.trino.orc.OrcCorruptionException;
 import io.trino.orc.OrcDataSource;
 import io.trino.orc.OrcDataSourceId;
 import io.trino.orc.OrcReader;
-import io.trino.orc.OrcReader.ProjectedLayout;
 import io.trino.orc.OrcReaderOptions;
 import io.trino.orc.OrcRecordReader;
 import io.trino.orc.TupleDomainOrcPredicate;
@@ -236,14 +235,12 @@ import static java.lang.Math.addExact;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
+import static java.util.Collections.nCopies;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 import static java.util.function.Predicate.not;
-import static java.util.stream.Collectors.groupingBy;
-import static java.util.stream.Collectors.mapping;
-import static java.util.stream.Collectors.toUnmodifiableList;
 import static org.apache.iceberg.FileContent.EQUALITY_DELETES;
 import static org.apache.iceberg.FileContent.POSITION_DELETES;
 import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
@@ -889,16 +886,10 @@ public class IcebergPageSourceProvider
                 }
             }
 
-            Map<Integer, List<List<Integer>>> projectionsByFieldId = columns.stream()
-                    .collect(groupingBy(
-                            IcebergColumnHandle::getBaseColumnId,
-                            mapping(IcebergColumnHandle::getPath, toUnmodifiableList())));
-
             List<IcebergColumnHandle> baseColumns = new ArrayList<>(columns.size());
             Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
             List<OrcColumn> fileReadColumns = new ArrayList<>(columns.size());
             List<Type> fileReadTypes = new ArrayList<>(columns.size());
-            List<ProjectedLayout> projectedLayouts = new ArrayList<>(columns.size());
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
             boolean appendRowNumberColumn = false;
 
@@ -936,9 +927,6 @@ public class IcebergPageSourceProvider
                         OrcColumn orcBaseColumn = requireNonNull(fileColumnsByIcebergId.get(rowIdColumn.getId()));
                         fileReadColumns.add(orcBaseColumn);
                         fileReadTypes.add(getFileReadType(rowIdColumn.getType(), typeManager));
-                        projectedLayouts.add(IcebergOrcProjectedLayout.createProjectedLayout(
-                                orcBaseColumn,
-                                projectionsByFieldId.getOrDefault(rowIdColumn.getId(), ImmutableList.of())));
                     }
                     transforms.transform(MergeRowIdTransform.create(
                             utf8Slice(inputFile.location().toString()),
@@ -979,9 +967,6 @@ public class IcebergPageSourceProvider
                         OrcColumn orcBaseColumn = requireNonNull(fileColumnsByIcebergId.get(baseColumn.getId()));
                         fileReadColumns.add(orcBaseColumn);
                         fileReadTypes.add(getFileReadType(baseColumn.getType(), typeManager));
-                        projectedLayouts.add(IcebergOrcProjectedLayout.createProjectedLayout(
-                                orcBaseColumn,
-                                projectionsByFieldId.get(baseColumn.getId())));
                     }
 
                     if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
@@ -1010,7 +995,7 @@ public class IcebergPageSourceProvider
             OrcRecordReader recordReader = reader.createRecordReader(
                     fileReadColumns,
                     fileReadTypes,
-                    projectedLayouts,
+                    nCopies(fileReadColumns.size(), fullyProjectedLayout()),
                     appendRowNumberColumn,
                     predicateBuilder.build(),
                     start,
@@ -1772,44 +1757,6 @@ public class IcebergPageSourceProvider
         }
         Object icebergValue = Conversions.fromByteBuffer(field.type(), buffer);
         return convertIcebergValueToTrino(field.type(), icebergValue);
-    }
-
-    private static class IcebergOrcProjectedLayout
-            implements ProjectedLayout
-    {
-        private final Map<Integer, ProjectedLayout> projectedLayoutForFieldId;
-
-        private IcebergOrcProjectedLayout(Map<Integer, ProjectedLayout> projectedLayoutForFieldId)
-        {
-            this.projectedLayoutForFieldId = ImmutableMap.copyOf(requireNonNull(projectedLayoutForFieldId, "projectedLayoutForFieldId is null"));
-        }
-
-        public static ProjectedLayout createProjectedLayout(OrcColumn root, List<List<Integer>> fieldIdDereferences)
-        {
-            if (fieldIdDereferences.stream().anyMatch(List::isEmpty)) {
-                return fullyProjectedLayout();
-            }
-
-            Map<Integer, List<List<Integer>>> dereferencesByField = fieldIdDereferences.stream()
-                    .collect(groupingBy(List::getFirst, mapping(sequence -> sequence.subList(1, sequence.size()), toUnmodifiableList())));
-
-            ImmutableMap.Builder<Integer, ProjectedLayout> fieldLayouts = ImmutableMap.builder();
-            for (OrcColumn nestedColumn : root.getNestedColumns()) {
-                Integer fieldId = getIcebergFieldId(nestedColumn);
-                if (dereferencesByField.containsKey(fieldId)) {
-                    fieldLayouts.put(fieldId, createProjectedLayout(nestedColumn, dereferencesByField.get(fieldId)));
-                }
-            }
-
-            return new IcebergOrcProjectedLayout(fieldLayouts.buildOrThrow());
-        }
-
-        @Override
-        public ProjectedLayout getFieldLayout(OrcColumn orcColumn)
-        {
-            int fieldId = getIcebergFieldId(orcColumn);
-            return projectedLayoutForFieldId.getOrDefault(fieldId, fullyProjectedLayout());
-        }
     }
 
     /**
