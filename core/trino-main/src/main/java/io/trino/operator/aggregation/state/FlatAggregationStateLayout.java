@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.function.GroupedAccumulatorState;
 
+import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Optional;
 
@@ -97,6 +98,18 @@ public final class FlatAggregationStateLayout
     }
 
     /**
+     * Returns where each state is in the row, in the order of the list given to {@link #create}.
+     */
+    public List<StatePlacement> placements()
+    {
+        ImmutableList.Builder<StatePlacement> placements = ImmutableList.builderWithExpectedSize(states.size());
+        for (int index = 0; index < states.size(); index++) {
+            placements.add(new StatePlacement(states.get(index), wideOffsets[index], narrowOffsets[index]));
+        }
+        return placements.build();
+    }
+
+    /**
      * Creates empty rows, each new row holding the initial value of every state.
      */
     public FlatStateRows createRows()
@@ -117,5 +130,28 @@ public final class FlatAggregationStateLayout
             flatStates.add(states.get(index).createGroupedFlatState(rows, wideOffsets[index], narrowOffsets[index]));
         }
         return flatStates.build();
+    }
+
+    /**
+     * Where a state is in the row: the offsets of its wide and narrow parts. Equal placements have
+     * the same state factory at the same offsets, so views generated for them are interchangeable.
+     */
+    public record StatePlacement(FlatStateFactory<?> factory, int wideOffset, int narrowOffset)
+    {
+        public StatePlacement
+        {
+            requireNonNull(factory, "factory is null");
+            checkArgument(wideOffset >= 0, "wideOffset is negative: %s", wideOffset);
+            checkArgument(narrowOffset >= 0, "narrowOffset is negative: %s", narrowOffset);
+        }
+
+        /**
+         * Generates a view class of the state at this placement, and returns its constructor (see
+         * {@link FlatStateFactory#generateViewConstructor}).
+         */
+        public MethodHandle generateViewConstructor()
+        {
+            return factory.generateViewConstructor(this);
+        }
     }
 }
