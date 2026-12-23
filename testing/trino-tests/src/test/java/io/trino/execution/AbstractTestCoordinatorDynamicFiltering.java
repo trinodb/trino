@@ -22,6 +22,7 @@ import io.trino.plugin.memory.MemoryPlugin;
 import io.trino.plugin.tpcds.TpcdsPlugin;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.Plugin;
+import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorContext;
@@ -516,7 +517,7 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
         assertQueryDynamicFilters(session, query, expectedColumnsCovered, collectedDomain -> assertThat(collectedDomain).isEqualTo(expectedTupleDomain));
     }
 
-    protected void assertQueryDynamicFilters(
+    protected QueryId assertQueryDynamicFilters(
             Session session,
             @Language("SQL") String query,
             Set<ColumnHandle> expectedColumnsCovered,
@@ -526,7 +527,7 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
         expectedCoordinatorDynamicFilterAssertion = expectedTupleDomainAssertion;
         expectedTableScanDynamicFilterAssertion = expectedTupleDomainAssertion;
 
-        computeActual(session, query);
+        return getDistributedQueryRunner().executeWithPlan(session, query).queryId();
     }
 
     private class TestingPlugin

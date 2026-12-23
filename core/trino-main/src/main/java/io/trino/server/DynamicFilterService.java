@@ -35,12 +35,17 @@ import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.join.JoinUtils;
+import io.trino.server.DynamicFilterWaitClassifier.Classification;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import io.trino.split.AdaptiveDynamicFilter;
+import io.trino.split.AdaptiveDynamicFilter.LazyDynamicFilter;
+import io.trino.split.AdaptiveDynamicFilter.Resolution;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SubPlan;
@@ -49,7 +54,9 @@ import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -78,13 +85,17 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.intersection;
 import static com.google.common.collect.Sets.union;
+import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.concurrent.MoreFutures.unmodifiableFuture;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.trino.SystemSessionProperties.getDynamicFilteringMaxWait;
+import static io.trino.SystemSessionProperties.getDynamicFilteringWaitPolicy;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
+import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
 import static io.trino.spi.connector.DynamicFilter.EMPTY;
 import static io.trino.spi.predicate.Domain.union;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
@@ -122,19 +133,33 @@ public class DynamicFilterService
                 .flatMap(plan -> getLazyDynamicFilters(plan).stream())
                 .collect(toImmutableSet());
 
+        // the dynamic filters each fragment produces, for the fragments that produce any
+        Map<PlanFragmentId, Set<DynamicFilterId>> fragmentDynamicFilters = fragmentedPlan.getAllFragments().stream()
+                .map(fragment -> Map.entry(fragment.getId(), getProducedDynamicFilters(fragment.getRoot())))
+                .filter(entry -> !entry.getValue().isEmpty())
+                .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+
         Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages = fragmentedPlan.getAllFragments().stream()
-                .flatMap(plan -> difference(getConsumedDynamicFilters(plan.getRoot()), getProducedDynamicFilters(plan.getRoot())).stream())
+                .flatMap(plan -> difference(getConsumedDynamicFilters(plan.getRoot()), fragmentDynamicFilters.getOrDefault(plan.getId(), ImmutableSet.of())).stream())
                 .collect(toImmutableSet());
 
         // register query only if it contains dynamic filters
         if (!dynamicFilters.isEmpty()) {
+            Optional<AdaptiveWait> adaptiveWait = Optional.empty();
+            if (isAdaptiveWait(session)) {
+                adaptiveWait = Optional.of(new AdaptiveWait(
+                        DynamicFilterWaitClassifier.classify(queryPlan),
+                        fragmentDynamicFilters,
+                        getProducedDynamicFilterTypes(queryPlan)));
+            }
             registerQuery(
                     session.getQueryId(),
                     session,
                     dynamicFilters,
                     lazyDynamicFilters,
                     replicatedDynamicFilters,
-                    dynamicFiltersConsumedByOtherStages);
+                    dynamicFiltersConsumedByOtherStages,
+                    adaptiveWait);
         }
     }
 
@@ -146,7 +171,11 @@ public class DynamicFilterService
             Set<DynamicFilterId> lazyDynamicFilters,
             Set<DynamicFilterId> replicatedDynamicFilters)
     {
-        registerQuery(queryId, session, dynamicFilters, lazyDynamicFilters, replicatedDynamicFilters, ImmutableSet.of());
+        Optional<AdaptiveWait> adaptiveWait = Optional.empty();
+        if (isAdaptiveWait(session)) {
+            adaptiveWait = Optional.of(new AdaptiveWait(Classification.EMPTY, ImmutableMap.of(), ImmutableMap.of()));
+        }
+        registerQuery(queryId, session, dynamicFilters, lazyDynamicFilters, replicatedDynamicFilters, ImmutableSet.of(), adaptiveWait);
     }
 
     private void registerQuery(
@@ -155,7 +184,8 @@ public class DynamicFilterService
             Set<DynamicFilterId> dynamicFilters,
             Set<DynamicFilterId> lazyDynamicFilters,
             Set<DynamicFilterId> replicatedDynamicFilters,
-            Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages)
+            Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages,
+            Optional<AdaptiveWait> adaptiveWait)
     {
         dynamicFilterContexts.putIfAbsent(queryId, new DynamicFilterContext(
                 session,
@@ -163,8 +193,15 @@ public class DynamicFilterService
                 lazyDynamicFilters,
                 replicatedDynamicFilters,
                 dynamicFiltersConsumedByOtherStages,
+                adaptiveWait,
                 maxSizePerFilter,
                 0));
+    }
+
+    private static boolean isAdaptiveWait(Session session)
+    {
+        // with task retries, stages start once their inputs finish, so the fixed wait applies
+        return getDynamicFilteringWaitPolicy(session) == ADAPTIVE && getRetryPolicy(session) != RetryPolicy.TASK;
     }
 
     public void registerQueryRetry(QueryId queryId, int attemptId)
@@ -269,15 +306,40 @@ public class DynamicFilterService
                 "Query %s retry attempt %s has not been registered with dynamic filter service",
                 queryId,
                 attemptId);
-        getSourceStageInnerLazyDynamicFilters(plan).forEach(filter ->
-                requireNonNull(context.getLazyDynamicFilters().get(filter), "Future not found").set(null));
+        getSourceStageInnerLazyDynamicFilters(plan).forEach(filter -> {
+            requireNonNull(context.getLazyDynamicFilters().get(filter), "Future not found").set(null);
+            context.dynamicFilterUnblocked(filter);
+        });
+    }
+
+    /**
+     * Under the adaptive wait policy, resolves the dynamic filters produced by the stage that are not collected yet as
+     * all, so that table scans stop waiting and workers get a final domain. The scheduler abandons the dynamic filters
+     * of a stage that finished without tasks.
+     */
+    public void abandonStageDynamicFilters(QueryId queryId, int attemptId, PlanFragmentId fragmentId)
+    {
+        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        if (context == null || attemptId < context.getAttemptId() || context.getAdaptiveWait().isEmpty()) {
+            // query has been removed or not registered (e.g. dynamic filtering is disabled),
+            // a newer attempt has already been triggered, or the fixed wait policy applies
+            return;
+        }
+        checkState(
+                attemptId == context.getAttemptId(),
+                "Query %s retry attempt %s has not been registered with dynamic filter service",
+                queryId,
+                attemptId);
+        context.abandonDynamicFilters(fragmentId);
     }
 
     public DynamicFilter createDynamicFilter(
             QueryId queryId,
+            PlanNodeId tableScanNodeId,
             List<DynamicFilters.Descriptor> dynamicFilterDescriptors,
             Map<Symbol, ColumnHandle> columnHandles)
     {
+        requireNonNull(tableScanNodeId, "tableScanNodeId is null");
         Multimap<DynamicFilterId, DynamicFilters.Descriptor> symbolsMap = extractSourceSymbols(dynamicFilterDescriptors);
         Set<DynamicFilterId> dynamicFilters = ImmutableSet.copyOf(symbolsMap.keySet());
         DynamicFilterContext context = dynamicFilterContexts.get(queryId);
@@ -298,7 +360,7 @@ public class DynamicFilterService
                 .map(probeSymbol -> requireNonNull(columnHandles.get(probeSymbol), () -> "Missing probe column for " + probeSymbol))
                 .collect(toImmutableSet());
 
-        return new DynamicFilter()
+        DynamicFilter coordinatorDynamicFilter = new DynamicFilter()
         {
             @Override
             public Set<ColumnHandle> getColumnsCovered()
@@ -364,6 +426,23 @@ public class DynamicFilterService
                 return dynamicFilter;
             }
         };
+
+        Optional<AdaptiveWait> adaptiveWait = context.getAdaptiveWait();
+        if (adaptiveWait.isEmpty()) {
+            return coordinatorDynamicFilter;
+        }
+        List<LazyDynamicFilter> lazyDynamicFilters = dynamicFilters.stream()
+                .filter(context.getLazyDynamicFilters()::containsKey)
+                .map(filterId -> new LazyDynamicFilter(
+                        filterId,
+                        adaptiveWait.get().classification().tier(tableScanNodeId, filterId),
+                        nonCancellationPropagating(context.getResolvedFuture(filterId))))
+                .collect(toImmutableList());
+        if (lazyDynamicFilters.isEmpty()) {
+            return coordinatorDynamicFilter;
+        }
+        Session session = context.getSession();
+        return new AdaptiveDynamicFilter(coordinatorDynamicFilter, lazyDynamicFilters, getDynamicFilteringMaxWait(session));
     }
 
     public void registerDynamicFilterConsumer(QueryId queryId, int attemptId, Set<DynamicFilterId> dynamicFilterIds, Consumer<Map<DynamicFilterId, Domain>> consumer)
@@ -464,7 +543,7 @@ public class DynamicFilterService
                 .whereIsInstanceOfAny(JoinNode.class, SemiJoinNode.class)
                 .findAll().stream()
                 .filter(JoinUtils::isBuildSideReplicated)
-                .flatMap(node -> getDynamicFiltersProducedInPlanNode(node).stream())
+                .flatMap(node -> getDynamicFilterSymbolsProducedInPlanNode(node).keySet().stream())
                 .collect(toImmutableSet());
     }
 
@@ -473,22 +552,34 @@ public class DynamicFilterService
         return PlanNodeSearcher.searchFrom(planNode)
                 .whereIsInstanceOfAny(JoinNode.class, SemiJoinNode.class, DynamicFilterSourceNode.class)
                 .findAll().stream()
-                .flatMap(node -> getDynamicFiltersProducedInPlanNode(node).stream())
+                .flatMap(node -> getDynamicFilterSymbolsProducedInPlanNode(node).keySet().stream())
                 .collect(toImmutableSet());
     }
 
-    private static Set<DynamicFilterId> getDynamicFiltersProducedInPlanNode(PlanNode planNode)
+    private static Map<DynamicFilterId, Type> getProducedDynamicFilterTypes(PlanNode planNode)
     {
-        if (planNode instanceof JoinNode joinNode) {
-            return joinNode.getDynamicFilters().keySet();
-        }
-        if (planNode instanceof SemiJoinNode semiJoinNode) {
-            return semiJoinNode.getDynamicFilterId().map(ImmutableSet::of).orElse(ImmutableSet.of());
-        }
-        if (planNode instanceof DynamicFilterSourceNode dynamicFilterSourceNode) {
-            return dynamicFilterSourceNode.getDynamicFilters().keySet();
-        }
-        throw new IllegalStateException("getDynamicFiltersProducedInPlanNode called with neither JoinNode nor SemiJoinNode");
+        ImmutableMap.Builder<DynamicFilterId, Type> types = ImmutableMap.builder();
+        PlanNodeSearcher.searchFrom(planNode)
+                .whereIsInstanceOfAny(JoinNode.class, SemiJoinNode.class, DynamicFilterSourceNode.class)
+                .findAll()
+                .forEach(node -> getDynamicFilterSymbolsProducedInPlanNode(node).forEach((filterId, symbol) -> types.put(filterId, symbol.type())));
+        return types.buildKeepingLast();
+    }
+
+    /**
+     * The dynamic filters the node produces, with the symbol each collects its values from: the build symbol of a
+     * join or semi join. Empty for a node that produces none.
+     */
+    static Map<DynamicFilterId, Symbol> getDynamicFilterSymbolsProducedInPlanNode(PlanNode planNode)
+    {
+        return switch (planNode) {
+            case JoinNode joinNode -> joinNode.getDynamicFilters();
+            case SemiJoinNode semiJoinNode -> semiJoinNode.getDynamicFilterId()
+                    .map(filterId -> ImmutableMap.of(filterId, semiJoinNode.getFilteringSourceJoinSymbol()))
+                    .orElse(ImmutableMap.of());
+            case DynamicFilterSourceNode dynamicFilterSourceNode -> dynamicFilterSourceNode.getDynamicFilters();
+            default -> ImmutableMap.of();
+        };
     }
 
     private static Set<DynamicFilterId> getConsumedDynamicFilters(PlanNode planNode)
@@ -669,6 +760,7 @@ public class DynamicFilterService
         // modifications @GuardedBy("this")
         private volatile boolean collected;
         private final SettableFuture<Domain> collectedDomainsFuture = SettableFuture.create();
+        private final SettableFuture<Resolution> resolvedFuture = SettableFuture.create();
 
         private DynamicFilterCollectionContext(boolean replicated, long domainSizeLimitInBytes)
         {
@@ -844,6 +936,7 @@ public class DynamicFilterService
                 if (collectedTaskCount != expectedTaskCount) {
                     return;
                 }
+                collected = true;
                 // run union one more time
                 unionSummaryDomainsIfNecessary(true);
 
@@ -857,15 +950,52 @@ public class DynamicFilterService
             completeCollection(result);
         }
 
+        /**
+         * Completes the collection with all, as if a task had reported all, unless the collection already completed.
+         */
+        public void abandon(Type type)
+        {
+            if (collected) {
+                return;
+            }
+            synchronized (this) {
+                if (collected) {
+                    return;
+                }
+                collected = true;
+                clearSummaryDomains();
+            }
+            completeCollection(Domain.all(type), Resolution.ABANDONED);
+        }
+
+        public void unblocked()
+        {
+            resolvedFuture.set(Resolution.UNBLOCKED);
+        }
+
         private void completeCollection(Domain result)
         {
-            collectionDuration.set(Duration.succinctNanos(System.nanoTime() - start));
+            completeCollection(result, Resolution.COLLECTED);
+        }
+
+        private void completeCollection(Domain result, Resolution resolution)
+        {
+            // only the completion that sets collected gets here, so it owns both the duration and the domain
+            collectionDuration.compareAndSet(null, Duration.succinctNanos(System.nanoTime() - start));
             collectedDomainsFuture.set(collapseConsecutiveValues(result));
+            // Consumers, such as the remote tasks that send the domain to workers, run within the set above.
+            // Resolving afterward lets a table scan waiting on this filter enumerate splits only once workers can get the domain first.
+            resolvedFuture.set(resolution);
         }
 
         public ListenableFuture<Domain> getCollectedDomainFuture()
         {
             return collectedDomainsFuture;
+        }
+
+        public ListenableFuture<Resolution> getResolvedFuture()
+        {
+            return resolvedFuture;
         }
 
         public Optional<Duration> getCollectionDuration()
@@ -880,6 +1010,7 @@ public class DynamicFilterService
         private final Set<DynamicFilterId> dynamicFilters;
         private final Set<DynamicFilterId> replicatedDynamicFilters;
         private final Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages;
+        private final Optional<AdaptiveWait> adaptiveWait;
         private final DataSize dynamicFilterSizeLimit;
         private final Map<DynamicFilterId, SettableFuture<Void>> lazyDynamicFilters;
         private final Map<DynamicFilterId, DynamicFilterCollectionContext> dynamicFilterCollectionContexts;
@@ -895,6 +1026,7 @@ public class DynamicFilterService
                 Set<DynamicFilterId> lazyDynamicFilters,
                 Set<DynamicFilterId> replicatedDynamicFilters,
                 Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages,
+                Optional<AdaptiveWait> adaptiveWait,
                 DataSize dynamicFilterSizeLimit,
                 int attemptId)
         {
@@ -905,6 +1037,7 @@ public class DynamicFilterService
                     .collect(toImmutableMap(identity(), _ -> SettableFuture.create()));
             this.replicatedDynamicFilters = requireNonNull(replicatedDynamicFilters, "replicatedDynamicFilters is null");
             this.dynamicFiltersConsumedByOtherStages = requireNonNull(dynamicFiltersConsumedByOtherStages, "dynamicFiltersConsumedByOtherStages is null");
+            this.adaptiveWait = requireNonNull(adaptiveWait, "adaptiveWait is null");
             this.dynamicFilterSizeLimit = requireNonNull(dynamicFilterSizeLimit, "dynamicFilterSizeLimit is null");
             ImmutableMap.Builder<DynamicFilterId, DynamicFilterCollectionContext> collectionContexts = ImmutableMap.builder();
             for (DynamicFilterId dynamicFilterId : dynamicFilters) {
@@ -927,6 +1060,7 @@ public class DynamicFilterService
                     lazyDynamicFilters.keySet(),
                     replicatedDynamicFilters,
                     dynamicFiltersConsumedByOtherStages,
+                    adaptiveWait,
                     dynamicFilterSizeLimit,
                     attemptId);
         }
@@ -1005,6 +1139,37 @@ public class DynamicFilterService
             return lazyDynamicFilters;
         }
 
+        private Optional<AdaptiveWait> getAdaptiveWait()
+        {
+            return adaptiveWait;
+        }
+
+        private ListenableFuture<Resolution> getResolvedFuture(DynamicFilterId dynamicFilterId)
+        {
+            DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
+            verify(collectionContext != null, "collectionContext is missing for %s", dynamicFilterId);
+            return collectionContext.getResolvedFuture();
+        }
+
+        private void dynamicFilterUnblocked(DynamicFilterId dynamicFilterId)
+        {
+            DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
+            verify(collectionContext != null, "collectionContext is missing for %s", dynamicFilterId);
+            collectionContext.unblocked();
+        }
+
+        private void abandonDynamicFilters(PlanFragmentId fragmentId)
+        {
+            AdaptiveWait wait = adaptiveWait.orElseThrow();
+            for (DynamicFilterId filterId : wait.fragmentDynamicFilters().getOrDefault(fragmentId, ImmutableSet.of())) {
+                DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(filterId);
+                Type type = wait.dynamicFilterTypes().get(filterId);
+                if (collectionContext != null && type != null) {
+                    collectionContext.abandon(type);
+                }
+            }
+        }
+
         private Set<DynamicFilterId> getReplicatedDynamicFilters()
         {
             return replicatedDynamicFilters;
@@ -1030,6 +1195,24 @@ public class DynamicFilterService
         private boolean isTaskRetriesEnabled()
         {
             return getRetryPolicy(session) == RetryPolicy.TASK;
+        }
+    }
+
+    /**
+     * What the adaptive wait policy knows about a query: the wait tier of each scan and dynamic filter, and the
+     * dynamic filters each fragment produces, with their types, to resolve them when the producing stage
+     * finishes without tasks.
+     */
+    private record AdaptiveWait(
+            Classification classification,
+            Map<PlanFragmentId, Set<DynamicFilterId>> fragmentDynamicFilters,
+            Map<DynamicFilterId, Type> dynamicFilterTypes)
+    {
+        private AdaptiveWait
+        {
+            requireNonNull(classification, "classification is null");
+            fragmentDynamicFilters = ImmutableMap.copyOf(fragmentDynamicFilters);
+            dynamicFilterTypes = ImmutableMap.copyOf(dynamicFilterTypes);
         }
     }
 

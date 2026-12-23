@@ -739,6 +739,7 @@ public class TestHttpRemoteTask
         dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId1, df1)),
                 ImmutableMap.of(symbol1, handle1));
 
@@ -794,6 +795,7 @@ public class TestHttpRemoteTask
         dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId1, df1)),
                 ImmutableMap.of(symbol1, handle1));
 
@@ -850,6 +852,7 @@ public class TestHttpRemoteTask
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, df1),
                         new DynamicFilters.Descriptor(filterId2, df2)),
@@ -927,6 +930,7 @@ public class TestHttpRemoteTask
             dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
             DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                     queryId,
+                    new PlanNodeId("scan"),
                     ImmutableList.of(new DynamicFilters.Descriptor(filterId, df)),
                     ImmutableMap.of(symbol, handle));
 
@@ -982,6 +986,7 @@ public class TestHttpRemoteTask
             dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
             DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                     queryId,
+                    new PlanNodeId("scan"),
                     ImmutableList.of(new DynamicFilters.Descriptor(filterId, df)),
                     ImmutableMap.of(symbol, handle));
 
@@ -1045,6 +1050,7 @@ public class TestHttpRemoteTask
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, df1),
                         new DynamicFilters.Descriptor(filterId2, df2)),
