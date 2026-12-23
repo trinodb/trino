@@ -69,9 +69,13 @@ public class DirectExchangeClient
     private final boolean acknowledgePages;
     private final HttpClient httpClient;
     private final Optional<ExchangeTransportClient> transportClient;
-    // shared by the streams of all locations, when pages are streamed
+    // shared by the streams of all locations, when pages are streamed, or by the clients of all sources of a merge
     @Nullable
     private final ExchangeCreditController creditController;
+    // a client of a merge reads one source, and reports to the shared controller when the merge takes a head page from it
+    private final boolean mergeSource;
+    @Nullable
+    private volatile StreamingPageBufferClient mergeSourceClient;
     // a deduplicating buffer bounds its memory by spilling, so credit is released when it takes the pages
     private final boolean releaseCreditOnAdd;
     private final ScheduledExecutorService scheduledExecutor;
@@ -140,6 +144,7 @@ public class DirectExchangeClient
                 httpClient,
                 Optional.empty(),
                 DataSize.ofBytes(0),
+                Optional.empty(),
                 scheduledExecutor,
                 memoryContext,
                 pageBufferClientCallbackExecutor,
@@ -149,6 +154,8 @@ public class DirectExchangeClient
     /**
      * @param transportClient streams the pages of each location, instead of pulling them with requests
      * @param maxStreamedBytes the memory budget of the streams, when pages are streamed
+     * @param mergeCreditController the credit controller shared by the clients of all sources of a merge, when pages
+     *         are streamed; the client then reads one source, and uses this budget instead of its own
      */
     DirectExchangeClient(
             String selfAddress,
@@ -162,6 +169,7 @@ public class DirectExchangeClient
             HttpClient httpClient,
             Optional<ExchangeTransportClient> transportClient,
             DataSize maxStreamedBytes,
+            Optional<ExchangeCreditController> mergeCreditController,
             ScheduledExecutorService scheduledExecutor,
             LocalMemoryContext memoryContext,
             Executor pageBufferClientCallbackExecutor,
@@ -179,7 +187,14 @@ public class DirectExchangeClient
         this.httpClient = httpClient;
         this.transportClient = requireNonNull(transportClient, "transportClient is null");
         requireNonNull(maxStreamedBytes, "maxStreamedBytes is null");
-        if (transportClient.isPresent()) {
+        requireNonNull(mergeCreditController, "mergeCreditController is null");
+        checkArgument(mergeCreditController.isEmpty() || transportClient.isPresent(), "only streamed pages take credit from a merge");
+        mergeSource = mergeCreditController.isPresent();
+        if (mergeSource) {
+            creditController = mergeCreditController.get();
+            releaseCreditOnAdd = false;
+        }
+        else if (transportClient.isPresent()) {
             creditController = ExchangeCreditController.createUnordered(maxStreamedBytes.toBytes());
             releaseCreditOnAdd = buffer instanceof DeduplicatingDirectExchangeBuffer;
         }
@@ -234,6 +249,7 @@ public class DirectExchangeClient
         checkArgument(!allClients.containsKey(location), "location already exist: %s", location);
 
         checkState(!noMoreLocations, "No more locations already set");
+        checkState(!mergeSource || allClients.isEmpty(), "a client of a merge reads one source");
         buffer.addTask(taskId);
         if (transportClient.isPresent()) {
             StreamingPageBufferClient client = new StreamingPageBufferClient(
@@ -250,6 +266,9 @@ public class DirectExchangeClient
                     scheduledExecutor,
                     pageBufferClientCallbackExecutor);
             allClients.put(location, client);
+            if (mergeSource) {
+                mergeSourceClient = client;
+            }
             client.start();
             return;
         }
@@ -315,15 +334,24 @@ public class DirectExchangeClient
 
         Slice page = buffer.pollPage();
 
+        StreamingPageBufferClient mergeSourceClient = this.mergeSourceClient;
         if (page == null) {
+            if (mergeSourceClient != null) {
+                // the merge polls a source only while it holds no head page from it, so an empty poll means the source needs one
+                mergeSourceClient.headNeeded();
+            }
             return null;
         }
 
-        if (creditController != null && !releaseCreditOnAdd) {
+        // updating retained memory might be expensive, therefore it needs to be updated outside of exclusive lock
+        // it is updated before the credit is released, so the clients of a merge never charge the page and the credit it frees at once
+        updateRetainedMemory();
+        if (mergeSourceClient != null) {
+            mergeSourceClient.pagesConsumed(page.length());
+        }
+        else if (creditController != null && !releaseCreditOnAdd) {
             creditController.pagesConsumed(page.length());
         }
-        // updating retained memory might be expensive, therefore it needs to be updated outside of exclusive lock
-        updateRetainedMemory();
         scheduleRequestIfNecessary();
 
         // Return the page even if the client is closed.
@@ -345,7 +373,7 @@ public class DirectExchangeClient
         }
         closed = true;
 
-        if (creditController != null) {
+        if (creditController != null && !mergeSource) {
             // the credit the clients release as they close goes to no other client
             creditController.setMemoryBudget(0);
         }
@@ -532,6 +560,11 @@ public class DirectExchangeClient
 
     private long reservedBytes()
     {
+        if (mergeSource) {
+            // the controller is shared by the clients of all sources of the merge, so each charges the credit of its own stream
+            StreamingPageBufferClient mergeSourceClient = this.mergeSourceClient;
+            return mergeSourceClient == null ? 0 : mergeSourceClient.getReservedBytes();
+        }
         if (creditController == null) {
             return 0;
         }
@@ -553,7 +586,13 @@ public class DirectExchangeClient
         if (bytes == 0) {
             return false;
         }
-        creditController.pagesConsumed(bytes);
+        StreamingPageBufferClient mergeSourceClient = this.mergeSourceClient;
+        if (mergeSourceClient != null) {
+            mergeSourceClient.pagesConsumed(bytes);
+        }
+        else {
+            creditController.pagesConsumed(bytes);
+        }
         return true;
     }
 

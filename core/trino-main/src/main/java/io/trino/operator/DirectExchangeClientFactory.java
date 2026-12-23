@@ -199,6 +199,30 @@ public class DirectExchangeClientFactory
             TaskFailureListener taskFailureListener,
             RetryPolicy retryPolicy)
     {
+        return get(queryId, exchangeId, parentSpan, memoryContext, taskFailureListener, retryPolicy, Optional.empty());
+    }
+
+    @Override
+    public Optional<ExchangeCreditController> createMergeCreditController()
+    {
+        // pulled pages take no credit
+        if (transportClient.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(ExchangeCreditController.createOrdered(maxBufferedBytes.toBytes()));
+    }
+
+    @Override
+    public DirectExchangeClient get(
+            QueryId queryId,
+            ExchangeId exchangeId,
+            Span parentSpan,
+            LocalMemoryContext memoryContext,
+            TaskFailureListener taskFailureListener,
+            RetryPolicy retryPolicy,
+            Optional<ExchangeCreditController> mergeCreditController)
+    {
+        requireNonNull(mergeCreditController, "mergeCreditController is null");
         @SuppressWarnings("resource")
         DirectExchangeBuffer buffer = switch (retryPolicy) {
             case TASK -> throw new UnsupportedOperationException();
@@ -226,6 +250,7 @@ public class DirectExchangeClientFactory
                 httpClient,
                 transportClient,
                 maxBufferedBytes,
+                mergeCreditController.filter(_ -> transportClient.isPresent()),
                 scheduler,
                 memoryContext,
                 pageBufferClientCallbackExecutor,

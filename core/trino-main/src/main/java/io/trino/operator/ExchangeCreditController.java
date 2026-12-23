@@ -79,7 +79,7 @@ import static java.util.Objects.requireNonNull;
  * while the two exceptions above still apply to any positive budget.
  */
 @ThreadSafe
-final class ExchangeCreditController
+public final class ExchangeCreditController
 {
     private static final long MIN_EAGER_WINDOW = 512 * 1024;
     private static final long MAX_EAGER_WINDOW = 4 * 1024 * 1024;
@@ -586,6 +586,20 @@ final class ExchangeCreditController
                 grants = schedule();
             }
             send(grants);
+        }
+
+        /**
+         * Credit granted to this stream and not yet used by received pages, which is zero once
+         * the stream finished. The reserved bytes of the controller are the sum over its streams.
+         */
+        public long getReservedBytes()
+        {
+            synchronized (ExchangeCreditController.this) {
+                if (finished) {
+                    return 0;
+                }
+                return outstandingBytes();
+            }
         }
 
         /**

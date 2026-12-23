@@ -287,6 +287,38 @@ public class TestStreamingPageBufferClient
     }
 
     @Test
+    public void testRedirectReleasesCreditCharge()
+            throws Exception
+    {
+        // the node restarted, and never sends the pages the client granted the old instance credit for; the ordered
+        // controller of a merge grants nothing until the new instance announces a page, so the released credit is no
+        // longer charged once the client moves to the new instance
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        PartitionedOutputBuffer buffer = createBuffer();
+        Producer producer = transport.addProducer(LOCATION, buffer, BUFFER_ID, NODE_INSTANCE_ID);
+        ExchangeCreditController creditController = ExchangeCreditController.createOrdered(DataSize.of(32, MEGABYTE).toBytes());
+        List<Long> charges = new CopyOnWriteArrayList<>();
+        TestingClientCallback callback = new TestingClientCallback();
+        StreamingPageBufferClient client = createClient(transport, ABORT, new Duration(1, MINUTES), creditController, () -> charges.add(creditController.getReservedBytes()), callback);
+
+        client.start();
+        assertEventually(() -> assertThat(client.getStatus().getHttpRequestState()).isEqualTo("streaming"));
+        producer.restartNode("restarted");
+        producer.resetInNextPageBatch(0);
+        buffer.enqueue(0, FIRST_PAGES);
+        buffer.setNoMorePages();
+        callback.awaitDone();
+
+        assertThat(callback.finished.isDone()).isTrue();
+        assertThat(callback.pages).containsExactlyElementsOf(FIRST_PAGES);
+        // the credit for the old instance's page, its release, and the credit for the new instance's page
+        long pageBytes = FIRST_PAGES.getFirst().length();
+        assertThat(charges).containsSubsequence(pageBytes, 0L, pageBytes);
+        client.close();
+        transport.close();
+    }
+
+    @Test
     public void testSlowConsumerKeepsStreamAlive()
             throws Exception
     {
