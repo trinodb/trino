@@ -336,6 +336,11 @@
                                     <justification>New Slice API</justification>
                                 </item>
                                 <item>
+                                    <code>java.method.addedToInterface</code>
+                                    <new>method io.trino.spi.PageSortBuffer io.trino.spi.PageSorter::createSortBuffer(java.util.List&lt;io.trino.spi.type.Type&gt;, java.util.List&lt;java.lang.Integer&gt;, java.util.List&lt;io.trino.spi.connector.SortOrder&gt;)</new>
+                                    <justification>PageSorter is implemented by the engine, not by plugins</justification>
+                                </item>
+                                <item>
                                     <code>java.method.visibilityIncreased</code>
                                     <old>method java.lang.String io.trino.spi.type.Timestamps::formatTimestamp(int, long, int)</old>
                                     <new>method java.lang.String io.trino.spi.type.Timestamps::formatTimestamp(int, long, int)</new>

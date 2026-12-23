@@ -17,14 +17,14 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.PageSortBuffer;
 import io.trino.spi.PageSorter;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
+import jakarta.annotation.Nullable;
 
-import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -43,9 +43,10 @@ public class SortBuffer
     private final List<Integer> sortFields;
     private final List<SortOrder> sortOrders;
     private final PageSorter pageSorter;
-    private final List<Page> pages = new ArrayList<>();
 
-    private long usedMemoryBytes;
+    // null when the buffer has no rows
+    @Nullable
+    private PageSortBuffer pageSortBuffer;
     private int rowCount;
 
     public SortBuffer(
@@ -65,25 +66,30 @@ public class SortBuffer
 
     public long getRetainedBytes()
     {
-        return INSTANCE_SIZE + usedMemoryBytes;
+        return INSTANCE_SIZE + usedMemoryBytes();
     }
 
     public boolean isEmpty()
     {
-        return pages.isEmpty();
+        return pageSortBuffer == null;
     }
 
     public boolean canAdd(Page page)
     {
-        return (usedMemoryBytes < maxMemoryBytes) &&
+        return (usedMemoryBytes() < maxMemoryBytes) &&
                 ((((long) rowCount) + page.getPositionCount()) <= Integer.MAX_VALUE);
     }
 
-    public void add(Page page, long retainedSizeInBytes)
+    public void add(Page page)
     {
         checkState(canAdd(page), "page buffer is full");
-        pages.add(page);
-        usedMemoryBytes += retainedSizeInBytes;
+        if (page.getPositionCount() == 0) {
+            return;
+        }
+        if (pageSortBuffer == null) {
+            pageSortBuffer = pageSorter.createSortBuffer(types, sortFields, sortOrders);
+        }
+        pageSortBuffer.addPage(page);
         rowCount = addExact(rowCount, page.getPositionCount());
     }
 
@@ -99,18 +105,25 @@ public class SortBuffer
 
     public void flushTo(Consumer<Page> consumer)
     {
-        checkState(!pages.isEmpty(), "page buffer is empty");
+        checkState(!isEmpty(), "page buffer is empty");
 
-        Iterator<Page> sortedPages = pageSorter.sort(types, pages, sortFields, sortOrders, rowCount);
-        sortedPages.forEachRemaining(consumer);
+        // if this fails, the sorted buffer is kept, and accepts no more rows, until the writer is rolled back
+        pageSortBuffer.sort().forEachRemaining(consumer);
 
         clear();
     }
 
     public void clear()
     {
-        pages.clear();
+        pageSortBuffer = null;
         rowCount = 0;
-        usedMemoryBytes = 0;
+    }
+
+    private long usedMemoryBytes()
+    {
+        if (pageSortBuffer == null) {
+            return 0;
+        }
+        return pageSortBuffer.getRetainedSizeInBytes();
     }
 }
