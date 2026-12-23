@@ -67,6 +67,7 @@ import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -85,15 +86,19 @@ import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.supportsRawRead;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.TestingConnectorSession.SESSION;
@@ -385,6 +390,40 @@ public class TestColumnarFilterCompiler
         assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, -1, ComparisonOperator.LESS_THAN_OR_EQUAL, 1, 3);
         assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, -1, ComparisonOperator.LESS_THAN_OR_EQUAL, Integer.MAX_VALUE, 5);
         assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, 10, ComparisonOperator.LESS_THAN_OR_EQUAL, 5, 0);
+    }
+
+    @Test
+    public void testEmptyVarcharComparison()
+    {
+        ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        Type type = createVarcharType(5);
+        Reference column = new Reference(type, "$col_0");
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(type, "$col_0"), 0);
+
+        // a comparison with '' has the same template key as this one, but must not use its template
+        Expression equalToValue = comparison(ComparisonOperator.EQUAL, column, new Constant(type, utf8Slice("x")));
+        assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, equalToValue, layout).orElseThrow().get()).isNotInstanceOf(EmptyVarcharColumnarFilter.class);
+
+        Constant empty = new Constant(type, EMPTY_SLICE);
+        for (Expression equal : ImmutableList.of(comparison(ComparisonOperator.EQUAL, column, empty), comparison(ComparisonOperator.EQUAL, empty, column))) {
+            assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, equal, layout).orElseThrow().get()).isExactlyInstanceOf(EmptyVarcharColumnarFilter.class);
+            Expression notEqual = IrExpressions.not(FUNCTION_RESOLUTION.getMetadata(), CHAR_VARCHAR_COERCION, equal);
+            assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, notEqual, layout).orElseThrow().get()).isExactlyInstanceOf(EmptyVarcharColumnarFilter.Negated.class);
+        }
+
+        // IS NOT DISTINCT FROM has a result for null, so it is not the same filter
+        Expression identical = comparison(ComparisonOperator.IDENTICAL, column, empty);
+        assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, identical, layout).orElseThrow().get()).isNotInstanceOf(EmptyVarcharColumnarFilter.class);
+
+        // the filter covers only varchar, so other types keep the general path
+        Type charType = createCharType(5);
+        Expression charEqual = comparison(ComparisonOperator.EQUAL, new Reference(charType, "$col_0"), new Constant(charType, EMPTY_SLICE));
+        assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, charEqual, ImmutableMap.of(new Symbol(charType, "$col_0"), 0)).orElseThrow().get())
+                .isNotInstanceOf(EmptyVarcharColumnarFilter.class);
+
+        // the filter reads the offsets of a column, and the result of a function has no columnar filter at all
+        Expression trimmedEqual = comparison(ComparisonOperator.EQUAL, call(FUNCTION_RESOLUTION.resolveFunction("trim", fromTypes(type)), column), empty);
+        assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, trimmedEqual, layout)).isEmpty();
     }
 
     @Test

@@ -19,6 +19,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 
 import static io.trino.spi.block.Bitmap.getBits;
+import static io.trino.sql.gen.columnar.ColumnarFilterUtils.bit;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
@@ -117,11 +118,6 @@ public class BooleanColumnarFilter
             outputCount += ((bit(values, rawOffset + position) ^ negated) & valid) | (selectNulls & (valid ^ 1));
         }
         return outputCount;
-    }
-
-    private static int bit(long[] words, int index)
-    {
-        return (int) (words[index >>> 6] >>> index) & 1;
     }
 
     /**

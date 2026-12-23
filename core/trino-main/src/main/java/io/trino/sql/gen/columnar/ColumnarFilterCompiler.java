@@ -65,6 +65,7 @@ import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewr
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.gen.columnar.EmptyVarcharColumnarFilter.isEmptyVarcharComparison;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isBooleanReferenceOrFalse;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
 import static io.trino.sql.gen.columnar.IsNotNullColumnarFilter.createIsNotNullColumnarFilter;
@@ -241,6 +242,7 @@ public class ColumnarFilterCompiler
             Expression operand = negated ? ((Call) filter).arguments().getFirst() : filter;
             // Generators receive the whole filter as the template key, so a negated filter never shares a template with its argument
             return switch (operand) {
+                case Call call when isEmptyVarcharComparison(call) -> Optional.of(negated ? EmptyVarcharColumnarFilter.Negated.class : EmptyVarcharColumnarFilter.class);
                 case Call call when !isNotExpression(call) -> Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), negated, layout, functionManager).generateColumnarFilter(filterTemplates, filter));
                 case IsNull isNull -> Optional.of(negated ? createIsNotNullColumnarFilter(isNull) : createIsNullColumnarFilter(isNull));
                 // a lower and an upper bound on one column, paired by SameColumnRange.fuseTerms, run as one kernel
