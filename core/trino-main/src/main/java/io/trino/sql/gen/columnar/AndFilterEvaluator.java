@@ -37,10 +37,10 @@ public final class AndFilterEvaluator
     public static Optional<Supplier<FilterEvaluator>> createAndExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
     {
         checkArgument(logical.operator() == Logical.Operator.AND, "logical %s should be AND", logical);
+        checkArgument(logical.terms().size() >= 2, "AND expression %s should have at least 2 arguments", logical);
 
-        List<Expression> terms = logical.terms();
-        checkArgument(terms.size() >= 2, "AND expression %s should have at least 2 arguments", logical);
-
+        // both bounds of a range on one column become a single kernel, see SameColumnRange
+        List<Expression> terms = SameColumnRange.fuseTerms(logical.terms());
         ImmutableList.Builder<Supplier<FilterEvaluator>> builder = ImmutableList.builderWithExpectedSize(terms.size());
         for (Expression expression : terms) {
             Optional<Supplier<FilterEvaluator>> subExpressionEvaluator = FilterEvaluator.createColumnarFilterEvaluator(charVarcharCoercion, expression, layout, compiler, filterReorderingEnabled, dynamicFilter);
@@ -50,7 +50,10 @@ public final class AndFilterEvaluator
             builder.add(subExpressionEvaluator.get());
         }
         List<Supplier<FilterEvaluator>> subExpressionEvaluators = builder.build();
-        boolean reorderingSafe = filterReorderingEnabled && isReorderingSafe(compiler.getPlannerContext(), charVarcharCoercion, terms);
+        if (subExpressionEvaluators.size() == 1) {
+            return Optional.of(subExpressionEvaluators.getFirst());
+        }
+        boolean reorderingSafe = filterReorderingEnabled && isReorderingSafe(compiler.getPlannerContext(), charVarcharCoercion, logical.terms());
         return Optional.of(() -> {
             FilterEvaluator[] filterEvaluators = new FilterEvaluator[subExpressionEvaluators.size()];
             for (int i = 0; i < filterEvaluators.length; i++) {

@@ -65,6 +65,7 @@ import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.columnar.ColumnarFilter;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
+import io.trino.sql.gen.columnar.ColumnarFilterEvaluator;
 import io.trino.sql.gen.columnar.FilterEvaluator;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.ComparisonOperator;
@@ -129,6 +130,7 @@ import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.IrExpressions.constantNull;
+import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.DataProviders.cartesianProduct;
@@ -648,6 +650,48 @@ public class TestColumnarFilters
                 new Reference(INTEGER, COL_INT_C));
         assertThatColumnarFilterEvaluationIsSupported(betweenFilter);
         verifyFilter(inputPages, betweenFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testSameColumnRange(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+
+        // constant <= col AND col < constant is one kernel over the column, not two filters
+        Expression rangeFilter = and(
+                comparison(LESS_THAN_OR_EQUAL, new Constant(INTEGER, CONSTANT - 5), new Reference(INTEGER, COL_INT_A)),
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)));
+        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        verifyFilter(inputPages, rangeFilter);
+
+        // greater-than forms and upper-bound-first order fuse to the same single evaluator
+        rangeFilter = and(
+                comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 250L)),
+                comparison(GREATER_THAN, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 10L)));
+        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        verifyFilter(inputPages, rangeFilter);
+
+        // contradictory (low > high) and degenerate (low == high) ranges
+        Expression contradictoryRangeFilter = and(
+                comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)),
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT - 5)));
+        assertThat(createFilterEvaluator(contradictoryRangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        verifyFilter(inputPages, contradictoryRangeFilter);
+
+        Expression degenerateRangeFilter = and(
+                comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)),
+                comparison(LESS_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)));
+        assertThat(createFilterEvaluator(degenerateRangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        verifyFilter(inputPages, degenerateRangeFilter);
+
+        // inside a wider conjunction the pair is fused and the other terms keep their own kernels
+        Expression mixedFilter = and(
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT)),
+                comparison(LESS_THAN_OR_EQUAL, new Constant(INTEGER, CONSTANT - 5), new Reference(INTEGER, COL_INT_A)),
+                comparison(EQUAL, new Reference(INTEGER, COL_INT_C), new Constant(INTEGER, CONSTANT)),
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)));
+        verifyFilter(inputPages, mixedFilter);
     }
 
     @ParameterizedTest
@@ -1436,6 +1480,11 @@ public class TestColumnarFilters
         for (int channel = 0; channel < types.size(); channel++) {
             assertBlockEquals(types.get(channel), actual.getBlock(channel), expected.getBlock(channel));
         }
+    }
+
+    private static FilterEvaluator createFilterEvaluator(Expression filter)
+    {
+        return createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, filter, LAYOUT, COMPILER, true, false).orElseThrow().get();
     }
 
     private static void assertThatColumnarFilterEvaluationIsSupported(Expression filterExpression)

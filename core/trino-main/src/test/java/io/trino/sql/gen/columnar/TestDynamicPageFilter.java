@@ -710,8 +710,8 @@ public class TestDynamicPageFilter
             continuous.add(i);
         }
         assertGeneratedFromExpression(BIGINT, Domain.create(ValueSet.copyOf(BIGINT, continuous), false));
-        // ranges
-        assertGeneratedFromExpression(BIGINT, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1L, true, 100L, true)), false));
+        // both bounds of a range are one filter
+        assertThat(buildCounts(BIGINT, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1L, true, 100L, true)), false))).isEqualTo(new Counts(0, 1));
         // floating point
         assertGeneratedFromExpression(DOUBLE, Domain.create(ValueSet.copyOf(DOUBLE, randomValues(DOUBLE, 100, random)), false));
         // all values but null

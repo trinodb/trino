@@ -96,6 +96,7 @@ public sealed interface FilterEvaluator
                 yield createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
             }
             case IsNull isNull -> createIsNullExpressionEvaluator(charVarcharCoercion, compiler, isNull, layout, dynamicFilter);
+            case Logical logical when SameColumnRange.isFusedRange(logical) -> createReferenceExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, dynamicFilter);
             case Logical logical when logical.operator() == Logical.Operator.AND -> createAndExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, filterReorderingEnabled, dynamicFilter);
             case Logical logical when logical.operator() == Logical.Operator.OR -> createOrExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, filterReorderingEnabled, dynamicFilter);
             case In in -> createInExpressionEvaluator(charVarcharCoercion, compiler, in, layout, dynamicFilter);
