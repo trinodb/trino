@@ -18,10 +18,17 @@ import io.airlift.slice.SliceOutput;
 
 import java.util.Optional;
 
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+import static java.lang.Math.max;
+
 public class DictionaryBlockEncoding
         implements BlockEncoding
 {
     public static final String NAME = "DICTIONARY";
+
+    // if the flattened block could be larger than this, add up its exact size instead of
+    // estimating it from the average entry
+    private static final long EXACT_SIZE_THRESHOLD_IN_BYTES = 256L * 1024 * 1024;
 
     @Override
     public String getName()
@@ -70,8 +77,38 @@ public class DictionaryBlockEncoding
         int[] ids = new int[positionCount];
         sliceInput.readInts(ids);
 
+        if (shouldKeepDictionary(dictionaryBlock, ids)) {
+            return DictionaryBlock.create(positionCount, dictionaryBlock, ids);
+        }
+
         // flatten the dictionary
         return dictionaryBlock.copyPositions(ids, 0, ids.length);
+    }
+
+    /**
+     * Returns true if the dictionary and its ids are smaller than the flattened block, and the
+     * flattened block would exceed the default maximum page size.
+     */
+    private static boolean shouldKeepDictionary(Block dictionary, int[] ids)
+    {
+        long dictionarySize = dictionary.getSizeInBytes();
+        long limit = max(DEFAULT_MAX_PAGE_SIZE_IN_BYTES, dictionarySize + (long) Integer.BYTES * ids.length);
+
+        // no entry is larger than the whole dictionary
+        long maxFlattenedSize = dictionarySize * ids.length;
+        if (maxFlattenedSize <= EXACT_SIZE_THRESHOLD_IN_BYTES) {
+            return maxFlattenedSize / dictionary.getPositionCount() > limit;
+        }
+
+        // the average hides a large entry that most positions reference
+        long flattenedSize = 0;
+        for (int id : ids) {
+            flattenedSize += dictionary.getRegionSizeInBytes(id, 1);
+            if (flattenedSize > limit) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

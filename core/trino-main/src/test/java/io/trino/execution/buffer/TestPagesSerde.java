@@ -394,6 +394,12 @@ public class TestPagesSerde
             Slice serializedDictionary = serializer.serialize(dictionaryPage);
             assertThat(getSerializedPagePositionCount(serializedDictionary)).isEqualTo(positionCount);
             assertThat(serializedDictionary.length()).isLessThan(400_000);
+
+            Page deserializedDictionary = deserializer.deserialize(serializedDictionary);
+            assertThat(deserializedDictionary.getPositionCount()).isEqualTo(positionCount);
+            assertThat(deserializedDictionary.getBlock(0)).isInstanceOf(DictionaryBlock.class);
+            assertBlockEquals(VARCHAR, ((DictionaryBlock) deserializedDictionary.getBlock(0)).getDictionary(), dictionary);
+            assertThat(deserializedDictionary.getRetainedSizeInBytes()).isLessThan(1_000_000);
         }
     }
 
