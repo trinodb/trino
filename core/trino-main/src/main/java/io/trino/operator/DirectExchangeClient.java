@@ -29,7 +29,7 @@ import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskFailureListener;
 import io.trino.execution.TaskId;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.operator.PageBufferClient.ClientCallback;
+import io.trino.operator.PullPageBufferClient.ClientCallback;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.UncheckedCloseable;
@@ -76,6 +76,12 @@ public class DirectExchangeClient
     private final Duration maxErrorDuration;
     private final boolean acknowledgePages;
     private final HttpClient httpClient;
+    private final Optional<ExchangeTransportClient> transportClient;
+    // shared by the streams of all locations, when pages are streamed
+    @Nullable
+    private final ExchangeCreditController creditController;
+    // a deduplicating buffer bounds its memory by spilling, so credit is released when it takes the pages
+    private final boolean releaseCreditOnAdd;
     private final ScheduledExecutorService scheduledExecutor;
     private final String localNodeInstanceId;
     private final Optional<SqlTaskManager> localTaskManager;
@@ -86,9 +92,9 @@ public class DirectExchangeClient
     private final Map<URI, PageBufferClient> allClients = new ConcurrentHashMap<>();
 
     @GuardedBy("this")
-    private final Set<PageBufferClient> queuedClients = new LinkedHashSet<>();
+    private final Set<PullPageBufferClient> queuedClients = new LinkedHashSet<>();
     @GuardedBy("this")
-    private final Set<PageBufferClient> runningClients = new LinkedHashSet<>();
+    private final Set<PullPageBufferClient> runningClients = new LinkedHashSet<>();
 
     private final Set<PageBufferClient> completedClients = ConcurrentHashMap.newKeySet();
     private final DirectExchangeBuffer buffer;
@@ -111,6 +117,11 @@ public class DirectExchangeClient
     @Nullable
     private LocalMemoryContext memoryContext;
     private final Lock memoryContextLock = new ReentrantLock();
+    // the size of the buffer as of the last update that read it, which the charge of streamed pages adds to their credit
+    @GuardedBy("memoryContextLock")
+    private long bufferRetainedBytes;
+    // serializes the updates of the charge of streamed pages that read the size of the buffer, which waits for a buffer that spills
+    private final Lock bufferRetainedBytesLock = new ReentrantLock();
     private final Executor pageBufferClientCallbackExecutor;
     private final TaskFailureListener taskFailureListener;
 
@@ -166,6 +177,48 @@ public class DirectExchangeClient
             String localNodeInstanceId,
             Optional<SqlTaskManager> localTaskManager)
     {
+        this(selfAddress,
+                dataIntegrityVerification,
+                buffer,
+                maxResponseSize,
+                maxResponseContentLength,
+                concurrentRequestMultiplier,
+                maxErrorDuration,
+                acknowledgePages,
+                httpClient,
+                scheduledExecutor,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                taskFailureListener,
+                localNodeInstanceId,
+                localTaskManager,
+                Optional.empty(),
+                DataSize.ofBytes(0));
+    }
+
+    /**
+     * @param transportClient streams the pages of each location, instead of pulling them with requests
+     * @param maxStreamedBytes the memory budget of the streams, when pages are streamed
+     */
+    DirectExchangeClient(
+            String selfAddress,
+            DataIntegrityVerification dataIntegrityVerification,
+            DirectExchangeBuffer buffer,
+            DataSize maxResponseSize,
+            DataSize maxResponseContentLength,
+            int concurrentRequestMultiplier,
+            Duration maxErrorDuration,
+            boolean acknowledgePages,
+            HttpClient httpClient,
+            ScheduledExecutorService scheduledExecutor,
+            LocalMemoryContext memoryContext,
+            Executor pageBufferClientCallbackExecutor,
+            TaskFailureListener taskFailureListener,
+            String localNodeInstanceId,
+            Optional<SqlTaskManager> localTaskManager,
+            Optional<ExchangeTransportClient> transportClient,
+            DataSize maxStreamedBytes)
+    {
         this.selfAddress = requireNonNull(selfAddress, "selfAddress is null");
         this.dataIntegrityVerification = requireNonNull(dataIntegrityVerification, "dataIntegrityVerification is null");
         this.buffer = requireNonNull(buffer, "buffer is null");
@@ -176,6 +229,16 @@ public class DirectExchangeClient
         this.maxErrorDuration = maxErrorDuration;
         this.acknowledgePages = acknowledgePages;
         this.httpClient = httpClient;
+        this.transportClient = requireNonNull(transportClient, "transportClient is null");
+        requireNonNull(maxStreamedBytes, "maxStreamedBytes is null");
+        if (transportClient.isPresent()) {
+            creditController = ExchangeCreditController.createUnordered(maxStreamedBytes.toBytes());
+            releaseCreditOnAdd = buffer instanceof DeduplicatingDirectExchangeBuffer;
+        }
+        else {
+            creditController = null;
+            releaseCreditOnAdd = false;
+        }
         this.scheduledExecutor = scheduledExecutor;
         this.memoryContext = memoryContext;
         this.pageBufferClientCallbackExecutor = requireNonNull(pageBufferClientCallbackExecutor, "pageBufferClientCallbackExecutor is null");
@@ -186,6 +249,14 @@ public class DirectExchangeClient
 
     public synchronized DirectExchangeClientStatus getStatus()
     {
+        long failedStreams = 0;
+        long reopenedStreams = 0;
+        for (PageBufferClient client : allClients.values()) {
+            if (client instanceof StreamingPageBufferClient streamingClient) {
+                failedStreams += streamingClient.getFailedStreams();
+                reopenedStreams += streamingClient.getReopenedStreams();
+            }
+        }
         return new DirectExchangeClientStatus(
                 buffer.getRetainedSizeInBytes(),
                 buffer.getMaxRetainedSizeInBytes(),
@@ -195,7 +266,9 @@ public class DirectExchangeClient
                 buffer.getSpilledPageCount(),
                 buffer.getSpilledBytes(),
                 noMoreLocations,
-                new TDigestHistogram(TDigest.copyOf(requestDuration)));
+                new TDigestHistogram(TDigest.copyOf(requestDuration)),
+                failedStreams,
+                reopenedStreams);
     }
 
     @VisibleForTesting
@@ -235,7 +308,27 @@ public class DirectExchangeClient
 
         checkState(!noMoreLocations, "No more locations already set");
         boolean pagesDropped = buffer.addTask(taskId);
-        PageBufferClient client;
+        // a stream takes credit from the controller, which the local client does not, so streamed exchanges do not bypass HTTP
+        if (transportClient.isPresent()) {
+            StreamingPageBufferClient client = new StreamingPageBufferClient(
+                    selfAddress,
+                    transportClient.get(),
+                    dataIntegrityVerification,
+                    maxErrorDuration,
+                    taskId,
+                    location,
+                    nodeInstanceId,
+                    creditController,
+                    this::updateReservedMemory,
+                    new ExchangeClientCallback(),
+                    scheduledExecutor,
+                    pageBufferClientCallbackExecutor);
+            allClients.put(location, client);
+            client.start();
+            return pagesDropped;
+        }
+
+        PullPageBufferClient client;
         if (localTaskManager.isPresent() && localNodeInstanceId.equals(nodeInstanceId)) {
             client = new LocalPageBufferClient(
                     localTaskManager.get(),
@@ -317,7 +410,11 @@ public class DirectExchangeClient
         }
 
         // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
+        // it is updated before the credit is released, so the grants the release sends are not charged on top of the page
         updateRetainedMemory();
+        if (creditController != null && !releaseCreditOnAdd) {
+            creditController.pagesConsumed(page.length());
+        }
         scheduleRequestIfNecessary();
 
         // Return the page even if the client is closed.
@@ -344,12 +441,16 @@ public class DirectExchangeClient
         }
         closed = true;
 
+        if (creditController != null) {
+            // the credit the clients release as they close goes to no other client
+            creditController.setMemoryBudget(0);
+        }
         for (PageBufferClient client : allClients.values()) {
             closeQuietly(client);
-            if (client instanceof LocalPageBufferClient) {
-                // Local close destroys the producer buffer synchronously; record completion here without
-                // reporting taskFinished into a buffer that is about to close (which would trigger
-                // DeduplicatingDirectExchangeBuffer's finish path during teardown).
+            if (client instanceof LocalPageBufferClient || client instanceof StreamingPageBufferClient) {
+                // Local close destroys the producer buffer synchronously, and a closed stream never reports that it
+                // finished; record completion here without reporting taskFinished into a buffer that is about to close
+                // (which would trigger DeduplicatingDirectExchangeBuffer's finish path during teardown).
                 completedClients.add(client);
                 runningClients.remove(client);
                 queuedClients.remove(client);
@@ -366,8 +467,13 @@ public class DirectExchangeClient
         }
     }
 
+    /**
+     * Holds back the requests of the clients that pull pages while the gate is closed. Streams take
+     * no requests, so the gate does not pause them.
+     */
     public void setFetchGate(@Nullable FetchGate fetchGate)
     {
+        // TODO: pause stream credit while the V2 query budget is paused
         synchronized (this) {
             this.fetchGate = fetchGate;
             gateListenerRegistered = false;
@@ -378,6 +484,11 @@ public class DirectExchangeClient
     @VisibleForTesting
     synchronized int scheduleRequestIfNecessary()
     {
+        // streams need no requests
+        if (transportClient.isPresent()) {
+            return 0;
+        }
+
         if (closed || queuedClients.isEmpty()) {
             return 0;
         }
@@ -399,15 +510,15 @@ public class DirectExchangeClient
         }
 
         long reservedBytesForScheduledClients = runningClients.stream()
-                .mapToLong(PageBufferClient::getAverageRequestSizeInBytes)
+                .mapToLong(PullPageBufferClient::getAverageRequestSizeInBytes)
                 .sum();
         long maxBytesToRequest = saturatedMultiply(neededBytes, concurrentRequestMultiplier) - reservedBytesForScheduledClients;
         long projectedBytesToBeRequested = 0;
         int clientCount = 0;
 
-        Iterator<PageBufferClient> clientIterator = queuedClients.iterator();
+        Iterator<PullPageBufferClient> clientIterator = queuedClients.iterator();
         while (clientIterator.hasNext()) {
-            PageBufferClient client = clientIterator.next();
+            PullPageBufferClient client = clientIterator.next();
             if (projectedBytesToBeRequested >= maxBytesToRequest) {
                 break;
             }
@@ -429,9 +540,9 @@ public class DirectExchangeClient
     {
         int clientCount = 0;
         boolean hasGatedClients = false;
-        Iterator<PageBufferClient> clientIterator = queuedClients.iterator();
+        Iterator<PullPageBufferClient> clientIterator = queuedClients.iterator();
         while (clientIterator.hasNext()) {
-            PageBufferClient client = clientIterator.next();
+            PullPageBufferClient client = clientIterator.next();
             // Completed clients only send DELETE to release upstream buffers and fetch no data.
             if (client.isCompleted()) {
                 // Move the client to running before scheduling so callbacks see it as running
@@ -474,13 +585,13 @@ public class DirectExchangeClient
     }
 
     @VisibleForTesting
-    Set<PageBufferClient> getQueuedClients()
+    Set<PullPageBufferClient> getQueuedClients()
     {
         return queuedClients;
     }
 
     @VisibleForTesting
-    Set<PageBufferClient> getRunningClients()
+    Set<PullPageBufferClient> getRunningClients()
     {
         return runningClients;
     }
@@ -495,6 +606,10 @@ public class DirectExchangeClient
     {
         // If client is already completed, addPages is a no-op
         if (completedClients.contains(client)) {
+            // streamed pages were charged to the credit controller when they arrived
+            if (releaseCredit(pages)) {
+                updateRetainedMemory();
+            }
             return false;
         }
 
@@ -508,6 +623,10 @@ public class DirectExchangeClient
             buffer.addPages(client.getRemoteTaskId(), pages);
             // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
             updateRetainedMemory();
+            // the credit this release grants to other clients is charged against the buffer as it is after the add
+            if (releaseCreditOnAdd) {
+                creditController.pagesConsumed(responseSize);
+            }
         }
 
         synchronized (this) {
@@ -515,7 +634,8 @@ public class DirectExchangeClient
                 return false;
             }
 
-            if (client instanceof HttpPageBufferClient) {
+            // a stream reports each page batch as a request
+            if (client instanceof HttpPageBufferClient || client instanceof StreamingPageBufferClient) {
                 successfulRequests++;
                 // AVG_n = AVG_(n-1) * (n-1)/n + VALUE_n / n
                 averageBytesPerRequest = (long) (1.0 * averageBytesPerRequest * (successfulRequests - 1) / successfulRequests + (double) responseSize / successfulRequests);
@@ -527,16 +647,87 @@ public class DirectExchangeClient
 
     private void updateRetainedMemory()
     {
-        // The size is read and charged under one lock, so a thread delayed between the two cannot overwrite a newer charge
+        if (creditController == null) {
+            // The size is read and charged under one lock, so a thread delayed between the two cannot overwrite a newer charge
+            memoryContextLock.lock();
+            try {
+                if (memoryContext != null) {
+                    memoryContext.setBytes(buffer.getRetainedSizeInBytes());
+                }
+            }
+            finally {
+                memoryContextLock.unlock();
+            }
+            return;
+        }
+
+        // the charge of streamed pages adds two values read apart, so updates take turns, and a total
+        // computed before a page moved between them never overwrites one computed after; the size is
+        // read outside the memory context lock, so a grant never waits for a buffer that spills
+        bufferRetainedBytesLock.lock();
+        try {
+            // a received page leaves the reservation before it enters the buffer, so reading the buffer first never counts it twice
+            long retainedBytes = buffer.getRetainedSizeInBytes();
+            memoryContextLock.lock();
+            try {
+                bufferRetainedBytes = retainedBytes;
+                if (memoryContext != null) {
+                    // streamed pages are reserved before they are sent, so the reservation is charged too
+                    memoryContext.setBytes(retainedBytes + reservedBytes());
+                }
+            }
+            finally {
+                memoryContextLock.unlock();
+            }
+        }
+        finally {
+            bufferRetainedBytesLock.unlock();
+        }
+    }
+
+    /**
+     * Charges the credit reserved for streamed pages as it is now, with the size of the buffer as
+     * of the last update that read it, so it never waits for a buffer that spills. Credit granted
+     * to a client is charged before the client sends the grant, on a thread that must not block.
+     */
+    private void updateReservedMemory()
+    {
         memoryContextLock.lock();
         try {
             if (memoryContext != null) {
-                memoryContext.setBytes(buffer.getRetainedSizeInBytes());
+                memoryContext.setBytes(bufferRetainedBytes + reservedBytes());
             }
         }
         finally {
             memoryContextLock.unlock();
         }
+    }
+
+    private long reservedBytes()
+    {
+        if (creditController == null) {
+            return 0;
+        }
+        return creditController.getReservedBytes();
+    }
+
+    /**
+     * Returns whether the pages released credit.
+     */
+    private boolean releaseCredit(List<Slice> pages)
+    {
+        if (creditController == null) {
+            return false;
+        }
+        long bytes = 0;
+        for (Slice page : pages) {
+            bytes += page.length();
+        }
+        if (bytes == 0) {
+            return false;
+        }
+        creditController.pagesConsumed(bytes);
+        return true;
     }
 
     private void releaseMemoryContext()
@@ -554,7 +745,7 @@ public class DirectExchangeClient
         }
     }
 
-    private synchronized void requestComplete(PageBufferClient client)
+    private synchronized void requestComplete(PullPageBufferClient client)
     {
         if (client instanceof HttpPageBufferClient httpClient) {
             requestDuration.add(httpClient.getLastRequestDurationMillis());
@@ -601,7 +792,7 @@ public class DirectExchangeClient
         }
 
         @Override
-        public void requestComplete(PageBufferClient client)
+        public void requestComplete(PullPageBufferClient client)
         {
             requireNonNull(client, "client is null");
             DirectExchangeClient.this.requestComplete(client);
@@ -611,6 +802,7 @@ public class DirectExchangeClient
         public void clientFinished(PageBufferClient client)
         {
             DirectExchangeClient.this.clientFinished(client);
+            releasedCredit();
         }
 
         @Override
@@ -619,6 +811,15 @@ public class DirectExchangeClient
             requireNonNull(client, "client is null");
             requireNonNull(cause, "cause is null");
             DirectExchangeClient.this.clientFailed(client, cause);
+            releasedCredit();
+        }
+
+        private void releasedCredit()
+        {
+            // a stream that ends releases the credit it did not use
+            if (creditController != null) {
+                updateRetainedMemory();
+            }
         }
     }
 

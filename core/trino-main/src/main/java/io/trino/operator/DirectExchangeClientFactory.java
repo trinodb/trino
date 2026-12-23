@@ -19,6 +19,7 @@ import com.google.inject.Provider;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.HttpClientConfig;
+import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -30,6 +31,7 @@ import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskFailureListener;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.DirectExchangeClientConfig.ExchangeProtocol;
 import io.trino.spi.QueryId;
 import io.trino.spi.exchange.ExchangeId;
 import jakarta.annotation.PreDestroy;
@@ -42,13 +44,17 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.primitives.Ints.saturatedCast;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.FeaturesConfig.DataIntegrityVerification.NONE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newFixedThreadPool;
 
 public class DirectExchangeClientFactory
         implements DirectExchangeClientSupplier
 {
+    private static final Logger log = Logger.get(DirectExchangeClientFactory.class);
+
     private final NodeInfo nodeInfo;
     private final DataIntegrityVerification dataIntegrityVerification;
     private final DataSize maxBufferedBytes;
@@ -65,6 +71,7 @@ public class DirectExchangeClientFactory
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final Optional<ExchangeMetricsCollector> exchangeMetricsCollector;
     private final Optional<Provider<SqlTaskManager>> localTaskManagerProvider;
+    private final Optional<ExchangeTransportClient> transportClient;
 
     @Inject
     public DirectExchangeClientFactory(
@@ -86,7 +93,8 @@ public class DirectExchangeClientFactory
                 scheduler,
                 exchangeManagerRegistry,
                 exchangeMetricsCollector,
-                Optional.of(requireNonNull(localTaskManagerProvider, "localTaskManagerProvider is null")));
+                Optional.of(requireNonNull(localTaskManagerProvider, "localTaskManagerProvider is null")),
+                createTransportClient(config.getProtocol(), httpClient, httpClientConfig, featuresConfig.getExchangeDataIntegrityVerification()));
     }
 
     @VisibleForTesting
@@ -108,7 +116,8 @@ public class DirectExchangeClientFactory
                 scheduler,
                 exchangeManagerRegistry,
                 exchangeMetricsCollector,
-                Optional.empty());
+                Optional.empty(),
+                createTransportClient(config.getProtocol(), httpClient, httpClientConfig, featuresConfig.getExchangeDataIntegrityVerification()));
     }
 
     private DirectExchangeClientFactory(
@@ -120,7 +129,8 @@ public class DirectExchangeClientFactory
             ScheduledExecutorService scheduler,
             ExchangeManagerRegistry exchangeManagerRegistry,
             Optional<ExchangeMetricsCollector> exchangeMetricsCollector,
-            Optional<Provider<SqlTaskManager>> localTaskManagerProvider)
+            Optional<Provider<SqlTaskManager>> localTaskManagerProvider,
+            Optional<ExchangeTransportClient> transportClient)
     {
         this.nodeInfo = requireNonNull(nodeInfo, "nodeInfo is null");
         requireNonNull(featuresConfig, "featuresConfig is null");
@@ -159,12 +169,39 @@ public class DirectExchangeClientFactory
         else {
             this.localTaskManagerProvider = Optional.empty();
         }
+        this.transportClient = requireNonNull(transportClient, "transportClient is null");
+    }
+
+    private static Optional<ExchangeTransportClient> createTransportClient(
+            ExchangeProtocol protocol,
+            HttpClient httpClient,
+            HttpClientConfig httpClientConfig,
+            DataIntegrityVerification dataIntegrityVerification)
+    {
+        return switch (protocol) {
+            case PULL -> Optional.empty();
+            case STREAM -> {
+                // a stream sends and receives at once over one request, which needs HTTP/2
+                if (!httpClientConfig.isHttp2Enabled()) {
+                    log.warn("Exchange protocol %s requires HTTP/2 for the exchange HTTP client, so exchanges use %s", ExchangeProtocol.STREAM, ExchangeProtocol.PULL);
+                    yield Optional.empty();
+                }
+                // the producer of each stream learns these limits when the stream opens
+                yield Optional.of(new JettyExchangeTransportClient(
+                        httpClient,
+                        dataIntegrityVerification != NONE,
+                        httpClientConfig.getIdleTimeout(),
+                        httpClientConfig.getRequestTimeout(),
+                        saturatedCast(httpClientConfig.getMaxResponseContentLength().toBytes())));
+            }
+        };
     }
 
     @PreDestroy
     public void stop()
     {
         pageBufferClientCallbackExecutor.shutdownNow();
+        transportClient.ifPresent(ExchangeTransportClient::close);
     }
 
     @Managed
@@ -172,6 +209,14 @@ public class DirectExchangeClientFactory
     public ThreadPoolExecutorMBean getExecutor()
     {
         return executorMBean;
+    }
+
+    /**
+     * Whether exchange clients stream pages, rather than pull them.
+     */
+    public boolean isStreamingEnabled()
+    {
+        return transportClient.isPresent();
     }
 
     @Override
@@ -215,6 +260,8 @@ public class DirectExchangeClientFactory
                 pageBufferClientCallbackExecutor,
                 taskFailureListener,
                 nodeInfo.getInstanceId(),
-                localTaskManager);
+                localTaskManager,
+                transportClient,
+                maxBufferedBytes);
     }
 }

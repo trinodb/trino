@@ -102,6 +102,8 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -890,6 +892,10 @@ public class SqlTaskManager
         requireNonNull(taskId, "taskId is null");
         requireNonNull(bufferId, "bufferId is null");
 
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return new SqlTaskOutput(v2Task, bufferId);
+        }
         return new SqlTaskOutput(tasks.getUnchecked(taskId), bufferId);
     }
 
@@ -1387,55 +1393,105 @@ public class SqlTaskManager
     public static final class SqlTaskOutput
             implements ExchangeStreamProducer.TaskOutput
     {
-        private final SqlTask task;
+        private final TaskId taskId;
+        private final long taskInstanceId;
         private final PipelinedOutputBuffers.OutputBufferId bufferId;
+        private final Supplier<TaskState> taskState;
+        private final Consumer<StateChangeListener<TaskState>> stateChangeListeners;
+        private final ReadAhead readAhead;
+        private final LongConsumer acknowledge;
+        private final Runnable destroy;
 
         public SqlTaskOutput(SqlTask task, PipelinedOutputBuffers.OutputBufferId bufferId)
         {
-            this.task = requireNonNull(task, "task is null");
+            this(task.getTaskId(),
+                    task.getTaskInstanceId(),
+                    bufferId,
+                    task::getTaskState,
+                    task::addStateChangeListener,
+                    (readerId, sequenceId, maxBytes) -> task.readAheadTaskResults(bufferId, readerId, sequenceId, maxBytes),
+                    sequenceId -> task.acknowledgeTaskResults(bufferId, sequenceId),
+                    () -> task.destroyTaskResults(bufferId));
+        }
+
+        public SqlTaskOutput(V2WorkerTask task, PipelinedOutputBuffers.OutputBufferId bufferId)
+        {
+            this(task.getTaskId(),
+                    task.getTaskInstanceId(),
+                    bufferId,
+                    task::getTaskState,
+                    task::addStateChangeListener,
+                    (readerId, sequenceId, maxBytes) -> task.readAheadTaskResults(bufferId, readerId, sequenceId, maxBytes),
+                    sequenceId -> task.acknowledgeTaskResults(bufferId, sequenceId),
+                    () -> task.destroyTaskResults(bufferId));
+        }
+
+        private SqlTaskOutput(
+                TaskId taskId,
+                long taskInstanceId,
+                PipelinedOutputBuffers.OutputBufferId bufferId,
+                Supplier<TaskState> taskState,
+                Consumer<StateChangeListener<TaskState>> stateChangeListeners,
+                ReadAhead readAhead,
+                LongConsumer acknowledge,
+                Runnable destroy)
+        {
+            this.taskId = requireNonNull(taskId, "taskId is null");
+            this.taskInstanceId = taskInstanceId;
             this.bufferId = requireNonNull(bufferId, "bufferId is null");
+            this.taskState = requireNonNull(taskState, "taskState is null");
+            this.stateChangeListeners = requireNonNull(stateChangeListeners, "stateChangeListeners is null");
+            this.readAhead = requireNonNull(readAhead, "readAhead is null");
+            this.acknowledge = requireNonNull(acknowledge, "acknowledge is null");
+            this.destroy = requireNonNull(destroy, "destroy is null");
         }
 
         public long getTaskInstanceId()
         {
-            return task.getTaskInstanceId();
+            return taskInstanceId;
         }
 
         @Override
         public ListenableFuture<BufferResult> readAhead(long readerId, long sequenceId, long maxBytes)
         {
-            return task.readAheadTaskResults(bufferId, readerId, sequenceId, maxBytes);
+            return readAhead.readAhead(readerId, sequenceId, maxBytes);
         }
 
         @Override
         public void acknowledge(long sequenceId)
         {
-            task.acknowledgeTaskResults(bufferId, sequenceId);
+            acknowledge.accept(sequenceId);
         }
 
         @Override
         public void destroy()
         {
-            task.destroyTaskResults(bufferId);
+            destroy.run();
         }
 
         @Override
         public boolean isTaskFailedOrFailing()
         {
-            return isFailedOrFailing(task.getTaskState());
+            return isFailedOrFailing(taskState.get());
         }
 
         @Override
         public void addTaskStateChangeListener(Runnable listener)
         {
             requireNonNull(listener, "listener is null");
-            task.addStateChangeListener(_ -> listener.run());
+            stateChangeListeners.accept(_ -> listener.run());
         }
 
         @Override
         public String toString()
         {
-            return "task %s buffer %s".formatted(task.getTaskId(), bufferId);
+            return "task %s buffer %s".formatted(taskId, bufferId);
+        }
+
+        @FunctionalInterface
+        private interface ReadAhead
+        {
+            ListenableFuture<BufferResult> readAhead(long readerId, long sequenceId, long maxBytes);
         }
     }
 

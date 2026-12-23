@@ -863,7 +863,7 @@ public class TestLocalDirectExchangeClient
                 MAX_RESPONSE_SIZE,
                 MAX_RESPONSE_CONTENT_LENGTH,
                 true,
-                new PageBufferClient.ClientCallback()
+                new PullPageBufferClient.ClientCallback()
                 {
                     @Override
                     public boolean addPages(PageBufferClient client, List<Slice> pages)
@@ -872,7 +872,7 @@ public class TestLocalDirectExchangeClient
                     }
 
                     @Override
-                    public void requestComplete(PageBufferClient client) {}
+                    public void requestComplete(PullPageBufferClient client) {}
 
                     @Override
                     public void clientFinished(PageBufferClient client) {}
@@ -951,9 +951,9 @@ public class TestLocalDirectExchangeClient
         }
     }
 
-    private static PageBufferClient.ClientCallback recordingFailureCallback(AtomicReference<Throwable> failure)
+    private static PullPageBufferClient.ClientCallback recordingFailureCallback(AtomicReference<Throwable> failure)
     {
-        return new PageBufferClient.ClientCallback()
+        return new PullPageBufferClient.ClientCallback()
         {
             @Override
             public boolean addPages(PageBufferClient client, List<Slice> pages)
@@ -962,7 +962,7 @@ public class TestLocalDirectExchangeClient
             }
 
             @Override
-            public void requestComplete(PageBufferClient client) {}
+            public void requestComplete(PullPageBufferClient client) {}
 
             @Override
             public void clientFinished(PageBufferClient client) {}

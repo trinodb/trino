@@ -30,7 +30,7 @@ import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
-import io.trino.operator.PageBufferClient.ClientCallback;
+import io.trino.operator.PullPageBufferClient.ClientCallback;
 import io.trino.server.remotetask.RetryableResponseException;
 import io.trino.spi.HostAddress;
 import io.trino.spi.Page;
@@ -883,7 +883,7 @@ public class TestHttpPageBufferClient
         TestingClientCallback callback = new TestingClientCallback(done)
         {
             @Override
-            public void requestComplete(PageBufferClient client)
+            public void requestComplete(PullPageBufferClient client)
             {
                 if (getFailure() == null) {
                     client.scheduleRequest();
@@ -996,7 +996,7 @@ public class TestHttpPageBufferClient
         TestingClientCallback callback = new TestingClientCallback(done)
         {
             @Override
-            public void requestComplete(PageBufferClient client)
+            public void requestComplete(PullPageBufferClient client)
             {
                 if (getFailure() == null && rescheduled.compareAndSet(false, true)) {
                     client.scheduleRequest();
@@ -1125,7 +1125,7 @@ public class TestHttpPageBufferClient
         }
 
         @Override
-        public void requestComplete(PageBufferClient client)
+        public void requestComplete(PullPageBufferClient client)
         {
             completedRequests.getAndIncrement();
             awaitDone();

@@ -47,8 +47,11 @@ import io.trino.execution.TaskFailureListener;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
+import io.trino.execution.buffer.PartitionedOutputBuffer;
+import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
+import io.trino.operator.LoopbackExchangeTransport.Producer;
 import io.trino.server.PagesInputStreamFactory;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
@@ -107,6 +110,8 @@ import static io.trino.server.InternalHeaders.TRINO_TASK_INSTANCE_ID_HEADER;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.exchange.ExchangeId.createRandomExchangeId;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.lang.Math.toIntExact;
+import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -1055,6 +1060,219 @@ public class TestDirectExchangeClient
     }
 
     @Test
+    public void testStreamProtocolClose()
+    {
+        // a stream closed while the producer still has pages never finishes on its own, so closing the client completes it
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        URI location = URI.create("http://localhost:8080/0");
+        OutputBufferId bufferId = new OutputBufferId(0);
+        PartitionedOutputBuffer outputBuffer = LoopbackExchangeTransport.createOutputBuffer(bufferId, scheduler);
+        outputBuffer.enqueue(0, ImmutableList.of(createSerializedPage(1), createSerializedPage(2), createSerializedPage(3)));
+        transport.addProducer(location, outputBuffer, bufferId, "node-instance");
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = createStreamingDirectExchangeClient(
+                new StreamingDirectExchangeBuffer(scheduler, DataSize.ofBytes(1)),
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                transport,
+                DataSize.ofBytes(1));
+        exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
+        exchangeClient.noMoreLocations();
+
+        // fetch a page
+        assertThat(exchangeClient.isFinished()).isFalse();
+        assertPageEquals(getNextPage(exchangeClient), createPage(1));
+
+        // close client while pages are still available
+        exchangeClient.close();
+        assertThat(exchangeClient.isFinished()).isTrue();
+        assertThat(exchangeClient.pollPage()).isNull();
+        assertThat(exchangeClient.getStatus().getBufferedPages()).isEqualTo(0);
+
+        PageBufferClientStatus clientStatus = getOnlyElement(exchangeClient.getPageBufferClientStatuses());
+        assertThat(clientStatus.getUri()).isEqualTo(location);
+        assertThat(clientStatus.getState())
+                .describedAs("status")
+                .isEqualTo("closed");
+        assertThat(clientStatus.getHttpRequestState())
+                .describedAs("httpRequestState")
+                .isEqualTo("not scheduled");
+        transport.close();
+    }
+
+    @Test
+    public void testStreamProtocolStatus()
+    {
+        // a stream reports each page batch as a request, along with the streams that failed and those opened to resume
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        URI location = URI.create("http://localhost:8080/0");
+        OutputBufferId bufferId = new OutputBufferId(0);
+        PartitionedOutputBuffer outputBuffer = LoopbackExchangeTransport.createOutputBuffer(bufferId, scheduler);
+        Slice page = createSerializedPage(1);
+        outputBuffer.enqueue(0, ImmutableList.of(page));
+        outputBuffer.setNoMorePages();
+        Producer producer = transport.addProducer(location, outputBuffer, bufferId, "node-instance");
+        // the first stream breaks before it sends the page, and the next one resumes at it
+        producer.resetInNextPageBatch(0);
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = createStreamingDirectExchangeClient(
+                new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                transport,
+                DataSize.of(10, Unit.MEGABYTE));
+        exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
+        exchangeClient.noMoreLocations();
+
+        assertPageEquals(getNextPage(exchangeClient), createPage(1));
+        assertThat(getNextPage(exchangeClient)).isNull();
+        assertThat(exchangeClient.isFinished()).isTrue();
+
+        DirectExchangeClientStatus status = exchangeClient.getStatus();
+        assertThat(status.getSuccessfulRequestsCount()).isEqualTo(1);
+        assertThat(status.getAverageBytesPerRequest()).isEqualTo(page.length());
+        assertThat(status.getFailedStreams()).isEqualTo(1);
+        assertThat(status.getReopenedStreams()).isEqualTo(1);
+
+        exchangeClient.close();
+        transport.close();
+    }
+
+    @Test
+    public void testStreamProtocolStaysWithinBudget()
+            throws Exception
+    {
+        // many producers of pages that each take a quarter of the budget
+        assertStreamedWithinBudget(128, 2, DataSize.of(1, Unit.MEGABYTE), DataSize.of(4, Unit.MEGABYTE));
+        // a page larger than the whole budget
+        assertStreamedWithinBudget(1, 1, DataSize.of(4, Unit.MEGABYTE), DataSize.of(1, Unit.MEGABYTE));
+    }
+
+    private void assertStreamedWithinBudget(int producerCount, int pagesPerProducer, DataSize pageSize, DataSize budget)
+            throws Exception
+    {
+        Page page = createPage(toIntExact(pageSize.toBytes() / Long.BYTES) - 64);
+        Slice serializedPage = createTestingPagesSerdeFactory().createSerializer(Optional.empty()).serialize(page);
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        PeakMemoryContext memoryContext = new PeakMemoryContext();
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                new StreamingDirectExchangeBuffer(scheduler, budget),
+                DataSize.of(10, Unit.MEGABYTE),
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(_ -> {
+                    throw new UnsupportedOperationException("streamed pages need no requests");
+                }, scheduler),
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {},
+                "",
+                Optional.empty(),
+                Optional.of(transport),
+                budget);
+
+        for (int producer = 0; producer < producerCount; producer++) {
+            URI location = URI.create("http://localhost:8080/" + producer);
+            OutputBufferId bufferId = new OutputBufferId(0);
+            PartitionedOutputBuffer buffer = LoopbackExchangeTransport.createOutputBuffer(bufferId, scheduler);
+            buffer.enqueue(0, nCopies(pagesPerProducer, serializedPage));
+            buffer.setNoMorePages();
+            transport.addProducer(location, buffer, bufferId, "node-instance");
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), producer, 0), location, "node-instance");
+        }
+        exchangeClient.noMoreLocations();
+
+        int pages = 0;
+        long rows = 0;
+        while (!exchangeClient.isFinished()) {
+            Slice received = exchangeClient.pollPage();
+            if (received == null) {
+                exchangeClient.isBlocked().get(10, SECONDS);
+                continue;
+            }
+            pages++;
+            rows += getSerializedPagePositionCount(received);
+        }
+        assertThat(pages).isEqualTo(producerCount * pagesPerProducer);
+        assertThat(rows).isEqualTo((long) producerCount * pagesPerProducer * page.getPositionCount());
+        // every charge, the pages buffered plus the credit granted for pages not yet received, stayed within the budget and one page
+        assertThat(memoryContext.getPeakBytes()).isLessThanOrEqualTo(budget.toBytes() + serializedPage.getRetainedSize());
+
+        exchangeClient.close();
+        transport.close();
+    }
+
+    @Test
+    public void testStreamCreditChargedWhileBufferBusy()
+            throws Exception
+    {
+        // a buffer that spills holds its lock while it writes, so reading its size waits; credit granted meanwhile is
+        // charged before the producer may send pages for it, without waiting for the buffer or for a callback thread
+        Slice serializedPage = createTestingPagesSerdeFactory().createSerializer(Optional.empty()).serialize(createPage(1));
+        CountDownLatch bufferReleased = new CountDownLatch(1);
+        StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(scheduler, DataSize.of(1, Unit.MEGABYTE))
+        {
+            @Override
+            public long getRetainedSizeInBytes()
+            {
+                awaitUninterruptibly(bufferReleased);
+                return super.getRetainedSizeInBytes();
+            }
+        };
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        PeakMemoryContext memoryContext = new PeakMemoryContext();
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                buffer,
+                DataSize.of(10, Unit.MEGABYTE),
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(_ -> {
+                    throw new UnsupportedOperationException("streamed pages need no requests");
+                }, scheduler),
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {},
+                "",
+                Optional.empty(),
+                Optional.of(transport),
+                DataSize.of(1, Unit.MEGABYTE));
+
+        URI location = URI.create("http://localhost:8080/0");
+        OutputBufferId bufferId = new OutputBufferId(0);
+        PartitionedOutputBuffer outputBuffer = LoopbackExchangeTransport.createOutputBuffer(bufferId, scheduler);
+        outputBuffer.enqueue(0, ImmutableList.of(serializedPage));
+        outputBuffer.setNoMorePages();
+        transport.addProducer(location, outputBuffer, bufferId, "node-instance");
+        try {
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
+            exchangeClient.noMoreLocations();
+            assertEventually(() -> assertThat(memoryContext.getPeakBytes()).isGreaterThanOrEqualTo(serializedPage.length()));
+        }
+        finally {
+            bufferReleased.countDown();
+        }
+
+        // the page arrives once the buffer takes it
+        assertEventually(() -> assertThat(exchangeClient.pollPage()).isEqualTo(serializedPage));
+        exchangeClient.close();
+        transport.close();
+    }
+
+    @Test
     public void testScheduleWhenOneClientFilledBuffer()
     {
         DataSize maxResponseSize = DataSize.of(8, Unit.MEGABYTE);
@@ -1410,7 +1628,31 @@ public class TestDirectExchangeClient
                 taskFailureListener);
     }
 
-    private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, PageBufferClient.ClientCallback callback)
+    private DirectExchangeClient createStreamingDirectExchangeClient(DirectExchangeBuffer buffer, LocalMemoryContext memoryContext, LoopbackExchangeTransport transport, DataSize budget)
+    {
+        return new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                buffer,
+                DataSize.of(10, Unit.MEGABYTE),
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(_ -> {
+                    throw new UnsupportedOperationException("streamed pages need no requests");
+                }, scheduler),
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {},
+                "",
+                Optional.empty(),
+                Optional.of(transport),
+                budget);
+    }
+
+    private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, PullPageBufferClient.ClientCallback callback)
     {
         return new HttpPageBufferClient(
                 "localhost",
@@ -1478,8 +1720,50 @@ public class TestDirectExchangeClient
                 .isEqualTo(httpRequestState);
     }
 
+    private static class PeakMemoryContext
+            implements LocalMemoryContext
+    {
+        private final AtomicLong bytes = new AtomicLong();
+        private final AtomicLong peakBytes = new AtomicLong();
+
+        @Override
+        public long getBytes()
+        {
+            return bytes.get();
+        }
+
+        @Override
+        public ListenableFuture<Void> setBytes(long bytes)
+        {
+            this.bytes.set(bytes);
+            peakBytes.accumulateAndGet(bytes, Math::max);
+            return immediateVoidFuture();
+        }
+
+        @Override
+        public ListenableFuture<Void> addBytes(long delta)
+        {
+            return setBytes(bytes.get() + delta);
+        }
+
+        @Override
+        public boolean trySetBytes(long bytes)
+        {
+            setBytes(bytes);
+            return true;
+        }
+
+        @Override
+        public void close() {}
+
+        public long getPeakBytes()
+        {
+            return peakBytes.get();
+        }
+    }
+
     private static class MockClientCallback
-            implements PageBufferClient.ClientCallback
+            implements PullPageBufferClient.ClientCallback
     {
         @Override
         public boolean addPages(PageBufferClient client, List<Slice> pages)
@@ -1488,7 +1772,7 @@ public class TestDirectExchangeClient
         }
 
         @Override
-        public void requestComplete(PageBufferClient client) {}
+        public void requestComplete(PullPageBufferClient client) {}
 
         @Override
         public void clientFinished(PageBufferClient client) {}

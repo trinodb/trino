@@ -135,6 +135,29 @@ both the packed and the default encodings. When upgrading from a release without
 packed block encodings, enable the property only after every node runs a release
 that reads them.
 
+## `exchange.protocol`
+
+- **Type:** {ref}`prop-type-string`
+- **Allowed values:** `PULL`, `STREAM`
+- **Default value:** `PULL`
+
+Protocol the exchange client uses to transfer data from other nodes. `PULL`
+fetches the data with one request after another. `STREAM` receives the data
+over one long-lived request per source task, and sends the source task credit
+for the data it can accept, so the data in flight and buffered never exceeds
+`exchange.max-buffer-size` by more than one page. With `retry-policy` set to
+`QUERY`, the credit bounds only the data in flight, and
+[](prop-resource-exchange-deduplication-buffer-size) bounds the buffered data.
+`STREAM` requires HTTP/2 on the exchange HTTP client (enabled by default
+through `internal-communication.http2.enabled`), and the exchange client uses
+`PULL` when HTTP/2 is disabled. `exchange.concurrent-request-multiplier`,
+`exchange.max-response-size` and `exchange.local-bypass-enabled` apply only to
+`PULL`, so with `STREAM` exchanges between tasks on the same node also use HTTP.
+When upgrading from a release without `STREAM`, set the property to `STREAM`
+only after every node runs a release that supports it. A node of an older
+release has no stream endpoint, and a query that streams from it fails without
+a retry or a fallback to `PULL`.
+
 ## `sink.max-buffer-size`
 
 - **Type:** {ref}`prop-type-data-size`

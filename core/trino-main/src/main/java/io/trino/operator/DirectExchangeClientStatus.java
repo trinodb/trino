@@ -36,6 +36,8 @@ public class DirectExchangeClientStatus
     private final long spilledBytes;
     private final boolean noMoreLocations;
     private final TDigestHistogram requestDuration;
+    private final long failedStreams;
+    private final long reopenedStreams;
 
     @JsonCreator
     public DirectExchangeClientStatus(
@@ -47,7 +49,9 @@ public class DirectExchangeClientStatus
             @JsonProperty("spilledPages") int spilledPages,
             @JsonProperty("spilledBytes") long spilledBytes,
             @JsonProperty("noMoreLocations") boolean noMoreLocations,
-            @JsonProperty("requestDuration") TDigestHistogram requestDuration)
+            @JsonProperty("requestDuration") TDigestHistogram requestDuration,
+            @JsonProperty("failedStreams") long failedStreams,
+            @JsonProperty("reopenedStreams") long reopenedStreams)
     {
         this.bufferedBytes = bufferedBytes;
         this.maxBufferedBytes = maxBufferedBytes;
@@ -58,6 +62,8 @@ public class DirectExchangeClientStatus
         this.spilledBytes = spilledBytes;
         this.noMoreLocations = noMoreLocations;
         this.requestDuration = requireNonNull(requestDuration, "requestsDuration is null");
+        this.failedStreams = failedStreams;
+        this.reopenedStreams = reopenedStreams;
     }
 
     @JsonProperty
@@ -114,6 +120,18 @@ public class DirectExchangeClientStatus
         return requestDuration;
     }
 
+    @JsonProperty
+    public long getFailedStreams()
+    {
+        return failedStreams;
+    }
+
+    @JsonProperty
+    public long getReopenedStreams()
+    {
+        return reopenedStreams;
+    }
+
     @Override
     public boolean isFinal()
     {
@@ -133,6 +151,8 @@ public class DirectExchangeClientStatus
                 .add("spilledBytes", spilledBytes)
                 .add("noMoreLocations", noMoreLocations)
                 .add("requestDuration", requestDuration)
+                .add("failedStreams", failedStreams)
+                .add("reopenedStreams", reopenedStreams)
                 .toString();
     }
 
@@ -157,6 +177,8 @@ public class DirectExchangeClientStatus
         int spilledPages = this.spilledPages;
         long spilledBytes = this.spilledBytes;
         boolean noMoreLocations = this.noMoreLocations;
+        long failedStreams = this.failedStreams;
+        long reopenedStreams = this.reopenedStreams;
         ImmutableList.Builder<TDigestHistogram> requestDurations = ImmutableList.builderWithExpectedSize(others.size());
         for (DirectExchangeClientStatus other : others) {
             bufferedBytes += other.bufferedBytes;
@@ -168,6 +190,8 @@ public class DirectExchangeClientStatus
             spilledBytes = spilledBytes + other.spilledBytes;
             noMoreLocations = noMoreLocations && other.noMoreLocations; // if at least one has some locations, mergee has some too
             requestDurations.add(other.requestDuration);
+            failedStreams += other.failedStreams;
+            reopenedStreams += other.reopenedStreams;
         }
 
         return new DirectExchangeClientStatus(
@@ -179,7 +203,9 @@ public class DirectExchangeClientStatus
                 spilledPages,
                 spilledBytes,
                 noMoreLocations,
-                requestDuration.mergeWith(requestDurations.build())); // this is correct as long as all clients have the same shape of histogram
+                requestDuration.mergeWith(requestDurations.build()), // this is correct as long as all clients have the same shape of histogram
+                failedStreams,
+                reopenedStreams);
     }
 
     private static long mergeAvgs(long value1, long count1, long value2, long count2)

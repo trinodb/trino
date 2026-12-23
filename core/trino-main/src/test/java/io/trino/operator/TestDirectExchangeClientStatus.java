@@ -24,14 +24,16 @@ final class TestDirectExchangeClientStatus
     @Test
     void testMergeWithList()
     {
-        DirectExchangeClientStatus merged = status(100, 1).mergeWith(ImmutableList.of(status(200, 2), status(600, 3)));
+        DirectExchangeClientStatus merged = status(100, 1, 1, 0).mergeWith(ImmutableList.of(status(200, 2, 0, 1), status(600, 3, 2, 4)));
 
         assertThat(merged.getBufferedBytes()).isEqualTo(300);
         assertThat(merged.getSuccessfulRequestsCount()).isEqualTo(6);
         assertThat(merged.getRequestDuration().getTotal()).isEqualTo(6);
+        assertThat(merged.getFailedStreams()).isEqualTo(3);
+        assertThat(merged.getReopenedStreams()).isEqualTo(5);
     }
 
-    private static DirectExchangeClientStatus status(long bufferedBytes, long successfulRequestsCount)
+    private static DirectExchangeClientStatus status(long bufferedBytes, long successfulRequestsCount, long failedStreams, long reopenedStreams)
     {
         return new DirectExchangeClientStatus(
                 bufferedBytes,
@@ -42,6 +44,8 @@ final class TestDirectExchangeClientStatus
                 0,
                 0,
                 true,
-                TDigestHistogram.fromValue(1, successfulRequestsCount));
+                TDigestHistogram.fromValue(1, successfulRequestsCount),
+                failedStreams,
+                reopenedStreams);
     }
 }

@@ -19,13 +19,16 @@ import io.trino.spi.UncheckedCloseable;
 
 import java.util.List;
 
+/**
+ * Fetches the pages of one output buffer of a remote task for an exchange client.
+ */
 public interface PageBufferClient
         extends UncheckedCloseable
 {
     /**
-     * For each request, the addPages method will be called zero or more times,
-     * followed by either requestComplete or clientFinished (if buffer complete). If the client is
-     * closed, requestComplete or clientFinished may never be called.
+     * The addPages method is called for the pages the client receives, followed by clientFinished
+     * once the buffer is complete, or clientFailed. If the client is closed, clientFinished may
+     * never be called.
      * <p>
      * <b>NOTE:</b> Implementations of this interface are not allowed to perform
      * blocking operations.
@@ -34,21 +37,12 @@ public interface PageBufferClient
     {
         boolean addPages(PageBufferClient client, List<Slice> pages);
 
-        void requestComplete(PageBufferClient client);
-
         void clientFinished(PageBufferClient client);
 
         void clientFailed(PageBufferClient client, Throwable cause);
     }
 
     TaskId getRemoteTaskId();
-
-    void scheduleRequest();
-
-    /// Whether every page was received, so the next request only releases the remote buffer.
-    boolean isCompleted();
-
-    long getAverageRequestSizeInBytes();
 
     PageBufferClientStatus getStatus();
 }
