@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 
 import static io.trino.filesystem.local.LocalUtils.handleException;
@@ -64,29 +65,27 @@ public class LocalOutputFile
     public void createOrOverwrite(byte[] data)
             throws IOException
     {
-        try {
-            Files.createDirectories(path.getParent());
-            OutputStream stream = Files.newOutputStream(path);
-            try (OutputStream out = new LocalOutputStream(location, path, stream)) {
-                out.write(data);
-            }
-        }
-        catch (IOException e) {
-            throw handleException(location, e);
-        }
+        // Moving a complete file into place means that readers never see a partly written file
+        writeAndPublish(data, tempPath -> Files.move(tempPath, path, StandardCopyOption.ATOMIC_MOVE));
     }
 
     @Override
     public void createExclusive(byte[] data)
             throws IOException
     {
+        // A link to a complete file makes the content visible all at once, and fails if the target exists
+        writeAndPublish(data, tempPath -> Files.createLink(path, tempPath));
+    }
+
+    private void writeAndPublish(byte[] data, Publisher publisher)
+            throws IOException
+    {
         try {
             Files.createDirectories(path.getParent());
-            // A link to a complete file makes the content visible all at once, and fails if the target exists
             Path tempPath = path.resolveSibling(".tmp.%s.%s".formatted(path.getFileName(), randomUUID()));
             try {
                 Files.write(tempPath, data, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-                Files.createLink(path, tempPath);
+                publisher.publish(tempPath);
             }
             finally {
                 try {
@@ -112,5 +111,11 @@ public class LocalOutputFile
     public String toString()
     {
         return location.toString();
+    }
+
+    private interface Publisher
+    {
+        void publish(Path tempPath)
+                throws IOException;
     }
 }
