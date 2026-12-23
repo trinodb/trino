@@ -67,8 +67,7 @@ import static java.util.Collections.emptyIterator;
  * and the output pages are not counted. Output pages are bounded like those of {@code PagesIndex.getSortedPages()}: a
  * page ends with the row that brings it to {@link io.trino.spi.block.PageBuilderStatus#DEFAULT_MAX_PAGE_SIZE_IN_BYTES}.
  */
-final class FlatSortBuffer
-        implements SegmentEncoder
+public final class FlatSortBuffer
 {
     private static final int INSTANCE_SIZE = instanceSize(FlatSortBuffer.class);
 
@@ -105,7 +104,7 @@ final class FlatSortBuffer
     private boolean sorted;
     private boolean released;
 
-    FlatSortBuffer(CompiledSort compiledSort)
+    public FlatSortBuffer(CompiledSort compiledSort)
     {
         this(compiledSort, SMALL_SORT_MAX_ENTRIES);
     }
@@ -122,7 +121,7 @@ final class FlatSortBuffer
         this.rows = new FixedSizeRecords(rowLayout.rowSize());
         this.variableData = new AppendOnlyVariableWidthData();
         this.entries = new FlatSortEntries();
-        this.sorter = new FlatSortRadixSorter(entries, keyLayout, this, smallSortMaxEntries);
+        this.sorter = new FlatSortRadixSorter(entries, keyLayout, new RowSegmentEncoder(), smallSortMaxEntries);
         this.mayHaveNull = new boolean[rowLayout.columns().size()];
         for (Column column : rowLayout.columns()) {
             // a nested field is also null where an enclosing row is
@@ -387,47 +386,54 @@ final class FlatSortBuffer
         released = true;
     }
 
-    @Override
-    public void encodeSegment(KeySegment segment, int from, int to)
+    /**
+     * Encodes key segments from the rows of this buffer, and compares its rows.
+     */
+    private final class RowSegmentEncoder
+            implements SegmentEncoder
     {
-        switch (segment.kind()) {
-            case PREFIX -> codec.encodePrefixSegment(segment.startKey(), entries.chunks(), from, to, rows.slabs(), variableData);
-            case STRING -> encodeStringSegment(segment, from, to);
-            case COMPARATOR -> throw new IllegalArgumentException("a comparator segment has no key bits to encode");
-        }
-    }
-
-    private void encodeStringSegment(KeySegment segment, int from, int to)
-    {
-        Column column = rowLayout.columns().get(segment.stringChannel());
-        int rowPointerOffset = rowLayout.rowPointerOffset();
-        for (int entry = from; entry < to; entry++) {
-            long[] chunk = entries.chunk(entry);
-            int index = wordIndex(entry);
-            int row = resetKey(chunk, index);
-            byte[] slab = rows.slab(row);
-            int rowOffset = rows.offset(row);
-            if (isNull(slab, rowOffset + column.nullByte(), column.nullMask())) {
-                encodeNullString(segment.stringNullsFirst(), chunk, index);
-            }
-            else {
-                encodeString(
-                        slab,
-                        rowOffset + column.fixedOffset(),
-                        variableData.getChunk(slab, rowOffset + rowPointerOffset),
-                        rowLayout.keyVariableOffset(slab, rowOffset, column),
-                        segment.stringByteOffset(),
-                        segment.stringDescending(),
-                        segment.stringNullsFirst(),
-                        chunk,
-                        index);
+        @Override
+        public void encodeSegment(KeySegment segment, int from, int to)
+        {
+            switch (segment.kind()) {
+                case PREFIX -> codec.encodePrefixSegment(segment.startKey(), entries.chunks(), from, to, rows.slabs(), variableData);
+                case STRING -> encodeStringSegment(segment, from, to);
+                case COMPARATOR -> throw new IllegalArgumentException("a comparator segment has no key bits to encode");
             }
         }
-    }
 
-    @Override
-    public int compareRows(int firstKey, int leftRow, int rightRow)
-    {
-        return codec.compareRows(firstKey, rows.slab(leftRow), rows.offset(leftRow), rows.slab(rightRow), rows.offset(rightRow), variableData);
+        private void encodeStringSegment(KeySegment segment, int from, int to)
+        {
+            Column column = rowLayout.columns().get(segment.stringChannel());
+            int rowPointerOffset = rowLayout.rowPointerOffset();
+            for (int entry = from; entry < to; entry++) {
+                long[] chunk = entries.chunk(entry);
+                int index = wordIndex(entry);
+                int row = resetKey(chunk, index);
+                byte[] slab = rows.slab(row);
+                int rowOffset = rows.offset(row);
+                if (isNull(slab, rowOffset + column.nullByte(), column.nullMask())) {
+                    encodeNullString(segment.stringNullsFirst(), chunk, index);
+                }
+                else {
+                    encodeString(
+                            slab,
+                            rowOffset + column.fixedOffset(),
+                            variableData.getChunk(slab, rowOffset + rowPointerOffset),
+                            rowLayout.keyVariableOffset(slab, rowOffset, column),
+                            segment.stringByteOffset(),
+                            segment.stringDescending(),
+                            segment.stringNullsFirst(),
+                            chunk,
+                            index);
+                }
+            }
+        }
+
+        @Override
+        public int compareRows(int firstKey, int leftRow, int rightRow)
+        {
+            return codec.compareRows(firstKey, rows.slab(leftRow), rows.offset(leftRow), rows.slab(rightRow), rows.offset(rightRow), variableData);
+        }
     }
 }
