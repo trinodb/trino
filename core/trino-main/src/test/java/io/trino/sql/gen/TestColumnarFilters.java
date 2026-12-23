@@ -402,6 +402,8 @@ public class TestColumnarFilters
         String varcharDictionaryColumn = "$col_7";
         String nullRleColumn = "$col_8";
         String slicedRleColumn = "$col_9";
+        String booleanColumn = "$col_10";
+        String booleanWithoutNullsColumn = "$col_11";
         Map<Symbol, Integer> layout = ImmutableMap.<Symbol, Integer>builder()
                 .put(new Symbol(TINYINT, tinyintColumn), 0)
                 .put(new Symbol(INTEGER, flatColumn), 1)
@@ -413,6 +415,8 @@ public class TestColumnarFilters
                 .put(new Symbol(VARCHAR, varcharDictionaryColumn), 7)
                 .put(new Symbol(INTEGER, nullRleColumn), 8)
                 .put(new Symbol(INTEGER, slicedRleColumn), 9)
+                .put(new Symbol(BOOLEAN, booleanColumn), 10)
+                .put(new Symbol(BOOLEAN, booleanWithoutNullsColumn), 11)
                 .buildOrThrow();
 
         int positionCount = 1000;
@@ -427,7 +431,9 @@ public class TestColumnarFilters
                 sliced(positionCount, 41, TestColumnarFilters::randomVarcharBlock),
                 slicedDictionaryBlock(positionCount, sliced(30, 7, TestColumnarFilters::randomVarcharBlock), 13),
                 RunLengthEncodedBlock.create(INTEGER, null, positionCount),
-                RunLengthEncodedBlock.create(new IntArrayBlock(2, Optional.of(new long[] {0b10}), new int[] {0, 7}).getRegion(1, 1), positionCount));
+                RunLengthEncodedBlock.create(new IntArrayBlock(2, Optional.of(new long[] {0b10}), new int[] {0, 7}).getRegion(1, 1), positionCount),
+                sliced(positionCount, 37, size -> randomBooleanBlock(size, Optional.of(validityWithNulls(size)))),
+                sliced(positionCount, 67, size -> randomBooleanBlock(size, Optional.empty())));
         Block tinyint = page.getBlock(0);
         Block flat = page.getBlock(1);
         Block dictionary = page.getBlock(2);
@@ -484,6 +490,12 @@ public class TestColumnarFilters
                 layout,
                 createNotExpression(comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn))),
                 position -> !dictionary.isNull(position) && INTEGER.getInt(rle, position) >= INTEGER.getInt(dictionary, position));
+        for (String column : ImmutableList.of(booleanColumn, booleanWithoutNullsColumn)) {
+            Reference reference = new Reference(BOOLEAN, column);
+            Block block = page.getBlock(layout.get(new Symbol(BOOLEAN, column)));
+            assertSelectedPositions(page, layout, reference, position -> !block.isNull(position) && BOOLEAN.getBoolean(block, position));
+            assertSelectedPositions(page, layout, createNotExpression(reference), position -> !block.isNull(position) && !BOOLEAN.getBoolean(block, position));
+        }
         ResolvedFunction customIsDistinctFrom = FUNCTION_RESOLUTION.resolveFunction("custom_is_distinct_from", fromTypes(INTEGER, INTEGER));
         assertSelectedPositions(
                 page,
@@ -1612,6 +1624,18 @@ public class TestColumnarFilters
             values[position] = (short) RANDOM.nextInt(-20, 20);
         }
         return new ShortArrayBlock(size, Optional.of(validityWithNulls(size)), values);
+    }
+
+    private static ValueBlock randomBooleanBlock(int size, Optional<long[]> validity)
+    {
+        long[] values = new long[wordsForBits(size)];
+        for (int position = 0; position < size; position++) {
+            // Null positions have arbitrary value bits
+            if (RANDOM.nextBoolean()) {
+                set(values, 0, position);
+            }
+        }
+        return new BitArrayBlock(size, validity, values);
     }
 
     private static ValueBlock randomVarcharBlock(int size)
