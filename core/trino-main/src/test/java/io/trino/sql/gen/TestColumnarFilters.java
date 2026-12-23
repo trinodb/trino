@@ -44,6 +44,7 @@ import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShortArrayBlock;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
@@ -365,6 +366,12 @@ public class TestColumnarFilters
             verifySupportedFilterAndNegation(inputPages, filter);
         }
 
+        // varchar = '' and '' = varchar
+        Reference string = new Reference(VARCHAR, COL_STRING);
+        Constant emptyString = new Constant(VARCHAR, Slices.EMPTY_SLICE);
+        verifySupportedFilterAndNegation(inputPages, comparison(EQUAL, string, emptyString));
+        verifySupportedFilterAndNegation(inputPages, comparison(EQUAL, emptyString, string));
+
         // colA IS NOT DISTINCT FROM NULL — only IDENTICAL meaningfully compares against NULL
         Expression identicalNullFilter = comparison(
                 IDENTICAL,
@@ -389,6 +396,8 @@ public class TestColumnarFilters
         String slicedRleColumn = "$col_9";
         String booleanColumn = "$col_10";
         String booleanWithoutNullsColumn = "$col_11";
+        String varcharRleColumn = "$col_12";
+        String varcharWithoutNullsColumn = "$col_13";
         Map<Symbol, Integer> layout = ImmutableMap.<Symbol, Integer>builder()
                 .put(new Symbol(TINYINT, tinyintColumn), 0)
                 .put(new Symbol(INTEGER, flatColumn), 1)
@@ -402,6 +411,8 @@ public class TestColumnarFilters
                 .put(new Symbol(INTEGER, slicedRleColumn), 9)
                 .put(new Symbol(BOOLEAN, booleanColumn), 10)
                 .put(new Symbol(BOOLEAN, booleanWithoutNullsColumn), 11)
+                .put(new Symbol(VARCHAR, varcharRleColumn), 12)
+                .put(new Symbol(VARCHAR, varcharWithoutNullsColumn), 13)
                 .buildOrThrow();
 
         int positionCount = 1000;
@@ -418,7 +429,9 @@ public class TestColumnarFilters
                 RunLengthEncodedBlock.create(INTEGER, null, positionCount),
                 RunLengthEncodedBlock.create(new IntArrayBlock(2, Optional.of(new long[] {0b10}), new int[] {0, 7}).getRegion(1, 1), positionCount),
                 sliced(positionCount, 37, size -> randomBooleanBlock(size, Optional.of(validityWithNulls(size)))),
-                sliced(positionCount, 67, size -> randomBooleanBlock(size, Optional.empty())));
+                sliced(positionCount, 67, size -> randomBooleanBlock(size, Optional.empty())),
+                RunLengthEncodedBlock.create(new VariableWidthBlock(2, Slices.utf8Slice("x"), new int[] {0, 1, 1}, Optional.empty()).getRegion(1, 1), positionCount),
+                createStringsBlock(positionCount + 32, NullsProvider.NO_NULLS, false).getRegion(23, positionCount));
         Block tinyint = page.getBlock(0);
         Block flat = page.getBlock(1);
         Block dictionary = page.getBlock(2);
@@ -460,6 +473,12 @@ public class TestColumnarFilters
                 position -> !varchar.isNull(position)
                         && !varcharDictionary.isNull(position)
                         && VARCHAR.getSlice(varchar, position).equals(VARCHAR.getSlice(varcharDictionary, position)));
+        for (String column : ImmutableList.of(varcharColumn, varcharWithoutNullsColumn, varcharDictionaryColumn, varcharRleColumn)) {
+            Block block = page.getBlock(layout.get(new Symbol(VARCHAR, column)));
+            Expression isEmpty = comparison(EQUAL, new Reference(VARCHAR, column), new Constant(VARCHAR, Slices.EMPTY_SLICE));
+            assertSelectedPositions(page, layout, isEmpty, position -> !block.isNull(position) && VARCHAR.getSlice(block, position).length() == 0);
+            assertSelectedPositions(page, layout, createNotExpression(isEmpty), position -> !block.isNull(position) && VARCHAR.getSlice(block, position).length() > 0);
+        }
         assertSelectedPositions(
                 page,
                 layout,
@@ -1333,7 +1352,8 @@ public class TestColumnarFilters
             int nonNullDictionarySize = 20;
             int dictionarySize = nonNullDictionarySize + (containsNulls ? 1 : 0); // last element in dictionary denotes null
             VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, dictionarySize, dictionarySize * 10);
-            for (int i = 0; i < nonNullDictionarySize; i++) {
+            builder.writeEntry(Slices.EMPTY_SLICE);
+            for (int i = 1; i < nonNullDictionarySize; i++) {
                 builder.writeEntry(Slices.utf8Slice(Long.toString(CONSTANT - 10 + i)));
             }
             if (containsNulls) {
@@ -1348,6 +1368,9 @@ public class TestColumnarFilters
         for (int i = 0; i < positionsCount; i++) {
             if (validity.isPresent() && !isSet(validity.get(), 0, i)) {
                 builder.appendNull();
+            }
+            else if (RANDOM.nextInt(10) == 0) {
+                builder.writeEntry(Slices.EMPTY_SLICE);
             }
             else {
                 builder.writeEntry(Slices.utf8Slice(Long.toString(RANDOM.nextLong(CONSTANT - 10, CONSTANT + 10))));
@@ -1528,13 +1551,15 @@ public class TestColumnarFilters
         VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, size, size);
         for (int position = 0; position < size; position++) {
             if (RANDOM.nextInt(4) == 0) {
-                builder.appendNull();
+                VARCHAR.writeSlice(builder, Slices.EMPTY_SLICE);
             }
             else {
                 VARCHAR.writeSlice(builder, Slices.utf8Slice(String.valueOf(RANDOM.nextInt(10))));
             }
         }
-        return builder.buildValueBlock();
+        // null positions can have a non-zero length
+        VariableWidthBlock values = (VariableWidthBlock) builder.buildValueBlock();
+        return new VariableWidthBlock(size, values.getRawSlice(), values.getRawOffsets(), Optional.of(validityWithNulls(size)));
     }
 
     private static Block sentinelAtNullsBlock(int size)
@@ -1718,7 +1743,7 @@ public class TestColumnarFilters
         @SqlNullable
         public static Boolean customIsEven(@SqlNullable @SqlType("varchar(x)") Slice slice)
         {
-            if (slice == null) {
+            if (slice == null || slice.length() == 0) {
                 return null;
             }
             return slice.getByte(slice.length() - 1) % 2 == 0;
