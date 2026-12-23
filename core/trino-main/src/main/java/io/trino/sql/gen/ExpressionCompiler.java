@@ -52,11 +52,39 @@ public class ExpressionCompiler
         this.columnarFilterCompiler = requireNonNull(columnarFilterCompiler, "columnarFilterCompiler is null");
     }
 
+    @VisibleForTesting
     public Function<DynamicFilter, PageProcessor> compilePageProcessor(
             CharVarcharCoercion charVarcharCoercion,
             boolean columnarFilterEvaluationEnabled,
             boolean filterReorderingEnabled,
             boolean columnarProjectionEnabled,
+            Optional<Expression> filter,
+            Optional<DynamicPageFilter> dynamicPageFilter,
+            List<? extends Expression> projections,
+            Map<Symbol, Integer> layout,
+            Optional<String> classNameSuffix,
+            OptionalInt initialBatchSize)
+    {
+        return compilePageProcessor(
+                charVarcharCoercion,
+                columnarFilterEvaluationEnabled,
+                filterReorderingEnabled,
+                columnarProjectionEnabled,
+                false,
+                filter,
+                dynamicPageFilter,
+                projections,
+                layout,
+                classNameSuffix,
+                initialBatchSize);
+    }
+
+    public Function<DynamicFilter, PageProcessor> compilePageProcessor(
+            CharVarcharCoercion charVarcharCoercion,
+            boolean columnarFilterEvaluationEnabled,
+            boolean filterReorderingEnabled,
+            boolean columnarProjectionEnabled,
+            boolean vectorizedExpressionsEnabled,
             Optional<Expression> filter,
             Optional<DynamicPageFilter> dynamicPageFilter,
             List<? extends Expression> projections,
@@ -71,7 +99,7 @@ public class ExpressionCompiler
         }
 
         List<Supplier<PageProjection>> pageProjectionSuppliers = projections.stream()
-                .map(projection -> pageFunctionCompiler.compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled))
+                .map(projection -> pageFunctionCompiler.compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled, vectorizedExpressionsEnabled))
                 .collect(toImmutableList());
 
         Optional<Supplier<PageFilter>> finalFilterFunctionSupplier = filterFunctionSupplier;

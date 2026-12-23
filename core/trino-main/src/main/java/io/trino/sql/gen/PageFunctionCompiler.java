@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen;
 
+import com.google.common.base.Suppliers;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.UncheckedExecutionException;
@@ -57,6 +58,8 @@ import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
+import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.gen.tile.TileProgram;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
@@ -109,6 +112,7 @@ import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.InputReferenceCompiler.generateInputReference;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
+import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
@@ -219,6 +223,17 @@ public class PageFunctionCompiler
 
     public Supplier<PageProjection> compileProjection(Expression projection, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix, boolean columnarProjectionEnabled)
     {
+        return compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled, false);
+    }
+
+    public Supplier<PageProjection> compileProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            boolean columnarProjectionEnabled,
+            boolean vectorizedExpressionsEnabled)
+    {
         requireNonNull(projection, "projection is null");
 
         if (projection instanceof Reference reference) {
@@ -260,7 +275,7 @@ public class PageFunctionCompiler
         }
 
         if (columnarProjectionEnabled && projection instanceof Cast cast) {
-            Optional<Supplier<PageProjection>> castProjection = compileCastProjection(cast, layout, charVarcharCoercion, classNameSuffix);
+            Optional<Supplier<PageProjection>> castProjection = compileCastProjection(cast, layout, charVarcharCoercion, classNameSuffix, vectorizedExpressionsEnabled);
             if (castProjection.isPresent()) {
                 return castProjection.get();
             }
@@ -277,6 +292,13 @@ public class PageFunctionCompiler
             Optional<Supplier<PageProjection>> columnarIsNull = compileColumnarIsNullProjection(isNull, layout);
             if (columnarIsNull.isPresent()) {
                 return columnarIsNull.get();
+            }
+        }
+
+        if (columnarProjectionEnabled && vectorizedExpressionsEnabled) {
+            Optional<Supplier<PageProjection>> tileProjection = compileTileProjection(projection, layout, charVarcharCoercion, classNameSuffix);
+            if (tileProjection.isPresent()) {
+                return tileProjection.get();
             }
         }
 
@@ -309,7 +331,8 @@ public class PageFunctionCompiler
             Cast cast,
             Map<Symbol, Integer> layout,
             CharVarcharCoercion charVarcharCoercion,
-            Optional<String> classNameSuffix)
+            Optional<String> classNameSuffix,
+            boolean vectorizedExpressionsEnabled)
     {
         Expression source = cast.expression();
         if (source instanceof Constant constant && (constant.value() == null || cast.kind() == Cast.Kind.REINTERPRET)) {
@@ -318,11 +341,33 @@ public class PageFunctionCompiler
         }
 
         if (cast.kind() == Cast.Kind.REINTERPRET) {
-            return Optional.of(compileProjection(source, layout, charVarcharCoercion, classNameSuffix));
+            return Optional.of(compileProjection(source, layout, charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled));
         }
 
         ResolvedFunction coercion = metadata.getCoercion(charVarcharCoercion, source.type(), cast.type());
         return compileColumnarProjection(cast, coercion, ImmutableList.of(source), layout);
+    }
+
+    private Optional<Supplier<PageProjection>> compileTileProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix)
+    {
+        PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
+        Optional<TileProgram> program = compileTileProgram(projection, result.compactLayout());
+        if (program.isEmpty()) {
+            return Optional.empty();
+        }
+
+        // Most queries never replay a page, so the class is generated on the first replay, once for all drivers
+        Supplier<Supplier<PageProjection>> generatedProjection = Suppliers.memoize(() ->
+                compileProjection(projection, result.compactLayout(), charVarcharCoercion, classNameSuffix, false, false));
+        return Optional.of(() -> new TilePageProjection(
+                projection,
+                program.orElseThrow(),
+                result.inputChannels(),
+                () -> generatedProjection.get().get()));
     }
 
     private Optional<Supplier<PageProjection>> compileColumnarProjection(
