@@ -55,7 +55,6 @@ public class JsonPrinter
                 }
                 jsonGenerator.writeEndObject();
                 jsonGenerator.writeRaw('\n');
-                jsonGenerator.flush();
             }
         }
     }
