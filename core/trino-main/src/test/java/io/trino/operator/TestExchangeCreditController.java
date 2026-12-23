@@ -46,6 +46,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static java.lang.Math.max;
+import static java.util.Comparator.comparingLong;
 import static java.util.concurrent.Executors.newFixedThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -250,6 +251,40 @@ public class TestExchangeCreditController
     }
 
     @Test
+    public void testMergeAlwaysAdmitsHeadPage()
+    {
+        ExchangeCreditController controller = ExchangeCreditController.createOrdered(MB);
+        RecordingListener fastListener = new RecordingListener();
+        RecordingListener slowListener = new RecordingListener();
+        Stream fast = startStream(controller, fastListener);
+
+        // the transport may report the slow stream's first page before the stream starts
+        Stream slow = controller.createStream(slowListener);
+        slow.pageReady(512 * KB);
+        assertThat(slowListener.grantedBytes()).isZero();
+
+        // the fast stream fills the budget, and announces a third page
+        fast.pageReady(512 * KB);
+        fast.pagesReceived(512 * KB);
+        fast.pageReady(512 * KB);
+        fast.pagesReceived(512 * KB);
+        fast.pageReady(256 * KB);
+        assertThat(fastListener.grantedBytes()).isEqualTo(MB);
+
+        // the merge cannot proceed without the slow stream's head page, so it is granted beyond the budget
+        slow.start();
+        assertThat(slowListener.grantedBytes()).isEqualTo(512 * KB);
+        assertThat(controller.getPeakBytes()).isEqualTo(MB + 512 * KB);
+
+        // prefetching the fast stream waits until it fits within the budget again
+        fast.pagesConsumed(512 * KB);
+        assertThat(fastListener.grantedBytes()).isEqualTo(MB);
+        slow.pagesReceived(512 * KB);
+        slow.pagesConsumed(512 * KB);
+        assertThat(fastListener.grantedBytes()).isEqualTo(MB + 256 * KB);
+    }
+
+    @Test
     @Timeout(60)
     public void testSizeNotifyStaysWithinBudgetUnderHighFanIn()
             throws Exception
@@ -266,6 +301,53 @@ public class TestExchangeCreditController
 
         assertCompleted(controller, ledger, upstreams, consumed);
         assertPeakAtMost(controller, ledger, 4 * MB);
+    }
+
+    @Test
+    @Timeout(60)
+    public void testSkewedMergeDoesNotStall()
+            throws Exception
+    {
+        int streamCount = 64;
+        int pageBytes = 64 * KB;
+        // the head pages alone need twice the budget
+        ExchangeCreditController controller = ExchangeCreditController.createOrdered(2 * MB);
+        Ledger ledger = new Ledger();
+        List<BlockingQueue<FakePage>> buffers = new ArrayList<>();
+        List<FakeUpstream> upstreams = new ArrayList<>();
+        // one stream holds the 1,000 smallest keys, and each other stream holds a single larger key
+        for (int i = 0; i < streamCount; i++) {
+            BlockingQueue<FakePage> buffer = new LinkedBlockingQueue<>();
+            buffers.add(buffer);
+            List<FakePage> pages = i == 0 ? pages(0, 1000, pageBytes) : pages(1000 + i, 1, pageBytes);
+            upstreams.add(startUpstream(controller, ledger, pages, buffer::add));
+        }
+
+        List<FakePage> merged = new ArrayList<>();
+        FakePage[] heads = new FakePage[streamCount];
+        int[] remaining = upstreams.stream().mapToInt(FakeUpstream::pageCount).toArray();
+        while (merged.size() < 1000 + streamCount - 1) {
+            int next = -1;
+            for (int i = 0; i < streamCount; i++) {
+                if (heads[i] == null && remaining[i] > 0) {
+                    heads[i] = poll(ledger, buffers.get(i), "head page of stream " + i);
+                }
+                if (heads[i] != null && (next == -1 || heads[i].key() < heads[next].key())) {
+                    next = i;
+                }
+            }
+            FakePage page = heads[next];
+            heads[next] = null;
+            remaining[next]--;
+            ledger.consumed(page.bytes());
+            upstreams.get(next).stream().pagesConsumed(page.bytes());
+            merged.add(page);
+        }
+
+        assertCompleted(controller, ledger, upstreams, merged);
+        assertThat(merged).isSortedAccordingTo(comparingLong(FakePage::key));
+        assertThat(ledger.peakBytes()).isGreaterThan(2 * MB);
+        assertPeakAtMost(controller, ledger, 2 * MB + streamCount * pageBytes);
     }
 
     @Test
@@ -562,6 +644,11 @@ public class TestExchangeCreditController
                 send();
                 stream.start();
             });
+        }
+
+        public Stream stream()
+        {
+            return stream;
         }
 
         public int pageCount()

@@ -43,8 +43,8 @@ import static java.util.Objects.requireNonNull;
  * when it fits in its unused credit, and otherwise announces the page size and waits.
  * The transport reports a stream's events in the order the producer sent them, so the
  * first page received after an announcement is the announced page.
- * The controller grants credit in one of two modes, chosen on every pass from the
- * budget and the number of active streams:
+ * An unordered exchange grants credit in one of two modes, chosen on every pass from
+ * the budget and the number of active streams:
  * <ul>
  * <li>Eager credit, when half of each stream's share of the budget is at least
  * 512 KB: that half share, capped at 4 MB, is the stream's window, and a stream that
@@ -53,17 +53,24 @@ import static java.util.Objects.requireNonNull;
  * <li>Size notify, otherwise: a stream is granted exactly the size of the page it
  * announced, so idle streams hold no credit.</li>
  * </ul>
+ * A merge always uses size notify, because eager credit would spread the budget over
+ * streams the merge is not reading from.
  * Announced pages are served first, in arrival order, and no eager credit is granted
- * while one waits. One exception to the budget keeps the exchange live: when nothing
- * is buffered and no announced page is on its way, the first waiting page is granted
- * even if it does not fit, so a page larger than the budget, or one blocked by credit
- * an idle stream holds, still arrives. The budget is then exceeded by at most that
- * one page.
- * <p>
+ * while one waits. Two exceptions to the budget keep the exchange live:
+ * <ul>
+ * <li>Unordered: when nothing is buffered and no announced page is on its way, the
+ * first waiting page is granted even if it does not fit, so a page larger than the
+ * budget, or one blocked by credit an idle stream holds, still arrives. The budget
+ * is then exceeded by at most that one page.</li>
+ * <li>Ordered (merge): a stream with nothing buffered is always granted its head page,
+ * because the merge cannot emit anything until every stream has one. Prefetching past
+ * the head pages stays within the budget, so the budget is exceeded by at most one
+ * page per stream.</li>
+ * </ul>
  * A budget of zero pauses the exchange: nothing more is granted, and credit already
  * granted drains. Credit cannot be revoked, so lowering the budget below what is
- * already granted stops eager credit and announced pages that do not fit until usage
- * falls back under it, while the exception above still applies to any positive budget.
+ * already granted stops eager credit and prefetch until usage falls back under it,
+ * while the two exceptions above still apply to any positive budget.
  */
 @ThreadSafe
 final class ExchangeCreditController
@@ -89,6 +96,8 @@ final class ExchangeCreditController
          */
         void grant(long grantedBytes);
     }
+
+    private final boolean ordered;
 
     @GuardedBy("this")
     private long memoryBudget;
@@ -116,13 +125,22 @@ final class ExchangeCreditController
      */
     public static ExchangeCreditController createUnordered(long memoryBudget)
     {
-        return new ExchangeCreditController(memoryBudget);
+        return new ExchangeCreditController(memoryBudget, false);
     }
 
-    private ExchangeCreditController(long memoryBudget)
+    /**
+     * Creates a controller for a merge, which needs a page from every stream to make progress.
+     */
+    public static ExchangeCreditController createOrdered(long memoryBudget)
+    {
+        return new ExchangeCreditController(memoryBudget, true);
+    }
+
+    private ExchangeCreditController(long memoryBudget, boolean ordered)
     {
         checkArgument(memoryBudget >= 0, "memoryBudget is negative: %s", memoryBudget);
         this.memoryBudget = memoryBudget;
+        this.ordered = ordered;
     }
 
     /**
@@ -135,13 +153,14 @@ final class ExchangeCreditController
     }
 
     /**
-     * Releases pages the consumer took from the buffer the streams share.
+     * Releases pages the consumer took from the shared buffer of an unordered exchange.
      */
     public void pagesConsumed(long bytes)
     {
         checkArgument(bytes > 0, "bytes must be positive: %s", bytes);
         List<Grant> grants;
         synchronized (this) {
+            checkState(!ordered, "an ordered exchange consumes pages per stream");
             release(bytes);
             grants = schedule();
         }
@@ -189,11 +208,12 @@ final class ExchangeCreditController
         schedulePass++;
 
         List<Grant> grants = null;
+        boolean prefetchBlocked = false;
         Iterator<Stream> iterator = waitingStreams.iterator();
         while (iterator.hasNext()) {
             Stream stream = iterator.next();
             long neededBytes = stream.nextPageBytes - stream.outstandingBytes();
-            if (neededBytes <= 0 || mayExceedBudget() || neededBytes <= freeBytes()) {
+            if (neededBytes <= 0 || mayExceedBudget(stream) || (!prefetchBlocked && neededBytes <= freeBytes())) {
                 if (neededBytes > 0) {
                     grants = grant(grants, stream, neededBytes);
                 }
@@ -202,7 +222,11 @@ final class ExchangeCreditController
                 continue;
             }
             // later streams wait behind this one, so a large page is not starved by small ones
-            break;
+            prefetchBlocked = true;
+            if (!ordered) {
+                break;
+            }
+            // a merge keeps looking, because the head page of an empty stream is admitted regardless
         }
 
         long window = eagerWindow();
@@ -226,14 +250,20 @@ final class ExchangeCreditController
     }
 
     @GuardedBy("this")
-    private boolean mayExceedBudget()
+    private boolean mayExceedBudget(Stream stream)
     {
+        if (ordered) {
+            return stream.bufferedBytes == 0;
+        }
         return usedBytes == 0 && announcedPagesInFlight == 0;
     }
 
     @GuardedBy("this")
     private long eagerWindow()
     {
+        if (ordered) {
+            return 0;
+        }
         // windows fill at most half the budget, leaving the rest for received pages and for streams added later
         long window = min(memoryBudget / max(streams.size(), 1) / 2, MAX_EAGER_WINDOW);
         if (window < MIN_EAGER_WINDOW) {
@@ -313,8 +343,9 @@ final class ExchangeCreditController
 
     /**
      * Credit state of one upstream stream. The transport reports what the producer
-     * announced and sent. Once the stream finished, announcements are ignored and
-     * received pages are rejected, so a transport racing a close drops what arrives late.
+     * announced and sent; a merge also reports what it consumed from the stream.
+     * Once the stream finished, announcements are ignored and received pages are
+     * rejected, so a transport racing a close drops what arrives late.
      */
     @ThreadSafe
     public final class Stream
@@ -329,6 +360,9 @@ final class ExchangeCreditController
         private long grantedBytes;
         @GuardedBy("ExchangeCreditController.this")
         private long receivedBytes;
+        // received and not yet consumed; tracked only for a merge
+        @GuardedBy("ExchangeCreditController.this")
+        private long bufferedBytes;
         @GuardedBy("ExchangeCreditController.this")
         private long nextPageBytes;
         @GuardedBy("ExchangeCreditController.this")
@@ -409,6 +443,9 @@ final class ExchangeCreditController
                 receivedBytes += bytes;
                 reservedBytes -= bytes;
                 usedBytes = newUsedBytes;
+                if (ordered) {
+                    bufferedBytes += bytes;
+                }
                 // the announced page, if any, was the first page sent
                 nextPageBytes = 0;
                 waitingStreams.remove(this);
@@ -417,6 +454,23 @@ final class ExchangeCreditController
             }
             send(grants);
             return true;
+        }
+
+        /**
+         * Releases pages the merge took from this stream. Only for an ordered exchange.
+         */
+        public void pagesConsumed(long bytes)
+        {
+            checkArgument(bytes > 0, "bytes must be positive: %s", bytes);
+            List<Grant> grants;
+            synchronized (ExchangeCreditController.this) {
+                checkState(ordered, "an unordered exchange consumes pages from the shared buffer");
+                checkState(bytes <= bufferedBytes, "consumed %s bytes but only %s are buffered from the stream", bytes, bufferedBytes);
+                release(bytes);
+                bufferedBytes -= bytes;
+                grants = schedule();
+            }
+            send(grants);
         }
 
         /**
