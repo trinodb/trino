@@ -90,11 +90,11 @@ public class IcebergRestCatalogModule
                             "Vended credentials require fs.s3.enabled=true when warehouse location uses the s3 scheme (or disable iceberg.rest-catalog.vended-credentials-enabled)");
                 }
             }
-            case "gs" -> {
+            case "gs", "bl" -> {
                 if (!fileSystemConfig.isGcsEnabled()) {
                     throw new TrinoException(
                             CONFIGURATION_INVALID,
-                            "Vended credentials require fs.gcs.enabled=true when warehouse location uses the gs scheme (or disable iceberg.rest-catalog.vended-credentials-enabled)");
+                            "Vended credentials require fs.gcs.enabled=true when warehouse location uses the %s scheme (or disable iceberg.rest-catalog.vended-credentials-enabled)".formatted(scheme));
                 }
             }
             case "abfs", "abfss", "wasb", "wasbs" -> {
