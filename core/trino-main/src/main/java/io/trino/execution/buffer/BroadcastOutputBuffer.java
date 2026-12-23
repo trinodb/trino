@@ -30,7 +30,6 @@ import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.plugin.base.util.Lazy;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Optional;
@@ -240,16 +239,25 @@ public class BroadcastOutputBuffer
         // reserve memory
         memoryManager.updateMemoryUsage(bytesAdded);
 
-        // if we can still add buffers, remember the pages for the future buffers
-        Collection<ClientBuffer> buffers;
-        synchronized (this) {
-            if (stateMachine.getState().canAddBuffers()) {
-                serializedPageReferences.forEach(SerializedPageReference::addReference);
-                initialPagesForNewBuffers.addAll(serializedPageReferences);
-            }
+        List<ClientBuffer> buffers;
+        BufferState state = stateMachine.getState();
+        if (state == NO_MORE_BUFFERS) {
+            // in the no more buffers state every declared buffer is created and published under the lock;
+            // other states, including finished and aborted which are set without the lock, read under the lock
+            buffers = this.buffers.values().asList();
+        }
+        else {
+            synchronized (this) {
+                // if we can still add buffers, remember the pages for the future buffers
+                if (stateMachine.getState().canAddBuffers()) {
+                    serializedPageReferences.forEach(SerializedPageReference::addReference);
+                    initialPagesForNewBuffers.addAll(serializedPageReferences);
+                }
 
-            // make a copy while holding the lock to avoid race with initialPagesForNewBuffers.addAll above
-            buffers = safeGetBuffersSnapshot();
+                // read the buffers under the lock, which keeps the pages kept for future buffers
+                // in step with concurrent buffer creation
+                buffers = this.buffers.values().asList();
+            }
         }
 
         // add pages to all existing buffers (each buffer will increment the reference count)
@@ -415,9 +423,11 @@ public class BroadcastOutputBuffer
         return buffer;
     }
 
-    private synchronized Collection<ClientBuffer> safeGetBuffersSnapshot()
+    private synchronized List<ClientBuffer> safeGetBuffersSnapshot()
     {
-        return ImmutableList.copyOf(this.buffers.values());
+        // the lock waits for a buffer being created, so the caller sees every buffer
+        // created under a state it has already observed or replaced
+        return this.buffers.values().asList();
     }
 
     private void noMoreBuffers()
