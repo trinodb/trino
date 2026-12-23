@@ -224,8 +224,8 @@ values. Typical usage does not require you to configure them.
     file is missing, incomplete, or malformed. The equivalent catalog
     session property is `load_metadata_from_checksum_file`.
   - `true`
-* - `delta.checkpoint.v2-sidecar-max-actions`
-  - Maximum number of add and remove file actions in a single V2 checkpoint sidecar.
+* - `delta.checkpoint-sidecar-max-entries`
+  - Maximum number of add and remove file entries in a single V2 checkpoint sidecar.
     Checkpoints of larger tables are split into several sidecar files, written in
     parallel.
   - `50000`

@@ -65,7 +65,7 @@ final class TestDeltaLakeV2CheckpointSidecars
                 .addDeltaProperty("fs.hadoop.enabled", "true")
                 .addDeltaProperty("hive.metastore.catalog.dir", catalogDir.toUri().toString())
                 .addDeltaProperty("delta.enable-non-concurrent-writes", "true")
-                .addDeltaProperty("delta.checkpoint.v2-sidecar-max-actions", String.valueOf(MAX_ACTIONS_PER_SIDECAR))
+                .addDeltaProperty("delta.checkpoint-sidecar-max-entries", String.valueOf(MAX_ACTIONS_PER_SIDECAR))
                 .build();
     }
 

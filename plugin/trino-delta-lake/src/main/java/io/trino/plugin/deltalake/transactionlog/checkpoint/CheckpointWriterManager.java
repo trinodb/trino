@@ -124,7 +124,7 @@ public class CheckpointWriterManager
     private final JsonCodec<LastCheckpoint> lastCheckpointCodec;
     private final Executor executorService;
     private final int checkpointProcessingParallelism;
-    private final long v2CheckpointSidecarMaxActions;
+    private final long checkpointSidecarMaxEntries;
 
     @Inject
     public CheckpointWriterManager(
@@ -172,7 +172,7 @@ public class CheckpointWriterManager
         this.lastCheckpointCodec = requireNonNull(lastCheckpointCodec, "lastCheckpointCodec is null");
         this.executorService = requireNonNull(executorService, "ExecutorService is null");
         this.checkpointProcessingParallelism = deltaLakeConfig.getCheckpointProcessingParallelism();
-        this.v2CheckpointSidecarMaxActions = deltaLakeConfig.getV2CheckpointSidecarMaxActions();
+        this.checkpointSidecarMaxEntries = deltaLakeConfig.getCheckpointSidecarMaxEntries();
     }
 
     public void writeCheckpoint(ConnectorSession session, TableSnapshot snapshot, Optional<DeltaLakeTableCredentials> tableCredentials)
@@ -350,7 +350,7 @@ public class CheckpointWriterManager
     }
 
     /**
-     * Writes the add and remove file actions in sidecar files of at most {@code v2CheckpointSidecarMaxActions} actions each,
+     * Writes the add and remove file actions in sidecar files of at most {@code checkpointSidecarMaxEntries} entries each,
      * in parallel. A failed write leaves the sidecars already written behind, as unreferenced files.
      */
     private List<SidecarEntry> writeSidecars(
@@ -362,7 +362,7 @@ public class CheckpointWriterManager
             throws IOException
     {
         CheckpointEntries sortedEntries = sortForRangeSidecars(entries, extractPartitionColumns(entries.metadataEntry(), entries.protocolEntry(), typeManager), typeManager.getTypeOperators());
-        List<CheckpointEntries> parts = splitFileActions(sortedEntries, v2CheckpointSidecarMaxActions);
+        List<CheckpointEntries> parts = splitFileActions(sortedEntries, checkpointSidecarMaxEntries);
         if (parts.isEmpty()) {
             // A checkpoint without file actions needs no sidecar
             return ImmutableList.of();
