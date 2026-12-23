@@ -186,6 +186,7 @@ import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
 import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
+import static io.trino.plugin.iceberg.IcebergColumnHandle.mergeBaseColumns;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CANNOT_OPEN_SPLIT;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CURSOR_ERROR;
@@ -879,13 +880,12 @@ public class IcebergPageSourceProvider
                     .setDomainCompactionThreshold(domainCompactionThreshold);
             Map<IcebergColumnHandle, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
                     .orElseThrow(() -> new IllegalArgumentException("Effective predicate is none"));
-            for (IcebergColumnHandle column : columns) {
-                for (Entry<IcebergColumnHandle, Domain> domainEntry : effectivePredicateDomains.entrySet()) {
-                    IcebergColumnHandle predicateColumn = domainEntry.getKey();
-                    OrcColumn predicateOrcColumn = fileColumnsByIcebergId.get(predicateColumn.getId());
-                    if (predicateOrcColumn != null && column.getBaseColumnId() == predicateColumn.getBaseColumnId()) {
-                        predicateBuilder.addColumn(predicateOrcColumn.getColumnId(), domainEntry.getValue());
-                    }
+            Map<Integer, IcebergColumnHandle> mergedBaseColumns = mergeBaseColumns(columns);
+            for (Entry<IcebergColumnHandle, Domain> domainEntry : effectivePredicateDomains.entrySet()) {
+                IcebergColumnHandle predicateColumn = domainEntry.getKey();
+                OrcColumn predicateOrcColumn = fileColumnsByIcebergId.get(predicateColumn.getId());
+                if (predicateOrcColumn != null && mergedBaseColumns.containsKey(predicateColumn.getBaseColumnId())) {
+                    predicateBuilder.addColumn(predicateOrcColumn.getColumnId(), domainEntry.getValue());
                 }
             }
 
@@ -969,7 +969,7 @@ public class IcebergPageSourceProvider
                     }
                 }
                 else {
-                    IcebergColumnHandle baseColumn = column.getBaseColumn();
+                    IcebergColumnHandle baseColumn = mergedBaseColumns.get(column.getBaseColumnId());
                     Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
                     if (ordinal == null) {
                         ordinal = baseColumns.size();
@@ -1238,6 +1238,7 @@ public class IcebergPageSourceProvider
 
             MessageColumnIO messageColumnIO = getColumnIO(fileSchema, requestedSchema);
 
+            Map<Integer, IcebergColumnHandle> mergedBaseColumns = mergeBaseColumns(columns);
             Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
             boolean appendRowNumberColumn = false;
@@ -1310,7 +1311,7 @@ public class IcebergPageSourceProvider
                     }
                 }
                 else {
-                    IcebergColumnHandle baseColumn = column.getBaseColumn();
+                    IcebergColumnHandle baseColumn = mergedBaseColumns.get(column.getBaseColumnId());
                     Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
                     if (ordinal == null) {
                         String parquetFieldName = requireNonNull(parquetIdToFieldName.get(baseColumn.getId())).getName();
@@ -1542,6 +1543,7 @@ public class IcebergPageSourceProvider
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
             boolean appendRowNumberColumn = false;
             Map<Integer, Integer> baseColumnIdToOrdinal = new HashMap<>();
+            Map<Integer, IcebergColumnHandle> baseColumnsById = new HashMap<>();
 
             int nextOrdinal = 0;
             for (IcebergColumnHandle column : columns) {
@@ -1603,7 +1605,9 @@ public class IcebergPageSourceProvider
                     }
                 }
                 else {
-                    IcebergColumnHandle baseColumn = column.getBaseColumn();
+                    IcebergColumnHandle baseColumn = baseColumnsById.computeIfAbsent(
+                            column.getBaseColumnId(),
+                            _ -> avroBaseColumn(column, fileSchema, typeManager));
                     Integer ordinal = baseColumnIdToOrdinal.get(baseColumn.getId());
                     if (ordinal == null) {
                         ordinal = nextOrdinal;
@@ -1660,6 +1664,15 @@ public class IcebergPageSourceProvider
         catch (IOException | UncheckedIOException e) {
             throw new TrinoException(ICEBERG_CANNOT_OPEN_SPLIT, e);
         }
+    }
+
+    // Avro records map to row fields by position, so a projected column reads every field of the base column in the supplied read schema
+    private static IcebergColumnHandle avroBaseColumn(IcebergColumnHandle column, Schema readSchema, TypeManager typeManager)
+    {
+        if (column.isBaseColumn()) {
+            return column;
+        }
+        return getColumnHandle(readSchema.findField(column.getBaseColumnId()), typeManager);
     }
 
     private static boolean hasId(org.apache.avro.Schema.Field field)

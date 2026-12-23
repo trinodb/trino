@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.spi.connector.ColumnMetadata;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.junit.jupiter.api.Test;
@@ -31,6 +32,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledCo
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.parseVersion;
 import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabledColumns;
+import static io.trino.plugin.iceberg.IcebergUtil.schemaFromHandles;
 import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
@@ -109,39 +111,60 @@ public class TestIcebergUtil
                                 NestedField.required(7, "value", Types.StringType.get()))))));
 
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(1)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(tuple(1, "id", 1, ImmutableList.of()));
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(2)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(tuple(2, "nested", 2, ImmutableList.of()));
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(3)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(tuple(3, "value", 2, ImmutableList.of(3)));
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(4)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(tuple(4, "list", 2, ImmutableList.of(4)));
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(5)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(tuple(5, "element", 2, ImmutableList.of(4, 5)));
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(6)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(tuple(6, "nested", 2, ImmutableList.of(6)));
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(7)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(tuple(7, "value", 2, ImmutableList.of(6, 7)));
 
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(3, 7)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(
                         tuple(3, "value", 2, ImmutableList.of(3)),
                         tuple(7, "value", 2, ImmutableList.of(6, 7)));
 
         assertThat(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(1, 4, 5)))
-                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, IcebergColumnHandle::getBaseColumnId, IcebergColumnHandle::getPath)
+                .extracting(IcebergColumnHandle::getId, IcebergColumnHandle::getName, column -> column.getBaseColumnId(), IcebergColumnHandle::getPath)
                 .containsExactly(
                         tuple(1, "id", 1, ImmutableList.of()),
                         tuple(4, "list", 2, ImmutableList.of(4)),
                         tuple(5, "element", 2, ImmutableList.of(4, 5)));
+    }
+
+    @Test
+    public void testSchemaFromHandlesMergesProjectedColumns()
+    {
+        Schema schema = new Schema(
+                NestedField.required(1, "id", Types.LongType.get()),
+                NestedField.required(2, "nested", Types.StructType.of(
+                        NestedField.required(3, "value", Types.StringType.get()),
+                        NestedField.required(4, "list", Types.ListType.ofRequired(5, Types.StringType.get())),
+                        NestedField.required(6, "nested", Types.StructType.of(
+                                NestedField.required(7, "value", Types.StringType.get()),
+                                NestedField.required(8, "other", Types.StringType.get()))))));
+
+        Schema projected = schemaFromHandles(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(7, 3)));
+        assertThat(TypeUtil.indexById(projected.asStruct()).keySet()).containsExactlyInAnyOrder(2, 3, 6, 7);
+        assertThat(projected.findColumnName(3)).isEqualTo("nested.value");
+        assertThat(projected.findColumnName(7)).isEqualTo("nested.nested.value");
+
+        Schema overlapping = schemaFromHandles(getProjectedColumns(schema, TESTING_TYPE_MANAGER, ImmutableSet.of(7, 6, 1)));
+        assertThat(TypeUtil.indexById(overlapping.asStruct()).keySet()).containsExactlyInAnyOrder(1, 2, 6, 7, 8);
     }
 
     @Test

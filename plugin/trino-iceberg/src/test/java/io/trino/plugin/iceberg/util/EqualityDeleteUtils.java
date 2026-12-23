@@ -15,15 +15,17 @@ package io.trino.plugin.iceberg.util;
 
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.plugin.iceberg.PartitionData;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.EqualityDeleteWriter;
+import org.apache.iceberg.encryption.EncryptionKeyMetadata;
+import org.apache.iceberg.formats.FileWriterBuilder;
 import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.parquet.Parquet;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -36,6 +38,9 @@ import java.util.UUID;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static org.apache.iceberg.FileFormat.PARQUET;
+import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
+import static org.apache.iceberg.formats.FormatModelRegistry.equalityDeleteWriteBuilder;
 
 public final class EqualityDeleteUtils
 {
@@ -68,21 +73,39 @@ public final class EqualityDeleteUtils
             Map<String, Object> overwriteValues)
             throws IOException
     {
-        String deleteFileName = "local:///delete_file_" + UUID.randomUUID() + ".parquet";
+        writeEqualityDeleteForTableWithSchema(icebergTable, fileSystemFactory, PARQUET, partitionSpec, partitionData, deleteRowSchema, equalityDeleteFieldIds, overwriteValues);
+    }
+
+    public static void writeEqualityDeleteForTableWithSchema(
+            Table icebergTable,
+            TrinoFileSystemFactory fileSystemFactory,
+            FileFormat deleteFileFormat,
+            Optional<PartitionSpec> partitionSpec,
+            Optional<PartitionData> partitionData,
+            Schema deleteRowSchema,
+            List<Integer> equalityDeleteFieldIds,
+            Map<String, Object> overwriteValues)
+            throws IOException
+    {
+        String deleteFileName = deleteFileFormat.addExtension("local:///delete_file_" + UUID.randomUUID());
         FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
 
-        Parquet.DeleteWriteBuilder writerBuilder = Parquet.writeDeletes(fileIo.newOutputFile(deleteFileName))
-                .forTable(icebergTable)
-                .rowSchema(deleteRowSchema)
-                .createWriterFunc(GenericParquetWriter::create)
+        FileWriterBuilder<EqualityDeleteWriter<Record>, ?> writerBuilder = equalityDeleteWriteBuilder(
+                deleteFileFormat,
+                Record.class,
+                encryptedOutput(fileIo.newOutputFile(deleteFileName), EncryptionKeyMetadata.EMPTY))
+                .schema(deleteRowSchema)
+                .spec(icebergTable.spec())
+                .setAll(icebergTable.properties())
+                .metricsConfig(MetricsConfig.forTable(icebergTable))
                 .equalityFieldIds(equalityDeleteFieldIds)
                 .overwrite();
         if (partitionSpec.isPresent() && partitionData.isPresent()) {
             writerBuilder = writerBuilder
-                    .withSpec(partitionSpec.get())
-                    .withPartition(partitionData.get());
+                    .spec(partitionSpec.get())
+                    .partition(partitionData.get());
         }
-        EqualityDeleteWriter<Record> writer = writerBuilder.buildEqualityWriter();
+        EqualityDeleteWriter<Record> writer = writerBuilder.build();
 
         Record dataDelete = GenericRecord.create(deleteRowSchema);
         try (Closeable ignored = writer) {

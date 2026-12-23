@@ -946,6 +946,53 @@ public class TestIcebergV2
     }
 
     @Test
+    public void testEqualityDeleteWithSiblingNestedFields()
+            throws Exception
+    {
+        for (FileFormat deleteFileFormat : ImmutableList.of(PARQUET, ORC, AVRO)) {
+            try (TestTable table = newTrinoTable("test_equality_delete_sibling_nested_fields_", "(id BIGINT, root ROW(nested_a BIGINT, nested_b BIGINT, nested_other BIGINT))")) {
+                String tableName = table.getName();
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(10, 100, 1000)), " +
+                                "(2, ROW(10, 200, 2000)), " +
+                                "(3, ROW(20, 100, 3000)), " +
+                                "(4, ROW(20, 200, 4000))",
+                        4);
+                Table icebergTable = loadTable(tableName);
+
+                List<String> deleteFileColumns = ImmutableList.of("root.nested_a", "root.nested_b");
+                Schema deleteRowSchema = icebergTable.schema().select(deleteFileColumns);
+                List<Integer> equalityFieldIds = deleteFileColumns.stream()
+                        .map(name -> deleteRowSchema.findField(name).fieldId())
+                        .collect(toImmutableList());
+                Record nestedStruct = GenericRecord.create((Types.StructType) deleteRowSchema.findField("root").type());
+                nestedStruct.setField("nested_a", 10L);
+                nestedStruct.setField("nested_b", 100L);
+                writeEqualityDeleteForTableWithSchema(
+                        icebergTable,
+                        fileSystemFactory,
+                        deleteFileFormat,
+                        Optional.empty(),
+                        Optional.empty(),
+                        deleteRowSchema,
+                        equalityFieldIds,
+                        ImmutableMap.of("root", nestedStruct));
+
+                // Rows that match only one of the two fields stay
+                assertThat(query("SELECT id FROM " + tableName))
+                        .matches("VALUES BIGINT '2', BIGINT '3', BIGINT '4'");
+                assertThat(query("SELECT root.nested_other FROM " + tableName))
+                        .matches("VALUES BIGINT '2000', BIGINT '3000', BIGINT '4000'");
+                assertThat(query("SELECT root.nested_b, id FROM " + tableName))
+                        .matches("VALUES (BIGINT '200', BIGINT '2'), (BIGINT '100', BIGINT '3'), (BIGINT '200', BIGINT '4')");
+                assertThat(query("SELECT root.nested_other, root.nested_a FROM " + tableName + " WHERE root.nested_b = 100"))
+                        .matches("VALUES (BIGINT '3000', BIGINT '20')");
+            }
+        }
+    }
+
+    @Test
     public void testEqualityDeletesWithDistinctNestedKeys()
             throws Exception
     {

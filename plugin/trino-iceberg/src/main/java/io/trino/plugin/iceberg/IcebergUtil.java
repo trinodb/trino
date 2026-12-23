@@ -106,7 +106,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -141,6 +140,7 @@ import static io.trino.plugin.iceberg.ColumnIdentity.createColumnIdentity;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.fileModifiedTimeColumnHandle;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.fileModifiedTimeColumnMetadata;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.lastUpdatedSequenceNumberColumnMetadata;
+import static io.trino.plugin.iceberg.IcebergColumnHandle.mergeBaseColumns;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.partitionColumnMetadata;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.pathColumnHandle;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.pathColumnMetadata;
@@ -595,18 +595,13 @@ public final class IcebergUtil
 
     public static StructType structTypeFromHandles(List<IcebergColumnHandle> columns)
     {
-        // Deduplicate by base column ID to handle nested field projections where multiple
+        // Merge by base column ID to handle nested field projections where multiple
         // nested fields from the same base struct appear (e.g., root.a, root.b both reference base column "root")
-        Map<Integer, IcebergColumnHandle> columnsByBaseId = new LinkedHashMap<>();
-        for (IcebergColumnHandle column : columns) {
-            columnsByBaseId.putIfAbsent(column.getBaseColumnIdentity().getId(), column);
-        }
-
-        List<NestedField> icebergColumns = columnsByBaseId.values().stream()
-                .map(column -> NestedField.optional(
-                        column.getBaseColumnIdentity().getId(),
-                        column.getBaseColumnIdentity().getName(),
-                        toIcebergType(column.getBaseType(), column.getBaseColumnIdentity())))
+        List<NestedField> icebergColumns = mergeBaseColumns(columns).values().stream()
+                .map(baseColumn -> NestedField.optional(
+                        baseColumn.getId(),
+                        baseColumn.getName(),
+                        toIcebergType(baseColumn.getType(), baseColumn.getColumnIdentity())))
                 .collect(toImmutableList());
         return StructType.of(icebergColumns);
     }
