@@ -14,6 +14,7 @@
 package io.trino.sql.gen.columnar;
 
 import io.trino.operator.project.SelectedPositions;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 
@@ -46,6 +47,15 @@ public final class ColumnarFilterEvaluator
         }
         int outputPositionsCount;
         long start = System.nanoTime();
+        // All positions hold the same value, so the first one decides for all of them. Only the dictionary aware filter
+        // is known to be deterministic, any other filter has to run for every position.
+        if (filter instanceof DictionaryAwareColumnarFilter && loadedPage.getBlock(0) instanceof RunLengthEncodedBlock) {
+            SelectedPositions selectedPositions = positionsRange(0, 0);
+            if (filter.filterPositionsRange(session, outputPositions, 0, 1, loadedPage) == 1) {
+                selectedPositions = activePositions;
+            }
+            return new SelectionResult(selectedPositions, System.nanoTime() - start);
+        }
         if (activePositions.isList()) {
             outputPositionsCount = filter.filterPositionsList(session, outputPositions, activePositions.getPositions(), activePositions.getOffset(), activePositions.size(), loadedPage);
         }
