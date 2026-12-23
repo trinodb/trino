@@ -18,12 +18,11 @@ import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import jakarta.annotation.Nullable;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.SequencedSet;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -55,17 +54,24 @@ import static java.util.Objects.requireNonNull;
  * </ul>
  * A merge always uses size notify, because eager credit would spread the budget over
  * streams the merge is not reading from.
- * Announced pages are served first, in arrival order, and no eager credit is granted
- * while one waits. Two exceptions to the budget keep the exchange live:
+ * An unordered exchange serves announced pages first, in arrival order, and grants no
+ * eager credit while one waits. Two exceptions to the budget keep the exchange live:
  * <ul>
  * <li>Unordered: when nothing is buffered and no announced page is on its way, the
  * first waiting page is granted even if it does not fit, so a page larger than the
  * budget, or one blocked by credit an idle stream holds, still arrives. The budget
  * is then exceeded by at most that one page.</li>
- * <li>Ordered (merge): a stream with nothing buffered is always granted its head page,
- * because the merge cannot emit anything until every stream has one. Prefetching past
- * the head pages stays within the budget, so the budget is exceeded by at most one
- * page per stream.</li>
+ * <li>Ordered (merge): a stream that needs a head page, because the merge holds no page
+ * from it and nothing is buffered to take one from, is always granted its next page,
+ * since the merge cannot emit anything until every stream has one. A page the merge
+ * took is no longer charged, and the stream needs no other head until the merge is
+ * done with it, so the budget is exceeded by at most one page per stream. Head pages
+ * are served before any prefetch, and prefetch goes to the stream the merge consumed
+ * from most recently, so a stream that wins the merge is not held behind announcements
+ * from streams the merge rarely reads. A stream passed over by as many prefetches as
+ * there are streams is prefetched first once its page fits, so every stream is
+ * prefetched eventually; until then the others are prefetched as before. A page larger
+ * than the budget arrives only as a head page, and holds up neither.</li>
  * </ul>
  * A budget of zero pauses the exchange: nothing more is granted, and credit already
  * granted drains. Credit cannot be revoked, so lowering the budget below what is
@@ -110,15 +116,21 @@ final class ExchangeCreditController
     // streams granted credit for an announced page that has not arrived yet
     @GuardedBy("this")
     private int announcedPagesInFlight;
-    // started streams that have not finished, in eager credit order
+    // started streams that have not finished, in eager credit order, or for a merge, most recently consumed first
     @GuardedBy("this")
-    private final Deque<Stream> streams = new ArrayDeque<>();
+    private final SequencedSet<Stream> streams = new LinkedHashSet<>();
     // started streams with an announced page that is not covered by credit, in arrival order
     @GuardedBy("this")
     private final Set<Stream> waitingStreams = new LinkedHashSet<>();
     // identifies a scheduling pass, so a stream granted twice in one pass gets one grant
     @GuardedBy("this")
     private long schedulePass;
+    // for a merge, the stream that has waited longest for prefetch, and the prefetches that went to other streams since
+    @GuardedBy("this")
+    @Nullable
+    private Stream oldestWaitingStream;
+    @GuardedBy("this")
+    private int prefetchesPastOldest;
 
     /**
      * Creates a controller for an exchange whose consumer takes pages from all streams in any order.
@@ -206,27 +218,21 @@ final class ExchangeCreditController
             return null;
         }
         schedulePass++;
+        if (ordered) {
+            return scheduleMerge();
+        }
 
         List<Grant> grants = null;
-        boolean prefetchBlocked = false;
         Iterator<Stream> iterator = waitingStreams.iterator();
         while (iterator.hasNext()) {
             Stream stream = iterator.next();
-            long neededBytes = stream.nextPageBytes - stream.outstandingBytes();
-            if (neededBytes <= 0 || mayExceedBudget(stream) || (!prefetchBlocked && neededBytes <= freeBytes())) {
-                if (neededBytes > 0) {
-                    grants = grant(grants, stream, neededBytes);
-                }
-                stream.setAnnouncedPageInFlight();
-                iterator.remove();
-                continue;
-            }
-            // later streams wait behind this one, so a large page is not starved by small ones
-            prefetchBlocked = true;
-            if (!ordered) {
+            // when nothing is buffered and no announced page is on its way, the first waiting page is admitted even if it does not fit
+            if (!fits(stream) && (usedBytes > 0 || announcedPagesInFlight > 0)) {
+                // later streams wait behind this one, so a large page is not starved by small ones
                 break;
             }
-            // a merge keeps looking, because the head page of an empty stream is admitted regardless
+            grants = admit(grants, stream);
+            iterator.remove();
         }
 
         long window = eagerWindow();
@@ -250,20 +256,99 @@ final class ExchangeCreditController
     }
 
     @GuardedBy("this")
-    private boolean mayExceedBudget(Stream stream)
+    @Nullable
+    private List<Grant> scheduleMerge()
     {
-        if (ordered) {
-            return stream.bufferedBytes == 0;
+        List<Grant> grants = null;
+        // head pages first and regardless of the budget, because the merge cannot emit anything until every stream has one
+        Iterator<Stream> iterator = waitingStreams.iterator();
+        while (iterator.hasNext()) {
+            Stream stream = iterator.next();
+            if (stream.needsHead && stream.bufferedBytes == 0) {
+                grants = admit(grants, stream);
+                iterator.remove();
+            }
         }
-        return usedBytes == 0 && announcedPagesInFlight == 0;
+        if (waitingStreams.isEmpty()) {
+            return grants;
+        }
+
+        // then prefetch within the budget, from the stream the merge consumed from most recently first,
+        // except that a stream passed over by as many prefetches as there are streams goes first when it fits;
+        // a page that never fits takes no part, so it cannot keep the streams behind it from aging
+        Stream oldest = null;
+        for (Stream stream : waitingStreams) {
+            if (!exceedsBudget(stream)) {
+                oldest = stream;
+                break;
+            }
+        }
+        if (oldest != oldestWaitingStream) {
+            oldestWaitingStream = oldest;
+            prefetchesPastOldest = 0;
+        }
+        if (oldest != null && prefetchesPastOldest >= streams.size() && fits(oldest)) {
+            grants = prefetch(grants, oldest);
+        }
+        for (Stream stream : streams) {
+            if (waitingStreams.contains(stream)) {
+                if (!fits(stream)) {
+                    if (exceedsBudget(stream)) {
+                        // the page never fits, and arrives once the merge needs it as a head page
+                        continue;
+                    }
+                    // later streams wait behind this one, so a large page is not starved by small ones
+                    break;
+                }
+                grants = prefetch(grants, stream);
+            }
+        }
+        return grants;
+    }
+
+    @GuardedBy("this")
+    @Nullable
+    private List<Grant> prefetch(@Nullable List<Grant> grants, Stream stream)
+    {
+        // only reaching the stream count matters, so the count stops there
+        if (stream != oldestWaitingStream && prefetchesPastOldest < streams.size()) {
+            prefetchesPastOldest++;
+        }
+        waitingStreams.remove(stream);
+        return admit(grants, stream);
+    }
+
+    @GuardedBy("this")
+    private boolean exceedsBudget(Stream stream)
+    {
+        return stream.nextPageBytes - stream.outstandingBytes() > memoryBudget;
+    }
+
+    @GuardedBy("this")
+    private boolean fits(Stream stream)
+    {
+        long neededBytes = stream.nextPageBytes - stream.outstandingBytes();
+        return neededBytes <= 0 || neededBytes <= freeBytes();
+    }
+
+    /**
+     * Grants the stream the credit its announced page still needs. The caller removes it from the waiting streams.
+     */
+    @GuardedBy("this")
+    @Nullable
+    private List<Grant> admit(@Nullable List<Grant> grants, Stream stream)
+    {
+        long neededBytes = stream.nextPageBytes - stream.outstandingBytes();
+        if (neededBytes > 0) {
+            grants = grant(grants, stream, neededBytes);
+        }
+        stream.setAnnouncedPageInFlight();
+        return grants;
     }
 
     @GuardedBy("this")
     private long eagerWindow()
     {
-        if (ordered) {
-            return 0;
-        }
         // windows fill at most half the budget, leaving the rest for received pages and for streams added later
         long window = min(memoryBudget / max(streams.size(), 1) / 2, MAX_EAGER_WINDOW);
         if (window < MIN_EAGER_WINDOW) {
@@ -363,6 +448,9 @@ final class ExchangeCreditController
         // received and not yet consumed; tracked only for a merge
         @GuardedBy("ExchangeCreditController.this")
         private long bufferedBytes;
+        // the merge holds no page from this stream; tracked only for a merge
+        @GuardedBy("ExchangeCreditController.this")
+        private boolean needsHead = true;
         @GuardedBy("ExchangeCreditController.this")
         private long nextPageBytes;
         @GuardedBy("ExchangeCreditController.this")
@@ -457,7 +545,9 @@ final class ExchangeCreditController
         }
 
         /**
-         * Releases pages the merge took from this stream. Only for an ordered exchange.
+         * Releases pages the merge took from this stream. The page the merge took becomes
+         * its head page for the stream, so the stream no longer needs one, and it moves
+         * ahead of the other streams for prefetch. Only for an ordered exchange.
          */
         public void pagesConsumed(long bytes)
         {
@@ -468,6 +558,31 @@ final class ExchangeCreditController
                 checkState(bytes <= bufferedBytes, "consumed %s bytes but only %s are buffered from the stream", bytes, bufferedBytes);
                 release(bytes);
                 bufferedBytes -= bytes;
+                needsHead = false;
+                // a finished stream is no longer scheduled
+                if (streams.contains(this)) {
+                    streams.addFirst(this);
+                }
+                grants = schedule();
+            }
+            send(grants);
+        }
+
+        /**
+         * The merge is done with its head page for this stream and found nothing buffered
+         * to take the next one from, so the stream's next page is granted even if it does
+         * not fit in the budget. A stream starts out needing a head page, and
+         * {@link #pagesConsumed} supplies one. Only for an ordered exchange.
+         */
+        public void headNeeded()
+        {
+            List<Grant> grants;
+            synchronized (ExchangeCreditController.this) {
+                checkState(ordered, "an unordered exchange has no head pages");
+                if (finished || needsHead) {
+                    return;
+                }
+                needsHead = true;
                 grants = schedule();
             }
             send(grants);
