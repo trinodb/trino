@@ -150,6 +150,7 @@ public final class SystemSessionProperties
     public static final String DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD = "dynamic_row_filtering_selectivity_threshold";
     public static final String DYNAMIC_FILTERING_WAIT_POLICY = "dynamic_filtering_wait_policy";
     public static final String DYNAMIC_FILTERING_MAX_WAIT = "dynamic_filtering_max_wait";
+    public static final String DYNAMIC_FILTERING_BLOCKING_MAX_WAIT = "dynamic_filtering_blocking_max_wait";
     public static final String QUERY_MAX_MEMORY_PER_NODE = "query_max_memory_per_node";
     public static final String IGNORE_DOWNSTREAM_PREFERENCES = "ignore_downstream_preferences";
     public static final String FILTERING_SEMI_JOIN_TO_INNER = "rewrite_filtering_semi_join_to_inner_join";
@@ -742,6 +743,11 @@ public final class SystemSessionProperties
                         DYNAMIC_FILTERING_MAX_WAIT,
                         "Under the ADAPTIVE wait policy, maximum time from its first split request that a table scan whose path to the join has only streaming operators waits for a dynamic filter. The scan still waits at least for the time its connector requests",
                         dynamicFilterConfig.getMaxWait(),
+                        false),
+                durationProperty(
+                        DYNAMIC_FILTERING_BLOCKING_MAX_WAIT,
+                        "Under the ADAPTIVE wait policy, maximum time after query scheduling starts that a table scan whose path to the join crosses a blocking operator waits for a dynamic filter predicted to be beneficial. The scan still waits at least for the time its connector requests",
+                        dynamicFilterConfig.getBlockingMaxWait(),
                         false),
                 dataSizeProperty(
                         QUERY_MAX_MEMORY_PER_NODE,
@@ -1764,6 +1770,11 @@ public final class SystemSessionProperties
     public static Duration getDynamicFilteringMaxWait(Session session)
     {
         return session.getSystemProperty(DYNAMIC_FILTERING_MAX_WAIT, Duration.class);
+    }
+
+    public static Duration getDynamicFilteringBlockingMaxWait(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_BLOCKING_MAX_WAIT, Duration.class);
     }
 
     public static DataSize getQueryMaxMemoryPerNode(Session session)

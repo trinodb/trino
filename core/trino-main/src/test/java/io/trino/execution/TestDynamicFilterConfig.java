@@ -53,7 +53,8 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerOperator(DataSize.of(5, MEGABYTE))
                 .setMaxSizePerFilter(DataSize.of(10, MEGABYTE))
                 .setWaitPolicy(FIXED)
-                .setMaxWait(new Duration(60, SECONDS)));
+                .setMaxWait(new Duration(60, SECONDS))
+                .setBlockingMaxWait(new Duration(10, SECONDS)));
     }
 
     @Test
@@ -74,6 +75,7 @@ public class TestDynamicFilterConfig
                 .put("dynamic-filtering.max-size-per-filter", "3411kB")
                 .put("dynamic-filtering.wait-policy", "ADAPTIVE")
                 .put("dynamic-filtering.max-wait", "2m")
+                .put("dynamic-filtering.blocking-max-wait", "5s")
                 .buildOrThrow();
 
         DynamicFilterConfig expected = new DynamicFilterConfig()
@@ -90,7 +92,8 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerOperator(DataSize.of(643, KILOBYTE))
                 .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE))
                 .setWaitPolicy(ADAPTIVE)
-                .setMaxWait(new Duration(2, MINUTES));
+                .setMaxWait(new Duration(2, MINUTES))
+                .setBlockingMaxWait(new Duration(5, SECONDS));
 
         assertFullMapping(properties, expected);
     }
