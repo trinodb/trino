@@ -31,7 +31,11 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
@@ -44,7 +48,10 @@ import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
 import static io.trino.execution.buffer.SerializedPageReference.dereferencePages;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newSingleThreadExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Fail.fail;
@@ -56,6 +63,7 @@ public class TestClientBuffer
     private static final OutputBufferId BUFFER_ID = new OutputBufferId(33);
     private static final String INVALID_SEQUENCE_ID = "Invalid sequence id";
     private static final PagesReleasedListener NOOP_RELEASE_LISTENER = (_, _) -> {};
+    private static final long READER = 7;
 
     @Test
     public void testSimplePushBuffer()
@@ -197,6 +205,119 @@ public class TestClientBuffer
         };
 
         assertBufferResultEquals(TYPES, getBufferResult(buffer, supplier, 0, sizeOfPages(1), NO_WAIT), bufferResult(0, createPage(0)));
+    }
+
+    @Test
+    public void testReadAhead()
+    {
+        ClientBuffer buffer = new ClientBuffer(TASK_INSTANCE_ID, BUFFER_ID, NOOP_RELEASE_LISTENER);
+        for (int i = 0; i < 3; i++) {
+            addPage(buffer, createPage(i));
+        }
+
+        // pages are read while their serialized size fits, and none is acknowledged
+        long twoPagesBytes = serializePage(createPage(0)).length() + serializePage(createPage(1)).length();
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(READER, 0, twoPagesBytes), NO_WAIT), bufferResult(0, createPage(0), createPage(1)));
+        assertBufferInfo(buffer, 3, 0);
+
+        // the next read continues past the pages not acknowledged yet, and returns a page even if it does not fit
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(READER, 2, 1), NO_WAIT), bufferResult(2, createPage(2)));
+
+        // once every page was read, a read waits for the next page
+        ListenableFuture<BufferResult> pendingRead = buffer.readAhead(READER, 3, 1);
+        assertThat(pendingRead.isDone()).isFalse();
+        addPage(buffer, createPage(3));
+        assertBufferResultEquals(TYPES, getFuture(pendingRead, NO_WAIT), bufferResult(3, createPage(3)));
+        assertBufferInfo(buffer, 4, 0);
+
+        // a client that reconnects acknowledges the pages it received and reads the rest again
+        buffer.acknowledgePages(2);
+        assertBufferInfo(buffer, 2, 2);
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(READER, 2, sizeOfPages(10).toBytes()), NO_WAIT), bufferResult(2, createPage(2), createPage(3)));
+
+        // a read of acknowledged pages is cancelled, even from a stream that opened earlier but arrived after the current one,
+        // a read past the next page fails, and both leave the current stream and its read in place
+        pendingRead = buffer.readAhead(READER, 4, 1);
+        assertThat(buffer.readAhead(READER + 1, 1, 1).isCancelled()).isTrue();
+        assertThatThrownBy(() -> buffer.readAhead(READER, 5, 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid sequence id 5, the next page is 4");
+        assertThat(pendingRead.isDone()).isFalse();
+
+        // a stream the client replaced reads nothing more, even at the sequence id of the current read, which it leaves waiting
+        assertThat(buffer.readAhead(READER - 1, 4, 1).isCancelled()).isTrue();
+        assertThat(pendingRead.isDone()).isFalse();
+
+        // a newer stream cancels the read its predecessor waits with, so the predecessor ends
+        ListenableFuture<BufferResult> newerRead = buffer.readAhead(READER + 1, 4, 1);
+        assertThat(pendingRead.isCancelled()).isTrue();
+
+        // once every page was read and no more will be added, the buffer is complete, but a read past its end still fails
+        buffer.setNoMorePages();
+        assertBufferResultEquals(TYPES, getFuture(newerRead, NO_WAIT), emptyResults(TASK_INSTANCE_ID, 4, true));
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(READER + 1, 4, 1), NO_WAIT), emptyResults(TASK_INSTANCE_ID, 4, true));
+        assertThatThrownBy(() -> buffer.readAhead(READER + 1, 5, 1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Invalid sequence id 5, the next page is 4");
+    }
+
+    @Test
+    public void testReplacedStreamLeavesCurrentReadInPlace()
+            throws Exception
+    {
+        // a stream the client replaced keeps reading ahead, at sequence ids the current stream acknowledged and at the one it
+        // waits for, while the current stream acknowledges and reads on; none of its reads disturbs the read of the current stream
+        ClientBuffer buffer = new ClientBuffer(TASK_INSTANCE_ID, BUFFER_ID, NOOP_RELEASE_LISTENER);
+        addPage(buffer, createPage(0));
+        ListenableFuture<BufferResult> read = buffer.readAhead(READER, 0, 1);
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicLong replacedReads = new AtomicLong();
+        ExecutorService executor = newSingleThreadExecutor();
+        try {
+            Future<?> replacedStream = executor.submit(() -> {
+                while (!done.get()) {
+                    long sequenceId = buffer.getInfo().pagesSent() - replacedReads.get() % 2;
+                    assertThat(buffer.readAhead(READER - 1, max(sequenceId, 0), 1).isCancelled()).isTrue();
+                    replacedReads.incrementAndGet();
+                }
+            });
+            try {
+                for (int i = 0; i < 1000; i++) {
+                    assertBufferResultEquals(TYPES, getFuture(read, NO_WAIT), bufferResult(i, createPage(i)));
+                    buffer.acknowledgePages(i + 1);
+                    read = buffer.readAhead(READER, i + 1, 1);
+                    long reads = replacedReads.get();
+                    while (replacedReads.get() < reads + 2 && !replacedStream.isDone()) {
+                        Thread.onSpinWait();
+                    }
+                    assertThat(read.isDone()).describedAs("read at %s", i + 1).isFalse();
+                    addPage(buffer, createPage(i + 1));
+                }
+            }
+            finally {
+                // the replaced stream never blocks, so only this stops it, even when an assertion failed
+                done.set(true);
+            }
+            replacedStream.get(10, SECONDS);
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testDestroyCompletesReadAhead()
+    {
+        ClientBuffer buffer = new ClientBuffer(TASK_INSTANCE_ID, BUFFER_ID, NOOP_RELEASE_LISTENER);
+        addPage(buffer, createPage(0));
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(READER, 0, 1), NO_WAIT), bufferResult(0, createPage(0)));
+
+        // a read waiting past the sent page completes once the buffer is destroyed, as a destroyed buffer has no more pages
+        ListenableFuture<BufferResult> pendingRead = buffer.readAhead(READER, 1, 1);
+        buffer.destroy();
+        assertBufferResultEquals(TYPES, getFuture(pendingRead, NO_WAIT), emptyResults(TASK_INSTANCE_ID, 1, true));
+        // and so does a read past the pages it had, unlike one of a buffer that is only finished
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(READER, 1, 1), NO_WAIT), emptyResults(TASK_INSTANCE_ID, 1, true));
     }
 
     @Test
