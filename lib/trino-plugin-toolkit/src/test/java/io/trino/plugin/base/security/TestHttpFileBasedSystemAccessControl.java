@@ -33,7 +33,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestHttpFileBasedSystemAccessControl
         extends BaseFileBasedSystemAccessControlTest
 {
-    private final TestingHttpServer testingHttpServer = new TestingHttpServer("file-based-system-access-control");
+    private final TestingHttpServer testingHttpServer = new TestingHttpServer();
 
     @AfterAll
     public void tearDown()

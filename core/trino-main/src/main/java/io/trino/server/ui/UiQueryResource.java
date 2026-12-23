@@ -44,15 +44,14 @@ import io.trino.spi.security.Identity;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.planprinter.JsonRenderer.JsonRenderedNode;
 import io.trino.sql.planner.planprinter.NoOpAnonymizer;
-import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.ForbiddenException;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.PUT;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.QueryParam;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
-import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.Status;
 import tools.jackson.databind.cfg.ContextAttributes;
@@ -113,12 +112,12 @@ public class UiQueryResource
     }
 
     @GET
-    public List<TrimmedBasicQueryInfo> getAllQueryInfo(@QueryParam("state") String stateFilter, @Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+    public List<TrimmedBasicQueryInfo> getAllQueryInfo(@QueryParam("state") String stateFilter, @Context ContainerRequestContext requestContext)
     {
         QueryState expectedState = stateFilter == null ? null : QueryState.valueOf(stateFilter.toUpperCase(Locale.ENGLISH));
 
         List<BasicQueryInfo> queries = dispatchManager.getQueries();
-        queries = filterQueries(sessionContextFactory.extractAuthorizedIdentity(servletRequest, httpHeaders), queries, accessControl);
+        queries = filterQueries(sessionContextFactory.extractAuthorizedIdentity(requestContext), queries, accessControl);
 
         ImmutableList.Builder<TrimmedBasicQueryInfo> builder = ImmutableList.builder();
         for (BasicQueryInfo queryInfo : queries) {
@@ -131,11 +130,11 @@ public class UiQueryResource
 
     @GET
     @Path("{queryId}")
-    public Response getQueryInfo(@PathParam("queryId") QueryId queryId, @Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+    public Response getQueryInfo(@PathParam("queryId") QueryId queryId, @Context ContainerRequestContext requestContext)
     {
-        QueryInfo queryInfo = fetchViewableQueryInfo(queryId, servletRequest, httpHeaders);
+        QueryInfo queryInfo = fetchViewableQueryInfo(queryId, requestContext);
 
-        String queryString = servletRequest.getQueryString();
+        String queryString = requestContext.getUriInfo().getRequestUri().getRawQuery();
         if (queryString != null && queryString.contains("pretty")) {
             // Use pretty JSON codec that reduces noise
             return Response.ok(prettyQueryInfoCodec.toJson(queryInfo), APPLICATION_JSON_TYPE).build();
@@ -145,9 +144,9 @@ public class UiQueryResource
 
     @GET
     @Path("{queryId}/plan")
-    public Map<StageId, List<FlattenedPlanNode>> getQueryPlan(@PathParam("queryId") QueryId queryId, @Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+    public Map<StageId, List<FlattenedPlanNode>> getQueryPlan(@PathParam("queryId") QueryId queryId, @Context ContainerRequestContext requestContext)
     {
-        QueryInfo queryInfo = fetchViewableQueryInfo(queryId, servletRequest, httpHeaders);
+        QueryInfo queryInfo = fetchViewableQueryInfo(queryId, requestContext);
         if (queryInfo.getStages().isEmpty()) {
             return ImmutableMap.of();
         }
@@ -168,25 +167,25 @@ public class UiQueryResource
 
     @PUT
     @Path("{queryId}/killed")
-    public Response killQuery(@PathParam("queryId") QueryId queryId, String message, @Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+    public Response killQuery(@PathParam("queryId") QueryId queryId, String message, @Context ContainerRequestContext requestContext)
     {
-        return failQuery(queryId, user -> createKillQueryException(message, user), servletRequest, httpHeaders);
+        return failQuery(queryId, user -> createKillQueryException(message, user), requestContext);
     }
 
     @PUT
     @Path("{queryId}/preempted")
-    public Response preemptQuery(@PathParam("queryId") QueryId queryId, String message, @Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+    public Response preemptQuery(@PathParam("queryId") QueryId queryId, String message, @Context ContainerRequestContext requestContext)
     {
-        return failQuery(queryId, user -> createPreemptQueryException(message, user), servletRequest, httpHeaders);
+        return failQuery(queryId, user -> createPreemptQueryException(message, user), requestContext);
     }
 
-    private QueryInfo fetchViewableQueryInfo(QueryId queryId, HttpServletRequest servletRequest, HttpHeaders httpHeaders)
+    private QueryInfo fetchViewableQueryInfo(QueryId queryId, ContainerRequestContext requestContext)
     {
         requireNonNull(queryId, "queryId is null");
 
         QueryInfo queryInfo = dispatchManager.getFullQueryInfo(queryId).orElseThrow(GoneException::new);
         try {
-            checkCanViewQueryOwnedBy(sessionContextFactory.extractAuthorizedIdentity(servletRequest, httpHeaders), queryInfo.getSession().toIdentity(), accessControl);
+            checkCanViewQueryOwnedBy(sessionContextFactory.extractAuthorizedIdentity(requestContext), queryInfo.getSession().toIdentity(), accessControl);
         }
         catch (AccessDeniedException e) {
             throw new ForbiddenException();
@@ -194,14 +193,14 @@ public class UiQueryResource
         return queryInfo;
     }
 
-    private Response failQuery(QueryId queryId, Function<String, TrinoException> queryExceptionFactory, HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+    private Response failQuery(QueryId queryId, Function<String, TrinoException> queryExceptionFactory, ContainerRequestContext requestContext)
     {
         requireNonNull(queryId, "queryId is null");
 
         try {
             BasicQueryInfo queryInfo = dispatchManager.getQueryInfo(queryId);
 
-            Identity identity = sessionContextFactory.extractAuthorizedIdentity(servletRequest, httpHeaders);
+            Identity identity = sessionContextFactory.extractAuthorizedIdentity(requestContext);
             checkCanKillQueryOwnedBy(identity, queryInfo.getSession().toIdentity(), accessControl);
 
             // check before killing to provide the proper error code (this is racy)

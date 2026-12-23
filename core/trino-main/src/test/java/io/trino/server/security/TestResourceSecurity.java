@@ -21,11 +21,7 @@ import com.google.common.io.Resources;
 import com.google.inject.Inject;
 import com.google.inject.Key;
 import com.google.inject.Module;
-import io.airlift.http.server.HttpConfig;
-import io.airlift.http.server.HttpServerConfig;
 import io.airlift.http.server.HttpServerInfo;
-import io.airlift.http.server.testing.TestingHttpServer;
-import io.airlift.node.NodeInfo;
 import io.airlift.security.pem.PemReader;
 import io.jsonwebtoken.JwtBuilder;
 import io.jsonwebtoken.JwtParser;
@@ -35,6 +31,7 @@ import io.trino.server.HttpRequestSessionContextFactory;
 import io.trino.server.ProtocolConfig;
 import io.trino.server.protocol.PreparedStatementEncoder;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
+import io.trino.server.security.jwt.TestingJwkServer;
 import io.trino.server.security.oauth2.ChallengeFailedException;
 import io.trino.server.security.oauth2.OAuth2Client;
 import io.trino.server.security.oauth2.TokenPairSerializer;
@@ -43,12 +40,9 @@ import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.Identity;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import jakarta.ws.rs.GET;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
-import jakarta.ws.rs.core.HttpHeaders;
 import okhttp3.Cookie;
 import okhttp3.CookieJar;
 import okhttp3.Credentials;
@@ -108,14 +102,14 @@ import static io.trino.server.ui.OAuthIdTokenCookie.ID_TOKEN_COOKIE;
 import static io.trino.server.ui.OAuthWebUiCookie.OAUTH2_COOKIE;
 import static io.trino.spi.security.AccessDeniedException.denyImpersonateUser;
 import static io.trino.spi.security.AccessDeniedException.denyReadSystemInformationAccess;
-import static jakarta.servlet.http.HttpServletResponse.SC_FORBIDDEN;
-import static jakarta.servlet.http.HttpServletResponse.SC_OK;
-import static jakarta.servlet.http.HttpServletResponse.SC_SEE_OTHER;
-import static jakarta.servlet.http.HttpServletResponse.SC_UNAUTHORIZED;
 import static jakarta.ws.rs.core.HttpHeaders.LOCATION;
 import static jakarta.ws.rs.core.HttpHeaders.SET_COOKIE;
 import static jakarta.ws.rs.core.HttpHeaders.WWW_AUTHENTICATE;
 import static java.lang.String.format;
+import static java.net.HttpURLConnection.HTTP_FORBIDDEN;
+import static java.net.HttpURLConnection.HTTP_OK;
+import static java.net.HttpURLConnection.HTTP_SEE_OTHER;
+import static java.net.HttpURLConnection.HTTP_UNAUTHORIZED;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.Instant.now;
 import static java.util.Objects.requireNonNull;
@@ -325,7 +319,7 @@ public class TestResourceSecurity
                     .addHeader("X-Trino-User", TEST_USER_LOGIN)
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_OK);
+                assertThat(response.code()).isEqualTo(HTTP_OK);
                 assertThat(response.header("user")).isEqualTo(TEST_USER);
                 assertThat(response.header("principal")).isEqualTo(TEST_USER_LOGIN);
             }
@@ -394,10 +388,10 @@ public class TestResourceSecurity
             server.getInstance(Key.get(PasswordAuthenticatorManager.class)).setAuthenticators(TestResourceSecurity::authenticate);
 
             HttpServerInfo httpServerInfo = server.getInstance(Key.get(HttpServerInfo.class));
-            assertResponseCode(client, getPublicLocation(httpServerInfo.getHttpUri()), SC_OK);
-            assertResponseCode(client, getAuthorizedUserLocation(httpServerInfo.getHttpUri()), SC_FORBIDDEN, TEST_USER_LOGIN, null);
-            assertResponseCode(client, getManagementLocation(httpServerInfo.getHttpUri()), SC_OK);
-            assertResponseCode(client, getManagementLocation(httpServerInfo.getHttpUri()), SC_OK, "unknown", "something");
+            assertResponseCode(client, getPublicLocation(httpServerInfo.getHttpUri()), HTTP_OK);
+            assertResponseCode(client, getAuthorizedUserLocation(httpServerInfo.getHttpUri()), HTTP_FORBIDDEN, TEST_USER_LOGIN, null);
+            assertResponseCode(client, getManagementLocation(httpServerInfo.getHttpUri()), HTTP_OK);
+            assertResponseCode(client, getManagementLocation(httpServerInfo.getHttpUri()), HTTP_OK, "unknown", "something");
 
             assertPasswordAuthentication(httpServerInfo.getHttpsUri());
         }
@@ -518,16 +512,15 @@ public class TestResourceSecurity
     public void testJwtWithJwkAuthenticator()
             throws Exception
     {
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(SECURE_PROPERTIES)
-                        .put("http-server.authentication.type", "jwt")
-                        .put("http-server.authentication.jwt.key-file", jwkServer.getBaseUrl().toString())
-                        .buildOrThrow())
-                .setSystemAccessControl(TestSystemAccessControl.NO_IMPERSONATION)
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(SECURE_PROPERTIES)
+                                .put("http-server.authentication.type", "jwt")
+                                .put("http-server.authentication.jwt.key-file", jwkServer.getBaseUrl().toString())
+                                .buildOrThrow())
+                        .setSystemAccessControl(TestSystemAccessControl.NO_IMPERSONATION)
+                        .build()) {
             HttpServerInfo httpServerInfo = server.getInstance(Key.get(HttpServerInfo.class));
 
             assertAuthenticationDisabled(httpServerInfo.getHttpUri());
@@ -545,9 +538,6 @@ public class TestResourceSecurity
                             .build())
                     .build();
             assertAuthenticationAutomatic(httpServerInfo.getHttpsUri(), clientWithJwt);
-        }
-        finally {
-            jwkServer.stop();
         }
     }
 
@@ -575,7 +565,7 @@ public class TestResourceSecurity
 
             OkHttpClient clientWithJwt = this.client.newBuilder()
                     .build();
-            assertResponseCode(clientWithJwt, getAuthorizedUserLocation(httpServerInfo.getHttpsUri()), SC_UNAUTHORIZED, Headers.of(AUTHORIZATION, "Bearer " + token));
+            assertResponseCode(clientWithJwt, getAuthorizedUserLocation(httpServerInfo.getHttpsUri()), HTTP_UNAUTHORIZED, Headers.of(AUTHORIZATION, "Bearer " + token));
         }
     }
 
@@ -664,7 +654,7 @@ public class TestResourceSecurity
             assertOk(client, getPublicLocation(baseUri));
             assertAuthenticateOAuth2Bearer(client, getManagementLocation(baseUri), "http://example.com/authorize");
             OAuthBearer bearer = assertAuthenticateOAuth2Bearer(client, getAuthorizedUserLocation(baseUri), "http://example.com/authorize");
-            assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN);
+            assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN);
 
             // login with the callback endpoint
             assertOk(
@@ -752,7 +742,7 @@ public class TestResourceSecurity
         try (Response response = client.newCall(request).execute()) {
             assertThat(response.code())
                     .describedAs(url)
-                    .isEqualTo(SC_UNAUTHORIZED);
+                    .isEqualTo(HTTP_UNAUTHORIZED);
             String authenticateHeader = response.header(WWW_AUTHENTICATE);
             assertThat(authenticateHeader).isNotNull();
             Pattern oauth2BearerPattern = Pattern.compile("Bearer x_redirect_server=\"(https://127.0.0.1:[0-9]+/oauth2/token/initiate/[^\"]+)\", x_token_server=\"(https://127.0.0.1:[0-9]+/oauth2/token/[^\"]+)\", x_token_endpoint=\"[^\"]+\", scope=\"[^\"]+\"");
@@ -768,7 +758,7 @@ public class TestResourceSecurity
                 .url(redirectTo)
                 .build();
         try (Response response = client.newCall(request).execute()) {
-            assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+            assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
             String locationHeader = response.header(LOCATION);
             assertThat(locationHeader).isNotNull();
             Pattern locationPattern = Pattern.compile(format("%s\\?(.+)", expectedRedirect));
@@ -823,7 +813,7 @@ public class TestResourceSecurity
                             .url(getLocation(httpServerInfo.getHttpsUri(), "/protocol/identity"))
                             .build())
                     .execute()) {
-                assertThat(response.code()).isEqualTo(SC_OK);
+                assertThat(response.code()).isEqualTo(HTTP_OK);
                 assertThat(response.header("user")).isEqualTo(TEST_USER);
                 assertThat(response.header("principal")).isEqualTo(TEST_USER);
             }
@@ -852,7 +842,7 @@ public class TestResourceSecurity
                             .url(getLocation(httpServerInfo.getHttpsUri(), "/ui/api/identity"))
                             .build())
                     .execute()) {
-                assertThat(response.code()).isEqualTo(SC_OK);
+                assertThat(response.code()).isEqualTo(HTTP_OK);
                 assertThat(response.header("user")).isEqualTo(TEST_USER);
                 assertThat(response.header("principal")).isEqualTo(TEST_USER);
             }
@@ -879,7 +869,7 @@ public class TestResourceSecurity
                             .url(getAuthorizedUserLocation(baseUri))
                             .build())
                     .execute()) {
-                assertThat(response.code()).isEqualTo(SC_UNAUTHORIZED);
+                assertThat(response.code()).isEqualTo(HTTP_UNAUTHORIZED);
                 // RFC 6750: scopes are space-separated within a single scope parameter
                 String challenge = response.header(WWW_AUTHENTICATE);
                 assertThat(challenge).containsPattern("scope=\"[^\"]*openid[^\"]*\"");
@@ -913,7 +903,7 @@ public class TestResourceSecurity
             assertResponseCode(
                     client,
                     getAuthorizedUserLocation(baseUri),
-                    SC_UNAUTHORIZED,
+                    HTTP_UNAUTHORIZED,
                     Headers.of(AUTHORIZATION, "Bearer " + expiredToken));
         }
     }
@@ -937,7 +927,7 @@ public class TestResourceSecurity
             assertResponseCode(
                     client,
                     getAuthorizedUserLocation(baseUri),
-                    SC_UNAUTHORIZED,
+                    HTTP_UNAUTHORIZED,
                     Headers.of(AUTHORIZATION, "Bearer not-a-valid-jwt-token"));
         }
     }
@@ -961,7 +951,7 @@ public class TestResourceSecurity
             assertResponseCode(
                     client,
                     getAuthorizedUserLocation(baseUri),
-                    SC_UNAUTHORIZED,
+                    HTTP_UNAUTHORIZED,
                     Headers.of(AUTHORIZATION, "Bearer " + tokenServer.issueTokenWithoutSubject()));
         }
     }
@@ -993,7 +983,7 @@ public class TestResourceSecurity
                             .header(AUTHORIZATION, "Bearer " + tokenWithRefresh)
                             .build())
                     .execute()) {
-                assertThat(response.code()).isEqualTo(SC_UNAUTHORIZED);
+                assertThat(response.code()).isEqualTo(HTTP_UNAUTHORIZED);
                 String challenge = response.header(WWW_AUTHENTICATE);
                 assertThat(challenge).contains("x_token_server=");
                 assertThat(challenge).doesNotContain("x_redirect_server");
@@ -1014,9 +1004,8 @@ public class TestResourceSecurity
     private void testJwtAndOAuth2AuthenticatorsSeparation(String authenticators)
             throws Exception
     {
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TokenServer tokenServer = new TokenServer(Optional.of("preferred_username"));
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TokenServer tokenServer = new TokenServer(Optional.of("preferred_username"));
                 TestingTrinoServer server = TestingTrinoServer.builder()
                         .setProperties(
                                 ImmutableMap.<String, String>builder()
@@ -1063,9 +1052,8 @@ public class TestResourceSecurity
     public void testJwtWithRefreshTokensForOAuth2Enabled()
             throws Exception
     {
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TokenServer tokenServer = new TokenServer(Optional.empty());
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TokenServer tokenServer = new TokenServer(Optional.empty());
                 TestingTrinoServer server = TestingTrinoServer.builder()
                         .setProperties(
                                 ImmutableMap.<String, String>builder()
@@ -1126,7 +1114,7 @@ public class TestResourceSecurity
                     .addHeader("X-Trino-User", "impersonated-user")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_OK);
+                assertThat(response.code()).isEqualTo(HTTP_OK);
                 assertThat(response.header("user")).isEqualTo("impersonated-user");
                 assertThat(response.header("principal")).isEqualTo(TEST_USER_LOGIN);
             }
@@ -1179,7 +1167,7 @@ public class TestResourceSecurity
         private final JwtParser jwtParser = newJwtParserBuilder().verifyWith(JWK_PUBLIC_KEY).build();
         private final Optional<String> principalField;
         private final boolean supportsRefresh;
-        private final TestingHttpServer jwkServer;
+        private final TestingJwkServer jwkServer;
         private final String accessToken;
 
         public TokenServer(Optional<String> principalField)
@@ -1193,16 +1181,14 @@ public class TestResourceSecurity
         {
             this.principalField = requireNonNull(principalField, "principalField is null");
             this.supportsRefresh = supportsRefresh;
-            jwkServer = createTestingJwkServer();
-            jwkServer.start();
+            jwkServer = new TestingJwkServer();
             accessToken = issueAccessToken();
         }
 
         @Override
         public void close()
-                throws Exception
         {
-            jwkServer.stop();
+            jwkServer.close();
         }
 
         public OAuth2Client getOAuth2Client()
@@ -1348,22 +1334,22 @@ public class TestResourceSecurity
         @ResourceSecurity(AUTHENTICATED_USER)
         @GET
         @jakarta.ws.rs.Path("/protocol/identity")
-        public jakarta.ws.rs.core.Response protocolIdentity(@Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+        public jakarta.ws.rs.core.Response protocolIdentity(@Context ContainerRequestContext requestContext)
         {
-            return echoIdentity(servletRequest, httpHeaders);
+            return echoIdentity(requestContext);
         }
 
         @ResourceSecurity(WEB_UI)
         @GET
         @jakarta.ws.rs.Path("/ui/api/identity")
-        public jakarta.ws.rs.core.Response webUiIdentity(@Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+        public jakarta.ws.rs.core.Response webUiIdentity(@Context ContainerRequestContext requestContext)
         {
-            return echoIdentity(servletRequest, httpHeaders);
+            return echoIdentity(requestContext);
         }
 
-        public jakarta.ws.rs.core.Response echoIdentity(HttpServletRequest servletRequest, HttpHeaders httpHeaders)
+        public jakarta.ws.rs.core.Response echoIdentity(ContainerRequestContext requestContext)
         {
-            Identity identity = sessionContextFactory.extractAuthorizedIdentity(servletRequest, httpHeaders);
+            Identity identity = sessionContextFactory.extractAuthorizedIdentity(requestContext);
             return jakarta.ws.rs.core.Response.ok()
                     .header("user", identity.getUser())
                     .header("principal", identity.getPrincipal().map(Principal::getName).orElse(null))
@@ -1374,26 +1360,26 @@ public class TestResourceSecurity
     private void assertInsecureAuthentication(URI baseUri)
             throws IOException
     {
-        assertResponseCode(client, getManagementLocation(baseUri), SC_OK, MANAGEMENT_USER_LOGIN, null);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_OK, MANAGEMENT_USER_LOGIN, null);
         // public
         assertOk(client, getPublicLocation(baseUri));
         // authorized user
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_UNAUTHORIZED);
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_OK, TEST_USER_LOGIN, null);
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_UNAUTHORIZED, TEST_USER_LOGIN, "something");
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_UNAUTHORIZED, "unknown", null);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_UNAUTHORIZED);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_OK, TEST_USER_LOGIN, null);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_UNAUTHORIZED, TEST_USER_LOGIN, "something");
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_UNAUTHORIZED, "unknown", null);
         // management
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_FORBIDDEN, TEST_USER_LOGIN, null);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, TEST_USER_LOGIN, "something");
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, "unknown", null);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_OK, MANAGEMENT_USER_LOGIN, null);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, "something");
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, MANAGEMENT_PASSWORD);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, null);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, TEST_USER_LOGIN, "something");
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, "unknown", null);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_OK, MANAGEMENT_USER_LOGIN, null);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, "something");
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, MANAGEMENT_PASSWORD);
         // internal
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN);
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN, TEST_USER_LOGIN, null);
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN, MANAGEMENT_USER_LOGIN, null);
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN);
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, null);
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, MANAGEMENT_USER_LOGIN, null);
     }
 
     private void assertPasswordAuthentication(URI baseUri)
@@ -1408,26 +1394,26 @@ public class TestResourceSecurity
         // public
         assertOk(client, getPublicLocation(baseUri));
         // authorized user
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_UNAUTHORIZED);
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_UNAUTHORIZED, TEST_USER_LOGIN, null);
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_UNAUTHORIZED, TEST_USER_LOGIN, "invalid");
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_UNAUTHORIZED);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_UNAUTHORIZED, TEST_USER_LOGIN, null);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_UNAUTHORIZED, TEST_USER_LOGIN, "invalid");
         for (String password : allowedPasswords) {
-            assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_OK, TEST_USER_LOGIN, password);
+            assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_OK, TEST_USER_LOGIN, password);
         }
         // management
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, TEST_USER_LOGIN, null);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, TEST_USER_LOGIN, "invalid");
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, TEST_USER_LOGIN, null);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, TEST_USER_LOGIN, "invalid");
         for (String password : allowedPasswords) {
-            assertResponseCode(client, getManagementLocation(baseUri), SC_FORBIDDEN, TEST_USER_LOGIN, password);
+            assertResponseCode(client, getManagementLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, password);
         }
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, null);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, "invalid");
-        assertResponseCode(client, getManagementLocation(baseUri), SC_OK, MANAGEMENT_USER_LOGIN, MANAGEMENT_PASSWORD);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, null);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_UNAUTHORIZED, MANAGEMENT_USER_LOGIN, "invalid");
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_OK, MANAGEMENT_USER_LOGIN, MANAGEMENT_PASSWORD);
         // internal
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN);
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN);
         for (String password : allowedPasswords) {
-            assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN, TEST_USER_LOGIN, password);
+            assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, password);
         }
     }
 
@@ -1435,14 +1421,14 @@ public class TestResourceSecurity
             throws IOException
     {
         // public
-        assertResponseCode(authorizedClient, getPublicLocation(baseUri), SC_OK);
+        assertResponseCode(authorizedClient, getPublicLocation(baseUri), HTTP_OK);
         // authorized user
-        assertResponseCode(authorizedClient, getAuthorizedUserLocation(baseUri), SC_OK);
+        assertResponseCode(authorizedClient, getAuthorizedUserLocation(baseUri), HTTP_OK);
         // management
-        assertResponseCode(authorizedClient, getManagementLocation(baseUri), SC_FORBIDDEN);
-        assertResponseCode(authorizedClient, getManagementLocation(baseUri), SC_OK, Headers.of(TRINO_HEADERS.requestUser(), MANAGEMENT_USER));
+        assertResponseCode(authorizedClient, getManagementLocation(baseUri), HTTP_FORBIDDEN);
+        assertResponseCode(authorizedClient, getManagementLocation(baseUri), HTTP_OK, Headers.of(TRINO_HEADERS.requestUser(), MANAGEMENT_USER));
         // internal
-        assertResponseCode(authorizedClient, getInternalLocation(baseUri), SC_FORBIDDEN);
+        assertResponseCode(authorizedClient, getInternalLocation(baseUri), HTTP_FORBIDDEN);
     }
 
     private void assertAuthenticationDisabled(URI baseUri)
@@ -1451,41 +1437,41 @@ public class TestResourceSecurity
         // public
         assertOk(client, getPublicLocation(baseUri));
         // authorized user
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_FORBIDDEN);
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_FORBIDDEN, "unknown", null);
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_FORBIDDEN, "unknown", "something");
-        assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_FORBIDDEN, TEST_USER_LOGIN, TEST_PASSWORD);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_FORBIDDEN);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_FORBIDDEN, "unknown", null);
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_FORBIDDEN, "unknown", "something");
+        assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, TEST_PASSWORD);
         // management
-        assertResponseCode(client, getManagementLocation(baseUri), SC_FORBIDDEN);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_FORBIDDEN, "unknown", null);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_FORBIDDEN, "unknown", "something");
-        assertResponseCode(client, getManagementLocation(baseUri), SC_FORBIDDEN, TEST_USER_LOGIN, TEST_PASSWORD);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_FORBIDDEN);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_FORBIDDEN, "unknown", null);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_FORBIDDEN, "unknown", "something");
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, TEST_PASSWORD);
         // internal
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN);
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN, "unknown", null);
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN, "unknown", "something");
-        assertResponseCode(client, getInternalLocation(baseUri), SC_FORBIDDEN, TEST_USER_LOGIN, TEST_PASSWORD);
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN);
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, "unknown", null);
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, "unknown", "something");
+        assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, TEST_PASSWORD);
     }
 
     private void assertFixedManagementUser(URI baseUri, boolean insecureAuthentication)
             throws IOException
     {
-        assertResponseCode(client, getPublicLocation(baseUri), SC_OK);
+        assertResponseCode(client, getPublicLocation(baseUri), HTTP_OK);
         if (insecureAuthentication) {
-            assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_OK, TEST_USER_LOGIN, null);
-            assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_UNAUTHORIZED, "unknown", null);
+            assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_OK, TEST_USER_LOGIN, null);
+            assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_UNAUTHORIZED, "unknown", null);
         }
         else {
-            assertResponseCode(client, getAuthorizedUserLocation(baseUri), SC_OK, TEST_USER_LOGIN, TEST_PASSWORD);
+            assertResponseCode(client, getAuthorizedUserLocation(baseUri), HTTP_OK, TEST_USER_LOGIN, TEST_PASSWORD);
         }
-        assertResponseCode(client, getManagementLocation(baseUri), SC_OK);
-        assertResponseCode(client, getManagementLocation(baseUri), SC_OK, "unknown", "something");
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_OK);
+        assertResponseCode(client, getManagementLocation(baseUri), HTTP_OK, "unknown", "something");
     }
 
     private static void assertOk(OkHttpClient client, String url)
             throws IOException
     {
-        assertResponseCode(client, url, SC_OK, null, null);
+        assertResponseCode(client, url, HTTP_OK, null, null);
     }
 
     private static void assertResponseCode(OkHttpClient client, String url, int expectedCode)
@@ -1606,28 +1592,6 @@ public class TestResourceSecurity
             if (!identity.getUser().equals(MANAGEMENT_USER)) {
                 denyReadSystemInformationAccess();
             }
-        }
-    }
-
-    private static TestingHttpServer createTestingJwkServer()
-            throws IOException
-    {
-        NodeInfo nodeInfo = new NodeInfo("test");
-        HttpServerConfig config = new HttpServerConfig();
-        HttpServerInfo httpServerInfo = new HttpServerInfo(config, Optional.of(new HttpConfig().setHttpPort(0)), Optional.empty(), nodeInfo);
-
-        return new TestingHttpServer("testing-jwks-server", httpServerInfo, nodeInfo, config, new JwkServlet());
-    }
-
-    private static class JwkServlet
-            extends HttpServlet
-    {
-        @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
-                throws IOException
-        {
-            String jwkKeys = Resources.toString(Resources.getResource("jwk/jwk-public.json"), UTF_8);
-            response.getWriter().println(jwkKeys);
         }
     }
 

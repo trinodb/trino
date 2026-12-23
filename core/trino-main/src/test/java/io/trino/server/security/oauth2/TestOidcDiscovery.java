@@ -16,28 +16,26 @@ package io.trino.server.security.oauth2;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Resources;
 import com.google.inject.Key;
-import io.airlift.http.server.HttpConfig;
-import io.airlift.http.server.HttpServerConfig;
-import io.airlift.http.server.HttpServerInfo;
-import io.airlift.http.server.testing.TestingHttpServer;
-import io.airlift.node.NodeInfo;
+import com.sun.net.httpserver.HttpServer;
 import io.trino.server.security.Authenticator;
 import io.trino.server.security.oauth2.OAuth2ServerConfigProvider.OAuth2ServerConfig;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.server.ui.OAuth2WebUiAuthenticationFilter;
 import io.trino.server.ui.WebUiAuthenticationFilter;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.airlift.http.client.HttpStatus.NOT_FOUND;
+import static io.airlift.http.client.HttpStatus.OK;
 import static io.airlift.http.client.HttpStatus.TOO_MANY_REQUESTS;
 import static jakarta.ws.rs.core.HttpHeaders.CONTENT_TYPE;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
@@ -167,12 +165,12 @@ public class TestOidcDiscovery
     public void testOidcDiscoveryRetrying()
             throws Exception
     {
-        try (MetadataServer metadataServer = new MetadataServer(new MetadataServletWithStartup(
+        try (MetadataServer metadataServer = new MetadataServer(
                 ImmutableMap.<String, String>builder()
                         .put("/.well-known/openid-configuration", "oidc/openid-configuration.json")
                         .put("/jwks.json", "jwk/jwk-public.json")
                         .buildOrThrow(),
-                5));
+                5);
                 TestingTrinoServer server = createServer(
                         ImmutableMap.<String, String>builder()
                                 .put("http-server.authentication.oauth2.issuer", metadataServer.getBaseUrl().toString())
@@ -188,12 +186,12 @@ public class TestOidcDiscovery
     public void testOidcDiscoveryTimesOut()
             throws Exception
     {
-        try (MetadataServer metadataServer = new MetadataServer(new MetadataServletWithStartup(
+        try (MetadataServer metadataServer = new MetadataServer(
                 ImmutableMap.<String, String>builder()
                         .put("/.well-known/openid-configuration", "oidc/openid-configuration.json")
                         .put("/jwks.json", "jwk/jwk-public.json")
                         .buildOrThrow(),
-                60));
+                60);
                 TestingTrinoServer server = createServer(
                         ImmutableMap.<String, String>builder()
                                 .put("http-server.authentication.oauth2.issuer", metadataServer.getBaseUrl().toString())
@@ -304,83 +302,53 @@ public class TestOidcDiscovery
     public static class MetadataServer
             implements AutoCloseable
     {
-        private final TestingHttpServer httpServer;
+        private final HttpServer httpServer;
 
         public MetadataServer(Map<String, String> responseMapping)
-                throws Exception
+                throws IOException
         {
-            this(new MetadataServlet(responseMapping));
+            this(responseMapping, 0);
         }
 
-        public MetadataServer(HttpServlet servlet)
-                throws Exception
+        public MetadataServer(Map<String, String> responseMapping, int startupInSeconds)
+                throws IOException
         {
-            NodeInfo nodeInfo = new NodeInfo("test");
-            HttpServerConfig config = new HttpServerConfig();
-            HttpServerInfo httpServerInfo = new HttpServerInfo(config, Optional.of(new HttpConfig().setHttpPort(0)), Optional.empty(), nodeInfo);
-            httpServer = new TestingHttpServer("testing-metadata-server", httpServerInfo, nodeInfo, config, servlet);
+            requireNonNull(responseMapping, "responseMapping is null");
+            Instant startTime = startupInSeconds > 0 ? Instant.now().plusSeconds(startupInSeconds) : Instant.MIN;
+            httpServer = HttpServer.create(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 0), 0);
+            httpServer.createContext("/", exchange -> {
+                try (exchange) {
+                    if (Instant.now().isBefore(startTime)) {
+                        exchange.sendResponseHeaders(TOO_MANY_REQUESTS.code(), -1);
+                        return;
+                    }
+                    String fileName = responseMapping.get(exchange.getRequestURI().getPath());
+                    if (fileName == null) {
+                        exchange.sendResponseHeaders(NOT_FOUND.code(), -1);
+                        return;
+                    }
+                    String body = Resources.toString(Resources.getResource(fileName), UTF_8)
+                            .replace("https://issuer.com", getBaseUrl().toString());
+                    byte[] responseBytes = body.getBytes(UTF_8);
+                    exchange.getResponseHeaders().set(CONTENT_TYPE, APPLICATION_JSON);
+                    exchange.sendResponseHeaders(OK.code(), responseBytes.length);
+                    try (OutputStream output = exchange.getResponseBody()) {
+                        output.write(responseBytes);
+                    }
+                }
+            });
             httpServer.start();
         }
 
         public URI getBaseUrl()
         {
-            return httpServer.getBaseUrl();
+            return URI.create("http://127.0.0.1:" + httpServer.getAddress().getPort());
         }
 
         @Override
         public void close()
-                throws Exception
         {
-            httpServer.stop();
-        }
-    }
-
-    public static class MetadataServlet
-            extends HttpServlet
-    {
-        private final Map<String, String> responseMapping;
-
-        public MetadataServlet(Map<String, String> responseMapping)
-        {
-            this.responseMapping = requireNonNull(responseMapping, "responseMapping is null");
-        }
-
-        @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
-                throws IOException
-        {
-            String fileName = responseMapping.get(request.getPathInfo());
-            if (fileName == null) {
-                response.setStatus(404);
-                return;
-            }
-            response.setHeader(CONTENT_TYPE, APPLICATION_JSON);
-            String body = Resources.toString(Resources.getResource(fileName), UTF_8);
-            body = body.replaceAll("https://issuer.com", request.getRequestURL().toString().replace("/.well-known/openid-configuration", ""));
-            response.getWriter().write(body);
-        }
-    }
-
-    public static class MetadataServletWithStartup
-            extends MetadataServlet
-    {
-        private final Instant startTime;
-
-        public MetadataServletWithStartup(Map<String, String> responseMapping, int startupInSeconds)
-        {
-            super(responseMapping);
-            startTime = Instant.now().plusSeconds(startupInSeconds);
-        }
-
-        @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
-                throws IOException
-        {
-            if (Instant.now().isBefore(startTime)) {
-                response.setStatus(TOO_MANY_REQUESTS.code());
-                return;
-            }
-            super.doGet(request, response);
+            httpServer.stop(0);
         }
     }
 }
