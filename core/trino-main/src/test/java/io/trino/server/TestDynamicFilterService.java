@@ -1162,7 +1162,7 @@ public class TestDynamicFilterService
         DynamicFilterService dynamicFilterService = createDynamicFilterService();
         DynamicFilterId filterId = new DynamicFilterId("df");
         PlanFragment fragment = createPlan(filterId, FIXED_HASH_DISTRIBUTION, REPARTITION);
-        dynamicFilterService.registerQuery(querySession, fragment.getRoot(), new SubPlan(fragment, ImmutableList.of()));
+        dynamicFilterService.registerQuery(querySession, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
         Symbol symbol = new Symbol(VARCHAR, "column");
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 querySession.getQueryId(),
@@ -1212,7 +1212,7 @@ public class TestDynamicFilterService
         List<SubPlan> children = Stream.of(otherStages)
                 .map(otherStage -> new SubPlan(otherStage, ImmutableList.of()))
                 .collect(toImmutableList());
-        dynamicFilterService.registerQuery(session, stage.getRoot(), new SubPlan(stage, children));
+        dynamicFilterService.registerQuery(session, stage.getRoot(), StatsAndCosts.empty(), new SubPlan(stage, children));
         return dynamicFilterService.isStageSchedulingNeededToCollectDynamicFilters(session.getQueryId(), stage);
     }
 

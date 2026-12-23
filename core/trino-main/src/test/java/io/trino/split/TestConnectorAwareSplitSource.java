@@ -45,6 +45,7 @@ import java.util.concurrent.CompletableFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.server.AdaptiveDynamicFilter.Resolution.COLLECTED;
+import static io.trino.server.DynamicFilterWaitTier.BENEFICIAL_BREAKER;
 import static io.trino.server.DynamicFilterWaitTier.BREAKER;
 import static io.trino.server.DynamicFilterWaitTier.STREAMING;
 import static io.trino.split.AdaptiveDynamicFilterWait.ReleaseReason.CAP;
@@ -64,6 +65,7 @@ public class TestConnectorAwareSplitSource
 {
     private static final DynamicFilterId FILTER = new DynamicFilterId("df");
     private static final Duration MAX_WAIT = new Duration(60, SECONDS);
+    private static final Duration BREAKER_MAX_WAIT = new Duration(10, SECONDS);
 
     private final TestingTicker ticker = new TestingTicker();
 
@@ -176,6 +178,35 @@ public class TestConnectorAwareSplitSource
     }
 
     @Test
+    public void testBeneficialBreakerWaitsUntilBreakerMaxWait()
+    {
+        TestingConnectorSplitSource connectorSource = new TestingConnectorSplitSource(1000);
+        ConnectorAwareSplitSource source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, adaptiveDynamicFilter(BENEFICIAL_BREAKER, SettableFuture.create()), ticker);
+
+        // the deadline is set from split source creation, not from the first split request
+        ticker.increment(9, SECONDS);
+        assertWaiting(source);
+
+        ticker.increment(1, SECONDS);
+        getFutureValue(source.getNextBatch(10));
+        assertThat(connectorSource.requests()).isEqualTo(1);
+        assertThat(source.getMetrics().getMetrics())
+                .containsEntry(waitedMetricName(BENEFICIAL_BREAKER), new LongCount(1))
+                .containsEntry(releasedMetricName(DEADLINE), new LongCount(1));
+
+        // a connector budget beyond the breaker maximum wait still applies
+        connectorSource = new TestingConnectorSplitSource(20_000);
+        source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, adaptiveDynamicFilter(BENEFICIAL_BREAKER, SettableFuture.create()), ticker);
+
+        ticker.increment(19, SECONDS);
+        assertWaiting(source);
+
+        ticker.increment(1, SECONDS);
+        getFutureValue(source.getNextBatch(10));
+        assertThat(connectorSource.requests()).isEqualTo(1);
+    }
+
+    @Test
     public void testBreakerWaitsForConnectorBudget()
     {
         TestingConnectorSplitSource connectorSource = new TestingConnectorSplitSource(1000);
@@ -256,7 +287,7 @@ public class TestConnectorAwareSplitSource
 
     private static AdaptiveDynamicFilter adaptiveDynamicFilter(List<LazyDynamicFilter> lazyDynamicFilters)
     {
-        return new AdaptiveDynamicFilter(new PendingDynamicFilter(), lazyDynamicFilters, MAX_WAIT);
+        return new AdaptiveDynamicFilter(new PendingDynamicFilter(), lazyDynamicFilters, MAX_WAIT, BREAKER_MAX_WAIT);
     }
 
     private static class PendingDynamicFilter

@@ -245,12 +245,20 @@ waits:
   the probe side of other joins, lie between the scan and the join, the join
   holds the scan back until the build side finishes anyway. The scan then waits
   until the dynamic filter is collected, up to `dynamic-filtering.max-wait`,
-  60 seconds by default, from the first split request of the scan. In all
-  other cases it waits for the time the connector requests. The `ADAPTIVE`
-  policy applies only when fault-tolerant execution is disabled.
+  60 seconds by default, from the first split request of the scan, unless the
+  table statistics predict that the dynamic filter saves little work, because
+  the scan sends too little data to the join or the dynamic filter removes too
+  few rows. When a blocking operator, such as a final aggregation or the build
+  side of another join, lies between the scan and the join, and the table
+  statistics predict that the dynamic filter removes most rows of the probe side
+  at low wait cost relative to the probe work saved, the scan waits up to
+  `dynamic-filtering.breaker-max-wait`, 10 seconds by default, after query
+  scheduling starts. In all other cases it waits for the time the connector
+  requests. The `ADAPTIVE` policy applies only when fault-tolerant execution is
+  disabled.
 
-The session property `dynamic_filtering_max_wait` overrides this limit for a
-query.
+The session properties `dynamic_filtering_max_wait` and
+`dynamic_filtering_breaker_max_wait` override these limits for a query.
 
 ## Dimension tables layout
 

@@ -82,8 +82,8 @@ public interface ConnectorSplitSource
      * fixed for the lifetime of the source (per table scan).
      * <p>
      * The engine may wait longer than this timeout when the query plan shows that waiting does not
-     * delay the query. A timeout of {@code 0} opts out: the engine then never waits for dynamic
-     * filters before the first call.
+     * delay the query, or predicts that the dynamic filter is worth the delay. A timeout of {@code 0}
+     * opts out: the engine then never waits for dynamic filters before the first call.
      */
     default long getRequestedDynamicFilterWaitTimeoutMillis()
     {

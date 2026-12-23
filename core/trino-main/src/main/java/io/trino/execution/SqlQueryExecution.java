@@ -257,7 +257,8 @@ public class SqlQueryExecution
             return;
         }
 
-        dynamicFilterService.registerQuery(getSession(), getQueryPlan().orElseThrow().getRoot(), plan.getRoot());
+        Plan logicalPlan = getQueryPlan().orElseThrow();
+        dynamicFilterService.registerQuery(getSession(), logicalPlan.getRoot(), logicalPlan.getStatsAndCosts(), plan.getRoot());
         stateMachine.setDynamicFiltersStatsSupplier(
                 () -> dynamicFilterService.getDynamicFilteringStats(stateMachine.getQueryId()));
     }

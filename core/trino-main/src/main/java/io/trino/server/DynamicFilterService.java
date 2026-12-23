@@ -28,6 +28,8 @@ import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session;
+import io.trino.cost.StatsAndCosts;
+import io.trino.cost.TaskCountEstimator;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
@@ -39,6 +41,7 @@ import io.trino.operator.RetryPolicy;
 import io.trino.operator.join.JoinUtils;
 import io.trino.server.AdaptiveDynamicFilter.LazyDynamicFilter;
 import io.trino.server.AdaptiveDynamicFilter.Resolution;
+import io.trino.server.DynamicFilterWaitClassifier.BenefitParameters;
 import io.trino.server.DynamicFilterWaitClassifier.Classification;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
@@ -94,9 +97,15 @@ import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.concurrent.MoreFutures.unmodifiableFuture;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.trino.SystemSessionProperties.getDynamicFilteringBreakerCostRatio;
+import static io.trino.SystemSessionProperties.getDynamicFilteringBreakerMaxWait;
+import static io.trino.SystemSessionProperties.getDynamicFilteringBreakerMinBenefit;
 import static io.trino.SystemSessionProperties.getDynamicFilteringMaxWait;
+import static io.trino.SystemSessionProperties.getDynamicFilteringStreamingMinProbeBuildRatio;
+import static io.trino.SystemSessionProperties.getDynamicFilteringStreamingMinProbeWork;
 import static io.trino.SystemSessionProperties.getDynamicFilteringWaitPolicy;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
+import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
 import static io.trino.execution.scheduler.StageExecution.State.FINISHED;
@@ -118,18 +127,35 @@ public class DynamicFilterService
     private final FunctionManager functionManager;
     private final TypeManager typeManager;
     private final DataSize maxSizePerFilter;
+    private final int maxDistinctValuesPerDriver;
+    private final int partitionedMaxDistinctValuesPerDriver;
+    private final TaskCountEstimator taskCountEstimator;
     private final Map<QueryId, DynamicFilterContext> dynamicFilterContexts = new ConcurrentHashMap<>();
 
-    @Inject
+    @VisibleForTesting
     public DynamicFilterService(Metadata metadata, FunctionManager functionManager, TypeManager typeManager, DynamicFilterConfig dynamicFilterConfig)
+    {
+        this(metadata, functionManager, typeManager, dynamicFilterConfig, new TaskCountEstimator(() -> 1));
+    }
+
+    @Inject
+    public DynamicFilterService(
+            Metadata metadata,
+            FunctionManager functionManager,
+            TypeManager typeManager,
+            DynamicFilterConfig dynamicFilterConfig,
+            TaskCountEstimator taskCountEstimator)
     {
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.maxSizePerFilter = dynamicFilterConfig.getMaxSizePerFilter();
+        this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
+        this.partitionedMaxDistinctValuesPerDriver = dynamicFilterConfig.getPartitionedMaxDistinctValuesPerDriver();
+        this.taskCountEstimator = requireNonNull(taskCountEstimator, "taskCountEstimator is null");
     }
 
-    public void registerQuery(Session session, PlanNode queryPlan, SubPlan fragmentedPlan)
+    public void registerQuery(Session session, PlanNode queryPlan, StatsAndCosts statsAndCosts, SubPlan fragmentedPlan)
     {
         Set<DynamicFilterId> dynamicFilters = getProducedDynamicFilters(queryPlan);
         Set<DynamicFilterId> replicatedDynamicFilters = getReplicatedDynamicFilters(queryPlan);
@@ -146,10 +172,18 @@ public class DynamicFilterService
         if (!dynamicFilters.isEmpty()) {
             Optional<AdaptiveWait> adaptiveWait = Optional.empty();
             if (isAdaptiveWait(session)) {
+                ImmutableMap.Builder<PlanFragmentId, Set<DynamicFilterId>> fragmentDynamicFilters = ImmutableMap.builder();
+                ImmutableSet.Builder<DynamicFilterId> singleTaskDynamicFilters = ImmutableSet.builder();
+                for (PlanFragment fragment : fragmentedPlan.getAllFragments()) {
+                    Set<DynamicFilterId> fragmentFilters = getProducedDynamicFilters(fragment.getRoot());
+                    fragmentDynamicFilters.put(fragment.getId(), fragmentFilters);
+                    if (fragment.getPartitioning().isSingleNode()) {
+                        singleTaskDynamicFilters.addAll(fragmentFilters);
+                    }
+                }
                 adaptiveWait = Optional.of(new AdaptiveWait(
-                        DynamicFilterWaitClassifier.classify(queryPlan),
-                        fragmentedPlan.getAllFragments().stream()
-                                .collect(toImmutableMap(PlanFragment::getId, fragment -> getProducedDynamicFilters(fragment.getRoot()))),
+                        DynamicFilterWaitClassifier.classify(queryPlan, statsAndCosts, singleTaskDynamicFilters.build(), getBenefitParameters(session)),
+                        fragmentDynamicFilters.buildOrThrow(),
                         getProducedDynamicFilterTypes(queryPlan)));
             }
             registerQuery(
@@ -196,6 +230,20 @@ public class DynamicFilterService
                 adaptiveWait,
                 maxSizePerFilter,
                 0));
+    }
+
+    private BenefitParameters getBenefitParameters(Session session)
+    {
+        return new BenefitParameters(
+                getDynamicFilteringBreakerMinBenefit(session),
+                getDynamicFilteringBreakerCostRatio(session),
+                getDynamicFilteringStreamingMinProbeWork(session).toBytes(),
+                getDynamicFilteringStreamingMinProbeBuildRatio(session),
+                taskCountEstimator.estimateHashedTaskCount(session),
+                getTaskConcurrency(session),
+                maxDistinctValuesPerDriver,
+                partitionedMaxDistinctValuesPerDriver,
+                maxSizePerFilter.toBytes());
     }
 
     private static boolean isAdaptiveWait(Session session)
@@ -447,7 +495,7 @@ public class DynamicFilterService
             return coordinatorDynamicFilter;
         }
         Session session = context.getSession();
-        return new AdaptiveDynamicFilter(coordinatorDynamicFilter, lazyDynamicFilters, getDynamicFilteringMaxWait(session));
+        return new AdaptiveDynamicFilter(coordinatorDynamicFilter, lazyDynamicFilters, getDynamicFilteringMaxWait(session), getDynamicFilteringBreakerMaxWait(session));
     }
 
     public void registerDynamicFilterConsumer(QueryId queryId, int attemptId, Set<DynamicFilterId> dynamicFilterIds, Consumer<Map<DynamicFilterId, Domain>> consumer)

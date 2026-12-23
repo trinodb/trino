@@ -21,13 +21,21 @@ public enum DynamicFilterWaitTier
 {
     /**
      * Only streaming operators lie between the scan and the probe input of the join,
-     * so the join holds the scan back until its build finishes anyway. The scan waits until
-     * the filter resolves, up to the maximum wait from its first split request.
+     * so the join holds the scan back until its build finishes anyway, and the plan statistics
+     * do not predict that the filter saves little work. The scan waits until the filter resolves,
+     * up to the maximum wait from its first split request.
      */
     STREAMING,
     /**
-     * An operator on the path could run beside the build. The scan waits only for the time
-     * its connector requests, as under the fixed policy.
+     * An operator on the path could run beside the build, but the plan statistics predict
+     * that the filter removes enough of the probe to be worth the delay. The scan waits until the
+     * filter resolves, up to the breaker maximum wait from split source creation.
+     */
+    BENEFICIAL_BREAKER,
+    /**
+     * An operator on the path could run beside the build, or the plan statistics predict that the
+     * filter saves little work. The scan waits only for the time its connector requests, as under
+     * the fixed policy.
      */
     BREAKER,
 }

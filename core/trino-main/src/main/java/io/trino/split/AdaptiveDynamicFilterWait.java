@@ -55,6 +55,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  * <ul>
  * <li>{@link DynamicFilterWaitTier#STREAMING}: the connector budget from split source creation, or the maximum
  * wait from the first split request, whichever ends later. Reaching the maximum wait is a cap hit.</li>
+ * <li>{@link DynamicFilterWaitTier#BENEFICIAL_BREAKER}: the connector budget or the breaker maximum wait,
+ * whichever is longer, from split source creation.</li>
  * <li>{@link DynamicFilterWaitTier#BREAKER}: the connector budget from split source creation, as under the fixed policy.</li>
  * </ul>
  * A connector budget of zero opts out of waiting, and a budget of {@link Long#MAX_VALUE} waits until every filter resolves.
@@ -72,6 +74,7 @@ final class AdaptiveDynamicFilterWait
     private final List<LazyDynamicFilter> lazyDynamicFilters;
     private final long budgetMillis;
     private final long maxWaitMillis;
+    private final long breakerMaxWaitMillis;
     private final Ticker ticker;
     private final long createdNanos;
     private final String sourceDescription;
@@ -108,6 +111,7 @@ final class AdaptiveDynamicFilterWait
         this.lazyDynamicFilters = ImmutableList.copyOf(dynamicFilter.lazyDynamicFilters());
         this.budgetMillis = budgetMillis;
         this.maxWaitMillis = dynamicFilter.maxWait().toMillis();
+        this.breakerMaxWaitMillis = dynamicFilter.breakerMaxWait().toMillis();
         this.ticker = requireNonNull(ticker, "ticker is null");
         this.createdNanos = ticker.read();
         this.sourceDescription = requireNonNull(sourceDescription, "sourceDescription is null");
@@ -252,6 +256,7 @@ final class AdaptiveDynamicFilterWait
         long sinceCreationMillis = NANOSECONDS.toMillis(now - createdNanos);
         return switch (tier) {
             case STREAMING -> max(budgetMillis - sinceCreationMillis, maxWaitMillis - NANOSECONDS.toMillis(now - firstRequestNanos));
+            case BENEFICIAL_BREAKER -> max(budgetMillis, breakerMaxWaitMillis) - sinceCreationMillis;
             case BREAKER -> budgetMillis - sinceCreationMillis;
         };
     }
