@@ -19,6 +19,11 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.cost.StatsAndCosts;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.EquatableValueSet;
+import io.trino.spi.predicate.FloatingPointValueSet;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Reference;
@@ -45,6 +50,7 @@ import io.trino.sql.planner.plan.UnnestNode;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
@@ -55,6 +61,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.ToDoubleBiFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -69,6 +76,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.type.TypeUtils.isDirectLongComparisonValidForContinuousValues;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
@@ -97,11 +105,20 @@ import static java.util.function.Function.identity;
  * probe work it saves, as {@link Benefit} describes. A filter saves only the rows that the scan's other
  * filters on the same column keep, so the breaker paths of a scan are judged in ascending order of build
  * work, each against the filters of its waiting streaming paths and of the beneficial paths judged before it.
+ * <p>
+ * The statistics of a build do not model the dynamic filters that reach it from outside, so a breaker path can look
+ * useless only because a dynamic filter from elsewhere in the plan, a gate, will cut its build down. Such a path is
+ * {@linkplain DynamicFilterWaitTier#CONDITIONAL_BREAKER conditional}: the coordinator judges it again once its gates
+ * resolve, with the build scaled by the values they collected, as {@link ConditionalBenefit} describes. The
+ * {@linkplain DynamicFilterWaitTier#BREAKER breaker tier} paths of the gates' scans to the gates' producers are
+ * {@linkplain DynamicFilterWaitTier#GATING_BREAKER gating}, so that the gates cut the build down before it runs.
  */
 final class DynamicFilterWaitClassifier
 {
     // the size planner statistics assume for a variable width value of unknown size
     private static final double DEFAULT_VALUE_SIZE = 50;
+    // the most ranges of a collected dynamic filter whose values are counted range by range
+    private static final int MAX_COUNTED_RANGES = 10_000;
 
     private DynamicFilterWaitClassifier() {}
 
@@ -141,6 +158,8 @@ final class DynamicFilterWaitClassifier
 
         WorkEstimator work = new WorkEstimator(statsAndCosts);
         Map<ScanProducer, ScanPath> paths = new LinkedHashMap<>();
+        Map<FilterNode, Map<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>>> consumerFilters = new LinkedHashMap<>();
+        Map<PlanNodeId, Map<Symbol, Double>> keptByScan = new HashMap<>();
         for (FilterNode consumer : consumers) {
             Map<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>> filtersByProducer = new LinkedHashMap<>();
             List<DynamicFilters.Descriptor> descriptors = extractDynamicFilters(consumer.getPredicate()).dynamicConjuncts();
@@ -150,15 +169,18 @@ final class DynamicFilterWaitClassifier
                     filtersByProducer.computeIfAbsent(producer, _ -> new LinkedHashMap<>()).put(filterId, ImmutableList.copyOf(filterDescriptors));
                 }
             });
+            consumerFilters.put(consumer, filtersByProducer);
             List<ScanPath> scanPaths = new ArrayList<>();
             filtersByProducer.forEach((producer, filters) -> scanPaths.add(walk(consumer, producer, filters, parents, work, singleTaskDynamicFilters, parameters)));
-            for (ScanPath path : admitBeneficialBreakers(scanPaths, parameters)) {
+            AdmittedPaths admitted = admitBeneficialBreakers(scanPaths, parameters);
+            keptByScan.put(consumer.getSource().getId(), admitted.keptByColumn());
+            for (ScanPath path : admitted.paths()) {
                 ScanPath previous = paths.put(new ScanProducer(path.scan(), path.producer()), path);
                 // a plan is a tree, so a scan reaches each producer by a single path
                 checkState(previous == null, "Table scan %s reaches dynamic filter producer %s by several paths", path.scan(), path.producer());
             }
         }
-        return ImmutableList.copyOf(paths.values());
+        return admitGatedBreakers(paths, consumerFilters, keptByScan, parents, work, singleTaskDynamicFilters, parameters);
     }
 
     /**
@@ -168,14 +190,17 @@ final class DynamicFilterWaitClassifier
      * removes the rows of a scan column, and waits for a more expensive build of a filter on the same column only for
      * the rows the filters before it keep, as {@link Benefit#kept(Map)} estimates. The filters of the waiting
      * streaming paths count as judged before every breaker path.
+     * <p>
+     * Also returns the fraction of probe rows that the filters of the waiting paths keep, for each scan column they
+     * filter, or none when no breaker path has a benefit.
      *
      * @param scanPaths the path from the scan to each producer, in which a breaker path with a benefit is a
      *         {@link DynamicFilterWaitTier#BREAKER}
      */
-    private static List<ScanPath> admitBeneficialBreakers(List<ScanPath> scanPaths, BenefitParameters parameters)
+    private static AdmittedPaths admitBeneficialBreakers(List<ScanPath> scanPaths, BenefitParameters parameters)
     {
         if (scanPaths.stream().noneMatch(DynamicFilterWaitClassifier::isBreakerWithBenefit)) {
-            return ImmutableList.copyOf(scanPaths);
+            return new AdmittedPaths(ImmutableList.copyOf(scanPaths), ImmutableMap.of());
         }
 
         // the fraction of probe rows that the filters of the waiting paths keep, for each scan column they filter
@@ -199,11 +224,193 @@ final class DynamicFilterWaitClassifier
                         addKept(keptByColumn, benefit.filters());
                     }
                 });
-        return scanPaths.stream()
+        List<ScanPath> paths = scanPaths.stream()
                 .map(path -> beneficial.contains(path.producer())
-                        ? new ScanPath(path.scan(), path.producer(), path.dynamicFilters(), path.pathClass(), path.probeWork(), path.benefit(), DynamicFilterWaitTier.BENEFICIAL_BREAKER)
+                        ? new ScanPath(path.scan(), path.producer(), path.dynamicFilters(), path.pathClass(), path.probeWork(), path.benefit(), DynamicFilterWaitTier.BENEFICIAL_BREAKER, path.conditionalBenefit())
                         : path)
                 .collect(toImmutableList());
+        return new AdmittedPaths(paths, keptByColumn);
+    }
+
+    /**
+     * Returns the paths with the gated breaker paths marked. A breaker path into the probe side of a join that
+     * {@link #admitBeneficialBreakers} left a {@link DynamicFilterWaitTier#BREAKER} is
+     * {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} when
+     * <ul>
+     * <li>the build input of the join has a gate, a dynamic filter that a scan in the build input consumes with equalities
+     * and feeds into the build input through streaming operators other than unions, so that the filter scales the build
+     * rows; whose producer lies outside the build input, as the statistics of the build include the joins inside it; whose
+     * scan column has a known number of distinct values; and which may keep at most {@code 1 - minBenefit} of the
+     * scan's rows, as when the statistics cannot estimate it,</li>
+     * <li>every filter of the path compares the scan with equalities only and has known distinct values on both sides,
+     * and the rows and work of the build are known, so the coordinator can judge it again with a smaller build,</li>
+     * <li>and its probe work is at least {@link BenefitParameters#gatedMinProbeWorkBytes()}.</li>
+     * </ul>
+     * A {@link DynamicFilterWaitTier#BREAKER} path from the scan of a gate to the producer of the gate is
+     * {@link DynamicFilterWaitTier#GATING_BREAKER}, also when it is itself conditional, since the gate waiting until it
+     * resolves is what cuts the build down.
+     *
+     * @param keptByScan for each scan, the fraction of probe rows that the filters of its waiting paths keep, for each
+     *         scan column they filter, as {@link #admitBeneficialBreakers} returns it
+     */
+    private static List<ScanPath> admitGatedBreakers(
+            Map<ScanProducer, ScanPath> paths,
+            Map<FilterNode, Map<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>>> consumerFilters,
+            Map<PlanNodeId, Map<Symbol, Double>> keptByScan,
+            Map<PlanNode, PlanNode> parents,
+            WorkEstimator work,
+            Set<DynamicFilterId> singleTaskDynamicFilters,
+            BenefitParameters parameters)
+    {
+        Map<ScanProducer, ConditionalBenefit> conditional = new HashMap<>();
+        Set<ScanProducer> gating = new HashSet<>();
+        for (Map.Entry<FilterNode, Map<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>>> entry : consumerFilters.entrySet()) {
+            FilterNode consumer = entry.getKey();
+            PlanNodeId scan = consumer.getSource().getId();
+            for (Map.Entry<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>> producerFilters : entry.getValue().entrySet()) {
+                PlanNode producer = producerFilters.getKey();
+                ScanPath path = paths.get(new ScanProducer(scan, producer.getId()));
+                if (path.tier() != DynamicFilterWaitTier.BREAKER || !isBreakerWithBenefit(path)) {
+                    continue;
+                }
+                double buildRows = work.stats(buildSource(producer)).getOutputRowCount();
+                if (!canJudgeAgain(path.benefit().get(), producerFilters.getValue(), buildRows, parameters)) {
+                    continue;
+                }
+                List<Gate> gates = gates(producer, consumerFilters, paths, parents, work, singleTaskDynamicFilters, parameters);
+                if (gates.isEmpty()) {
+                    continue;
+                }
+                Map<DynamicFilterId, GateEstimate> gateEstimates = new HashMap<>();
+                for (Gate gate : gates) {
+                    gateEstimates.put(gate.dynamicFilter(), gate.estimate());
+                    gating.add(gate.path());
+                }
+                conditional.put(new ScanProducer(scan, producer.getId()), new ConditionalBenefit(scan, producer.getId(), path.benefit().get(), buildRows, keptByScan.get(scan), gateEstimates));
+            }
+        }
+        return paths.values().stream()
+                .map(path -> {
+                    ScanProducer pair = new ScanProducer(path.scan(), path.producer());
+                    if (gating.contains(pair) && path.tier() == DynamicFilterWaitTier.BREAKER) {
+                        return new ScanPath(path.scan(), path.producer(), path.dynamicFilters(), path.pathClass(), path.probeWork(), path.benefit(), DynamicFilterWaitTier.GATING_BREAKER, Optional.empty());
+                    }
+                    ConditionalBenefit conditionalBenefit = conditional.get(pair);
+                    if (conditionalBenefit != null) {
+                        return new ScanPath(path.scan(), path.producer(), path.dynamicFilters(), path.pathClass(), path.probeWork(), path.benefit(), DynamicFilterWaitTier.CONDITIONAL_BREAKER, Optional.of(conditionalBenefit));
+                    }
+                    return path;
+                })
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Whether the coordinator can judge the path again with a smaller build: every filter of the path compares the scan
+     * with equalities that do not match nulls and has known distinct values of its build and probe symbols, the rows and
+     * work of the build are known, and the probe work is known and at least {@link BenefitParameters#gatedMinProbeWorkBytes()}.
+     */
+    private static boolean canJudgeAgain(Benefit benefit, Map<DynamicFilterId, List<DynamicFilters.Descriptor>> filters, double buildRows, BenefitParameters parameters)
+    {
+        if (!Double.isFinite(buildRows) || !Double.isFinite(benefit.buildWork()) || !Double.isFinite(benefit.probeWork()) || benefit.probeWork() < parameters.gatedMinProbeWorkBytes()) {
+            return false;
+        }
+        return filters.values().stream().allMatch(DynamicFilterWaitClassifier::isEquality) &&
+                benefit.filters().stream().allMatch(filter -> Double.isFinite(filter.buildDistinctValues()) &&
+                        !filter.probeDistinctValues().isEmpty() &&
+                        filter.probeDistinctValues().values().stream().allMatch(Double::isFinite));
+    }
+
+    private static boolean isEquality(List<DynamicFilters.Descriptor> descriptors)
+    {
+        return descriptors.stream().allMatch(descriptor -> descriptor.getOperator() == EQUAL && !descriptor.isNullAllowed());
+    }
+
+    /**
+     * The gates of the build input of the producer, as {@link #admitGatedBreakers} describes them.
+     */
+    private static List<Gate> gates(
+            PlanNode producer,
+            Map<FilterNode, Map<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>>> consumerFilters,
+            Map<ScanProducer, ScanPath> paths,
+            Map<PlanNode, PlanNode> parents,
+            WorkEstimator work,
+            Set<DynamicFilterId> singleTaskDynamicFilters,
+            BenefitParameters parameters)
+    {
+        PlanNode build = buildSource(producer);
+        Optional<FilterNode> consumer = streamingConsumer(build);
+        if (consumer.isEmpty()) {
+            return ImmutableList.of();
+        }
+        PlanNodeId scan = consumer.get().getSource().getId();
+        PlanNodeStatsEstimate consumerStats = work.stats(consumer.get());
+        ImmutableList.Builder<Gate> gates = ImmutableList.builder();
+        consumerFilters.get(consumer.get()).forEach((gateProducer, filters) -> {
+            ScanPath gatePath = paths.get(new ScanProducer(scan, gateProducer.getId()));
+            // a path that is neither streaming nor has a benefit does not reach the probe input of its producer
+            if (isWithin(gateProducer, build, parents) || (gatePath.pathClass() == PathClass.BREAKER && gatePath.benefit().isEmpty())) {
+                return;
+            }
+            PlanNodeStatsEstimate buildStats = work.stats(buildSource(gateProducer));
+            filters.forEach((filterId, descriptors) -> {
+                if (!isEquality(descriptors)) {
+                    return;
+                }
+                // The gate scales the rows of the scan, so it keeps a fraction of the distinct values of the scan
+                // column, not of the probe symbol of its producer, which the joins in between can cut down.
+                FilterEstimate estimate = filterEstimate(
+                        gateProducer,
+                        filterId,
+                        descriptors,
+                        buildStats,
+                        distinctValuesLimit(gateProducer, singleTaskDynamicFilters.contains(filterId), parameters),
+                        (_, scanSymbol) -> consumerStats.getSymbolStatistics(scanSymbol).getDistinctValuesCount(),
+                        parameters);
+                // the gate keeps the fewest rows on the column with the most distinct values
+                Optional<Map.Entry<Symbol, Double>> column = estimate.probeDistinctValues().entrySet().stream()
+                        .filter(entry -> Double.isFinite(entry.getValue()) && entry.getValue() > 0)
+                        .max(Map.Entry.comparingByValue());
+                if (column.isEmpty() || estimate.kept(column.get().getKey()) > 1 - parameters.minBenefit()) {
+                    return;
+                }
+                gates.add(new Gate(new ScanProducer(gatePath.scan(), gatePath.producer()), filterId, new GateEstimate(column.get().getKey(), column.get().getValue())));
+            });
+        });
+        return gates.build();
+    }
+
+    /**
+     * The filter on the scan that feeds the build input through streaming operators other than unions only, so that
+     * a filter on the scan scales the rows of the build input. Each of these operators streams a single input, so
+     * at most one scan feeds the build input this way.
+     */
+    private static Optional<FilterNode> streamingConsumer(PlanNode build)
+    {
+        PlanNode node = build;
+        while (!(node instanceof FilterNode filter && filter.getSource() instanceof TableScanNode)) {
+            if (isUnion(node)) {
+                return Optional.empty();
+            }
+            PlanNode parent = node;
+            Optional<PlanNode> next = node.getSources().stream()
+                    .filter(source -> isStreamingInput(parent, source))
+                    .findFirst();
+            if (next.isEmpty()) {
+                return Optional.empty();
+            }
+            node = next.get();
+        }
+        return Optional.of(filter);
+    }
+
+    private static boolean isWithin(PlanNode node, PlanNode subtree, Map<PlanNode, PlanNode> parents)
+    {
+        for (PlanNode ancestor = node; ancestor != null; ancestor = parents.get(ancestor)) {
+            if (ancestor == subtree) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void addKept(Map<Symbol, Double> keptByColumn, List<FilterEstimate> filters)
@@ -266,7 +473,7 @@ final class DynamicFilterWaitClassifier
         PlanNodeId producerId = producer.getId();
         // the producer is not above the scan when it is a dynamic filter source with task retries
         if (node == null || !isProbeInput(producer, child)) {
-            return new ScanPath(scanId, producerId, filters.keySet(), PathClass.BREAKER, probeWork, Optional.empty(), DynamicFilterWaitTier.BREAKER);
+            return new ScanPath(scanId, producerId, filters.keySet(), PathClass.BREAKER, probeWork, Optional.empty(), DynamicFilterWaitTier.BREAKER, Optional.empty());
         }
         boolean singleTask = singleTaskDynamicFilters.containsAll(filters.keySet());
         List<FilterEstimate> filterEstimates = filterEstimates(consumer, producer, filters, path, work, singleTask, parameters);
@@ -277,11 +484,11 @@ final class DynamicFilterWaitClassifier
             double streamingProbeWork = unknownOperator ? Double.NaN : probeWork;
             Benefit benefit = new Benefit(filterEstimates, buildWork, streamingProbeWork);
             DynamicFilterWaitTier tier = isStreamingWait(producer, filters.keySet(), benefit, work, parameters) ? DynamicFilterWaitTier.STREAMING : DynamicFilterWaitTier.BREAKER;
-            return new ScanPath(scanId, producerId, filters.keySet(), PathClass.STREAMING, streamingProbeWork, Optional.of(benefit), tier);
+            return new ScanPath(scanId, producerId, filters.keySet(), PathClass.STREAMING, streamingProbeWork, Optional.of(benefit), tier, Optional.empty());
         }
         Benefit benefit = new Benefit(filterEstimates, buildWork, probeWork);
         // whether the path is beneficial depends on the other paths of the scan
-        return new ScanPath(scanId, producerId, filters.keySet(), PathClass.BREAKER, probeWork, Optional.of(benefit), DynamicFilterWaitTier.BREAKER);
+        return new ScanPath(scanId, producerId, filters.keySet(), PathClass.BREAKER, probeWork, Optional.of(benefit), DynamicFilterWaitTier.BREAKER, Optional.empty());
     }
 
     /**
@@ -452,20 +659,40 @@ final class DynamicFilterWaitClassifier
         PlanNodeStatsEstimate consumerStats = work.stats(consumer);
 
         ImmutableList.Builder<FilterEstimate> estimates = ImmutableList.builder();
-        filters.forEach((filterId, descriptors) -> {
-            Symbol buildSymbol = buildSymbol(producer, filterId);
-            double buildDistinctValues = buildStats.getSymbolStatistics(buildSymbol).getDistinctValuesCount();
-            // A range keeps an unknown fraction of rows, and an equality that matches nulls, as for IS NOT DISTINCT FROM,
-            // keeps the rows with nulls, which distinct values do not count, so neither has an estimate.
-            Map<Symbol, Double> probeDistinctValues = descriptors.stream()
-                    .filter(descriptor -> descriptor.getOperator() == EQUAL && !descriptor.isNullAllowed())
-                    .map(descriptor -> Symbol.from(descriptor.getInput()))
-                    .distinct()
-                    .collect(toImmutableMap(identity(), scanSymbol -> probeDistinctValues(producer, buildSymbol, scanSymbol, path, work, consumerStats)));
-            double sizeLimit = (double) parameters.maxSizePerFilterBytes() / bytesPerValue(buildSymbol, buildStats);
-            estimates.add(new FilterEstimate(filterId, buildDistinctValues, probeDistinctValues, min(distinctValuesLimit, sizeLimit)));
-        });
+        filters.forEach((filterId, descriptors) -> estimates.add(filterEstimate(
+                producer,
+                filterId,
+                descriptors,
+                buildStats,
+                distinctValuesLimit,
+                (buildSymbol, scanSymbol) -> probeDistinctValues(producer, buildSymbol, scanSymbol, path, work, consumerStats),
+                parameters)));
         return estimates.build();
+    }
+
+    /**
+     * @param probeDistinctValues the distinct values of the probe side for the build symbol and a scan column
+     */
+    private static FilterEstimate filterEstimate(
+            PlanNode producer,
+            DynamicFilterId filterId,
+            List<DynamicFilters.Descriptor> descriptors,
+            PlanNodeStatsEstimate buildStats,
+            long distinctValuesLimit,
+            ToDoubleBiFunction<Symbol, Symbol> probeDistinctValues,
+            BenefitParameters parameters)
+    {
+        Symbol buildSymbol = buildSymbol(producer, filterId);
+        double buildDistinctValues = buildStats.getSymbolStatistics(buildSymbol).getDistinctValuesCount();
+        // A range keeps an unknown fraction of rows, and an equality that matches nulls, as for IS NOT DISTINCT FROM,
+        // keeps the rows with nulls, which distinct values do not count, so neither has an estimate.
+        Map<Symbol, Double> probeColumnDistinctValues = descriptors.stream()
+                .filter(descriptor -> descriptor.getOperator() == EQUAL && !descriptor.isNullAllowed())
+                .map(descriptor -> Symbol.from(descriptor.getInput()))
+                .distinct()
+                .collect(toImmutableMap(identity(), scanSymbol -> probeDistinctValues.applyAsDouble(buildSymbol, scanSymbol)));
+        double sizeLimit = (double) parameters.maxSizePerFilterBytes() / bytesPerValue(buildSymbol, buildStats);
+        return new FilterEstimate(filterId, buildDistinctValues, probeColumnDistinctValues, min(distinctValuesLimit, sizeLimit));
     }
 
     /**
@@ -717,6 +944,8 @@ final class DynamicFilterWaitClassifier
      *         path also when an operator on the path other than a partial aggregation has no estimate
      * @param benefit the estimated benefit of the filters, present for a path into the probe side of a join, with the
      *         probe work of the path
+     * @param conditionalBenefit what the coordinator needs to judge the path again, present for a
+     *         {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} path
      */
     record ScanPath(
             PlanNodeId scan,
@@ -725,7 +954,8 @@ final class DynamicFilterWaitClassifier
             PathClass pathClass,
             double probeWork,
             Optional<Benefit> benefit,
-            DynamicFilterWaitTier tier)
+            DynamicFilterWaitTier tier,
+            Optional<ConditionalBenefit> conditionalBenefit)
     {
         ScanPath
         {
@@ -735,6 +965,8 @@ final class DynamicFilterWaitClassifier
             requireNonNull(pathClass, "pathClass is null");
             requireNonNull(benefit, "benefit is null");
             requireNonNull(tier, "tier is null");
+            requireNonNull(conditionalBenefit, "conditionalBenefit is null");
+            checkArgument(conditionalBenefit.isPresent() == (tier == DynamicFilterWaitTier.CONDITIONAL_BREAKER), "conditionalBenefit must be present exactly for a conditional breaker path");
         }
     }
 
@@ -748,6 +980,8 @@ final class DynamicFilterWaitClassifier
      * @param streamingMinProbeBuildRatio the smallest ratio of the estimated probe work of a streaming path to the
      *         build work for the scan to wait beyond the connector's wait when a filter on an aggregate that the
      *         statistics cannot estimate restricts the build keys
+     * @param gatedMinProbeWorkBytes the smallest estimated probe work of a breaker path, as {@link ScanPath#probeWork()}
+     *         counts it, for the scan to wait until the coordinator judges the path again once its gates resolve
      * @param estimatedTasks the estimated number of tasks of a hash partitioned stage
      * @param taskConcurrency the number of drivers per task that collect a dynamic filter of a join
      */
@@ -756,6 +990,7 @@ final class DynamicFilterWaitClassifier
             double costRatio,
             long streamingMinProbeWorkBytes,
             double streamingMinProbeBuildRatio,
+            long gatedMinProbeWorkBytes,
             int estimatedTasks,
             int taskConcurrency,
             long maxDistinctValuesPerDriver,
@@ -768,6 +1003,7 @@ final class DynamicFilterWaitClassifier
             checkArgument(Double.isFinite(costRatio) && costRatio >= 0, "costRatio must be finite and non-negative");
             checkArgument(streamingMinProbeWorkBytes >= 0, "streamingMinProbeWorkBytes is negative");
             checkArgument(Double.isFinite(streamingMinProbeBuildRatio) && streamingMinProbeBuildRatio >= 0, "streamingMinProbeBuildRatio must be finite and non-negative");
+            checkArgument(gatedMinProbeWorkBytes >= 0, "gatedMinProbeWorkBytes is negative");
             checkArgument(estimatedTasks > 0, "estimatedTasks must be positive");
             checkArgument(taskConcurrency > 0, "taskConcurrency must be positive");
             checkArgument(maxDistinctValuesPerDriver >= 0, "maxDistinctValuesPerDriver is negative");
@@ -897,6 +1133,170 @@ final class DynamicFilterWaitClassifier
         }
     }
 
+    /**
+     * What the coordinator needs to judge a {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} path again once its gates
+     * resolve, as {@link #admitGatedBreakers} describes them. The statistics of the build do not model the gates, so the
+     * gates scale the build: a gate keeps the fraction of the rows of its scan that its collected values make of the
+     * distinct values of its scan column, all of them when either count is unknown. The gates on a column apply together,
+     * so they keep at most the smallest fraction any one of them keeps, while the gates on different columns are
+     * independent, and the build rows and work shrink by the product {@code g} of the fractions kept on each column.
+     * Each build value of a filter of the path appears in {@code r = max(1, buildRows / ndv)} rows and remains when any
+     * of them does, so the filter collects {@code ndv * (1 - (1 - g)^r)} distinct values. The path is judged again by
+     * the rule of {@link Benefit} with these estimates. When the gates keep the whole build, the judgment from the plan
+     * statistics stands.
+     *
+     * @param benefit the estimated benefit of the filters of the path from the plan statistics
+     * @param buildRows the estimated rows of the build input of the producer
+     * @param otherKept the fraction of the probe rows the filters of the scan's waiting paths keep, for each scan column they filter
+     * @param gates for each gate, the column of its scan and the distinct values of the column
+     */
+    record ConditionalBenefit(
+            PlanNodeId scan,
+            PlanNodeId producer,
+            Benefit benefit,
+            double buildRows,
+            Map<Symbol, Double> otherKept,
+            Map<DynamicFilterId, GateEstimate> gates)
+    {
+        ConditionalBenefit
+        {
+            requireNonNull(scan, "scan is null");
+            requireNonNull(producer, "producer is null");
+            requireNonNull(benefit, "benefit is null");
+            otherKept = ImmutableMap.copyOf(otherKept);
+            gates = ImmutableMap.copyOf(gates);
+            checkArgument(!gates.isEmpty(), "gates is empty");
+        }
+
+        /**
+         * Judges the path again once every gate resolved.
+         *
+         * @param gateDistinctValues the number of distinct values each gate collected, as {@link #distinctValues(Domain)}
+         *         counts them, or NaN when unknown, as for a gate that was unblocked or abandoned
+         */
+        Decision decide(Map<DynamicFilterId, Double> gateDistinctValues, double minBenefit, double costRatio)
+        {
+            Map<Symbol, Double> keptByColumn = new HashMap<>();
+            gates.forEach((gate, estimate) -> keptByColumn.merge(
+                    estimate.column(),
+                    gateKept(gateDistinctValues.getOrDefault(gate, Double.NaN), estimate.probeDistinctValues()),
+                    Math::min));
+            double gatedFraction = keptByColumn.values().stream()
+                    .mapToDouble(Double::doubleValue)
+                    .reduce(1, (first, second) -> first * second);
+            if (gatedFraction >= 1) {
+                // no gate cuts the build down, so the judgment from the plan statistics stands
+                return new Decision(1, benefit, benefit.kept(otherKept), DynamicFilterWaitTier.BREAKER);
+            }
+            Benefit gatedBenefit = new Benefit(
+                    benefit.filters().stream()
+                            .map(filter -> new FilterEstimate(filter.id(), gatedDistinctValues(filter.buildDistinctValues(), gatedFraction), filter.probeDistinctValues(), filter.distinctValuesLimit()))
+                            .collect(toImmutableList()),
+                    gatedFraction * benefit.buildWork(),
+                    benefit.probeWork());
+            DynamicFilterWaitTier tier = gatedBenefit.isBeneficial(otherKept, minBenefit, costRatio) ? DynamicFilterWaitTier.BENEFICIAL_BREAKER : DynamicFilterWaitTier.BREAKER;
+            return new Decision(gatedFraction, gatedBenefit, gatedBenefit.kept(otherKept), tier);
+        }
+
+        private static double gateKept(double distinctValues, double probeDistinctValues)
+        {
+            if (!Double.isFinite(distinctValues) || distinctValues < 0 || !Double.isFinite(probeDistinctValues) || probeDistinctValues <= 0) {
+                return 1;
+            }
+            return min(1, distinctValues / probeDistinctValues);
+        }
+
+        /**
+         * The expected distinct values of the build that remain when the gates keep a fraction of the build rows below one.
+         * Each value appears in {@code max(1, buildRows / distinctValues)} rows and remains unless the gates remove all of
+         * them, so the count is exact for a build with unique values and continuous as the fraction approaches one.
+         */
+        private double gatedDistinctValues(double distinctValues, double gatedFraction)
+        {
+            if (gatedFraction <= 0 || distinctValues <= 0) {
+                return 0;
+            }
+            double rowsPerValue = max(1, buildRows / distinctValues);
+            return -distinctValues * Math.expm1(rowsPerValue * Math.log1p(-gatedFraction));
+        }
+    }
+
+    /**
+     * The estimate for a gate of a {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} path.
+     *
+     * @param column the column of the gate's scan that the gate filters
+     * @param probeDistinctValues the distinct values of the column
+     */
+    record GateEstimate(Symbol column, double probeDistinctValues)
+    {
+        GateEstimate
+        {
+            requireNonNull(column, "column is null");
+        }
+    }
+
+    /**
+     * The judgment of a {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} path once its gates resolved.
+     *
+     * @param gatedFraction the fraction of the build that the gates keep
+     * @param gatedBenefit the benefit of the filters of the path with the build the gates keep
+     * @param kept the fraction of the probe rows the filters of the path keep among the rows the scan's other filters keep
+     * @param tier the tier the scan waits in for the filters of the path
+     */
+    record Decision(double gatedFraction, Benefit gatedBenefit, double kept, DynamicFilterWaitTier tier)
+    {
+        Decision
+        {
+            requireNonNull(gatedBenefit, "gatedBenefit is null");
+            requireNonNull(tier, "tier is null");
+        }
+    }
+
+    /**
+     * The number of distinct values of a collected dynamic filter, counting null and NaN as values, or NaN when unknown.
+     * A single value counts one and a range over a type whose values are consecutive integers counts the integers it
+     * spans, while all values, an unbounded range, a range over any other type and a domain of more than
+     * {@value #MAX_COUNTED_RANGES} ranges that are not all single values are unknown.
+     */
+    static double distinctValues(Domain domain)
+    {
+        if (domain.isNone()) {
+            return 0;
+        }
+        if (domain.isAll()) {
+            return Double.NaN;
+        }
+        double nulls = domain.isNullAllowed() ? 1 : 0;
+        return switch (domain.getValues()) {
+            case SortedRangeSet ranges -> {
+                if (ranges.isNone() || ranges.isDiscreteSet()) {
+                    yield ranges.getRangeCount() + nulls;
+                }
+                if (ranges.getRangeCount() > MAX_COUNTED_RANGES || !isDirectLongComparisonValidForContinuousValues(domain.getType())) {
+                    yield Double.NaN;
+                }
+                double count = nulls;
+                for (Range range : ranges.getOrderedRanges()) {
+                    if (range.isLowUnbounded() || range.isHighUnbounded()) {
+                        yield Double.NaN;
+                    }
+                    long low = (long) range.getLowBoundedValue();
+                    long high = (long) range.getHighBoundedValue();
+                    long difference = high - low;
+                    // the difference of the longs is exact unless it overflows, for a range of more than 2^63 integers
+                    double width = difference >= 0 ? difference : (double) high - (double) low;
+                    count += width + 1
+                            - (range.isLowInclusive() ? 0 : 1)
+                            - (range.isHighInclusive() ? 0 : 1);
+                }
+                yield count;
+            }
+            case FloatingPointValueSet values when values.isNone() || values.isDiscreteSet() -> values.getOrderedValues().getRangeCount() + (values.isNaNAllowed() ? 1 : 0) + nulls;
+            case EquatableValueSet values when values.inclusive() -> values.getValuesCount() + nulls;
+            default -> Double.NaN;
+        };
+    }
+
     private static final class WorkEstimator
     {
         private final StatsAndCosts statsAndCosts;
@@ -969,12 +1369,17 @@ final class DynamicFilterWaitClassifier
         static final Classification EMPTY = new Classification(ImmutableList.of());
 
         private final Map<ScanProducer, DynamicFilterWaitTier> tiers;
+        private final Map<ScanProducer, ConditionalBenefit> conditionalBenefits;
         private final Map<DynamicFilterId, PlanNodeId> producers;
 
-        private Classification(List<ScanPath> paths)
+        @VisibleForTesting
+        Classification(List<ScanPath> paths)
         {
             this.tiers = paths.stream()
                     .collect(toImmutableMap(path -> new ScanProducer(path.scan(), path.producer()), ScanPath::tier));
+            this.conditionalBenefits = paths.stream()
+                    .filter(path -> path.conditionalBenefit().isPresent())
+                    .collect(toImmutableMap(path -> new ScanProducer(path.scan(), path.producer()), path -> path.conditionalBenefit().orElseThrow()));
             ImmutableMap.Builder<DynamicFilterId, PlanNodeId> producers = ImmutableMap.builder();
             for (ScanPath path : paths) {
                 path.dynamicFilters().forEach(filterId -> producers.put(filterId, path.producer()));
@@ -994,6 +1399,37 @@ final class DynamicFilterWaitClassifier
             }
             return tiers.getOrDefault(new ScanProducer(scan, producer), DynamicFilterWaitTier.BREAKER);
         }
+
+        Collection<ConditionalBenefit> conditionalBenefits()
+        {
+            return conditionalBenefits.values();
+        }
+
+        /**
+         * Returns what the coordinator needs to decide the tier of the dynamic filter for the scan, present when its tier is
+         * {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER}.
+         */
+        Optional<ConditionalBenefit> conditionalBenefit(PlanNodeId scan, DynamicFilterId dynamicFilterId)
+        {
+            PlanNodeId producer = producers.get(dynamicFilterId);
+            if (producer == null) {
+                return Optional.empty();
+            }
+            return Optional.ofNullable(conditionalBenefits.get(new ScanProducer(scan, producer)));
+        }
+    }
+
+    /**
+     * A gate of a {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} path, with the path from its scan to its producer.
+     */
+    private record Gate(ScanProducer path, DynamicFilterId dynamicFilter, GateEstimate estimate)
+    {
+        private Gate
+        {
+            requireNonNull(path, "path is null");
+            requireNonNull(dynamicFilter, "dynamicFilter is null");
+            requireNonNull(estimate, "estimate is null");
+        }
     }
 
     /**
@@ -1006,6 +1442,19 @@ final class DynamicFilterWaitClassifier
         {
             requireNonNull(node, "node is null");
             requireNonNull(symbol, "symbol is null");
+        }
+    }
+
+    /**
+     * @param keptByColumn the fraction of probe rows that the filters of the waiting paths keep, for each scan column
+     *         they filter, empty when no breaker path has a benefit
+     */
+    private record AdmittedPaths(List<ScanPath> paths, Map<Symbol, Double> keptByColumn)
+    {
+        private AdmittedPaths
+        {
+            paths = ImmutableList.copyOf(paths);
+            keptByColumn = ImmutableMap.copyOf(keptByColumn);
         }
     }
 

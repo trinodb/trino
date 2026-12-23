@@ -25,6 +25,7 @@ import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session;
@@ -43,6 +44,9 @@ import io.trino.server.AdaptiveDynamicFilter.LazyDynamicFilter;
 import io.trino.server.AdaptiveDynamicFilter.Resolution;
 import io.trino.server.DynamicFilterWaitClassifier.BenefitParameters;
 import io.trino.server.DynamicFilterWaitClassifier.Classification;
+import io.trino.server.DynamicFilterWaitClassifier.ConditionalBenefit;
+import io.trino.server.DynamicFilterWaitClassifier.Decision;
+import io.trino.server.DynamicFilterWaitClassifier.FilterEstimate;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.DynamicFilter;
@@ -66,6 +70,7 @@ import org.roaringbitmap.RoaringBitmap;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -100,6 +105,7 @@ import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
 import static io.trino.SystemSessionProperties.getDynamicFilteringBreakerCostRatio;
 import static io.trino.SystemSessionProperties.getDynamicFilteringBreakerMaxWait;
 import static io.trino.SystemSessionProperties.getDynamicFilteringBreakerMinBenefit;
+import static io.trino.SystemSessionProperties.getDynamicFilteringGatedMinProbeWork;
 import static io.trino.SystemSessionProperties.getDynamicFilteringMaxWait;
 import static io.trino.SystemSessionProperties.getDynamicFilteringStreamingMinProbeBuildRatio;
 import static io.trino.SystemSessionProperties.getDynamicFilteringStreamingMinProbeWork;
@@ -123,6 +129,8 @@ import static java.util.Objects.requireNonNull;
 @ThreadSafe
 public class DynamicFilterService
 {
+    private static final Logger log = Logger.get(DynamicFilterService.class);
+
     private final Metadata metadata;
     private final FunctionManager functionManager;
     private final TypeManager typeManager;
@@ -205,9 +213,21 @@ public class DynamicFilterService
             Set<DynamicFilterId> lazyDynamicFilters,
             Set<DynamicFilterId> replicatedDynamicFilters)
     {
+        registerQuery(queryId, session, dynamicFilters, lazyDynamicFilters, replicatedDynamicFilters, Classification.EMPTY);
+    }
+
+    @VisibleForTesting
+    void registerQuery(
+            QueryId queryId,
+            Session session,
+            Set<DynamicFilterId> dynamicFilters,
+            Set<DynamicFilterId> lazyDynamicFilters,
+            Set<DynamicFilterId> replicatedDynamicFilters,
+            Classification classification)
+    {
         Optional<AdaptiveWait> adaptiveWait = Optional.empty();
         if (isAdaptiveWait(session)) {
-            adaptiveWait = Optional.of(new AdaptiveWait(Classification.EMPTY, ImmutableMap.of(), ImmutableMap.of()));
+            adaptiveWait = Optional.of(new AdaptiveWait(classification, ImmutableMap.of(), ImmutableMap.of()));
         }
         registerQuery(queryId, session, dynamicFilters, lazyDynamicFilters, replicatedDynamicFilters, ImmutableSet.of(), adaptiveWait);
     }
@@ -239,6 +259,7 @@ public class DynamicFilterService
                 getDynamicFilteringBreakerCostRatio(session),
                 getDynamicFilteringStreamingMinProbeWork(session).toBytes(),
                 getDynamicFilteringStreamingMinProbeBuildRatio(session),
+                getDynamicFilteringGatedMinProbeWork(session).toBytes(),
                 taskCountEstimator.estimateHashedTaskCount(session),
                 getTaskConcurrency(session),
                 maxDistinctValuesPerDriver,
@@ -484,12 +505,16 @@ public class DynamicFilterService
         if (adaptiveWait.isEmpty()) {
             return coordinatorDynamicFilter;
         }
+        Classification classification = adaptiveWait.get().classification();
         List<LazyDynamicFilter> lazyDynamicFilters = dynamicFilters.stream()
                 .filter(context.getLazyDynamicFilters()::containsKey)
-                .map(filterId -> new LazyDynamicFilter(
-                        filterId,
-                        adaptiveWait.get().classification().tier(tableScanNodeId, filterId),
-                        nonCancellationPropagating(context.getResolvedFuture(filterId))))
+                .map(filterId -> {
+                    DynamicFilterWaitTier tier = classification.tier(tableScanNodeId, filterId);
+                    ListenableFuture<Resolution> resolved = nonCancellationPropagating(context.getResolvedFuture(filterId));
+                    return classification.conditionalBenefit(tableScanNodeId, filterId)
+                            .map(benefit -> new LazyDynamicFilter(filterId, tier, resolved, nonCancellationPropagating(context.getDecidedFuture(benefit))))
+                            .orElseGet(() -> new LazyDynamicFilter(filterId, tier, resolved));
+                })
                 .collect(toImmutableList());
         if (lazyDynamicFilters.isEmpty()) {
             return coordinatorDynamicFilter;
@@ -1102,6 +1127,7 @@ public class DynamicFilterService
         private final DataSize dynamicFilterSizeLimit;
         private final Map<DynamicFilterId, SettableFuture<Void>> lazyDynamicFilters;
         private final Map<DynamicFilterId, DynamicFilterCollectionContext> dynamicFilterCollectionContexts;
+        private final Map<ConditionalBenefit, GatedDecision> gatedDecisions;
 
         private final Map<StageId, Set<DynamicFilterId>> stageDynamicFilters = new ConcurrentHashMap<>();
         private final Map<StageId, Integer> stageNumberOfTasks = new ConcurrentHashMap<>();
@@ -1137,7 +1163,37 @@ public class DynamicFilterService
                 }
             }
             dynamicFilterCollectionContexts = collectionContexts.buildOrThrow();
+            this.gatedDecisions = adaptiveWait
+                    .map(wait -> wait.classification().conditionalBenefits().stream()
+                            .collect(toImmutableMap(identity(), benefit -> new GatedDecision(
+                                    session.getQueryId(),
+                                    benefit,
+                                    getDynamicFilteringBreakerMinBenefit(session),
+                                    getDynamicFilteringBreakerCostRatio(session)))))
+                    .orElse(ImmutableMap.of());
+            gatedDecisions.values().forEach(decision -> decision.gates().forEach(gate -> {
+                DynamicFilterCollectionContext gateContext = dynamicFilterCollectionContexts.get(gate);
+                if (gateContext == null) {
+                    // the query does not produce the gate, so it cannot cut the build down
+                    decision.gateResolved(gate, Double.NaN);
+                    return;
+                }
+                // the gate resolves only after its collected domain reached its consumers
+                gateContext.getResolvedFuture().addListener(() -> decision.gateResolved(gate, collectedDistinctValues(gateContext)), directExecutor());
+            }));
             this.attemptId = attemptId;
+        }
+
+        /**
+         * The distinct values the gate collected, or NaN when unknown, as for a gate that was unblocked or abandoned,
+         * which says nothing about how much of the build it keeps.
+         */
+        private static double collectedDistinctValues(DynamicFilterCollectionContext gate)
+        {
+            if (getFutureValue(gate.getResolvedFuture()) != Resolution.COLLECTED) {
+                return Double.NaN;
+            }
+            return DynamicFilterWaitClassifier.distinctValues(getFutureValue(gate.getCollectedDomainFuture()));
         }
 
         DynamicFilterContext createContextForQueryRetry(int attemptId)
@@ -1239,6 +1295,13 @@ public class DynamicFilterService
             return collectionContext.getResolvedFuture();
         }
 
+        private ListenableFuture<DynamicFilterWaitTier> getDecidedFuture(ConditionalBenefit benefit)
+        {
+            GatedDecision decision = gatedDecisions.get(benefit);
+            verify(decision != null, "gated decision is missing for table scan %s and producer %s", benefit.scan(), benefit.producer());
+            return decision.getDecidedFuture();
+        }
+
         private void dynamicFilterUnblocked(DynamicFilterId dynamicFilterId)
         {
             DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
@@ -1283,6 +1346,70 @@ public class DynamicFilterService
         private boolean isTaskRetriesEnabled()
         {
             return getRetryPolicy(session) == RetryPolicy.TASK;
+        }
+    }
+
+    /**
+     * The wait tier of the dynamic filters of a {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} path, decided once
+     * every gate of the path resolved, so after the collected domain of each gate reached its consumers. The decision
+     * is made once, by the last gate to resolve.
+     */
+    private static class GatedDecision
+    {
+        private final QueryId queryId;
+        private final ConditionalBenefit benefit;
+        private final double minBenefit;
+        private final double costRatio;
+        private final SettableFuture<DynamicFilterWaitTier> decidedFuture = SettableFuture.create();
+        @GuardedBy("this")
+        private final Map<DynamicFilterId, Double> gateDistinctValues = new HashMap<>();
+
+        private GatedDecision(QueryId queryId, ConditionalBenefit benefit, double minBenefit, double costRatio)
+        {
+            this.queryId = requireNonNull(queryId, "queryId is null");
+            this.benefit = requireNonNull(benefit, "benefit is null");
+            this.minBenefit = minBenefit;
+            this.costRatio = costRatio;
+        }
+
+        private Set<DynamicFilterId> gates()
+        {
+            return benefit.gates().keySet();
+        }
+
+        /**
+         * @param distinctValues the distinct values the gate collected, or NaN when unknown
+         */
+        private void gateResolved(DynamicFilterId gate, double distinctValues)
+        {
+            Map<DynamicFilterId, Double> resolvedGates;
+            Decision decision;
+            synchronized (this) {
+                if (gateDistinctValues.putIfAbsent(gate, distinctValues) != null || gateDistinctValues.size() < gates().size()) {
+                    return;
+                }
+                resolvedGates = ImmutableMap.copyOf(gateDistinctValues);
+                decision = benefit.decide(resolvedGates, minBenefit, costRatio);
+            }
+            if (log.isDebugEnabled()) {
+                log.debug(
+                        "Query %s decided %s for the dynamic filters of table scan %s from %s: the gates collected %s distinct values and keep %s of the build, whose filters collect %s distinct values and keep %s of the probe rows",
+                        queryId,
+                        decision.tier(),
+                        benefit.scan(),
+                        benefit.producer(),
+                        resolvedGates,
+                        decision.gatedFraction(),
+                        decision.gatedBenefit().filters().stream()
+                                .collect(toImmutableMap(FilterEstimate::id, FilterEstimate::buildDistinctValues)),
+                        decision.kept());
+            }
+            decidedFuture.set(decision.tier());
+        }
+
+        private ListenableFuture<DynamicFilterWaitTier> getDecidedFuture()
+        {
+            return decidedFuture;
         }
     }
 

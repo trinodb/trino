@@ -253,9 +253,12 @@ waits:
   statistics predict that the dynamic filter removes most rows of the probe side
   at low wait cost relative to the probe work saved, the scan waits up to
   `dynamic-filtering.breaker-max-wait`, 10 seconds by default, after query
-  scheduling starts. In all other cases it waits for the time the connector
-  requests. The `ADAPTIVE` policy applies only when fault-tolerant execution is
-  disabled.
+  scheduling starts. When another dynamic filter, which table statistics do not
+  account for, can cut down the build side, the scan waits up to the same limit
+  until that dynamic filter is collected, and keeps waiting only if the build
+  side it leaves makes the dynamic filter of the scan beneficial. In all other
+  cases it waits for the time the connector requests. The `ADAPTIVE` policy
+  applies only when fault-tolerant execution is disabled.
 
 The session properties `dynamic_filtering_max_wait` and
 `dynamic_filtering_breaker_max_wait` override these limits for a query.

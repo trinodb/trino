@@ -47,9 +47,14 @@ import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.server.AdaptiveDynamicFilter.Resolution.COLLECTED;
 import static io.trino.server.DynamicFilterWaitTier.BENEFICIAL_BREAKER;
 import static io.trino.server.DynamicFilterWaitTier.BREAKER;
+import static io.trino.server.DynamicFilterWaitTier.CONDITIONAL_BREAKER;
+import static io.trino.server.DynamicFilterWaitTier.GATING_BREAKER;
 import static io.trino.server.DynamicFilterWaitTier.STREAMING;
+import static io.trino.split.AdaptiveDynamicFilterWait.DECIDED_BENEFICIAL;
+import static io.trino.split.AdaptiveDynamicFilterWait.DECIDED_NOT_BENEFICIAL;
 import static io.trino.split.AdaptiveDynamicFilterWait.ReleaseReason.CAP;
 import static io.trino.split.AdaptiveDynamicFilterWait.ReleaseReason.DEADLINE;
+import static io.trino.split.AdaptiveDynamicFilterWait.ReleaseReason.DEMOTED;
 import static io.trino.split.AdaptiveDynamicFilterWait.WAIT_TIME;
 import static io.trino.split.AdaptiveDynamicFilterWait.releasedMetricName;
 import static io.trino.split.AdaptiveDynamicFilterWait.waitedMetricName;
@@ -178,12 +183,17 @@ public class TestConnectorAwareSplitSource
     }
 
     @Test
-    public void testBeneficialBreakerWaitsUntilBreakerMaxWait()
+    public void testBreakerTiersWaitUntilBreakerMaxWait()
     {
         TestingConnectorSplitSource connectorSource = new TestingConnectorSplitSource(1000);
-        ConnectorAwareSplitSource source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, adaptiveDynamicFilter(BENEFICIAL_BREAKER, SettableFuture.create()), ticker);
+        AdaptiveDynamicFilter dynamicFilter = adaptiveDynamicFilter(ImmutableList.of(
+                new LazyDynamicFilter(new DynamicFilterId("beneficial"), BENEFICIAL_BREAKER, SettableFuture.create()),
+                new LazyDynamicFilter(new DynamicFilterId("gating"), GATING_BREAKER, SettableFuture.create()),
+                new LazyDynamicFilter(new DynamicFilterId("conditional"), CONDITIONAL_BREAKER, SettableFuture.create(), SettableFuture.create())));
+        ConnectorAwareSplitSource source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, dynamicFilter, ticker);
 
-        // the deadline is set from split source creation, not from the first split request
+        // the deadline is set from split source creation, not from the first split request, and an undecided
+        // conditional filter waits like a gating one, past the connector budget
         ticker.increment(9, SECONDS);
         assertWaiting(source);
 
@@ -192,7 +202,9 @@ public class TestConnectorAwareSplitSource
         assertThat(connectorSource.requests()).isEqualTo(1);
         assertThat(source.getMetrics().getMetrics())
                 .containsEntry(waitedMetricName(BENEFICIAL_BREAKER), new LongCount(1))
-                .containsEntry(releasedMetricName(DEADLINE), new LongCount(1));
+                .containsEntry(waitedMetricName(GATING_BREAKER), new LongCount(1))
+                .containsEntry(waitedMetricName(CONDITIONAL_BREAKER), new LongCount(1))
+                .containsEntry(releasedMetricName(DEADLINE), new LongCount(3));
 
         // a connector budget beyond the breaker maximum wait still applies
         connectorSource = new TestingConnectorSplitSource(20_000);
@@ -204,6 +216,66 @@ public class TestConnectorAwareSplitSource
         ticker.increment(1, SECONDS);
         getFutureValue(source.getNextBatch(10));
         assertThat(connectorSource.requests()).isEqualTo(1);
+    }
+
+    @Test
+    public void testConditionalBreakerWaitsInDecidedTier()
+    {
+        // decided not beneficial after the connector budget, the scan stops waiting at once
+        SettableFuture<DynamicFilterWaitTier> decided = SettableFuture.create();
+        TestingConnectorSplitSource connectorSource = new TestingConnectorSplitSource(1000);
+        ConnectorAwareSplitSource source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, conditionalDynamicFilter(SettableFuture.create(), decided), ticker);
+
+        ticker.increment(5, SECONDS);
+        ListenableFuture<SplitBatch> batch = source.getNextBatch(10);
+        assertThat(batch).isNotDone();
+        decided.set(BREAKER);
+        assertThat(getFutureValue(batch).getSplits()).isEmpty();
+        getFutureValue(source.getNextBatch(10));
+        assertThat(connectorSource.requests()).isEqualTo(1);
+        assertThat(source.getMetrics().getMetrics())
+                .containsEntry(waitedMetricName(CONDITIONAL_BREAKER), new LongCount(1))
+                .containsEntry(releasedMetricName(DEMOTED), new LongCount(1))
+                .containsEntry(DECIDED_NOT_BENEFICIAL, new LongCount(1))
+                .doesNotContainKey(DECIDED_BENEFICIAL);
+
+        // decided not beneficial before the connector budget, the scan still waits for the budget, as under the fixed policy
+        decided = SettableFuture.create();
+        connectorSource = new TestingConnectorSplitSource(1000);
+        source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, conditionalDynamicFilter(SettableFuture.create(), decided), ticker);
+
+        ticker.increment(200, MILLISECONDS);
+        batch = source.getNextBatch(10);
+        decided.set(BREAKER);
+        assertThat(getFutureValue(batch).getSplits()).isEmpty();
+        assertWaiting(source);
+        ticker.increment(800, MILLISECONDS);
+        getFutureValue(source.getNextBatch(10));
+        assertThat(connectorSource.requests()).isEqualTo(1);
+        assertThat(source.getMetrics().getMetrics())
+                .containsEntry(releasedMetricName(DEMOTED), new LongCount(1))
+                .containsEntry(DECIDED_NOT_BENEFICIAL, new LongCount(1));
+
+        // decided beneficial, the scan waits until the filter resolves
+        SettableFuture<Resolution> resolved = SettableFuture.create();
+        decided = SettableFuture.create();
+        connectorSource = new TestingConnectorSplitSource(1000);
+        source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, conditionalDynamicFilter(resolved, decided), ticker);
+
+        ticker.increment(5, SECONDS);
+        batch = source.getNextBatch(10);
+        decided.set(BENEFICIAL_BREAKER);
+        assertThat(getFutureValue(batch).getSplits()).isEmpty();
+        batch = source.getNextBatch(10);
+        assertThat(batch).isNotDone();
+        resolved.set(COLLECTED);
+        assertThat(getFutureValue(batch).getSplits()).isEmpty();
+        getFutureValue(source.getNextBatch(10));
+        assertThat(connectorSource.requests()).isEqualTo(1);
+        assertThat(source.getMetrics().getMetrics())
+                .containsEntry(releasedMetricName(ReleaseReason.COLLECTED), new LongCount(1))
+                .containsEntry(DECIDED_BENEFICIAL, new LongCount(1))
+                .doesNotContainKey(DECIDED_NOT_BENEFICIAL);
     }
 
     @Test
@@ -227,7 +299,10 @@ public class TestConnectorAwareSplitSource
     public void testZeroBudgetOptsOut()
     {
         TestingConnectorSplitSource connectorSource = new TestingConnectorSplitSource(0);
-        ConnectorAwareSplitSource source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, adaptiveDynamicFilter(STREAMING, SettableFuture.create()), ticker);
+        AdaptiveDynamicFilter dynamicFilter = adaptiveDynamicFilter(ImmutableList.of(
+                new LazyDynamicFilter(new DynamicFilterId("streaming"), STREAMING, SettableFuture.create()),
+                new LazyDynamicFilter(new DynamicFilterId("conditional"), CONDITIONAL_BREAKER, SettableFuture.create(), SettableFuture.create())));
+        ConnectorAwareSplitSource source = new ConnectorAwareSplitSource(TEST_CATALOG_HANDLE, connectorSource, dynamicFilter, ticker);
 
         getFutureValue(source.getNextBatch(10));
         assertThat(connectorSource.requests()).isEqualTo(1);
@@ -283,6 +358,11 @@ public class TestConnectorAwareSplitSource
     private static AdaptiveDynamicFilter adaptiveDynamicFilter(DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved)
     {
         return adaptiveDynamicFilter(ImmutableList.of(new LazyDynamicFilter(FILTER, tier, resolved)));
+    }
+
+    private static AdaptiveDynamicFilter conditionalDynamicFilter(ListenableFuture<Resolution> resolved, ListenableFuture<DynamicFilterWaitTier> decided)
+    {
+        return adaptiveDynamicFilter(ImmutableList.of(new LazyDynamicFilter(FILTER, CONDITIONAL_BREAKER, resolved, decided)));
     }
 
     private static AdaptiveDynamicFilter adaptiveDynamicFilter(List<LazyDynamicFilter> lazyDynamicFilters)

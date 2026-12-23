@@ -41,6 +41,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.execution.QueryManagerConfig.FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT_LIMIT;
 import static io.trino.execution.QueryManagerConfig.MAX_TASK_RETRY_ATTEMPTS;
@@ -154,6 +155,7 @@ public final class SystemSessionProperties
     public static final String DYNAMIC_FILTERING_BREAKER_COST_RATIO = "dynamic_filtering_breaker_cost_ratio";
     public static final String DYNAMIC_FILTERING_STREAMING_MIN_PROBE_WORK = "dynamic_filtering_streaming_min_probe_work";
     public static final String DYNAMIC_FILTERING_STREAMING_MIN_PROBE_BUILD_RATIO = "dynamic_filtering_streaming_min_probe_build_ratio";
+    public static final String DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK = "dynamic_filtering_gated_min_probe_work";
     public static final String QUERY_MAX_MEMORY_PER_NODE = "query_max_memory_per_node";
     public static final String IGNORE_DOWNSTREAM_PREFERENCES = "ignore_downstream_preferences";
     public static final String FILTERING_SEMI_JOIN_TO_INNER = "rewrite_filtering_semi_join_to_inner_join";
@@ -766,6 +768,11 @@ public final class SystemSessionProperties
                         "Under the ADAPTIVE wait policy, minimum ratio of the estimated probe side work to the build side work for a table scan behind only streaming operators to wait longer than the connector requests when a filter on an aggregate with no estimate, such as a HAVING clause, restricts the build keys",
                         0.05,
                         value -> validateNonNegativeDouble(value, DYNAMIC_FILTERING_STREAMING_MIN_PROBE_BUILD_RATIO),
+                        true),
+                dataSizeProperty(
+                        DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK,
+                        "Under the ADAPTIVE wait policy, minimum estimated probe side work for a table scan to wait for a dynamic filter whose build side another dynamic filter can cut down",
+                        DataSize.of(1, GIGABYTE),
                         true),
                 dataSizeProperty(
                         QUERY_MAX_MEMORY_PER_NODE,
@@ -1800,6 +1807,11 @@ public final class SystemSessionProperties
     public static double getDynamicFilteringStreamingMinProbeBuildRatio(Session session)
     {
         return session.getSystemProperty(DYNAMIC_FILTERING_STREAMING_MIN_PROBE_BUILD_RATIO, Double.class);
+    }
+
+    public static DataSize getDynamicFilteringGatedMinProbeWork(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK, DataSize.class);
     }
 
     public static DataSize getQueryMaxMemoryPerNode(Session session)

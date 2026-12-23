@@ -33,6 +33,20 @@ public enum DynamicFilterWaitTier
      */
     BENEFICIAL_BREAKER,
     /**
+     * The plan statistics do not predict that the filter is worth a longer wait, but the scan feeds, through streaming
+     * operators other than unions, the build of another join whose filters are {@link #CONDITIONAL_BREAKER}.
+     * The scan waits like a {@link #BENEFICIAL_BREAKER} filter, so that this filter cuts down the build it feeds.
+     */
+    GATING_BREAKER,
+    /**
+     * An operator on the path could run beside the build, and the statistics predict too little benefit, but a dynamic
+     * filter from outside the build, which the statistics do not model, can cut the build down. The scan waits like a
+     * {@link #BENEFICIAL_BREAKER} filter until every such filter resolves. The coordinator then judges the benefit again
+     * with the build scaled by the values the filters collected, and the scan waits in the tier that decision gives,
+     * {@link #BENEFICIAL_BREAKER} or {@link #BREAKER}.
+     */
+    CONDITIONAL_BREAKER,
+    /**
      * An operator on the path could run beside the build, or the plan statistics predict that the
      * filter saves little work. The scan waits only for the time its connector requests, as under
      * the fixed policy.

@@ -63,7 +63,9 @@ public final class AdaptiveDynamicFilter
     }
 
     /**
-     * Maximum wait for a {@link DynamicFilterWaitTier#BENEFICIAL_BREAKER} filter, measured from split source creation.
+     * Maximum wait for a {@link DynamicFilterWaitTier#BENEFICIAL_BREAKER} or {@link DynamicFilterWaitTier#GATING_BREAKER}
+     * filter, and for a {@link DynamicFilterWaitTier#CONDITIONAL_BREAKER} filter until its tier is decided, measured from
+     * split source creation.
      */
     public Duration breakerMaxWait()
     {
