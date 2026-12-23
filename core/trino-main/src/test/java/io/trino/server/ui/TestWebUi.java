@@ -56,6 +56,7 @@ import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.UriBuilder;
 import okhttp3.FormBody;
 import okhttp3.JavaNetCookieJar;
+import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -292,6 +293,12 @@ public class TestWebUi
 
         assertResponseCode(client, getValidApiLocation(baseUri), SC_UNAUTHORIZED);
 
+        // the workbench page shows the login form of the Web UI application, and its API requires the login
+        assertOk(client, getLocation(baseUri, "/ui/workbench"));
+        try (Response response = postWorkbenchStatement(client, baseUri)) {
+            assertThat(response.code()).isEqualTo(SC_UNAUTHORIZED);
+        }
+
         assertOk(client, getValidLegacyAssetsLocation(baseUri));
 
         assertOk(client, getValidLegacyVendorLocation(baseUri));
@@ -329,11 +336,28 @@ public class TestWebUi
 
         assertOk(client, getValidApiLocation(baseUri));
 
+        assertOk(client, getLocation(baseUri, "/ui/workbench"));
+        try (Response response = postWorkbenchStatement(client, baseUri)) {
+            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.body().string()).contains("\"nextUri\"");
+        }
+
         assertResponseCode(client, getLocation(baseUri, "/ui/unknown"), SC_NOT_FOUND);
 
         assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), SC_NOT_FOUND);
         assertRedirect(client, getLogoutLocation(baseUri), getLoginHtmlLocation(baseUri), false);
         assertThat(cookieManager.getCookieStore().getCookies()).isEmpty();
+    }
+
+    private static Response postWorkbenchStatement(OkHttpClient client, URI baseUri)
+            throws IOException
+    {
+        Request request = new Request.Builder()
+                .url(getLocation(baseUri, "/ui/api/statement"))
+                .header(UiStatementResource.WORKBENCH_HEADER, "true")
+                .post(RequestBody.create("SELECT 1", MediaType.get("text/plain")))
+                .build();
+        return client.newCall(request).execute();
     }
 
     private void testFailedLogin(URI uri, boolean passwordAllowed, String password)

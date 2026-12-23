@@ -28,3 +28,45 @@ VITE v7.1.7  ready in 100 ms
 ➜  Network: use --host to expose
 ➜  press h + enter to show help
 ```
+
+## SQL workbench
+
+The SQL workbench is served at `/ui/workbench` by the same application and the
+same bundle. `App.tsx` renders it instead of the monitoring layout when the
+page path ends in `/workbench`, and loads its code lazily. In development mode
+it is available at `http://localhost:5173/ui/workbench`.
+
+The code is in `src/workbench`:
+
+| File | Responsibility |
+| --- | --- |
+| `statementClient.ts` | Trino client protocol: submit, follow `nextUri`, cancel, retries, session headers |
+| `metadataCache.ts` | Bounded, expiring cache of `SHOW` and `DESCRIBE` lookups that shares in-flight requests |
+| `store.ts` | Tabs, saved queries, history and settings persisted in local storage; query execution and limits |
+| `sql.ts` | Statement splitting, destructive statement detection, identifier quoting, CSV |
+| `completion.ts` | Monaco completion provider backed by the metadata cache |
+| `Workbench.tsx` | Top bar, sidebar with data explorer, saved queries and history, settings |
+| `Explorer.tsx` | Lazily loaded catalog, schema, table and column tree |
+| `QueryArea.tsx` | Query tabs, editor, toolbar and resizable results |
+| `ResultsPanel.tsx`, `ResultGrid.tsx` | Result tabs and the virtualized result grid |
+
+### How statements run
+
+The browser holds only the Web UI session cookie, which the client protocol
+endpoint `POST /v1/statement` does not accept. The workbench therefore submits
+statements to `POST /ui/api/statement` (`UiStatementResource`), which
+authenticates the request like every other Web UI resource and hands it to the
+same `QueuedStatementResource` every client uses. The response is a regular
+client protocol response. The workbench then follows `nextUri` to
+`/v1/statement/queued/...` and `/v1/statement/executing/...`, and cancels with
+`DELETE` on the current `nextUri`, exactly as other clients do.
+
+No query runs with more privileges than the logged-in user has, and no
+credentials reach the frontend code or local storage. The submission endpoint
+requires the `X-Trino-Workbench` header, which a browser cannot add to a
+cross-site request, as protection against cross-site request forgery.
+
+### Tests
+
+`bun test` runs the unit tests in `src/workbench/workbench.test.ts`. The server
+side is covered by `TestUiStatementResource` and `TestWebUi` in `trino-main`.

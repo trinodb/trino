@@ -63,6 +63,7 @@ public class FormWebUiAuthenticationFilter
     static final String LEGACY_UI_LOGIN = "/ui/legacy/login";
     static final String LEGACY_UI_LOGOUT = "/ui/legacy/logout";
 
+    static final String UI_WORKBENCH = UI_LOCATION + "workbench";
     static final String UI_DISABLED = UI_LOCATION + "static/disabled.html";
     static final String UI_AUTH_INFO = UI_LOCATION + "auth/info";
     static final String UI_LOGIN_FORM = UI_LOCATION + "auth/login";
@@ -152,7 +153,8 @@ public class FormWebUiAuthenticationFilter
             return;
         }
 
-        if (path.equals(UI_LOCATION)) {
+        // the Web UI application shows its own login form
+        if (path.equals(UI_LOCATION) || path.equals(UI_WORKBENCH)) {
             return;
         }
 

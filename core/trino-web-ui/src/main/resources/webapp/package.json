@@ -12,8 +12,9 @@
     "preview": "bun --bun vite preview",
     "prettier:format": "bun --bun prettier --write \"./src/**/*.{ts,tsx}\"",
     "prettier:check": "bun --bun prettier --check \"./src/**/*.{ts,tsx}\"",
-    "verify": "bun install && bun run typecheck && bun run lint && bun run prettier:check && bun run check:licenses",
-    "verify:clean": "bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run prettier:check && bun run check:licenses",
+    "test": "bun test",
+    "verify": "bun install && bun run typecheck && bun run lint && bun run prettier:check && bun test && bun run check:licenses",
+    "verify:clean": "bun install --frozen-lockfile && bun run typecheck && bun run lint && bun run prettier:check && bun test && bun run check:licenses",
     "check:licenses": "USED_LICENSES=$(mktemp); find node_modules -name package.json -exec jq 'if (.license | type) == \"string\" then .license else empty end' {} + | sort -u > \"$USED_LICENSES\"; if DIFFERENCES=$(grep -Fvxf ../allowed-licenses.txt \"$USED_LICENSES\"); then echo '\\033[0;31mLicense found in node_modules that is not in allowed-licenses.txt' >&2; echo \"$DIFFERENCES\"; exit 1; fi"
   },
   "dependencies": {
@@ -34,6 +35,7 @@
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.7",
     "sass": "^1.108.2",
+    "sql-formatter": "^15.10.1",
     "zustand": "^5.1.0"
   },
   "devDependencies": {

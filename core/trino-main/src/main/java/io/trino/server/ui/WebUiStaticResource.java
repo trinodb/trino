@@ -97,6 +97,10 @@ public class WebUiStaticResource
             }
             path = "index.html";
         }
+        if (path.equals("workbench") && config.isPreviewEnabled()) {
+            // the SQL workbench is a client-side route of the Web UI application
+            path = "index.html";
+        }
         return webUiResource("/webapp/dist/" + path);
     }
 }

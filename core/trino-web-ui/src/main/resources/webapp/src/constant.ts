@@ -58,6 +58,7 @@ export const Texts = {
             Dashboard: 'Dashboard',
             Workers: 'Workers',
             QueryHistory: 'Query history',
+            Workbench: 'SQL Workbench',
             DemoComponents: 'Demo components',
         },
     },

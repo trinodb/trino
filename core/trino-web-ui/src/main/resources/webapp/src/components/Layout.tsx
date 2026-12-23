@@ -39,6 +39,7 @@ import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord'
 import LogoutIcon from '@mui/icons-material/Logout'
 import { Texts } from '../constant'
 import trinoLogo from '../assets/trino.svg'
+import TerminalOutlinedIcon from '@mui/icons-material/TerminalOutlined'
 import { RouterItem, routers, routersMapper } from '../router.tsx'
 import { Theme as ThemeStore, useConfigStore } from '../store'
 import { useAuth } from './AuthContext'
@@ -386,6 +387,14 @@ export const RootLayout = (props: { children: React.ReactNode }) => {
                                 </ListItem>
                             )
                         )}
+                        <ListItem disablePadding>
+                            <ListItemButton component="a" href="workbench">
+                                <ListItemIcon>
+                                    <TerminalOutlinedIcon />
+                                </ListItemIcon>
+                                {drawerOpen && <ListItemText primary={Texts.Menu.Drawer.Workbench} />}
+                            </ListItemButton>
+                        </ListItem>
                     </List>
                 </Box>
                 <DrawerFooter>

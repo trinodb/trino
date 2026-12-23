@@ -1,0 +1,111 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+export interface SqlStatement {
+    text: string
+    // zero-based offset of the statement in the source text
+    start: number
+    end: number
+}
+
+/**
+ * Splits SQL text into statements on semicolons, ignoring semicolons inside
+ * string literals, quoted identifiers and comments.
+ */
+export function splitStatements(sql: string): SqlStatement[] {
+    const statements: SqlStatement[] = []
+    let start = 0
+    let i = 0
+    const push = (end: number) => {
+        const raw = sql.slice(start, end)
+        const leading = raw.length - raw.trimStart().length
+        const text = raw.trim()
+        if (text) {
+            statements.push({ text, start: start + leading, end: start + leading + text.length })
+        }
+        start = end + 1
+    }
+    while (i < sql.length) {
+        const c = sql[i]
+        const next = sql[i + 1]
+        if (c === "'" || c === '"') {
+            // a doubled quote is an escaped quote, which re-enters the literal right away
+            i++
+            while (i < sql.length && sql[i] !== c) i++
+        } else if (c === '-' && next === '-') {
+            while (i < sql.length && sql[i] !== '\n') i++
+        } else if (c === '/' && next === '*') {
+            const close = sql.indexOf('*/', i + 2)
+            i = close === -1 ? sql.length : close + 1
+        } else if (c === ';') {
+            push(i)
+        }
+        i++
+    }
+    push(sql.length)
+    return statements
+}
+
+/** Returns the statement containing the offset, or the nearest preceding one. */
+export function statementAt(sql: string, offset: number): SqlStatement | undefined {
+    const statements = splitStatements(sql)
+    return statements.find((s) => offset <= s.end) ?? statements[statements.length - 1]
+}
+
+function stripLeadingComments(sql: string): string {
+    let text = sql.trimStart()
+    for (;;) {
+        if (text.startsWith('--')) {
+            const newline = text.indexOf('\n')
+            text = newline === -1 ? '' : text.slice(newline + 1).trimStart()
+        } else if (text.startsWith('/*')) {
+            const close = text.indexOf('*/')
+            text = close === -1 ? '' : text.slice(close + 2).trimStart()
+        } else {
+            return text
+        }
+    }
+}
+
+const DESTRUCTIVE = /^(drop|delete|truncate|alter|update|merge|insert|create\s+or\s+replace|grant|revoke|deny|call)\b/i
+
+/**
+ * Whether the statement changes data, metadata or privileges. This only drives a
+ * confirmation prompt; authorization is always enforced by the server.
+ */
+export function isDestructive(sql: string): boolean {
+    return DESTRUCTIVE.test(stripLeadingComments(sql))
+}
+
+export function quoteIdentifier(name: string): string {
+    return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${name.replace(/"/g, '""')}"`
+}
+
+export function qualifiedName(...parts: string[]): string {
+    return parts.map(quoteIdentifier).join('.')
+}
+
+function csvCell(value: unknown): string {
+    if (value === null || value === undefined) return ''
+    const text = typeof value === 'object' ? JSON.stringify(value) : String(value)
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
+export function toCsv(columns: string[], rows: unknown[][]): string {
+    return [columns, ...rows].map((row) => row.map(csvCell).join(',')).join('\r\n')
+}
+
+export function cellText(value: unknown): string {
+    if (value === null || value === undefined) return 'NULL'
+    return typeof value === 'object' ? JSON.stringify(value) : String(value)
+}
