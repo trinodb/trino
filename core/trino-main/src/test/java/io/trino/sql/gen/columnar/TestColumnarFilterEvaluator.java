@@ -17,14 +17,21 @@ import io.trino.operator.TestingSourcePage;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.operator.project.SelectedPositions.positionsList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.lang.System.arraycopy;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -85,5 +92,55 @@ public class TestColumnarFilterEvaluator
         else {
             assertThat(result.getOffset()).isEqualTo(1);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRunLengthEncodedInput(boolean list)
+    {
+        ColumnarFilterEvaluator evaluator = new ColumnarFilterEvaluator(new DictionaryAwareColumnarFilter(new BooleanColumnarFilter(new InputChannels(0))));
+        SelectedPositions activePositions = list ? positionsList(new int[] {0, 1, 3}, 1, 2) : positionsRange(1, 2);
+
+        SourcePage matching = new TestingSourcePage(4, RunLengthEncodedBlock.create(BOOLEAN, true, 4));
+        assertThat(evaluator.evaluate(SESSION, activePositions, matching).selectedPositions()).isSameAs(activePositions);
+
+        SourcePage notMatching = new TestingSourcePage(4, RunLengthEncodedBlock.create(BOOLEAN, false, 4));
+        assertThat(evaluator.evaluate(SESSION, activePositions, notMatching).selectedPositions().isEmpty()).isTrue();
+    }
+
+    @Test
+    public void testDictionaryResultIsKeptAcrossRunLengthEncodedInput()
+    {
+        Block dictionary = createLongSequenceBlock(0, 4);
+        AtomicInteger dictionaryFilterCount = new AtomicInteger();
+        ColumnarFilter filter = new ColumnarFilter()
+        {
+            @Override
+            public InputChannels getInputChannels()
+            {
+                return new InputChannels(0);
+            }
+
+            @Override
+            public int filterPositionsRange(ConnectorSession session, int[] outputPositions, int offset, int size, SourcePage loadedPage)
+            {
+                if (loadedPage.getBlock(0) == dictionary) {
+                    dictionaryFilterCount.incrementAndGet();
+                }
+                return 0;
+            }
+
+            @Override
+            public int filterPositionsList(ConnectorSession session, int[] outputPositions, int[] activePositions, int offset, int size, SourcePage loadedPage)
+            {
+                throw new UnsupportedOperationException();
+            }
+        };
+        ColumnarFilterEvaluator evaluator = new ColumnarFilterEvaluator(new DictionaryAwareColumnarFilter(filter));
+
+        evaluator.evaluate(SESSION, positionsRange(0, 4), new TestingSourcePage(4, DictionaryBlock.create(4, dictionary, new int[] {0, 1, 2, 3})));
+        evaluator.evaluate(SESSION, positionsRange(0, 4), new TestingSourcePage(4, RunLengthEncodedBlock.create(BIGINT, 1L, 4)));
+        evaluator.evaluate(SESSION, positionsRange(0, 4), new TestingSourcePage(4, DictionaryBlock.create(4, dictionary, new int[] {3, 2, 1, 0})));
+        assertThat(dictionaryFilterCount.get()).isEqualTo(1);
     }
 }

@@ -16,14 +16,12 @@ package io.trino.sql.gen.columnar;
 import io.trino.operator.project.InputChannels;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
-import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import jakarta.annotation.Nullable;
 
 import static com.google.common.base.Verify.verify;
-import static java.lang.System.arraycopy;
 
 public final class DictionaryAwareColumnarFilter
         implements ColumnarFilter
@@ -51,9 +49,6 @@ public final class DictionaryAwareColumnarFilter
             return 0;
         }
         Block block = loadedPage.getBlock(0);
-        if (block instanceof RunLengthEncodedBlock runLengthEncodedBlock) {
-            return processRle(outputPositions, offset, size, selectedDictionaryMask(session, runLengthEncodedBlock.getValue(), size));
-        }
         if (block instanceof DictionaryBlock dictionaryBlock) {
             boolean[] dictionaryMask = selectedDictionaryMaskOrNull(session, dictionaryBlock, size);
             if (dictionaryMask != null) {
@@ -78,9 +73,6 @@ public final class DictionaryAwareColumnarFilter
             return 0;
         }
         Block block = loadedPage.getBlock(0);
-        if (block instanceof RunLengthEncodedBlock runLengthEncodedBlock) {
-            return processRle(outputPositions, activePositions, offset, size, selectedDictionaryMask(session, runLengthEncodedBlock.getValue(), size));
-        }
         if (block instanceof DictionaryBlock dictionaryBlock) {
             boolean[] dictionaryMask = selectedDictionaryMaskOrNull(session, dictionaryBlock, size);
             if (dictionaryMask != null) {
@@ -106,26 +98,6 @@ public final class DictionaryAwareColumnarFilter
     public InputChannels getInputChannels()
     {
         return columnarFilter.getInputChannels();
-    }
-
-    private static int processRle(int[] outputPositions, int[] activePositions, int offset, int size, boolean[] selectedPositionsMask)
-    {
-        if (!selectedPositionsMask[0]) {
-            return 0;
-        }
-        arraycopy(activePositions, offset, outputPositions, 0, size);
-        return size;
-    }
-
-    private static int processRle(int[] outputPositions, int offset, int size, boolean[] selectedPositionsMask)
-    {
-        if (!selectedPositionsMask[0]) {
-            return 0;
-        }
-        for (int index = 0; index < size; index++) {
-            outputPositions[index] = offset + index;
-        }
-        return size;
     }
 
     private static int processDictionary(int[] outputPositions, int offset, int size, DictionaryBlock dictionaryBlock, boolean[] dictionaryMask)
