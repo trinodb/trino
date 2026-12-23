@@ -37,9 +37,8 @@ import io.trino.spi.session.ResourceEstimates;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import io.trino.transaction.TransactionId;
-import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.BadRequestException;
-import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.MultivaluedMap;
 
 import java.net.URLDecoder;
@@ -190,12 +189,12 @@ public class HttpRequestSessionContextFactory
                 queryDataEncoding);
     }
 
-    public Identity extractAuthorizedIdentity(HttpServletRequest servletRequest, HttpHeaders httpHeaders)
+    public Identity extractAuthorizedIdentity(ContainerRequestContext requestContext)
     {
-        return extractAuthorizedIdentity(authenticatedIdentity(servletRequest), httpHeaders.getRequestHeaders());
+        return extractAuthorizedIdentity(authenticatedIdentity(requestContext), requestContext.getHeaders());
     }
 
-    public Identity extractAuthorizedIdentity(Optional<Identity> optionalAuthenticatedIdentity, MultivaluedMap<String, String> headers)
+    private Identity extractAuthorizedIdentity(Optional<Identity> optionalAuthenticatedIdentity, MultivaluedMap<String, String> headers)
             throws AccessDeniedException
     {
         ProtocolHeaders protocolHeaders;

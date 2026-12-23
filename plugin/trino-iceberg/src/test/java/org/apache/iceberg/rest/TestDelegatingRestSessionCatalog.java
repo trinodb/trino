@@ -38,8 +38,8 @@ import static io.airlift.http.client.HeaderNames.IF_NONE_MATCH;
 import static io.airlift.http.client.StringResponseHandler.createStringResponseHandler;
 import static io.trino.plugin.iceberg.catalog.rest.RestCatalogTestUtils.backendCatalog;
 import static io.trino.testing.TestingNames.randomNameSuffix;
-import static jakarta.servlet.http.HttpServletResponse.SC_NOT_MODIFIED;
-import static jakarta.servlet.http.HttpServletResponse.SC_OK;
+import static java.net.HttpURLConnection.HTTP_NOT_MODIFIED;
+import static java.net.HttpURLConnection.HTTP_OK;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -61,12 +61,12 @@ final class TestDelegatingRestSessionCatalog
 
                 URI tableUri = tableUri(server, table);
                 StringResponseHandler.StringResponse firstResponse = client.execute(prepareGet(tableUri).build(), createStringResponseHandler());
-                assertThat(firstResponse.getStatusCode()).isEqualTo(SC_OK);
+                assertThat(firstResponse.getStatusCode()).isEqualTo(HTTP_OK);
 
                 StringResponseHandler.StringResponse secondResponse = client.execute(prepareGet(tableUri)
                         .setHeader(IF_NONE_MATCH, firstResponse.getHeader(ETAG).orElseThrow())
                         .build(), createStringResponseHandler());
-                assertThat(secondResponse.getStatusCode()).isEqualTo(SC_NOT_MODIFIED);
+                assertThat(secondResponse.getStatusCode()).isEqualTo(HTTP_NOT_MODIFIED);
             }
             finally {
                 server.stop();

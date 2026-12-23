@@ -14,72 +14,60 @@
 package io.trino.plugin.example;
 
 import com.google.common.io.Resources;
-import com.google.inject.Binder;
-import com.google.inject.Injector;
-import com.google.inject.Module;
-import io.airlift.bootstrap.Bootstrap;
-import io.airlift.bootstrap.LifeCycleManager;
-import io.airlift.http.server.testing.TestingHttpServer;
-import io.airlift.http.server.testing.TestingHttpServerModule;
-import io.airlift.node.testing.TestingNodeModule;
-import jakarta.servlet.Servlet;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
+import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URL;
 
+import static java.net.HttpURLConnection.HTTP_INTERNAL_ERROR;
+import static java.net.HttpURLConnection.HTTP_OK;
+
 public class ExampleHttpServer
 {
-    private final LifeCycleManager lifeCycleManager;
+    private final HttpServer server;
     private final URI baseUri;
 
     public ExampleHttpServer()
     {
-        Bootstrap app = new Bootstrap(
-                new TestingNodeModule(),
-                new TestingHttpServerModule("example-http-server"),
-                new ExampleHttpServerModule());
-
-        Injector injector = app
-                .doNotInitializeLogging()
-                .initialize();
-
-        lifeCycleManager = injector.getInstance(LifeCycleManager.class);
-        baseUri = injector.getInstance(TestingHttpServer.class).getBaseUrl();
+        try {
+            server = HttpServer.create(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 0), 0);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                byte[] responseBytes;
+                try {
+                    URL dataUrl = Resources.getResource(TestExampleClient.class, exchange.getRequestURI().getPath());
+                    responseBytes = Resources.toByteArray(dataUrl);
+                }
+                catch (Exception _) {
+                    exchange.sendResponseHeaders(HTTP_INTERNAL_ERROR, -1);
+                    return;
+                }
+                exchange.sendResponseHeaders(HTTP_OK, responseBytes.length);
+                try (OutputStream output = exchange.getResponseBody()) {
+                    output.write(responseBytes);
+                }
+            }
+        });
+        server.start();
+        baseUri = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
     }
 
     public void stop()
     {
-        lifeCycleManager.stop();
+        server.stop(0);
     }
 
     public URI resolve(String s)
     {
         return baseUri.resolve(s);
-    }
-
-    private static class ExampleHttpServerModule
-            implements Module
-    {
-        @Override
-        public void configure(Binder binder)
-        {
-            binder.bind(Servlet.class).toInstance(new ExampleHttpServlet());
-        }
-    }
-
-    private static class ExampleHttpServlet
-            extends HttpServlet
-    {
-        @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
-                throws IOException
-        {
-            URL dataUrl = Resources.getResource(TestExampleClient.class, request.getPathInfo());
-            Resources.asByteSource(dataUrl).copyTo(response.getOutputStream());
-        }
     }
 }
