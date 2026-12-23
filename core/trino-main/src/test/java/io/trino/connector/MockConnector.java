@@ -180,7 +180,7 @@ public class MockConnector
     private final Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles;
     private final Optional<ConnectorNodePartitioningProvider> partitioningProvider;
     private final Optional<ConnectorAccessControl> accessControl;
-    private final Function<SchemaTableName, List<List<?>>> data;
+    private final BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data;
     private final Function<SchemaTableName, Metrics> metrics;
     private final Function<SchemaTableName, Metrics> splitSourceMetrics;
     private final Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources;
@@ -244,7 +244,7 @@ public class MockConnector
             Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles,
             Optional<ConnectorNodePartitioningProvider> partitioningProvider,
             Optional<ConnectorAccessControl> accessControl,
-            Function<SchemaTableName, List<List<?>>> data,
+            BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data,
             Function<SchemaTableName, Metrics> metrics,
             Function<SchemaTableName, Metrics> splitSourceMetrics,
             Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources,
@@ -1204,7 +1204,7 @@ public class MockConnector
                     .map(MockConnectorColumnHandle::type)
                     .collect(toImmutableList());
             Map<String, Integer> columnIndexes = getColumnIndexes(tableName);
-            List<List<?>> records = data.apply(tableName).stream()
+            List<List<?>> records = data.apply(tableName, split).stream()
                     .map(record -> {
                         ImmutableList.Builder<Object> projectedRow = ImmutableList.builder();
                         for (MockConnectorColumnHandle column : projection) {
