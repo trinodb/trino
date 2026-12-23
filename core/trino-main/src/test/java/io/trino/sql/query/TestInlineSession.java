@@ -169,6 +169,11 @@ public class TestInlineSession
                 .failure()
                 .hasErrorCode(INVALID_SESSION_PROPERTY)
                 .hasMessageContaining("line 1:47: Session property 'query_max_total_memory' already set");
+
+        assertThat(assertions.query("WITH SESSION filter_conjunction_independence_factor = CAST('NaN' AS double) SELECT 1"))
+                .failure()
+                .hasErrorCode(INVALID_SESSION_PROPERTY)
+                .hasMessageContaining("filter_conjunction_independence_factor must be in the range [0.00, 1.00]: NaN");
     }
 
     @Test
