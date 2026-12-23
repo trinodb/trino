@@ -216,8 +216,10 @@ public class PartitionedOutputOperator
         public Operator createOperator(DriverContext driverContext)
         {
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, PartitionedOutputOperator.class.getSimpleName());
-            // all instances of this operator in the pipeline share the output buffer and the page partitioners, so their info is reported once for the pipeline
+            // all instances of this operator in the pipeline share the output buffer and the page partitioners, so their info,
+            // and the serializer metrics of the pages the pool writes when it closes, are reported once for the pipeline
             operatorContext.setPipelineOperatorInfoSupplier(infoSupplier);
+            operatorContext.setPipelineOperatorMetricsSupplier(pagePartitionerPool::getCloseMetrics);
             return new PartitionedOutputOperator(
                     operatorContext,
                     pagePreprocessor,

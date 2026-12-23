@@ -31,7 +31,10 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.BucketPartitionFunction;
 import io.trino.operator.DriverContext;
 import io.trino.operator.Operator;
+import io.trino.operator.OperatorStats;
+import io.trino.operator.PipelineContext;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputOperatorFactory;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
@@ -60,6 +63,8 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.threadsNamed;
@@ -67,6 +72,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
+import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPageUncompressedSizeInBytes;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -175,6 +181,7 @@ public class TestPagePartitionerPool
         operator.addInput(new Page(createLongsBlock(1)));
         operator.finish();
         assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(1);
+        assertSerializerBytesReported(ImmutableList.of(operator), outputBuffer);
         assertThat(memoryContext.getBytes()).isZero();
     }
 
@@ -229,6 +236,7 @@ public class TestPagePartitionerPool
             executor.shutdownNow();
         }
         assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(3);
+        assertSerializerBytesReported(operators, outputBuffer);
         assertThat(memoryContext.getBytes()).isZero();
     }
 
@@ -252,6 +260,8 @@ public class TestPagePartitionerPool
         for (Operator operator : operators) {
             operator.addInput(split);
         }
+        // the third operator also buffers a row of partition 0, which stays in the merged partitioner until it is closed
+        operators.get(2).addInput(new Page(createLongsBlock(-1)));
         // max free buffers is set to 2, so the first two operators fill the free partitioners
         operators.get(0).finish();
         operators.get(1).finish();
@@ -273,8 +283,10 @@ public class TestPagePartitionerPool
         // the merged partitioner is closed, so only the two buffered partitioners stay free
         assertThat(memoryContext.getBytes()).isEqualTo(2 * bufferedPartitionerBytes);
 
+        // the pool flushes the free partitioners when it closes
         factory.noMoreOperators();
-        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(4);
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(5);
+        assertSerializerBytesReported(operators, outputBuffer);
         assertThat(memoryContext.getBytes()).isZero();
     }
 
@@ -323,8 +335,10 @@ public class TestPagePartitionerPool
         // the merged partitioner is closed, so only the third operator's partitioner stays free
         assertThat(memoryContext.getBytes()).isEqualTo(expectedBytes);
 
+        // the last operator flushes the buffered rows of the free partitioner
         operators.get(3).finish();
         assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(3);
+        assertSerializerBytesReported(operators, outputBuffer);
         assertThat(memoryContext.getBytes()).isZero();
     }
 
@@ -368,14 +382,18 @@ public class TestPagePartitionerPool
 
         // max free buffers is set to 1, so the second operator merges into the free partitioner and fills a page
         List<Operator> operators = createOperators(factory, 2);
+        // the second operator also flushes a page of its own before it merges
+        operators.get(1).addInput(split);
+        operators.get(1).addInput(split);
         for (Operator operator : operators) {
             operator.addInput(split);
             operator.finish();
         }
-        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(2);
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(4);
         factory.noMoreOperators();
 
-        assertThat(totalOutputDataSize(operators)).isEqualTo(2 * split.getSizeInBytes());
+        assertThat(totalOutputDataSize(operators)).isEqualTo(4 * split.getSizeInBytes());
+        assertSerializerBytesReported(operators, outputBuffer);
         assertThat(memoryContext.getBytes()).isZero();
     }
 
@@ -458,6 +476,24 @@ public class TestPagePartitionerPool
     }
 
     @Test
+    public void testMemoryReleasedOnFlushFailureWhenPoolDisabled()
+    {
+        RuntimeException exception = new RuntimeException();
+        OutputBufferMock outputBuffer = failingOutputBuffer(exception);
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        PartitionedOutputOperatorFactory factory = createFactory(DataSize.of(1, MEGABYTE), outputBuffer, memoryContext, 0);
+        Operator operator = factory.createOperator(driverContext());
+        operator.addInput(new Page(createLongsBlock(1)));
+        assertThat(memoryContext.getBytes()).isPositive();
+
+        // the released partitioner flushes its rows and fails, and closing it again after the failure adds no exception
+        assertThatThrownBy(operator::finish)
+                .isSameAs(exception)
+                .hasNoSuppressedExceptions();
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
     public void testMemoryReleasedOnReleaseFailureAfterNoMoreOperators()
     {
         RuntimeException exception = new RuntimeException();
@@ -510,8 +546,8 @@ public class TestPagePartitionerPool
 
     private static PartitionedOutputOperatorFactory createFactory(DataSize maxPageSize, OutputBufferMock outputBuffer, AggregatedMemoryContext memoryContext, int poolSize)
     {
-        // Partition 0 stays unused across checkouts.
-        BucketPartitionFunction partitionFunction = new BucketPartitionFunction((_, _) -> 1, new int[] {0, 1});
+        // Negative values go to partition 0, which otherwise stays unused across checkouts.
+        BucketPartitionFunction partitionFunction = new BucketPartitionFunction((page, position) -> BIGINT.getLong(page.getBlock(0), position) < 0 ? 0 : 1, new int[] {0, 1});
         return new PartitionedOutputOperatorFactory(
                 0,
                 new PlanNodeId("0"),
@@ -548,8 +584,10 @@ public class TestPagePartitionerPool
 
     private List<Operator> createOperators(PartitionedOutputOperatorFactory factory, int count)
     {
+        // the operators run in drivers of one pipeline, which reports the metrics shared by its operators once
+        PipelineContext pipelineContext = pipelineContext();
         return IntStream.range(0, count)
-                .mapToObj(_ -> factory.createOperator(driverContext()))
+                .mapToObj(_ -> factory.createOperator(pipelineContext.addDriverContext()))
                 .collect(toImmutableList());
     }
 
@@ -562,12 +600,30 @@ public class TestPagePartitionerPool
         return outputDataSize;
     }
 
+    private static void assertSerializerBytesReported(List<Operator> operators, OutputBufferMock outputBuffer)
+    {
+        PipelineContext pipelineContext = getOnlyElement(operators.stream()
+                .map(operator -> operator.getOperatorContext().getDriverContext().getPipelineContext())
+                .collect(toImmutableSet()));
+        // the operators report the pages they write, and the pipeline metrics report the pages the pool writes when it closes
+        OperatorStats operatorStats = getOnlyElement(pipelineContext.getPipelineStats().getOperatorSummaries());
+        // the pages are not compressed, so the serializer output bytes equal its input bytes
+        LongCount expectedBytes = new LongCount(outputBuffer.totalEnqueuedUncompressedBytes());
+        assertThat(operatorStats.getMetrics().mergeWith(operatorStats.getPipelineMetrics()).getMetrics())
+                .containsEntry("exchangeSerializerInputBytes", expectedBytes)
+                .containsEntry("exchangeSerializerOutputBytes", expectedBytes);
+    }
+
     private DriverContext driverContext()
+    {
+        return pipelineContext().addDriverContext();
+    }
+
+    private PipelineContext pipelineContext()
     {
         return TestingTaskContext.builder(directExecutor(), driverYieldExecutor, TEST_SESSION)
                 .build()
-                .addPipelineContext(0, true, true, false)
-                .addDriverContext();
+                .addPipelineContext(0, true, true, false);
     }
 
     private static OutputBufferMock failingOutputBuffer(RuntimeException exception)
@@ -620,6 +676,7 @@ public class TestPagePartitionerPool
     {
         Map<Integer, Integer> partitionBufferPages = new HashMap<>();
         private int enqueuedPositionCount;
+        private long enqueuedUncompressedBytes;
 
         @Override
         public boolean usesExternalStorage()
@@ -637,12 +694,18 @@ public class TestPagePartitionerPool
             return enqueuedPositionCount;
         }
 
+        public synchronized long totalEnqueuedUncompressedBytes()
+        {
+            return enqueuedUncompressedBytes;
+        }
+
         @Override
         public synchronized void enqueue(int partition, List<Slice> pages)
         {
             partitionBufferPages.compute(partition, (_, value) -> value == null ? pages.size() : value + pages.size());
             for (Slice page : pages) {
                 enqueuedPositionCount += getSerializedPagePositionCount(page);
+                enqueuedUncompressedBytes += getSerializedPageUncompressedSizeInBytes(page);
             }
         }
 
@@ -733,7 +796,7 @@ public class TestPagePartitionerPool
         @Override
         public long getPeakMemoryUsage()
         {
-            throw new UnsupportedOperationException();
+            return 0;
         }
 
         @Override

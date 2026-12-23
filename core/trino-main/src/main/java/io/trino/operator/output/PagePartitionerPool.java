@@ -55,6 +55,8 @@ public class PagePartitionerPool
     // polled and not yet returned to free or closed
     @GuardedBy("this")
     private int outstanding;
+    // serializer metrics of the pages close() writes, which no operator reports; read by pipeline stats
+    private volatile Metrics closeMetrics = Metrics.EMPTY;
 
     public PagePartitionerPool(int maxFree, Supplier<PagePartitioner> pagePartitionerSupplier)
     {
@@ -74,7 +76,8 @@ public class PagePartitionerPool
      * Returns the {@link PagePartitioner} to the pool. When the pool is closed or already holds {@code maxFree} free
      * partitioners, its buffered rows move into a free partitioner. After {@link #close()}, rows of returned partitioners
      * stay buffered until the last outstanding partitioner is returned and flushes them. It is closed if preparing it
-     * for release fails.
+     * for release fails. The returned serializer metrics include the pages this call serializes by merging or closing
+     * partitioners.
      */
     public Metrics release(PagePartitioner pagePartitioner, OperatorContext operatorContext)
     {
@@ -99,11 +102,12 @@ public class PagePartitionerPool
         }
 
         // merging and closing can take a long time (flush->serialization), we want to keep them out of the synchronized block
+        Metrics.Accumulator metricsAccumulator = Metrics.accumulator().add(metrics);
         try {
             if (mergeTarget != null) {
-                mergeTarget.mergeFrom(pagePartitioner);
+                metricsAccumulator.add(mergeTarget.mergeFrom(pagePartitioner));
             }
-            pagePartitioner.close();
+            metricsAccumulator.add(pagePartitioner.flushAndClose());
         }
         catch (Throwable e) {
             closeAfterFailure(e, mergeTarget, pagePartitioner);
@@ -118,21 +122,38 @@ public class PagePartitionerPool
             }
             toClose = markReleased();
         }
-        closeSafely(Stream.concat(Stream.ofNullable(mergeTarget), toClose.stream()).collect(toImmutableList()));
-        return metrics;
+        closeSafely(Stream.concat(Stream.ofNullable(mergeTarget), toClose.stream()).collect(toImmutableList()), metricsAccumulator);
+        return metricsAccumulator.get();
     }
 
+    /**
+     * Closes the pool. When every partitioner has been released, it flushes and closes the free partitioners, and
+     * {@link #getCloseMetrics()} reports the serializer metrics of the pages it writes.
+     */
     public void close()
     {
         // pagePartitioner.close can take a long time (flush->serialization), we want to keep it out of the synchronized block
         Collection<PagePartitioner> toClose = markClosed();
-        closeSafely(toClose);
+        if (toClose.isEmpty()) {
+            return;
+        }
+        Metrics.Accumulator metricsAccumulator = Metrics.accumulator();
+        closeSafely(toClose, metricsAccumulator);
+        closeMetrics = metricsAccumulator.get();
     }
 
-    private static void closeSafely(Collection<PagePartitioner> toClose)
+    /**
+     * Returns the serializer metrics of the pages {@link #close()} writes, which are empty if it writes none.
+     */
+    public Metrics getCloseMetrics()
+    {
+        return closeMetrics;
+    }
+
+    private static void closeSafely(Collection<PagePartitioner> toClose, Metrics.Accumulator metricsAccumulator)
     {
         try (Closer closer = Closer.create()) {
-            toClose.forEach(closer::register);
+            toClose.forEach(pagePartitioner -> closer.register(() -> metricsAccumulator.add(pagePartitioner.flushAndClose())));
         }
         catch (IOException e) {
             throw new RuntimeException(e);

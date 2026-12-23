@@ -269,8 +269,9 @@ public class PagePartitioner
     /**
      * Moves the rows buffered in {@code source} into this partitioner and enqueues the partitions that become full.
      * Both partitioners have been prepared for release, so their buffered bytes are already reported as output.
+     * Returns the serializer metrics of the enqueued partitions, which no operator has reported yet.
      */
-    void mergeFrom(PagePartitioner source)
+    Metrics mergeFrom(PagePartitioner source)
     {
         checkArgument(source != this && source.positionsAppenders.length == positionsAppenders.length, "source is not a sibling partitioner");
         outputSizeReportedBeforeRelease += source.outputSizeReportedBeforeRelease;
@@ -298,6 +299,7 @@ public class PagePartitioner
         // output size of both partitioners was reported when they were prepared for release
         flushPositionsAppenders(false);
         updateMemoryUsage();
+        return serializer.getAndResetMetrics();
     }
 
     public void partitionPageByRow(Page page)
@@ -586,9 +588,23 @@ public class PagePartitioner
     @Override
     public void close()
     {
+        flushAndClose();
+    }
+
+    /**
+     * Flushes the buffered rows and closes this partitioner. Returns the serializer metrics accumulated since they were
+     * last reset, which include the flushed rows.
+     */
+    Metrics flushAndClose()
+    {
+        if (serializer == null) {
+            // already closed
+            return Metrics.EMPTY;
+        }
         try {
             flushPositionsAppenders(true);
             outputSizeReportedBeforeRelease = 0;
+            return serializer.getAndResetMetrics();
         }
         finally {
             // clear buffers before memory release
