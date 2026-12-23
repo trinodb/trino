@@ -292,6 +292,12 @@ public class TestColumnarFilters
         assertThatColumnarFilterEvaluationIsSupported(notReference);
         verifyFilter(inputPages, notReference);
 
+        // The negation also selects nulls
+        Expression referenceOrFalse = new Coalesce(reference, new Constant(BOOLEAN, false));
+        verifySupportedFilterAndNegation(inputPages, referenceOrFalse);
+        // The row number is never null, so the comparison is false on rows where the reference is null
+        verifySupportedFilterAndNegation(inputPages, Logical.or(referenceOrFalse, comparison(LESS_THAN, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 1000L))));
+
         for (boolean value : ImmutableList.of(true, false)) {
             Expression equalConstant = comparison(EQUAL, reference, new Constant(BOOLEAN, value));
             assertThatColumnarFilterEvaluationIsSupported(equalConstant);
@@ -474,6 +480,7 @@ public class TestColumnarFilters
             Block block = page.getBlock(layout.get(new Symbol(BOOLEAN, column)));
             assertSelectedPositions(page, layout, reference, position -> !block.isNull(position) && BOOLEAN.getBoolean(block, position));
             assertSelectedPositions(page, layout, createNotExpression(reference), position -> !block.isNull(position) && !BOOLEAN.getBoolean(block, position));
+            assertSelectedPositions(page, layout, createNotExpression(new Coalesce(reference, new Constant(BOOLEAN, false))), position -> block.isNull(position) || !BOOLEAN.getBoolean(block, position));
         }
         ResolvedFunction customIsDistinctFrom = FUNCTION_RESOLUTION.resolveFunction("custom_is_distinct_from", fromTypes(INTEGER, INTEGER));
         assertSelectedPositions(
@@ -1264,14 +1271,16 @@ public class TestColumnarFilters
             boolean containsNulls = nullsProvider != NullsProvider.NO_NULLS && nullsProvider != NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL;
             int dictionarySize = 2 + (containsNulls ? 1 : 0);
             Optional<long[]> dictionaryValidity = getDictionaryValidity(nullsProvider, dictionarySize);
-            Block dictionary = new BitArrayBlock(dictionarySize, dictionaryValidity, new long[] {1});
+            // The entries are true and false, then a null with its value bit set when the block contains nulls
+            Block dictionary = new BitArrayBlock(dictionarySize, dictionaryValidity, new long[] {0b101});
             return createDictionaryBlock(positionsCount, nullsProvider, dictionary);
         }
 
         Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
         long[] values = new long[wordsForBits(positionsCount)];
         for (int position = 0; position < positionsCount; position++) {
-            if ((validity.isEmpty() || isSet(validity.orElseThrow(), 0, position)) && RANDOM.nextBoolean()) {
+            // Null positions have arbitrary value bits
+            if (RANDOM.nextBoolean()) {
                 set(values, 0, position);
             }
         }

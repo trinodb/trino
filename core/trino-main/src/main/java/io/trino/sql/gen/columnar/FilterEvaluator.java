@@ -22,6 +22,7 @@ import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.columnar.DynamicPageFilter.DynamicFilterEvaluator;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
@@ -115,6 +116,8 @@ public sealed interface FilterEvaluator
                 }
                 yield createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
             }
+            // A filter does not select null, so replacing null with false changes nothing
+            case Coalesce coalesce when isBooleanReferenceOrFalse(coalesce) -> createColumnarFilterEvaluator(charVarcharCoercion, coalesce.operands().getFirst(), layout, compiler, pageFilterCompiler, filterReorderingEnabled, dynamicFilter);
             case IsNull isNull -> createIsNullExpressionEvaluator(charVarcharCoercion, compiler, isNull, layout, dynamicFilter);
             case Logical logical when logical.operator() == Logical.Operator.AND -> createAndExpressionEvaluator(charVarcharCoercion, compiler, pageFilterCompiler, logical, layout, filterReorderingEnabled, dynamicFilter);
             case Logical logical when logical.operator() == Logical.Operator.OR -> createOrExpressionEvaluator(charVarcharCoercion, compiler, pageFilterCompiler, logical, layout, filterReorderingEnabled, dynamicFilter);
@@ -127,6 +130,15 @@ public sealed interface FilterEvaluator
     {
         CatalogSchemaFunctionName functionName = call.function().name();
         return isBuiltinFunctionName(functionName) && functionName.functionName().equals(NOT_FUNCTION_NAME);
+    }
+
+    // COALESCE(reference, false), which subquery rewrites produce
+    static boolean isBooleanReferenceOrFalse(Coalesce coalesce)
+    {
+        return coalesce.operands().size() == 2
+                && coalesce.operands().get(0) instanceof Reference
+                && coalesce.operands().get(1) instanceof Constant constant
+                && Boolean.FALSE.equals(constant.value());
     }
 
     // Reordering can expose a term that may fail to rows that an earlier term would have filtered out,
@@ -184,6 +196,7 @@ public sealed interface FilterEvaluator
             case In in when in.value() instanceof Reference
                     && in.valueList().stream().allMatch(Constant.class::isInstance)
                     && in.valueList().stream().anyMatch(IrExpressions::isConstantNull) -> Optional.of(SelectNoneEvaluator::new);
+            case Coalesce coalesce when isBooleanReferenceOrFalse(coalesce) -> createCallExpressionEvaluator(charVarcharCoercion, compiler, notCall, layout, dynamicFilter);
             case Call _, IsNull _, In _, Reference _ -> createCallExpressionEvaluator(charVarcharCoercion, compiler, notCall, layout, dynamicFilter);
             default -> Optional.empty();
         };

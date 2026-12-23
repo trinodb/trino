@@ -33,6 +33,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.ClassTemplateCache;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IsNull;
@@ -63,6 +64,7 @@ import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewr
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.gen.columnar.FilterEvaluator.isBooleanReferenceOrFalse;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
 import static io.trino.sql.gen.columnar.IsNotNullColumnarFilter.createIsNotNullColumnarFilter;
 import static io.trino.sql.gen.columnar.IsNullColumnarFilter.createIsNullColumnarFilter;
@@ -241,6 +243,7 @@ public class ColumnarFilterCompiler
                 case Call call when !isNotExpression(call) -> Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), negated, layout, functionManager).generateColumnarFilter(filterTemplates, filter));
                 case IsNull isNull -> Optional.of(negated ? createIsNotNullColumnarFilter(isNull) : createIsNullColumnarFilter(isNull));
                 case In in -> Optional.of(new InColumnarFilterGenerator(in, negated, layout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators()).generateColumnarFilter(filterTemplates, filter));
+                case Coalesce coalesce when negated && isBooleanReferenceOrFalse(coalesce) -> Optional.of(BooleanColumnarFilter.NotTrue.class);
                 case Reference reference when reference.type().equals(BOOLEAN) -> Optional.of(negated ? BooleanColumnarFilter.Negated.class : BooleanColumnarFilter.class);
                 default -> Optional.empty();
             };
