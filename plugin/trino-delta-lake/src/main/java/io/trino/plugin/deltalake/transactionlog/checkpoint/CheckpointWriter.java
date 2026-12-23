@@ -145,7 +145,7 @@ public class CheckpointWriter
     public void writeSidecar(CheckpointEntries entries, Optional<MetadataAndProtocolEntry> lastCheckpoint, TrinoOutputFile outputFile)
             throws IOException
     {
-        try (CheckpointFileWriter writer = new CheckpointFileWriter(entries.metadataEntry(), entries.protocolEntry(), lastCheckpoint, outputFile, true)) {
+        try (CheckpointFileWriter writer = createSidecarWriter(entries.metadataEntry(), entries.protocolEntry(), lastCheckpoint, outputFile)) {
             for (AddFileEntry addFileEntry : entries.addFileEntries()) {
                 writer.writeAddFile(addFileEntry);
             }
@@ -167,6 +167,16 @@ public class CheckpointWriter
             throws IOException
     {
         return new CheckpointFileWriter(metadataEntry, protocolEntry, lastCheckpoint, outputFile, false);
+    }
+
+    /**
+     * Opens a V2 checkpoint sidecar file, which only accepts add and remove entries.
+     * The returned writer follows the same contract as the one of {@link #createWriter}.
+     */
+    public CheckpointFileWriter createSidecarWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, Optional<MetadataAndProtocolEntry> lastCheckpoint, TrinoOutputFile outputFile)
+            throws IOException
+    {
+        return new CheckpointFileWriter(metadataEntry, protocolEntry, lastCheckpoint, outputFile, true);
     }
 
     public class CheckpointFileWriter
