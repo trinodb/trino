@@ -80,6 +80,10 @@ public interface ConnectorSplitSource
      * <p>
      * The engine reads this value once when the split source is constructed; it is treated as
      * fixed for the lifetime of the source (per table scan).
+     * <p>
+     * The engine may wait longer than this timeout when the query plan shows that waiting does not
+     * delay the query. A timeout of {@code 0} opts out: the engine then never waits for dynamic
+     * filters before the first call.
      */
     default long getRequestedDynamicFilterWaitTimeoutMillis()
     {

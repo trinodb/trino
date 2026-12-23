@@ -15,6 +15,7 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.airlift.units.MaxRatio;
 import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
@@ -28,6 +29,10 @@ import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
 import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
+import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.FIXED;
+import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TestDynamicFilterConfig
 {
@@ -46,7 +51,9 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(200, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(30_000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(5, MEGABYTE))
-                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE)));
+                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE))
+                .setWaitPolicy(FIXED)
+                .setMaxWait(new Duration(60, SECONDS)));
     }
 
     @Test
@@ -65,6 +72,8 @@ public class TestDynamicFilterConfig
                 .put("dynamic-filtering.partitioned.range-row-limit-per-driver", "200000")
                 .put("dynamic-filtering.partitioned.max-size-per-operator", "643kB")
                 .put("dynamic-filtering.max-size-per-filter", "3411kB")
+                .put("dynamic-filtering.wait-policy", "ADAPTIVE")
+                .put("dynamic-filtering.max-wait", "2m")
                 .buildOrThrow();
 
         DynamicFilterConfig expected = new DynamicFilterConfig()
@@ -79,7 +88,9 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(64, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(200000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(643, KILOBYTE))
-                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE));
+                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE))
+                .setWaitPolicy(ADAPTIVE)
+                .setMaxWait(new Duration(2, MINUTES));
 
         assertFullMapping(properties, expected);
     }

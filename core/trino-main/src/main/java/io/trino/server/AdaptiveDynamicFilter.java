@@ -1,0 +1,124 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.server;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.units.Duration;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.sql.planner.plan.DynamicFilterId;
+
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+
+import static java.util.Objects.requireNonNull;
+
+/**
+ * The coordinator dynamic filter of a table scan under the adaptive wait policy.
+ * Beyond the SPI view it exposes, for each lazy dynamic filter of the scan, the wait tier and a future
+ * that completes once the filter resolves, so the split source can decide how long to wait.
+ */
+public final class AdaptiveDynamicFilter
+        implements DynamicFilter
+{
+    private final DynamicFilter delegate;
+    private final List<LazyDynamicFilter> lazyDynamicFilters;
+    private final Duration maxWait;
+
+    public AdaptiveDynamicFilter(DynamicFilter delegate, List<LazyDynamicFilter> lazyDynamicFilters, Duration maxWait)
+    {
+        this.delegate = requireNonNull(delegate, "delegate is null");
+        this.lazyDynamicFilters = ImmutableList.copyOf(requireNonNull(lazyDynamicFilters, "lazyDynamicFilters is null"));
+        this.maxWait = requireNonNull(maxWait, "maxWait is null");
+    }
+
+    public List<LazyDynamicFilter> lazyDynamicFilters()
+    {
+        return lazyDynamicFilters;
+    }
+
+    /**
+     * Maximum wait for a {@link DynamicFilterWaitTier#STREAMING} filter, measured from the first split request.
+     */
+    public Duration maxWait()
+    {
+        return maxWait;
+    }
+
+    @Override
+    public Set<ColumnHandle> getColumnsCovered()
+    {
+        return delegate.getColumnsCovered();
+    }
+
+    @Override
+    public CompletableFuture<?> isBlocked()
+    {
+        return delegate.isBlocked();
+    }
+
+    @Override
+    public boolean isComplete()
+    {
+        return delegate.isComplete();
+    }
+
+    @Override
+    public boolean isAwaitable()
+    {
+        return delegate.isAwaitable();
+    }
+
+    @Override
+    public TupleDomain<ColumnHandle> getCurrentPredicate()
+    {
+        return delegate.getCurrentPredicate();
+    }
+
+    /**
+     * How a lazy dynamic filter stopped being pending.
+     */
+    public enum Resolution
+    {
+        /**
+         * The coordinator collected the filter, including a filter that became all or none.
+         */
+        COLLECTED,
+        /**
+         * The scheduler unblocked the filter so that the stage producing it can make progress.
+         */
+        UNBLOCKED,
+        /**
+         * The stage producing the filter finished without tasks, so the filter resolved as all.
+         */
+        ABANDONED,
+    }
+
+    /**
+     * A lazy dynamic filter of the scan. The {@code resolved} future completes once the filter is collected,
+     * unblocked or abandoned, and only after the collected domain has reached every consumer.
+     */
+    public record LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved)
+    {
+        public LazyDynamicFilter
+        {
+            requireNonNull(id, "id is null");
+            requireNonNull(tier, "tier is null");
+            requireNonNull(resolved, "resolved is null");
+        }
+    }
+}
