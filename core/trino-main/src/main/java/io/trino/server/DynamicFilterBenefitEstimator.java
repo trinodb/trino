@@ -19,6 +19,7 @@ import io.airlift.units.DataSize;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.cost.StatsAndCosts;
 import io.trino.spi.type.FixedWidthType;
+import io.trino.split.DynamicFilterWaitTier;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
@@ -27,6 +28,7 @@ import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
@@ -109,7 +111,7 @@ final class DynamicFilterBenefitEstimator
                     .distinct()
                     .collect(toImmutableMap(identity(), scanSymbol -> probeDistinctValues(producer, buildSymbol, scanSymbol, path, consumerStats)));
             double sizeLimit = (double) parameters.maxSizePerFilterBytes() / bytesPerValue(buildSymbol, buildStats);
-            estimates.add(new FilterEstimate(buildDistinctValues, probeDistinctValues, min(distinctValuesLimit, sizeLimit)));
+            estimates.add(new FilterEstimate(filterId, buildDistinctValues, probeDistinctValues, min(distinctValuesLimit, sizeLimit)));
         });
         return estimates.build();
     }
@@ -349,6 +351,8 @@ final class DynamicFilterBenefitEstimator
      * @param streamingMinProbeBuildRatio the smallest ratio of the estimated probe work of a streaming path to the
      *         build work for the scan to wait beyond the connector's wait when a filter on an aggregate that the
      *         statistics cannot estimate restricts the build keys
+     * @param gatedMinProbeWorkBytes the smallest estimated probe work of a blocking path, as {@link Benefit#probeWork()}
+     *         counts it, for the scan to wait until the coordinator judges the path again once its gates resolve
      * @param estimatedTasks the estimated number of tasks of a hash partitioned stage
      * @param taskConcurrency the number of drivers per task that collect a dynamic filter of a join
      */
@@ -357,6 +361,7 @@ final class DynamicFilterBenefitEstimator
             double costRatio,
             long streamingMinProbeWorkBytes,
             double streamingMinProbeBuildRatio,
+            long gatedMinProbeWorkBytes,
             int estimatedTasks,
             int taskConcurrency,
             long maxDistinctValuesPerDriver,
@@ -374,6 +379,7 @@ final class DynamicFilterBenefitEstimator
             checkArgument(Double.isFinite(costRatio) && costRatio >= 0, "costRatio must be finite and non-negative");
             checkArgument(streamingMinProbeWorkBytes >= 0, "streamingMinProbeWorkBytes is negative");
             checkArgument(Double.isFinite(streamingMinProbeBuildRatio) && streamingMinProbeBuildRatio >= 0, "streamingMinProbeBuildRatio must be finite and non-negative");
+            checkArgument(gatedMinProbeWorkBytes >= 0, "gatedMinProbeWorkBytes is negative");
             checkArgument(estimatedTasks > 0, "estimatedTasks must be positive");
             checkArgument(taskConcurrency > 0, "taskConcurrency must be positive");
             checkArgument(maxDistinctValuesPerDriver >= 0, "maxDistinctValuesPerDriver is negative");
@@ -385,6 +391,7 @@ final class DynamicFilterBenefitEstimator
          * The settings with the thresholds the coordinator uses.
          */
         static BenefitParameters withDefaultThresholds(
+                long gatedMinProbeWorkBytes,
                 int estimatedTasks,
                 int taskConcurrency,
                 long maxDistinctValuesPerDriver,
@@ -396,6 +403,7 @@ final class DynamicFilterBenefitEstimator
                     COST_RATIO,
                     STREAMING_MIN_PROBE_WORK_BYTES,
                     STREAMING_MIN_PROBE_BUILD_RATIO,
+                    gatedMinProbeWorkBytes,
                     estimatedTasks,
                     taskConcurrency,
                     maxDistinctValuesPerDriver,
@@ -493,6 +501,7 @@ final class DynamicFilterBenefitEstimator
     /**
      * The estimate for one dynamic filter.
      *
+     * @param id the dynamic filter
      * @param buildDistinctValues the distinct values of the join's build symbol
      * @param probeDistinctValues for each scan column the filter compares with an equality that does not match nulls,
      *         the distinct values of the probe symbol the join compares with the build symbol, or of the scan column when
@@ -500,10 +509,11 @@ final class DynamicFilterBenefitEstimator
      *         {@code a < b}, which keeps an unknown fraction of rows
      * @param distinctValuesLimit the most distinct values the filter can collect before it degrades to a range
      */
-    record FilterEstimate(double buildDistinctValues, Map<Symbol, Double> probeDistinctValues, double distinctValuesLimit)
+    record FilterEstimate(DynamicFilterId id, double buildDistinctValues, Map<Symbol, Double> probeDistinctValues, double distinctValuesLimit)
     {
         FilterEstimate
         {
+            requireNonNull(id, "id is null");
             probeDistinctValues = ImmutableMap.copyOf(probeDistinctValues);
         }
 
@@ -512,7 +522,15 @@ final class DynamicFilterBenefitEstimator
          */
         double kept(Symbol column)
         {
-            double probeColumnDistinctValues = probeDistinctValues.getOrDefault(column, Double.NaN);
+            return kept(probeDistinctValues.getOrDefault(column, Double.NaN));
+        }
+
+        /**
+         * The estimated fraction of the rows of a column with the given distinct values that the predicate of the filter
+         * keeps, or NaN when unknown.
+         */
+        double kept(double probeColumnDistinctValues)
+        {
             if (Double.isNaN(buildDistinctValues) || !Double.isFinite(probeColumnDistinctValues)) {
                 return Double.NaN;
             }
@@ -526,6 +544,139 @@ final class DynamicFilterBenefitEstimator
                 return 1;
             }
             return min(1, buildDistinctValues / probeColumnDistinctValues);
+        }
+    }
+
+    /**
+     * What the coordinator needs to judge a {@link DynamicFilterWaitTier#CONDITIONAL} path again once its gates resolve,
+     * as {@link DynamicFilterWaitClassifier} describes them. The statistics of the build do not model the gates, so the
+     * gates scale the build: a gate keeps the fraction of the rows of its scan that its collected values make of the
+     * distinct values of its scan column, all of them when either count is unknown. The gates on a column apply together,
+     * so they keep at most the smallest fraction any one of them keeps, while the gates on different columns are
+     * independent, and the build rows shrink by the product {@code g} of the fractions kept on each column. So does the
+     * work on the path from the scan of the gates up to the build input, while the builds of the joins on that path,
+     * which the gates do not reduce, keep their work. Each build value of a filter of the path appears in
+     * {@code r = max(1, buildRows / ndv)} rows and remains when any of them does, so the filter collects
+     * {@code ndv * (1 - (1 - g)^r)} distinct values. The path is judged again by the rule of {@link Benefit} with these
+     * estimates and the settings the classifier used. When the gates keep the whole build, the judgment from the plan
+     * statistics stands.
+     *
+     * @param benefit the estimated benefit of the filters of the path from the plan statistics
+     * @param buildRows the estimated rows of the build input of the producer
+     * @param gatedWork the estimated work on the path from the scan of the gates up to the build input of the producer,
+     *         the part of {@link Benefit#buildWork()} that the gates scale
+     * @param otherKept the fraction of the probe rows the filters of the scan's waiting paths keep, for each scan column they filter
+     * @param gates for each gate, the column of its scan and the distinct values of the column
+     * @param minBenefit the smallest estimated fraction of probe rows the filters must remove
+     * @param costRatio the largest ratio of the work the wait costs to the probe work the filters save
+     */
+    record ConditionalBenefit(
+            PlanNodeId scan,
+            PlanNodeId producer,
+            Benefit benefit,
+            double buildRows,
+            double gatedWork,
+            Map<Symbol, Double> otherKept,
+            Map<DynamicFilterId, GateEstimate> gates,
+            double minBenefit,
+            double costRatio)
+    {
+        ConditionalBenefit
+        {
+            requireNonNull(scan, "scan is null");
+            requireNonNull(producer, "producer is null");
+            requireNonNull(benefit, "benefit is null");
+            otherKept = ImmutableMap.copyOf(otherKept);
+            gates = ImmutableMap.copyOf(gates);
+            checkArgument(!gates.isEmpty(), "gates is empty");
+        }
+
+        /**
+         * Judges the path again once every gate resolved, and returns the tier the scan waits in for the filters of the
+         * path: {@link DynamicFilterWaitTier#BENEFICIAL} or {@link DynamicFilterWaitTier#CONNECTOR_BUDGET}.
+         *
+         * @param gateDistinctValues the number of distinct values each gate collected, as
+         *         {@link io.trino.sql.DynamicFilters#distinctValues} counts them, or NaN when unknown, as for a gate that
+         *         was unblocked or abandoned
+         */
+        DynamicFilterWaitTier decide(Map<DynamicFilterId, Double> gateDistinctValues)
+        {
+            double gatedFraction = gatedFraction(gateDistinctValues);
+            if (gatedFraction >= 1) {
+                // no gate reduces the build, so the judgment from the plan statistics stands
+                return DynamicFilterWaitTier.CONNECTOR_BUDGET;
+            }
+            return gatedBenefit(gatedFraction).isBeneficial(otherKept, minBenefit, costRatio) ? DynamicFilterWaitTier.BENEFICIAL : DynamicFilterWaitTier.CONNECTOR_BUDGET;
+        }
+
+        /**
+         * The fraction of the build that the gates keep.
+         *
+         * @param gateDistinctValues as for {@link #decide}
+         */
+        double gatedFraction(Map<DynamicFilterId, Double> gateDistinctValues)
+        {
+            Map<Symbol, Double> keptByColumn = new HashMap<>();
+            gates.forEach((gate, estimate) -> keptByColumn.merge(
+                    estimate.column(),
+                    gateKept(gateDistinctValues.getOrDefault(gate, Double.NaN), estimate.probeDistinctValues()),
+                    Math::min));
+            return keptByColumn.values().stream()
+                    .mapToDouble(Double::doubleValue)
+                    .reduce(1, (first, second) -> first * second);
+        }
+
+        /**
+         * The benefit of the filters of the path with the fraction of the build that the gates keep, the benefit from the
+         * plan statistics when they keep all of it. The gates scale only the work on the path from their scan.
+         */
+        Benefit gatedBenefit(double gatedFraction)
+        {
+            if (gatedFraction >= 1) {
+                return benefit;
+            }
+            return new Benefit(
+                    benefit.filters().stream()
+                            .map(filter -> new FilterEstimate(filter.id(), gatedDistinctValues(filter.buildDistinctValues(), gatedFraction), filter.probeDistinctValues(), filter.distinctValuesLimit()))
+                            .collect(toImmutableList()),
+                    benefit.buildWork() - (1 - gatedFraction) * gatedWork,
+                    benefit.probeWork());
+        }
+
+        private static double gateKept(double distinctValues, double probeDistinctValues)
+        {
+            if (!Double.isFinite(distinctValues) || distinctValues < 0 || !Double.isFinite(probeDistinctValues) || probeDistinctValues <= 0) {
+                return 1;
+            }
+            return min(1, distinctValues / probeDistinctValues);
+        }
+
+        /**
+         * The expected distinct values of the build that remain when the gates keep a fraction of the build rows below one.
+         * Each value appears in {@code max(1, buildRows / distinctValues)} rows and remains unless the gates remove all of
+         * them, so the count is exact for a build with unique values and continuous as the fraction approaches one.
+         */
+        private double gatedDistinctValues(double distinctValues, double gatedFraction)
+        {
+            if (gatedFraction <= 0 || distinctValues <= 0) {
+                return 0;
+            }
+            double rowsPerValue = max(1, buildRows / distinctValues);
+            return -distinctValues * Math.expm1(rowsPerValue * Math.log1p(-gatedFraction));
+        }
+    }
+
+    /**
+     * The estimate for a gate of a {@link DynamicFilterWaitTier#CONDITIONAL} path.
+     *
+     * @param column the column of the gate's scan that the gate filters
+     * @param probeDistinctValues the distinct values of the column
+     */
+    record GateEstimate(Symbol column, double probeDistinctValues)
+    {
+        GateEstimate
+        {
+            requireNonNull(column, "column is null");
         }
     }
 

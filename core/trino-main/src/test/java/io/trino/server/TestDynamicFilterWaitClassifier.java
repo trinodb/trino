@@ -25,7 +25,9 @@ import io.trino.execution.DynamicFilterConfig;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.server.DynamicFilterBenefitEstimator.Benefit;
 import io.trino.server.DynamicFilterBenefitEstimator.BenefitParameters;
+import io.trino.server.DynamicFilterBenefitEstimator.ConditionalBenefit;
 import io.trino.server.DynamicFilterBenefitEstimator.FilterEstimate;
+import io.trino.server.DynamicFilterBenefitEstimator.GateEstimate;
 import io.trino.server.DynamicFilterWaitClassifier.PathClass;
 import io.trino.server.DynamicFilterWaitClassifier.ScanPath;
 import io.trino.split.DynamicFilterWaitTier;
@@ -70,6 +72,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -110,6 +113,11 @@ public class TestDynamicFilterWaitClassifier
     private static final DynamicFilterId FILTER = new DynamicFilterId("df");
     private static final DynamicFilterId CHEAP_FILTER = new DynamicFilterId("cheap");
     private static final DynamicFilterId HEAVY_FILTER = new DynamicFilterId("heavy");
+    private static final DynamicFilterId ITEM_FILTER = new DynamicFilterId("item");
+    private static final DynamicFilterId CUSTOMER_FILTER = new DynamicFilterId("customer");
+    private static final DynamicFilterId DATE_FILTER = new DynamicFilterId("date");
+    private static final DynamicFilterId PROMOTED_ITEM_FILTER = new DynamicFilterId("promoted_item");
+    private static final DynamicFilterId PREFERRED_CUSTOMER_FILTER = new DynamicFilterId("preferred_customer");
     private static final BenefitParameters PARAMETERS = benefitParameters(0.25, DataSize.of(100, MEGABYTE).toBytes(), new DynamicFilterConfig().getPartitionedMaxDistinctValuesPerDriver());
     // lineitem aggregated per part and supplier, so the filtered part side of the join is the build
     @Language("SQL")
@@ -182,7 +190,7 @@ public class TestDynamicFilterWaitClassifier
         // a cost ratio that is not a number, or a negative streaming probe to build ratio
         assertThatThrownBy(() -> benefitParameters(Double.NaN, PARAMETERS.streamingMinProbeWorkBytes(), 0))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new BenefitParameters(0.5, 0.25, PARAMETERS.streamingMinProbeWorkBytes(), -0.01, 3, 32, 0, 0, 0))
+        assertThatThrownBy(() -> new BenefitParameters(0.5, 0.25, PARAMETERS.streamingMinProbeWorkBytes(), -0.01, PARAMETERS.gatedMinProbeWorkBytes(), 3, 32, 0, 0, 0))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -232,7 +240,7 @@ public class TestDynamicFilterWaitClassifier
 
         // a join collects its filter with every driver of the task, in a single task for a replicated build and in each
         // task for a partitioned one, with the limit per driver of each, which binds here before the size limit
-        BenefitParameters joinLimits = new BenefitParameters(0.5, 0.25, PARAMETERS.streamingMinProbeWorkBytes(), 0.05, 3, 32, 1000, 100, DataSize.of(10, MEGABYTE).toBytes());
+        BenefitParameters joinLimits = new BenefitParameters(0.5, 0.25, PARAMETERS.streamingMinProbeWorkBytes(), 0.05, PARAMETERS.gatedMinProbeWorkBytes(), 3, 32, 1000, 100, DataSize.of(10, MEGABYTE).toBytes());
         JoinNode replicatedJoin = join(planBuilder, consume(planBuilder, scan(planBuilder, "probe")), replicatedExchange(new PlanNodeId("replicated"), REMOTE, scan(planBuilder, "build")));
         assertThat(distinctValuesLimit(replicatedJoin, ImmutableSet.of(), joinLimits)).isEqualTo(32.0 * 1000);
         JoinNode partitionedJoin = join(planBuilder, consume(planBuilder, scan(planBuilder, "probe")), scan(planBuilder, "build"));
@@ -469,8 +477,7 @@ public class TestDynamicFilterWaitClassifier
                 keys, nodeStatistics(1e9, probeDistinctValues),
                 cheapBuild, nodeStatistics(1.1e6, ImmutableMap.of(cheapBuild.getOutputSymbols().getFirst(), cheapKept * 200_000)),
                 heavyBuild, nodeStatistics(1.1e11, ImmutableMap.of(heavyBuild.getOutputSymbols().getFirst(), 30_000.0))));
-        return DynamicFilterWaitClassifier.analyze(root, statistics, ImmutableSet.of(), PARAMETERS).stream()
-                .collect(toImmutableMap(path -> getOnlyElement(path.dynamicFilters()), ScanPath::tier));
+        return filterTiers(DynamicFilterWaitClassifier.analyze(root, statistics, ImmutableSet.of(), PARAMETERS));
     }
 
     @ParameterizedTest
@@ -495,7 +502,7 @@ public class TestDynamicFilterWaitClassifier
     })
     public void testIsBeneficial(double kept, double buildWork, double probeWork, double costRatio, boolean beneficial)
     {
-        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(kept, ImmutableMap.of(new Symbol(BIGINT, "key"), 1.0), Double.POSITIVE_INFINITY)), buildWork, probeWork);
+        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(FILTER, kept, ImmutableMap.of(new Symbol(BIGINT, "key"), 1.0), Double.POSITIVE_INFINITY)), buildWork, probeWork);
         assertThat(benefit.isBeneficial(ImmutableMap.of(), 0.5, costRatio)).isEqualTo(beneficial);
     }
 
@@ -503,15 +510,15 @@ public class TestDynamicFilterWaitClassifier
     public void testKept()
     {
         Symbol key = new Symbol(BIGINT, "key");
-        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(10, ImmutableMap.of(key, 100.0), Double.POSITIVE_INFINITY)), 1e9, 1e10);
+        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 100.0), Double.POSITIVE_INFINITY)), 1e9, 1e10);
         assertThat(benefit.kept()).isEqualTo(0.1);
         // other filters on the column that keep no rows leave this one none to remove
         assertThat(benefit.kept(ImmutableMap.of(key, 0.0))).isEqualTo(1.0);
 
         // a probe column with no distinct values holds only nulls, which the filter removes whatever the build holds
-        assertThat(new FilterEstimate(0, ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
-        assertThat(new FilterEstimate(10, ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
-        assertThat(new FilterEstimate(10, ImmutableMap.of(key, 0.0), 5).kept(key)).isEqualTo(0.0);
+        assertThat(new FilterEstimate(FILTER, 0, ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
+        assertThat(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 0.0), Double.POSITIVE_INFINITY).kept(key)).isEqualTo(0.0);
+        assertThat(new FilterEstimate(FILTER, 10, ImmutableMap.of(key, 0.0), 5).kept(key)).isEqualTo(0.0);
     }
 
     @Test
@@ -726,6 +733,268 @@ public class TestDynamicFilterWaitClassifier
                 largeScan.getId(), DynamicFilterWaitTier.STREAMING));
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            // TPC-DS q23: the customer filter, which the statistics cannot estimate, gates the build of the item join
+            "true, SCAN, false, NaN, NaN, 1GB, CONDITIONAL, GATING",
+            // TPC-DS q04: the statistics predict that the gate keeps every row
+            "true, SCAN, false, 1e6, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            // the gate keeps a fraction of the customers of the catalog sales, not of the fewer ones the item join outputs
+            "true, SCAN, false, 1e4, 1e4, 1GB, CONDITIONAL, GATING",
+            // TPC-DS q14b: the store sales scan streams into the item join, whose filter the statistics predict to remove
+            // no rows, so it keeps the connector's wait and is not judged again
+            "false, SCAN, false, NaN, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            // a gate below an aggregation in the build does not scale the build rows, also when the aggregation is partial
+            "true, FINAL_AGGREGATION, false, NaN, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            "true, PARTIAL_AGGREGATION, false, NaN, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            // nor does a gate below a right join, which outputs the build rows it does not match, or below a union, whose
+            // other branch the gate does not reduce
+            "true, RIGHT_JOIN, false, NaN, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            "true, UNION, false, NaN, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            // the statistics of the build include the join with the dates inside it, so its filter is no gate
+            "true, DATE_JOIN, false, NaN, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            // a gate that matches nulls keeps the rows with nulls, which distinct values do not count
+            "true, SCAN, true, NaN, NaN, 1GB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+            // a probe below the floor for gated paths
+            "true, SCAN, false, NaN, NaN, 1TB, CONNECTOR_BUDGET, CONNECTOR_BUDGET",
+    })
+    public void testGatedBlockingPaths(
+            boolean itemAggregation,
+            CatalogBuild catalogBuild,
+            boolean nullMatchingGate,
+            double bestCustomers,
+            double itemJoinRows,
+            String gatedMinProbeWork,
+            DynamicFilterWaitTier itemTier,
+            DynamicFilterWaitTier gateTier)
+    {
+        BenefitParameters parameters = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), DataSize.valueOf(gatedMinProbeWork).toBytes(), PARAMETERS.partitionedMaxDistinctValuesPerDriver());
+        Plan plan = storeSalesPlan(itemAggregation, catalogBuild, nullMatchingGate, bestCustomers, itemJoinRows, false, false);
+        List<ScanPath> paths = DynamicFilterWaitClassifier.analyze(plan.getRoot(), plan.getStatsAndCosts(), ImmutableSet.of(), parameters);
+        assertThat(filterTiers(paths)).isEqualTo(ImmutableMap.of(
+                ITEM_FILTER, itemTier,
+                catalogBuild == CatalogBuild.DATE_JOIN ? DATE_FILTER : CUSTOMER_FILTER, gateTier));
+        if (itemTier == DynamicFilterWaitTier.CONDITIONAL) {
+            ConditionalBenefit benefit = paths.stream()
+                    .flatMap(path -> path.conditionalBenefit().stream())
+                    .collect(onlyElement());
+            assertThat(benefit.buildRows()).isEqualTo(1.5e6);
+            assertThat(benefit.gates()).isEqualTo(ImmutableMap.of(CUSTOMER_FILTER, new GateEstimate(new Symbol(BIGINT, "catalog_customer"), 1e6)));
+        }
+    }
+
+    @Test
+    public void testConditionalGate()
+    {
+        // The best customers come from a scan that the preferred customers, which the statistics cannot estimate, filter
+        // from above, so the customer filter, which the statistics predict to remove no catalog sales, is judged again once
+        // the preferred customer filter resolves. The catalog sales probe is below the default floor for gated paths.
+        BenefitParameters noGatedFloor = benefitParameters(0.25, PARAMETERS.streamingMinProbeWorkBytes(), 0, PARAMETERS.partitionedMaxDistinctValuesPerDriver());
+        Plan plan = storeSalesPlan(false, CatalogBuild.SCAN, false, 1e4, 1e4, false, true);
+        assertThat(filterTiers(DynamicFilterWaitClassifier.analyze(plan.getRoot(), plan.getStatsAndCosts(), ImmutableSet.of(), noGatedFloor))).isEqualTo(ImmutableMap.of(
+                ITEM_FILTER, DynamicFilterWaitTier.CONNECTOR_BUDGET,
+                CUSTOMER_FILTER, DynamicFilterWaitTier.CONDITIONAL,
+                PREFERRED_CUSTOMER_FILTER, DynamicFilterWaitTier.GATING));
+
+        // when the customer filter also gates the build of the item join, the catalog sales wait until it resolves, not
+        // only until the coordinator judges it again, so that it reduces the build
+        plan = storeSalesPlan(true, CatalogBuild.SCAN, false, 1e4, 1e4, false, true);
+        assertThat(filterTiers(DynamicFilterWaitClassifier.analyze(plan.getRoot(), plan.getStatsAndCosts(), ImmutableSet.of(), noGatedFloor))).isEqualTo(ImmutableMap.of(
+                ITEM_FILTER, DynamicFilterWaitTier.CONDITIONAL,
+                CUSTOMER_FILTER, DynamicFilterWaitTier.GATING,
+                PREFERRED_CUSTOMER_FILTER, DynamicFilterWaitTier.GATING));
+    }
+
+    @Test
+    public void testGatedDecision()
+    {
+        ConditionalBenefit benefit = conditionalBenefit(storeSalesPlan());
+
+        // the best customers of q23 are 0.15% of the customers, so few items remain in the build
+        assertThat(decide(benefit, 1500)).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
+        assertThat(decide(benefit, 0)).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
+        // a gate whose values are unknown, as one that was unblocked or abandoned, reduces nothing
+        assertThat(decide(benefit, Double.NaN)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+        // so does a gate whose scan column has unknown distinct values
+        GateEstimate customerGate = benefit.gates().get(CUSTOMER_FILTER);
+        ConditionalBenefit unknownGateProbe = withGates(benefit, ImmutableMap.of(CUSTOMER_FILTER, new GateEstimate(customerGate.column(), Double.NaN)));
+        assertThat(decide(unknownGateProbe, 1500)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+
+        // two gates on the customer column keep no more than either one, while gates on different columns multiply
+        DynamicFilterId otherCustomerFilter = new DynamicFilterId("other_customer");
+        Map<DynamicFilterId, Double> quarterOfCustomers = ImmutableMap.of(CUSTOMER_FILTER, 250_000.0, otherCustomerFilter, 250_000.0);
+        ConditionalBenefit sameColumn = withGates(benefit, ImmutableMap.of(CUSTOMER_FILTER, customerGate, otherCustomerFilter, customerGate));
+        assertThat(sameColumn.gatedFraction(quarterOfCustomers)).isEqualTo(0.25);
+        assertThat(sameColumn.decide(quarterOfCustomers)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+        ConditionalBenefit otherColumn = withGates(benefit, ImmutableMap.of(CUSTOMER_FILTER, customerGate, otherCustomerFilter, new GateEstimate(new Symbol(BIGINT, "other_customer"), 1e6)));
+        assertThat(otherColumn.gatedFraction(quarterOfCustomers)).isEqualTo(0.0625);
+
+        // a gate that keeps almost all of a build with unique items keeps almost all of its items
+        Benefit uniqueItems = new Benefit(ImmutableList.of(new FilterEstimate(ITEM_FILTER, 550, ImmutableMap.of(new Symbol(BIGINT, "store_item"), 1000.0), Double.POSITIVE_INFINITY)), 1e7, 1e10);
+        ConditionalBenefit uniqueItemsBenefit = new ConditionalBenefit(benefit.scan(), benefit.producer(), uniqueItems, 550, 1e7, ImmutableMap.of(), benefit.gates(), benefit.minBenefit(), benefit.costRatio());
+        assertThat(decide(uniqueItemsBenefit, 999_999)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+
+        // store sales that already wait for the filter of the 200 promoted items keep fewer items than the best customers
+        // leave in the build, so the item filter has no rows left to remove
+        ConditionalBenefit promotedItemsBenefit = conditionalBenefit(storeSalesPlan(true, CatalogBuild.SCAN, false, Double.NaN, Double.NaN, true, false));
+        assertThat(decide(promotedItemsBenefit, 1500)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+
+        // 5% of the customers keep about a third of the items, so the store sales wait for the item filter only when the
+        // build costs little next to the probe, as it does when the gate reduces all of it, but not when the build has a
+        // join with catalog returns as large as the probe, whose build the gate does not reduce
+        assertThat(decide(benefit, 50_000)).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
+        ConditionalBenefit returnsBenefit = conditionalBenefit(storeSalesPlan(true, CatalogBuild.RETURNS_JOIN, false, Double.NaN, Double.NaN, false, false));
+        assertThat(decide(returnsBenefit, 50_000)).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+    }
+
+    private static ConditionalBenefit conditionalBenefit(Plan plan)
+    {
+        return DynamicFilterWaitClassifier.analyze(plan.getRoot(), plan.getStatsAndCosts(), ImmutableSet.of(), PARAMETERS).stream()
+                .flatMap(path -> path.conditionalBenefit().stream())
+                .collect(onlyElement());
+    }
+
+    private static ConditionalBenefit withGates(ConditionalBenefit benefit, Map<DynamicFilterId, GateEstimate> gates)
+    {
+        return new ConditionalBenefit(benefit.scan(), benefit.producer(), benefit.benefit(), benefit.buildRows(), benefit.gatedWork(), benefit.otherKept(), gates, benefit.minBenefit(), benefit.costRatio());
+    }
+
+    /**
+     * Decides the path once the customer gate collected the given number of distinct values.
+     */
+    private static DynamicFilterWaitTier decide(ConditionalBenefit benefit, double customers)
+    {
+        return benefit.decide(ImmutableMap.of(CUSTOMER_FILTER, customers));
+    }
+
+    /**
+     * The plan of {@link #storeSalesPlan(boolean, CatalogBuild, boolean, double, double, boolean, boolean)} shaped like q23.
+     */
+    static Plan storeSalesPlan()
+    {
+        return storeSalesPlan(true, CatalogBuild.SCAN, false, Double.NaN, Double.NaN, false, false);
+    }
+
+    /**
+     * What the catalog sales scan reaches the item join through in {@link #storeSalesPlan}.
+     */
+    enum CatalogBuild
+    {
+        SCAN,
+        FINAL_AGGREGATION,
+        PARTIAL_AGGREGATION,
+        /**
+         * A join with the dates, which produces the dynamic filter the catalog sales consume instead of the customer filter.
+         */
+        DATE_JOIN,
+        /**
+         * A right join with the dates, which produces no dynamic filter.
+         */
+        RIGHT_JOIN,
+        /**
+         * A union with the web sales.
+         */
+        UNION,
+        /**
+         * A join with the catalog returns on the item, which produces no dynamic filter.
+         */
+        RETURNS_JOIN,
+    }
+
+    /**
+     * A plan shaped like a branch of TPC-DS q23: store sales grouped by item probe a join with 1.5M catalog
+     * sales on the item, which produces the item filter, and its output probes a join with the best customers, which
+     * produces the customer filter that the catalog sales scan consumes. The statistics see each of the 200k items in
+     * the catalog sales, so the item filter looks useless, while the customer filter keeps few catalog sales.
+     *
+     * @param itemAggregation whether the store sales reach the item join through an aggregation, as in q23, or stream into it
+     * @param catalogBuild what the catalog sales reach the item join through
+     * @param nullMatchingGate whether the customer filter also matches nulls, as for {@code IS NOT DISTINCT FROM}
+     * @param bestCustomers the distinct customers among the best customers, unknown in q23
+     * @param itemJoinRows the output rows of the item join, each with its own customer, unknown in q23
+     * @param promotedItems whether the store sales stream into a join with 200 promoted items below the item join
+     * @param preferredCustomers whether the best customers come from their scan, which consumes the filter of a join with
+     *         the preferred customers above the customer join, instead of from an aggregation
+     */
+    static Plan storeSalesPlan(boolean itemAggregation, CatalogBuild catalogBuild, boolean nullMatchingGate, double bestCustomers, double itemJoinRows, boolean promotedItems, boolean preferredCustomers)
+    {
+        PlanBuilder planBuilder = planBuilder();
+        Symbol storeItem = planBuilder.symbol("store_item", BIGINT);
+        TableScanNode storeSales = planBuilder.tableScan(ImmutableList.of(storeItem), false);
+        Expression itemFilter = dynamicFilter(ITEM_FILTER, storeItem, EQUAL, false);
+        FilterNode storeSalesConsumer = planBuilder.filter(promotedItems ? and(itemFilter, dynamicFilter(PROMOTED_ITEM_FILTER, storeItem, EQUAL, false)) : itemFilter, storeSales);
+        TableScanNode promotedItemScan = scan(planBuilder, "promoted_item");
+        PlanNode storeSalesSource = promotedItems ? join(planBuilder, storeSalesConsumer, promotedItemScan, Optional.of(PROMOTED_ITEM_FILTER)) : storeSalesConsumer;
+        PlanNode items = itemAggregation ? aggregation(planBuilder, FINAL, storeSalesSource) : storeSalesSource;
+
+        Symbol catalogItem = planBuilder.symbol("catalog_item", BIGINT);
+        Symbol catalogCustomer = planBuilder.symbol("catalog_customer", BIGINT);
+        Symbol catalogDate = planBuilder.symbol("catalog_date", BIGINT);
+        TableScanNode catalogSales = planBuilder.tableScan(ImmutableList.of(catalogItem, catalogCustomer, catalogDate), false);
+        boolean dateGate = catalogBuild == CatalogBuild.DATE_JOIN;
+        FilterNode catalogSalesConsumer = planBuilder.filter(dynamicFilter(dateGate ? DATE_FILTER : CUSTOMER_FILTER, dateGate ? catalogDate : catalogCustomer, EQUAL, nullMatchingGate), catalogSales);
+        TableScanNode dates = scan(planBuilder, "date");
+        Symbol webItem = planBuilder.symbol("web_item", BIGINT);
+        Symbol webCustomer = planBuilder.symbol("web_customer", BIGINT);
+        TableScanNode webSales = planBuilder.tableScan(ImmutableList.of(webItem, webCustomer), false);
+        TableScanNode catalogReturns = scan(planBuilder, "catalog_returns");
+        Symbol unionItem = planBuilder.symbol("union_item", BIGINT);
+        Symbol unionCustomer = planBuilder.symbol("union_customer", BIGINT);
+        PlanNode catalogBuildNode = switch (catalogBuild) {
+            case SCAN -> catalogSalesConsumer;
+            case FINAL_AGGREGATION, PARTIAL_AGGREGATION -> planBuilder.aggregation(builder -> builder
+                    .step(catalogBuild == CatalogBuild.FINAL_AGGREGATION ? FINAL : PARTIAL)
+                    .singleGroupingSet(catalogItem, catalogCustomer)
+                    .source(catalogSalesConsumer));
+            case DATE_JOIN -> join(planBuilder, INNER, catalogSalesConsumer, dates, ImmutableList.of(new EquiJoinClause(catalogDate, dates.getOutputSymbols().getFirst())), Optional.of(DATE_FILTER));
+            case RIGHT_JOIN -> join(planBuilder, RIGHT, catalogSalesConsumer, dates, ImmutableList.of(new EquiJoinClause(catalogDate, dates.getOutputSymbols().getFirst())), Optional.empty());
+            case UNION -> planBuilder.union(
+                    ImmutableListMultimap.of(unionItem, catalogItem, unionItem, webItem, unionCustomer, catalogCustomer, unionCustomer, webCustomer),
+                    ImmutableList.of(catalogSalesConsumer, webSales));
+            case RETURNS_JOIN -> join(planBuilder, INNER, catalogSalesConsumer, catalogReturns, ImmutableList.of(new EquiJoinClause(catalogItem, catalogReturns.getOutputSymbols().getFirst())), Optional.empty());
+        };
+        boolean union = catalogBuild == CatalogBuild.UNION;
+        Symbol buildItem = union ? unionItem : catalogItem;
+        Symbol buildCustomer = union ? unionCustomer : catalogCustomer;
+        JoinNode itemJoin = join(planBuilder, INNER, items, catalogBuildNode, ImmutableList.of(new EquiJoinClause(storeItem, buildItem)), Optional.of(ITEM_FILTER));
+
+        TableScanNode bestCustomerSales = scan(planBuilder, "best_customer");
+        Symbol bestCustomer = bestCustomerSales.getOutputSymbols().getFirst();
+        PlanNode best = preferredCustomers
+                ? planBuilder.filter(dynamicFilter(PREFERRED_CUSTOMER_FILTER, bestCustomer, EQUAL, false), bestCustomerSales)
+                : aggregation(planBuilder, FINAL, bestCustomerSales);
+        JoinNode customerJoin = join(planBuilder, INNER, itemJoin, best, ImmutableList.of(new EquiJoinClause(buildCustomer, bestCustomer)), Optional.of(CUSTOMER_FILTER));
+        TableScanNode preferredCustomerScan = scan(planBuilder, "preferred_customer");
+        PlanNode root = preferredCustomers
+                ? join(planBuilder, INNER, customerJoin, preferredCustomerScan, ImmutableList.of(new EquiJoinClause(bestCustomer, preferredCustomerScan.getOutputSymbols().getFirst())), Optional.of(PREFERRED_CUSTOMER_FILTER))
+                : customerJoin;
+
+        Map<Symbol, Double> storeDistinctValues = ImmutableMap.of(storeItem, 2e5);
+        Map<Symbol, Double> catalogDistinctValues = ImmutableMap.of(catalogItem, 2e5, catalogCustomer, 1e6, catalogDate, 1800.0);
+        StatsAndCosts statistics = statistics(ImmutableMap.<PlanNode, PlanNodeStatsEstimate>builder()
+                .put(storeSales, nodeStatistics(1e10, storeDistinctValues))
+                .put(storeSalesConsumer, nodeStatistics(1e10, storeDistinctValues))
+                .put(promotedItemScan, keyStatistics(promotedItemScan, 200))
+                .put(items, nodeStatistics(itemAggregation ? 2e5 : 1e10, storeDistinctValues))
+                .put(catalogSales, nodeStatistics(1.5e6, catalogDistinctValues))
+                .put(catalogSalesConsumer, nodeStatistics(1.5e6, catalogDistinctValues))
+                .put(webSales, nodeStatistics(1000, ImmutableMap.of(webItem, 1000.0, webCustomer, 1000.0)))
+                .put(catalogReturns, rows(2e10))
+                .put(catalogBuildNode, nodeStatistics(1.5e6, union ? ImmutableMap.of(unionItem, 2e5, unionCustomer, 1e6) : catalogDistinctValues))
+                .put(itemJoin, nodeStatistics(itemJoinRows, ImmutableMap.of(buildCustomer, itemJoinRows)))
+                .put(dates, keyStatistics(dates, 60))
+                .put(bestCustomerSales, rows(1e9))
+                .put(best, nodeStatistics(preferredCustomers ? 1e9 : Double.NaN, ImmutableMap.of(bestCustomer, bestCustomers)))
+                .buildKeepingLast());
+        return new Plan(root, statistics);
+    }
+
+    private static Map<DynamicFilterId, DynamicFilterWaitTier> filterTiers(List<ScanPath> paths)
+    {
+        return paths.stream()
+                .collect(toImmutableMap(path -> getOnlyElement(path.dynamicFilters()), ScanPath::tier));
+    }
+
     private static ScanPath onlyPath(Plan plan, BenefitParameters parameters)
     {
         return DynamicFilterWaitClassifier.analyze(plan.getRoot(), plan.getStatsAndCosts(), ImmutableSet.of(), parameters).stream()
@@ -762,12 +1031,18 @@ public class TestDynamicFilterWaitClassifier
     }
 
     /**
-     * The default minimum benefit, streaming probe to build ratio and filter size, with 3 tasks of 32 drivers that each
-     * collect up to the given number of distinct values, for both replicated and partitioned builds.
+     * The default minimum benefit, streaming probe to build ratio, gated probe work floor and filter size, with 3 tasks
+     * of 32 drivers that each collect up to the given number of distinct values, for both replicated and partitioned
+     * builds.
      */
     private static BenefitParameters benefitParameters(double costRatio, long streamingMinProbeWorkBytes, long distinctValuesPerDriver)
     {
-        return new BenefitParameters(0.5, costRatio, streamingMinProbeWorkBytes, 0.05, 3, 32, distinctValuesPerDriver, distinctValuesPerDriver, DataSize.of(10, MEGABYTE).toBytes());
+        return benefitParameters(costRatio, streamingMinProbeWorkBytes, DataSize.of(1, GIGABYTE).toBytes(), distinctValuesPerDriver);
+    }
+
+    private static BenefitParameters benefitParameters(double costRatio, long streamingMinProbeWorkBytes, long gatedMinProbeWorkBytes, long distinctValuesPerDriver)
+    {
+        return new BenefitParameters(0.5, costRatio, streamingMinProbeWorkBytes, 0.05, gatedMinProbeWorkBytes, 3, 32, distinctValuesPerDriver, distinctValuesPerDriver, DataSize.of(10, MEGABYTE).toBytes());
     }
 
     private static StatsAndCosts statistics(Map<PlanNode, PlanNodeStatsEstimate> statistics)

@@ -262,6 +262,13 @@ applicable one of the following limits:
   aggregation or the build side of another join, lies between the scan and the
   join, and the table statistics predict that the dynamic filter removes most
   rows of the probe side at low wait cost relative to the probe work saved.
+  When another dynamic filter, which table statistics do not account for, can
+  reduce the build side of the join, the scan waits up to the same limit until
+  that dynamic filter is collected, and keeps waiting only if the reduced build
+  side makes the dynamic filter of the scan beneficial. The scan that consumes
+  the other dynamic filter also waits up to
+  `dynamic-filtering.blocking-max-wait`, so that the build side is reduced
+  before the join runs.
 
 In all other cases a scan waits for the time the connector requests.
 
