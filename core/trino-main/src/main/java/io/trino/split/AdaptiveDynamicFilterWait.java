@@ -58,6 +58,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  * <ul>
  * <li>{@link DynamicFilterWaitTier#STREAMING}: the connector budget from split source creation, or the maximum
  * wait from the first split request, whichever ends later.</li>
+ * <li>{@link DynamicFilterWaitTier#BENEFICIAL}: the connector budget or the blocking maximum wait,
+ * whichever is longer, from split source creation.</li>
  * <li>{@link DynamicFilterWaitTier#CONNECTOR_BUDGET}: the connector budget from split source creation, as under the fixed policy.</li>
  * </ul>
  * A connector budget of zero opts out of waiting, and a budget of {@link Long#MAX_VALUE} waits until every filter resolves.
@@ -79,6 +81,7 @@ final class AdaptiveDynamicFilterWait
     private final List<LazyDynamicFilter> lazyDynamicFilters;
     private final long budgetMillis;
     private final long maxWaitMillis;
+    private final long blockingMaxWaitMillis;
     private final Ticker ticker;
     private final long createdNanos;
     private final String sourceDescription;
@@ -118,6 +121,7 @@ final class AdaptiveDynamicFilterWait
         this.lazyDynamicFilters = ImmutableList.copyOf(dynamicFilter.lazyDynamicFilters());
         this.budgetMillis = budgetMillis;
         this.maxWaitMillis = dynamicFilter.maxWait().toMillis();
+        this.blockingMaxWaitMillis = dynamicFilter.blockingMaxWait().toMillis();
         this.ticker = requireNonNull(ticker, "ticker is null");
         this.createdNanos = ticker.read();
         this.sourceDescription = requireNonNull(sourceDescription, "sourceDescription is null");
@@ -279,13 +283,15 @@ final class AdaptiveDynamicFilterWait
             return new RemainingWait(Long.MAX_VALUE, false);
         }
         // the budget and the maximum waits are non-negative and the elapsed times are non-negative, so nothing overflows
-        long budgetRemainingMillis = budgetMillis - NANOSECONDS.toMillis(now - createdNanos);
+        long sinceCreationMillis = NANOSECONDS.toMillis(now - createdNanos);
+        long budgetRemainingMillis = budgetMillis - sinceCreationMillis;
         return switch (tier) {
             case STREAMING -> {
                 long maxWaitRemainingMillis = maxWaitMillis - NANOSECONDS.toMillis(now - firstRequestNanos);
                 // the maximum wait, not the connector budget, limits a streaming filter when it ends later
                 yield new RemainingWait(max(budgetRemainingMillis, maxWaitRemainingMillis), maxWaitRemainingMillis > budgetRemainingMillis);
             }
+            case BENEFICIAL -> new RemainingWait(max(budgetMillis, blockingMaxWaitMillis) - sinceCreationMillis, false);
             case CONNECTOR_BUDGET -> new RemainingWait(budgetRemainingMillis, false);
         };
     }

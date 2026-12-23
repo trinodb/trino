@@ -39,8 +39,9 @@ public final class AdaptiveDynamicFilter
     private final DynamicFilter delegate;
     private final List<LazyDynamicFilter> lazyDynamicFilters;
     private final Duration maxWait;
+    private final Duration blockingMaxWait;
 
-    public AdaptiveDynamicFilter(DynamicFilter delegate, List<LazyDynamicFilter> lazyDynamicFilters, Duration maxWait)
+    public AdaptiveDynamicFilter(DynamicFilter delegate, List<LazyDynamicFilter> lazyDynamicFilters, Duration maxWait, Duration blockingMaxWait)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.lazyDynamicFilters = ImmutableList.copyOf(requireNonNull(lazyDynamicFilters, "lazyDynamicFilters is null"));
@@ -49,6 +50,7 @@ public final class AdaptiveDynamicFilter
                 "lazyDynamicFilters has duplicate dynamic filters: %s",
                 this.lazyDynamicFilters);
         this.maxWait = requireNonNull(maxWait, "maxWait is null");
+        this.blockingMaxWait = requireNonNull(blockingMaxWait, "blockingMaxWait is null");
     }
 
     public List<LazyDynamicFilter> lazyDynamicFilters()
@@ -62,6 +64,14 @@ public final class AdaptiveDynamicFilter
     public Duration maxWait()
     {
         return maxWait;
+    }
+
+    /**
+     * Maximum wait for a {@link DynamicFilterWaitTier#BENEFICIAL} filter, measured from split source creation.
+     */
+    public Duration blockingMaxWait()
+    {
+        return blockingMaxWait;
     }
 
     @Override

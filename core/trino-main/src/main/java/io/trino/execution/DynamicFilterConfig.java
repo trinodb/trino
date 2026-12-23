@@ -88,6 +88,7 @@ public class DynamicFilterConfig
     private DataSize maxSizePerFilter = DataSize.of(10, MEGABYTE);
     private DynamicFilterWaitPolicy waitPolicy = DynamicFilterWaitPolicy.FIXED;
     private Duration maxWait = new Duration(60, SECONDS);
+    private Duration blockingMaxWait = new Duration(10, SECONDS);
 
     public boolean isEnableDynamicFiltering()
     {
@@ -283,6 +284,21 @@ public class DynamicFilterConfig
         return this;
     }
 
+    @NotNull
+    @MinDuration("0s")
+    public Duration getBlockingMaxWait()
+    {
+        return blockingMaxWait;
+    }
+
+    @Config("dynamic-filtering.blocking-max-wait")
+    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time after query scheduling starts that a table scan whose path to the join crosses a blocking operator waits for a dynamic filter predicted to be beneficial. The scan still waits at least for the time its connector requests")
+    public DynamicFilterConfig setBlockingMaxWait(Duration blockingMaxWait)
+    {
+        this.blockingMaxWait = blockingMaxWait;
+        return this;
+    }
+
     public enum DynamicFilterWaitPolicy
     {
         /**
@@ -290,7 +306,8 @@ public class DynamicFilterConfig
          */
         FIXED,
         /**
-         * Table scans also wait longer when the query plan shows that waiting does not delay the query.
+         * Table scans also wait longer when the query plan shows that waiting does not delay the query,
+         * or predicts that the dynamic filter is worth the delay.
          */
         ADAPTIVE,
     }

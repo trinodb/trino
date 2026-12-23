@@ -1148,7 +1148,7 @@ public class TestDynamicFilterService
         DynamicFilterService dynamicFilterService = createDynamicFilterService();
         DynamicFilterId filterId = new DynamicFilterId("df");
         PlanFragment fragment = createPlan(filterId, SOURCE_DISTRIBUTION, REPLICATE);
-        dynamicFilterService.registerQuery(ADAPTIVE_WAIT_SESSION, fragment.getRoot(), new SubPlan(fragment, ImmutableList.of()));
+        dynamicFilterService.registerQuery(ADAPTIVE_WAIT_SESSION, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
         QueryId queryId = ADAPTIVE_WAIT_SESSION.getQueryId();
         LazyDynamicFilter canceled = getOnlyLazyDynamicFilter(dynamicFilterService, queryId, fragment, filterId);
         LazyDynamicFilter waiting = getOnlyLazyDynamicFilter(dynamicFilterService, queryId, fragment, filterId);
@@ -1184,7 +1184,7 @@ public class TestDynamicFilterService
 
         DynamicFilterService dynamicFilterService = createDynamicFilterService();
         PlanFragment fragment = createPlan(new DynamicFilterId("df"), FIXED_HASH_DISTRIBUTION, REPARTITION);
-        dynamicFilterService.registerQuery(ADAPTIVE_WAIT_SESSION, fragment.getRoot(), new SubPlan(fragment, ImmutableList.of()));
+        dynamicFilterService.registerQuery(ADAPTIVE_WAIT_SESSION, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
         assertThatThrownBy(() -> dynamicFilterService.abandonStageDynamicFilters(ADAPTIVE_WAIT_SESSION.getQueryId(), 1, fragment.getId()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("retry attempt 1 has not been registered");
@@ -1197,7 +1197,7 @@ public class TestDynamicFilterService
         DynamicFilterService dynamicFilterService = createDynamicFilterService();
         DynamicFilterId filterId = new DynamicFilterId("df");
         PlanFragment fragment = createPlan(filterId, FIXED_HASH_DISTRIBUTION, REPARTITION);
-        dynamicFilterService.registerQuery(querySession, fragment.getRoot(), new SubPlan(fragment, ImmutableList.of()));
+        dynamicFilterService.registerQuery(querySession, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
         QueryId queryId = querySession.getQueryId();
         for (int attempt = 1; attempt <= queryAttempt; attempt++) {
             dynamicFilterService.registerQueryRetry(queryId, attempt);
@@ -1261,7 +1261,7 @@ public class TestDynamicFilterService
         List<SubPlan> children = Stream.of(otherStages)
                 .map(otherStage -> new SubPlan(otherStage, ImmutableList.of()))
                 .collect(toImmutableList());
-        dynamicFilterService.registerQuery(session, stage.getRoot(), new SubPlan(stage, children));
+        dynamicFilterService.registerQuery(session, stage.getRoot(), StatsAndCosts.empty(), new SubPlan(stage, children));
         return dynamicFilterService.isStageSchedulingNeededToCollectDynamicFilters(session.getQueryId(), stage);
     }
 

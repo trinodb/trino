@@ -245,14 +245,23 @@ waits:
 
 Under `ADAPTIVE`, a scan stops waiting as soon as its dynamic filters resolve,
 and otherwise waits up to the longer of the time the connector requests and the
-following limit:
+applicable one of the following limits:
 
 - `dynamic-filtering.max-wait`, or the `dynamic_filtering_max_wait` session
   property, 60 seconds by default, from the first split request of the scan,
   when only streaming operators, such as filters, projections, exchanges,
   partial aggregations, and the probe side of other joins, lie between the scan
   and the join. The join holds the scan back until the build side finishes
-  anyway, so the wait does not delay the query.
+  anyway, so the wait does not delay the query. The scan does not wait this long
+  when the table statistics predict that the dynamic filter saves little work,
+  because the scan sends too little data to the join or the dynamic filter
+  removes too few rows.
+- `dynamic-filtering.blocking-max-wait`, or the
+  `dynamic_filtering_blocking_max_wait` session property, 10 seconds by default,
+  from the start of query scheduling, when a blocking operator, such as a final
+  aggregation or the build side of another join, lies between the scan and the
+  join, and the table statistics predict that the dynamic filter removes most
+  rows of the probe side at low wait cost relative to the probe work saved.
 
 In all other cases a scan waits for the time the connector requests.
 
