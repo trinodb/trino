@@ -573,7 +573,7 @@ public class FeaturesConfig
     }
 
     @Config("experimental.flat-sort-buffer.enabled")
-    @ConfigDescription("Use a flat sort buffer for ORDER BY")
+    @ConfigDescription("Use a flat sort buffer where supported")
     public FeaturesConfig setFlatSortBufferEnabled(boolean flatSortBufferEnabled)
     {
         this.flatSortBufferEnabled = flatSortBufferEnabled;

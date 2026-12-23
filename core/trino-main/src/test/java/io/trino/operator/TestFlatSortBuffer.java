@@ -23,6 +23,7 @@ import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.operator.FlatSortCodecCompiler.CompiledSort;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.PageSortBuffer;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
@@ -71,6 +72,7 @@ import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedM
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.FlatSortBuffer.TILE_ROWS;
 import static io.trino.operator.FlatSortKeyLayout.STRING_SEGMENT_BYTES;
+import static io.trino.operator.FlatSortPageSorter.createTestingPageSorter;
 import static io.trino.operator.FlatSortRadixSorter.INSERTION_SORT_MAX_ENTRIES;
 import static io.trino.operator.FlatSortRadixSorter.SMALL_SORT_MAX_ENTRIES;
 import static io.trino.operator.FlatSortRowLayout.SHORT_STRING_MAX_LENGTH;
@@ -806,8 +808,15 @@ public class TestFlatSortBuffer
                 .sum();
         assertThat(retainedSize).isGreaterThanOrEqualTo(rows * (compiledSort.rowLayout().rowSize() + 16L) + longStringBytes);
         // the sort's working memory is not part of the retained size
-        buffer.sort(newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"));
+        AtomicLong peakScratchBytes = new AtomicLong();
+        buffer.sort(peakTrackingMemoryContext(peakScratchBytes));
         assertThat(buffer.retainedSizeInBytes()).isEqualTo(retainedSize);
+        // a connector cannot report memory while the sort runs, so the buffer it sorts with reports both in advance
+        PageSortBuffer pageSortBuffer = createTestingPageSorter()
+                .createSortBuffer(data.types(), ImmutableList.of(0, 1), ImmutableList.of(ASC_NULLS_LAST, ASC_NULLS_LAST));
+        data.pages().forEach(pageSortBuffer::addPage);
+        assertThat(peakScratchBytes.get()).isPositive();
+        assertThat(pageSortBuffer.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(retainedSize + peakScratchBytes.get());
         // the sorted pages cannot be read once the buffer is released
         Iterator<Page> sortedPages = buffer.sortedPages();
         buffer.release();

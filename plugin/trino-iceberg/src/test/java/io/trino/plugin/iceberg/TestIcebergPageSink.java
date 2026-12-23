@@ -25,8 +25,6 @@ import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
-import io.trino.operator.PagesIndex;
-import io.trino.operator.PagesIndexPageSorter;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.RollbackAction;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
@@ -75,6 +73,7 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.operator.FlatSortPageSorter.createTestingPageSorter;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_WRITER_CLOSE_ERROR;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
@@ -100,7 +99,7 @@ final class TestIcebergPageSink
     private static final JsonCodec<CommitTaskData> CODEC = JsonCodec.jsonCodec(CommitTaskData.class);
     private static final PageIndexerFactory PAGE_INDEXER_FACTORY = new GroupByHashPageIndexerFactory(
             new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())));
-    private static final PageSorter PAGE_SORTER = new PagesIndexPageSorter(new PagesIndex.TestingFactory(false));
+    private static final PageSorter PAGE_SORTER = createTestingPageSorter();
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-iceberg-sink-%s"));
 
     @AfterAll

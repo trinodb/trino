@@ -86,6 +86,7 @@ import io.trino.operator.DirectExchangeClientFactory;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatSortCodecCompiler;
+import io.trino.operator.FlatSortPageSorter;
 import io.trino.operator.ForExchange;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
@@ -464,7 +465,8 @@ public class ServerMainModule
         jaxrsBinder(binder).bind(ThreadResource.class);
 
         // PageSorter
-        binder.bind(PageSorter.class).to(PagesIndexPageSorter.class).in(Scopes.SINGLETON);
+        binder.bind(PagesIndexPageSorter.class).in(Scopes.SINGLETON);
+        binder.bind(PageSorter.class).to(FlatSortPageSorter.class).in(Scopes.SINGLETON);
 
         // PageIndexer
         binder.bind(PageIndexerFactory.class).to(GroupByHashPageIndexerFactory.class).in(Scopes.SINGLETON);
