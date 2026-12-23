@@ -111,6 +111,7 @@
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-delta }
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-hive }
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-hive-adaptive }
+- { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-hive-adaptive-connector }
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-iceberg }
 - { modules: testing/trino-tests, profile: test-core }
 - { modules: testing/trino-tests, profile: test-execution }
