@@ -1,0 +1,3759 @@
+{
+  "registryVersion": "1.1.0",
+  "updated": "2026-12-23",
+  "sources": [
+    "https://www.cdata.com/jdbc/",
+    "https://www.cdata.com/drivers/"
+  ],
+  "notes": [
+    "246 named JDBC drivers on the CData catalog page on 2026-12-23. The page also links to an API Driver with \"dozens more\" sources, which are not listed here",
+    "category is null everywhere: the catalog page filters by category, but the mapping of drivers to categories could not be retrieved",
+    "driverClass, jar and urlPrefix are only present where they were read from the CData documentation of that driver. They are never derived from a naming convention"
+  ],
+  "drivers": [
+    {
+      "id": "access",
+      "name": "Access",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/access/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "actcrm",
+      "name": "Act CRM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/actcrm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "acton",
+      "name": "Act-On",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/acton/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "activedirectory",
+      "name": "Active Directory",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/activedirectory/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "activecampaign",
+      "name": "ActiveCampaign",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/activecampaign/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "acumatica",
+      "name": "Acumatica",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/acumatica/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "adobeanalytics",
+      "name": "Adobe Analytics",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/adobeanalytics/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "adobecommerce",
+      "name": "Adobe Commerce",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/adobecommerce/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.adobecommerce.AdobeCommerceDriver",
+      "jar": "cdata.jdbc.adobecommerce.jar",
+      "urlPrefix": "jdbc:adobecommerce:",
+      "docs": "https://cdn.cdata.com/help/BZN/jdbc/",
+      "auth": [
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "Default value. User + Password of an Adobe Commerce user; non-interactive."
+        },
+        {
+          "scheme": "Token",
+          "managedBy": "driver",
+          "note": "AccessToken (Integration, Admin or Customer type); non-interactive."
+        }
+      ],
+      "template": {
+        "authScheme": "Token",
+        "connectionUrl": "jdbc:adobecommerce:AuthScheme=Token;URL=${ENV:ADOBECOMMERCE_URL};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "AccessToken": "ADOBECOMMERCE_ACCESS_TOKEN",
+          "RTK": "CDATA_ADOBECOMMERCE_RTK"
+        },
+        "env": {
+          "ADOBECOMMERCE_URL": "https://adobecommercehost/"
+        },
+        "notes": [
+          "URL is the HTTP or HTTPS endpoint of the Adobe Commerce system, for example https://adobecommercehost/.",
+          "Generate the token in Adobe Commerce under Stores > Settings > Configuration > Services > OAuth > Access Token.",
+          "AuthScheme default is Basic, so AuthScheme=Token must be set explicitly.",
+          "Optional StoreCode (default \"default\"; \"all\" runs requests on every store, only for CMS and Product related tables)."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "The property-reference pages are still named RSBMagento_* and the data model pages pg_magento2*; the driver class and URL prefix use adobecommerce.",
+        "Pagesize default is 100 results per page.",
+        "StoreCode selects the store; default is \"default\".",
+        "The AuthScheme page describes it as authentication for AdobeCommerce 2.x."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Data model overview page (pg_magentodatamodel.htm) not read; pg_datamodel.htm does not exist for this driver",
+        "Whether an Integration token needs extra Adobe Commerce settings to be accepted as a bearer token is not stated on the pages read",
+        "API rate limits and throttling behaviour not found on the pages read"
+      ]
+    },
+    {
+      "id": "adobeexperiencemanager",
+      "name": "Adobe Experience Manager",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/adobeexperiencemanager/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "adobetarget",
+      "name": "Adobe Target",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/adobetarget/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "adp",
+      "name": "ADP",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/adp/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "airtable",
+      "name": "Airtable",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/airtable/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "alloydb",
+      "name": "AlloyDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/alloydb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "athena",
+      "name": "Amazon Athena",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/athena/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "dynamodb",
+      "name": "Amazon DynamoDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/dynamodb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "amazonmarketplace",
+      "name": "Amazon Marketplace",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/amazonmarketplace/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.amazonmarketplace.AmazonMarketplaceDriver",
+      "jar": "cdata.jdbc.amazonmarketplace.jar",
+      "urlPrefix": "jdbc:amazonmarketplace:",
+      "docs": "https://cdn.cdata.com/help/ONN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth (custom app)",
+          "managedBy": "driver",
+          "note": "Selling Partner custom app: OAuthClientId, OAuthClientSecret, AppId, AWSAccessKey, AWSSecretKey and a refresh token"
+        },
+        {
+          "scheme": "OAuth (embedded app)",
+          "managedBy": "driver",
+          "note": "CData app; credentials are downloaded from oa.cdata.com. Not suitable for a server without that outbound access"
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth (custom app)",
+        "connectionUrl": "jdbc:amazonmarketplace:Schema=SellerCentral;Marketplace=${ENV:AMAZON_MARKETPLACE};InitiateOAuth=REFRESH;OAuthSettingsLocation=/data/trino/cdata/amazonmarketplace-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "AMAZON_CLIENT_ID",
+          "OAuthClientSecret": "AMAZON_CLIENT_SECRET",
+          "OAuthRefreshToken": "AMAZON_REFRESH_TOKEN",
+          "AppId": "AMAZON_APP_ID",
+          "AWSAccessKey": "AMAZON_AWS_ACCESS_KEY",
+          "AWSSecretKey": "AMAZON_AWS_SECRET_KEY",
+          "RTK": "CDATA_AMAZONMARKETPLACE_RTK"
+        },
+        "env": {
+          "AMAZON_MARKETPLACE": "United States"
+        },
+        "notes": [
+          "The driver has no AuthScheme property",
+          "The documentation is ambiguous on whether the AWS keys are needed in every setup"
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Schemas SellerCentral and VendorCentral (Selling Partner API); the MWS properties of older builds are gone",
+        "Reports are views named REPORT_<TYPE> that create a report request at the source when read",
+        "Page size is capped per table, for example 20 for CatalogItems and Listings"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected"
+    },
+    {
+      "id": "amazons3",
+      "name": "Amazon S3",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/amazons3/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "anaplan",
+      "name": "Anaplan",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/anaplan/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "apachedoris",
+      "name": "Apache Doris",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/apachedoris/",
+      "status": "listed"
+    },
+    {
+      "id": "asana",
+      "name": "Asana",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/asana/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.asana.AsanaDriver",
+      "jar": "cdata.jdbc.asana.jar",
+      "urlPrefix": "jdbc:asana:",
+      "docs": "https://cdn.cdata.com/help/UJN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Default. OAuth with client id/secret (embedded CData app or custom app). Browser login once; headless via OAuthVerifier, copied settings file, or pre-obtained tokens with InitiateOAuth=REFRESH."
+        },
+        {
+          "scheme": "OAuthPKCE",
+          "managedBy": "driver",
+          "note": "OAuth with client id/secret and PKCE code challenge (PKCEVerifier). Same interactive first step."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth",
+        "connectionUrl": "jdbc:asana:AuthScheme=OAuth;InitiateOAuth=REFRESH;OAuthSettingsLocation=/data/trino/cdata/asana-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "ASANA_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "ASANA_OAUTH_CLIENT_SECRET",
+          "OAuthAccessToken": "ASANA_OAUTH_ACCESS_TOKEN",
+          "OAuthRefreshToken": "ASANA_OAUTH_REFRESH_TOKEN",
+          "RTK": "CDATA_ASANA_RTK"
+        },
+        "env": {},
+        "notes": [
+          "No API-key / personal-access-token scheme is documented: AuthScheme only allows OAuth and OAuthPKCE, so a one-time browser authorization on another machine is unavoidable.",
+          "Documented automatic refresh: on the first data connection set InitiateOAuth=REFRESH, OAuthClientId, OAuthClientSecret, OAuthAccessToken, OAuthRefreshToken and OAuthSettingsLocation (tokens come from the GetOAuthAccessToken stored procedure).",
+          "Documented alternative: authenticate on a machine with a browser (InitiateOAuth=GETANDREFRESH), copy the OAuth settings file to the server and set only InitiateOAuth=REFRESH, OAuthSettingsLocation and (custom apps only) OAuthClientId/OAuthClientSecret.",
+          "OAuthSettingsLocation must be readable and writable by the driver so it can refresh the access token.",
+          "Optional WorkspaceId / ProjectId restrict the data returned to one workspace / project."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Asana entities are modelled as relational views only (read-only model) plus stored procedures.",
+        "WorkspaceId limits projects to one workspace; ProjectId limits data to one project.",
+        "IncludeCustomFields=True adds custom fields to the Tasks view.",
+        "pg_jars.htm also lists the license file cdata.jdbc.asana.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Whether OAuthAccessToken can be omitted (refresh token only) is not stated; the docs list both for the first connection.",
+        "On a multi-node Trino cluster each node keeps its own OAuthSettingsLocation file; behaviour with rotating refresh tokens across nodes is not documented.",
+        "Rate limits, page size and required filters not read."
+      ]
+    },
+    {
+      "id": "authorizedotnet",
+      "name": "Authorize.Net",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/authorizedotnet/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "avalara",
+      "name": "Avalara AvaTax",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/avalara/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "avro",
+      "name": "Avro",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/avro/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "azureanalysisservices",
+      "name": "Azure Analysis Services",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/azureanalysisservices/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "azuredatacatalog",
+      "name": "Azure Data Catalog",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/azuredatacatalog/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "azuredatalake",
+      "name": "Azure Data Lake Storage",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/azuredatalake/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "azuredevops",
+      "name": "Azure DevOps",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/azuredevops/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "azuresynapse",
+      "name": "Azure Synapse",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/azuresynapse/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "azure",
+      "name": "Azure Table",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/azure/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "basecamp",
+      "name": "Basecamp",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/basecamp/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "bigcommerce",
+      "name": "BigCommerce",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/bigcommerce/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.bigcommerce.BigCommerceDriver",
+      "jar": "cdata.jdbc.bigcommerce.jar",
+      "urlPrefix": "jdbc:bigcommerce:",
+      "docs": "https://cdn.cdata.com/help/UBN/jdbc/",
+      "auth": [
+        {
+          "scheme": "PersonalAccessToken",
+          "managedBy": "driver",
+          "note": "Store-level V2/V3 API token from the BigCommerce UI: StoreId + OAuthAccessToken; docs say no web browser required. Also used for Schema=AccountAPI with AccountId + account-level token."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Default value. Custom BigCommerce app (OAuthClientId/OAuthClientSecret/CallbackURL); interactive browser login, or headless via OAuthVerifier / transferred OAuthSettingsLocation with InitiateOAuth=REFRESH."
+        }
+      ],
+      "template": {
+        "authScheme": "PersonalAccessToken",
+        "connectionUrl": "jdbc:bigcommerce:AuthScheme=PersonalAccessToken;Schema=BigCommerce;StoreId=${ENV:BIGCOMMERCE_STORE_ID};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthAccessToken": "BIGCOMMERCE_ACCESS_TOKEN",
+          "RTK": "CDATA_BIGCOMMERCE_RTK"
+        },
+        "env": {
+          "BIGCOMMERCE_STORE_ID": "abc123xyz"
+        },
+        "notes": [
+          "StoreId is the store hash from the API path https://api.bigcommerce.com/stores/{StoreId}/v3/.",
+          "Create the token under Settings > Store-level API Tokens > Create API Account, token type V2/V3 API Token; the driver cannot access data whose OAuth scope is set to None.",
+          "AuthScheme default is OAuth, so AuthScheme=PersonalAccessToken must be set explicitly.",
+          "For the Account API use Schema=AccountAPI with AccountId and an account-level token instead of StoreId."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two schemas selected by the Schema property: BigCommerce (default; REST and Admin API) and AccountAPI.",
+        "Token scopes limit what is visible: scopes marked None are inaccessible, read-only scopes cannot be modified.",
+        "CustomFieldDiscovery and IncludeCustomFields properties exist for custom fields."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "No Pagesize property is listed for this driver; page size not documented on pages read",
+        "API rate limits and throttling behaviour not found on the pages read"
+      ]
+    },
+    {
+      "id": "bigquery",
+      "name": "BigQuery",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/bigquery/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "bitbucket",
+      "name": "Bitbucket",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/bitbucket/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "blackbaudfenxt",
+      "name": "Blackbaud FE NXT",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/blackbaudfenxt/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "box",
+      "name": "Box",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/box/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "bullhorncrm",
+      "name": "Bullhorn CRM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/bullhorncrm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "cassandra",
+      "name": "Cassandra",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/cassandra/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "certinia",
+      "name": "Certinia",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/certinia/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "claudecompliance",
+      "name": "Claude Compliance",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/claudecompliance/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "clickhouse",
+      "name": "ClickHouse",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/clickhouse/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "cloudant",
+      "name": "Cloudant",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/cloudant/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "cockroachdb",
+      "name": "CockroachDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/cockroachdb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "confluence",
+      "name": "Confluence",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/confluence/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.confluence.ConfluenceDriver",
+      "jar": "cdata.jdbc.confluence.jar",
+      "urlPrefix": "jdbc:confluence:",
+      "docs": "https://cdn.cdata.com/help/UGN/jdbc/",
+      "auth": [
+        {
+          "scheme": "APIToken",
+          "managedBy": "driver",
+          "note": "User + APIToken + URL. Confluence Cloud. Non-interactive."
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "Default. User + Password; Data Center only (Password deprecated for Cloud; Basic disabled by default from Data Center v10.0)."
+        },
+        {
+          "scheme": "PAT",
+          "managedBy": "driver",
+          "note": "User + PAT; Data Center running Confluence 7.9 or later. Non-interactive."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "OAuth (set OAuthVersion=2.0 and Scope); browser, or headless via OAuthVerifier / copied settings file with InitiateOAuth=REFRESH. OAuth 1.0 deprecated in Cloud."
+        },
+        {
+          "scheme": "Crowd",
+          "managedBy": "driver",
+          "note": "Crowd SSO: User, Password, SSOLoginURL, SSOAppName, SSOAppPassword, SSOExchangeURL. (AuthScheme reference page spells the value 'Crowdd'; connection page says 'Crowd'.)"
+        },
+        {
+          "scheme": "Okta",
+          "managedBy": "driver",
+          "note": "Okta SSO: User, Password, SSOLoginURL, SSOExchangeURL; MFA via SSOProperties."
+        }
+      ],
+      "template": {
+        "authScheme": "APIToken",
+        "connectionUrl": "jdbc:confluence:AuthScheme=APIToken;URL=${ENV:CONFLUENCE_URL};User=${ENV:CONFLUENCE_USER};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "APIToken": "CONFLUENCE_API_TOKEN",
+          "RTK": "CDATA_CONFLUENCE_RTK"
+        },
+        "env": {
+          "CONFLUENCE_URL": "https://yoursitename.atlassian.net",
+          "CONFLUENCE_USER": "admin@example.com"
+        },
+        "notes": [
+          "APIToken scheme is for Confluence Cloud accounts; for Data Center use AuthScheme=PAT (User + PAT) or Basic.",
+          "AuthScheme must be set explicitly: its default is Basic.",
+          "The docs' sample URL also sets Timezone (e.g. Timezone=America/New_York); not included here."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Data model page is titled 'Confluence Cloud Data Model'; common tables include AllUsers, Attachments, AuditRecords, Blogposts, Comments, Contributors.",
+        "Pagesize default 200.",
+        "SpaceKey, IncludeArchivedSpaces, FetchMissingRows and IgnoreErrorsOnPagination properties exist (listed; pages not read).",
+        "pg_jars.htm also lists the license file cdata.jdbc.confluence.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate-limit behaviour and required filters per table not read.",
+        "Whether Timezone is required was not verified (it only appears in the sample URL).",
+        "Timeout/Readonly defaults not read (presence only)."
+      ]
+    },
+    {
+      "id": "cosmosdb",
+      "name": "Cosmos DB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/cosmosdb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "couchbase",
+      "name": "Couchbase",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/couchbase/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "couchdb",
+      "name": "CouchDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/couchdb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "csv",
+      "name": "CSV",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/csv/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "cvent",
+      "name": "Cvent",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/cvent/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "databricks",
+      "name": "Databricks",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/databricks/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "db2",
+      "name": "DB2",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/db2/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "docusign",
+      "name": "DocuSign",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/docusign/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "dropbox",
+      "name": "Dropbox",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/dropbox/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "dynamics365",
+      "name": "Dynamics 365",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/dynamics365/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.dynamics365.Dynamics365Driver",
+      "jar": "cdata.jdbc.dynamics365.jar",
+      "urlPrefix": "jdbc:dynamics365:",
+      "docs": "https://cdn.cdata.com/help/LJN/jdbc/",
+      "auth": [
+        {
+          "scheme": "AzureAD",
+          "managedBy": "driver",
+          "note": "Default. User-based Entra ID OAuth; interactive browser login, or on a headless machine InitiateOAuth=REFRESH with OAuthVerifier or a transferred OAuth settings file."
+        },
+        {
+          "scheme": "AzureServicePrincipal",
+          "managedBy": "driver",
+          "note": "Non-interactive. Needs AzureTenant, OAuthClientId, OAuthClientSecret of a custom Entra ID app; docs set InitiateOAuth=GETANDREFRESH."
+        },
+        {
+          "scheme": "AzureServicePrincipalCert",
+          "managedBy": "driver",
+          "note": "Non-interactive. Needs AzureTenant, OAuthClientId, OAuthJWTCert, OAuthJWTCertType; docs set InitiateOAuth=GETANDREFRESH."
+        },
+        {
+          "scheme": "AzureMSI",
+          "managedBy": "driver",
+          "note": "Managed Service Identity; only when running on an Azure VM. OAuthClientId selects a user-assigned identity."
+        }
+      ],
+      "template": {
+        "authScheme": "AzureServicePrincipal",
+        "connectionUrl": "jdbc:dynamics365:AuthScheme=AzureServicePrincipal;InitiateOAuth=GETANDREFRESH;OrganizationURL=${ENV:DYNAMICS365_ORGANIZATION_URL};Edition=${ENV:DYNAMICS365_EDITION};AzureTenant=${ENV:DYNAMICS365_AZURE_TENANT};OAuthSettingsLocation=/data/trino/cdata/dynamics365-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "DYNAMICS365_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "DYNAMICS365_OAUTH_CLIENT_SECRET",
+          "RTK": "CDATA_DYNAMICS365_RTK"
+        },
+        "env": {
+          "DYNAMICS365_ORGANIZATION_URL": "https://yourorg.crm.dynamics.com",
+          "DYNAMICS365_EDITION": "Sales",
+          "DYNAMICS365_AZURE_TENANT": "yourtenant.onmicrosoft.com"
+        },
+        "notes": [
+          "The documentation requires OrganizationURL and Edition for every connection; Edition defaults to FinOpsOnline.",
+          "Documented Edition values: CustomerService, FieldService, FinOpsOnline, FinOpsOnPremise, HumanResources, Marketing, ProjectOperations, Sales, Commerce. FinOpsOnPremise additionally requires ADFSServer.",
+          "The documentation requires a custom Entra ID service principal application (client secret) and, for non-FinOps editions, an application user created for it in the Power Platform environment.",
+          "AzureTenant accepts the tenant domain name or the directory (tenant) ID.",
+          "Dynamics 365 Business Central is a separate CData driver and is not covered by this one."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Table definitions are obtained dynamically from the Dynamics 365 OData service at connect time; metadata changes load on reconnect.",
+        "The shipped picklist/state/status metadata views are only available when Edition is CustomerService, FieldService, Marketing, ProjectOperations or Sales.",
+        "Pagesize, MaxRows, UseClientSidePaging and CrossCompany connection properties are listed in the docs."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate limits and default page size were not read.",
+        "The AuthScheme page lists AzureServicePrincipal and AzureServicePrincipalCert as possible values but only describes AzureAD and AzureMSI in its remarks; the service principal property sets come from the Establishing a Connection page.",
+        "Whether the driver actually writes OAuthSettingsLocation for the service principal flow is not stated."
+      ]
+    },
+    {
+      "id": "d365businesscentral",
+      "name": "Dynamics 365 Business Central",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/d365businesscentral/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "dynamicscrm",
+      "name": "Dynamics CRM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/dynamicscrm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "dynamicsnav",
+      "name": "Dynamics NAV",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/dynamicsnav/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "ebay",
+      "name": "eBay",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ebay/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.ebay.EbayDriver",
+      "jar": "cdata.jdbc.ebay.jar",
+      "urlPrefix": "jdbc:ebay:",
+      "docs": "https://cdn.cdata.com/help/BEN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "OAuth 2.0 with a custom app keyset (OAuthClientId = App ID, OAuthClientSecret = Cert ID, RuName). Interactive first login; headless via InitiateOAuth=REFRESH with pre-obtained OAuthAccessToken + OAuthRefreshToken, an OAuthVerifier, or a transferred OAuth settings file."
+        },
+        {
+          "scheme": "AuthNAuth",
+          "managedBy": "driver",
+          "note": "Default value. Legacy Auth'n'Auth: OAuthClientId, OAuthClientSecret, DevID and an Auth'n'Auth token in OAuthAccessToken obtained once through a browser; token expires after 18 months; some tables and views are not accessible."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth",
+        "connectionUrl": "jdbc:ebay:AuthScheme=OAuth;InitiateOAuth=REFRESH;SiteID=${ENV:EBAY_SITE_ID};UseSandbox=${ENV:EBAY_USE_SANDBOX};RuName=${ENV:EBAY_RU_NAME};OAuthSettingsLocation=/data/trino/cdata/ebay-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "EBAY_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "EBAY_OAUTH_CLIENT_SECRET",
+          "OAuthAccessToken": "EBAY_OAUTH_ACCESS_TOKEN",
+          "OAuthRefreshToken": "EBAY_OAUTH_REFRESH_TOKEN",
+          "RTK": "CDATA_EBAY_RTK"
+        },
+        "env": {
+          "EBAY_SITE_ID": "0",
+          "EBAY_USE_SANDBOX": "false",
+          "EBAY_RU_NAME": "My_Company-MyApp-PRD-abc123-def456"
+        },
+        "notes": [
+          "The access and refresh tokens must be obtained once on a machine with a browser (GetOAuthAuthorizationURL then GetOAuthAccessToken stored procedures); the code returned to the redirect URI is BASE64 encoded and must be decoded first.",
+          "With InitiateOAuth=REFRESH the driver saves OAuth values to OAuthSettingsLocation and refreshes the access token itself; the file location needs read and write permission for the driver.",
+          "AuthScheme default is AuthNAuth, so AuthScheme=OAuth must be set explicitly.",
+          "OAuthClientId is the App ID and OAuthClientSecret the Cert ID from the eBay keyset; SiteID defaults to 0 (U.S.).",
+          "Alternative without refresh: AuthScheme=AuthNAuth with DevID and an 18-month Auth'n'Auth token in OAuthAccessToken."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "The driver pushes supported filters to the eBay API and processes other filters client-side.",
+        "With AuthNAuth some tables and views cannot be accessed (docs page 'AuthNAuth Limitations').",
+        "SiteID selects the eBay site (default 0, U.S.); UseSandbox switches to a sandbox account.",
+        "A separate driver exists for eBay Analytics (help code JJN); it is not covered here."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Whether the refresh works when each Trino node has its own copy of the OAuth settings file is not documented",
+        "Required OAuth scopes (Scope property) not read",
+        "'AuthNAuth Limitations' page not read",
+        "API rate limits and throttling behaviour not found on the pages read"
+      ]
+    },
+    {
+      "id": "ebayanalytics",
+      "name": "eBay Analytics",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ebayanalytics/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "elasticsearch",
+      "name": "Elasticsearch",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/elasticsearch/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "email",
+      "name": "Email",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/email/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "enterprisedb",
+      "name": "EnterpriseDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/enterprisedb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "epicorkinetic",
+      "name": "Epicor Kinetic",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/epicorkinetic/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "exact",
+      "name": "Exact Online",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/exact/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "excel",
+      "name": "Excel",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/excel/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "excelonline",
+      "name": "Excel Online",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/excelonline/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "facebook",
+      "name": "Facebook",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/facebook/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "facebookads",
+      "name": "Facebook Ads",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/facebookads/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.facebookads.FacebookAdsDriver",
+      "jar": "cdata.jdbc.facebookads.jar",
+      "urlPrefix": "jdbc:facebookads:",
+      "docs": "https://cdn.cdata.com/help/HRN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth (no AuthScheme property)",
+          "managedBy": "driver",
+          "note": "Only method. Desktop: InitiateOAuth=GETANDREFRESH opens a browser. Headless: authenticate elsewhere, then InitiateOAuth=REFRESH with OAuthVerifier or a copied OAuthSettingsLocation file. Embedded OAuth app available; custom app uses OAuthClientId/OAuthClientSecret/CallbackURL."
+        },
+        {
+          "scheme": "OAuth access token (InitiateOAuth=OFF)",
+          "managedBy": "driver",
+          "note": "Web flow: set OAuthAccessToken obtained via GetOAuthAccessToken; must be re-obtained when it expires."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth (InitiateOAuth=REFRESH with transferred OAuth settings file)",
+        "connectionUrl": "jdbc:facebookads:InitiateOAuth=REFRESH;OAuthSettingsLocation=/data/trino/cdata/facebookads-oauth.txt;AccountId=${ENV:FACEBOOK_ADS_ACCOUNT_ID};Timeout=60",
+        "connectionProperties": {
+          "RTK": "CDATA_FACEBOOKADS_RTK"
+        },
+        "env": {
+          "FACEBOOK_ADS_ACCOUNT_ID": "act_123456"
+        },
+        "notes": [
+          "One-time interactive step is unavoidable: on a machine with a browser connect with InitiateOAuth=GETANDREFRESH and OAuthSettingsLocation set, then copy the generated settings file to /data/trino/cdata/facebookads-oauth.txt (or exchange an OAuthVerifier on the server).",
+          "The settings file must be readable and writable by the driver so it can refresh the token.",
+          "A custom OAuth app is optional for the headless flow; if one is used, also pass OAuthClientId and OAuthClientSecret as connection properties.",
+          "AccountId is optional; if unset the first ad account returned is used. The Target connection property takes precedence over it.",
+          "No AuthScheme and no Readonly connection property are documented."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Many ad views require a Target (e.g. WHERE Target = 'act_123456'); otherwise the Target property, then AccountId, then the first account is used.",
+        "AdInsights/AdInsightsActions take DateStart/DateEnd or DatePreset, plus TimeIncrement (default 'monthly') and Level (ad, adset, campaign, account).",
+        "Base views default to all-time data in one row; predefined '...report' views default to a daily breakdown.",
+        "Pagesize: maximum tends to be about 100 per page; lower it if Facebook asks for less data."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "No non-interactive auth (API key, client credentials, service account) is documented; first login needs a browser.",
+        "Docs do not state how long the stored token stays refreshable; the web-flow text says to call GetOAuthAccessToken again on expiry.",
+        "AccountId value format is not stated on its property page; the 'act_' example comes from the Target examples.",
+        "Rate limits not documented on the pages read. Not tested against a live driver."
+      ]
+    },
+    {
+      "id": "fhir",
+      "name": "FHIR",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/fhir/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "freshdesk",
+      "name": "Freshdesk",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/freshdesk/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.freshdesk.FreshDeskDriver",
+      "jar": "cdata.jdbc.freshdesk.jar",
+      "urlPrefix": "jdbc:freshdesk:",
+      "docs": "https://cdn.cdata.com/help/GFN/jdbc/",
+      "auth": [
+        {
+          "scheme": "APIKey",
+          "managedBy": "driver",
+          "note": "Driver has no AuthScheme property. 'Freshdesk makes use of basic authentication': set Domain and APIKey. Non-interactive."
+        }
+      ],
+      "template": {
+        "authScheme": "APIKey",
+        "connectionUrl": "jdbc:freshdesk:Domain=${ENV:FRESHDESK_DOMAIN};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "APIKey": "FRESHDESK_API_KEY",
+          "RTK": "CDATA_FRESHDESK_RTK"
+        },
+        "env": {
+          "FRESHDESK_DOMAIN": "domainValue"
+        },
+        "notes": [
+          "Domain is the subdomain only: for https://{domainValue}.freshdesk.com use Domain=domainValue.",
+          "The API key is in the Freshdesk support portal under Profile Settings.",
+          "There is no AuthScheme property for this driver; do not add one."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Tables are statically defined (Tickets, Conversations, Agents, and more).",
+        "With TicketStats=true all ticket requests go to the 'List all' endpoint, which only returns tickets created in the last 30 days unless FetchTicketsUpdatedSince is set to a date.",
+        "IncludeCustomObjects, TicketsOrderByField/TicketsOrderByType and IgnoreSurplusResults properties exist (listed; pages not read).",
+        "pg_jars.htm also lists the license file cdata.jdbc.freshdesk.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate limits and page size not read (no Pagesize property is listed).",
+        "Whether the 30-day ticket window also applies when TicketStats=false was not verified.",
+        "Timeout/Readonly defaults not read (presence only)."
+      ]
+    },
+    {
+      "id": "ftp",
+      "name": "FTP",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ftp/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "github",
+      "name": "GitHub",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/github/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "gmail",
+      "name": "Gmail",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/gmail/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "dfp",
+      "name": "Google Ad Manager",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/dfp/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "adwords",
+      "name": "Google Ads",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/adwords/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.googleads.GoogleAdsDriver",
+      "jar": "cdata.jdbc.googleads.jar",
+      "urlPrefix": "jdbc:googleads:",
+      "docs": "https://cdn.cdata.com/help/DZN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Default. User account; desktop flow opens a browser (InitiateOAuth=GETANDREFRESH). Headless: InitiateOAuth=REFRESH with OAuthVerifier or a transferred OAuthSettingsLocation file. Embedded OAuth app available; custom app needs OAuthClientId/OAuthClientSecret."
+        },
+        {
+          "scheme": "OAuthPKCE",
+          "managedBy": "driver",
+          "note": "User account with PKCE; InitiateOAuth=GETANDREFRESH, optional PKCEVerifier; interactive browser login."
+        },
+        {
+          "scheme": "OAuthJWT",
+          "managedBy": "driver",
+          "note": "Service account, non-interactive. OAuthJWTCertType=GOOGLEJSON + OAuthJWTCert=<path to .json>, or PFXFILE + OAuthJWTIssuer (+OAuthJWTCertPassword). OAuthJWTSubject = email of user to impersonate (domain-wide delegation)."
+        },
+        {
+          "scheme": "GCPInstanceAccount",
+          "managedBy": "driver",
+          "note": "Service account tied to a GCP virtual machine; only when running on GCP."
+        },
+        {
+          "scheme": "AWSWorkloadIdentity",
+          "managedBy": "driver",
+          "note": "Workload Identity Federation via AWS; uses AWSWorkloadIdentityConfig, WorkloadPoolId, WorkloadProjectId, WorkloadProviderId."
+        },
+        {
+          "scheme": "AzureWorkloadIdentity",
+          "managedBy": "driver",
+          "note": "Workload Identity Federation via Azure; uses AzureWorkloadIdentityConfig and the Workload* properties."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthJWT",
+        "connectionUrl": "jdbc:googleads:AuthScheme=OAuthJWT;InitiateOAuth=GETANDREFRESH;OAuthJWTCertType=GOOGLEJSON;OAuthJWTCert=/data/trino/cdata/adwords-service-account.json;OAuthJWTSubject=${ENV:GOOGLE_ADS_JWT_SUBJECT};ClientCustomerId=${ENV:GOOGLE_ADS_CLIENT_CUSTOMER_ID};OAuthSettingsLocation=/data/trino/cdata/adwords-oauth.txt;Timeout=60",
+        "connectionProperties": {
+          "DeveloperToken": "GOOGLE_ADS_DEVELOPER_TOKEN",
+          "RTK": "CDATA_ADWORDS_RTK"
+        },
+        "env": {
+          "GOOGLE_ADS_JWT_SUBJECT": "user@example.com",
+          "GOOGLE_ADS_CLIENT_CUSTOMER_ID": "1234567890"
+        },
+        "notes": [
+          "DeveloperToken and ClientCustomerId are required before any auth properties; a developer token pending approval only works against a test manager account.",
+          "Docs set InitiateOAuth=GETANDREFRESH for the OAuthJWT (JSON key) flow; no browser is involved for a service account.",
+          "OAuthJWTSubject: docs say the service account should be part of a Google Workspace domain with delegation enabled, and the value is the email of the user whose data you access.",
+          "ClientCustomerId accepts a comma-separated list or 'All'; must be lowest-level (non-MCC) ids. If access is inherited only through a manager account, ManagerId is also required (not in template).",
+          "No Readonly connection property is documented; the data model is views plus stored procedures."
+        ]
+      },
+      "dependencies": [
+        "Google service-account JSON key file at the OAuthJWTCert path"
+      ],
+      "notes": [
+        "Data model is read-only views: base views (default: all-time data aggregated to one row) and predefined '...report' views (default: all time, daily breakdown).",
+        "Date ranges are filtered in WHERE on the Date field (=, <, >, BETWEEN); week/month/quarter fields must equal the first day of the period.",
+        "Filter by CustomerId in WHERE to query specific accounts; this overrides the ClientCustomerId connection property.",
+        "Custom report views are created with the CreateReportSchema stored procedure."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate limits and page size are not documented on the pages read (no Pagesize property listed).",
+        "Docs describe OAuthJWTSubject as needed for the JSON-key flow but mark it optional in the PFX flow; whether a service account without domain-wide delegation works was not verified.",
+        "Not tested against a live driver."
+      ]
+    },
+    {
+      "id": "ganalytics",
+      "name": "Google Analytics",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ganalytics/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.googleanalytics.GoogleAnalyticsDriver",
+      "jar": "cdata.jdbc.googleanalytics.jar",
+      "urlPrefix": "jdbc:googleanalytics:",
+      "docs": "https://cdn.cdata.com/help/DAN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Default. User account; desktop flow opens a browser. Headless: InitiateOAuth=REFRESH with OAuthVerifier or a transferred OAuthSettingsLocation file. Embedded OAuth app available."
+        },
+        {
+          "scheme": "OAuthJWT",
+          "managedBy": "driver",
+          "note": "Service account, non-interactive. OAuthJWTCertType=GOOGLEJSON + OAuthJWTCert=<path to .json> (OAuthJWTSubject optional), or PFXFILE + OAuthJWTIssuer."
+        },
+        {
+          "scheme": "GCPInstanceAccount",
+          "managedBy": "driver",
+          "note": "Service account tied to a GCP virtual machine; only when running on GCP."
+        },
+        {
+          "scheme": "AWSWorkloadIdentity",
+          "managedBy": "driver",
+          "note": "Workload Identity Federation via AWS (AWSWorkloadIdentityConfig, Workload* properties)."
+        },
+        {
+          "scheme": "AzureWorkloadIdentity",
+          "managedBy": "driver",
+          "note": "Workload Identity Federation via Azure (AzureWorkloadIdentityConfig, Workload* properties)."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthJWT",
+        "connectionUrl": "jdbc:googleanalytics:AuthScheme=OAuthJWT;InitiateOAuth=GETANDREFRESH;OAuthJWTCertType=GOOGLEJSON;OAuthJWTCert=/data/trino/cdata/ganalytics-service-account.json;Schema=GoogleAnalytics4;PropertyId=${ENV:GOOGLE_ANALYTICS_PROPERTY_ID};OAuthSettingsLocation=/data/trino/cdata/ganalytics-oauth.txt;Timeout=60",
+        "connectionProperties": {
+          "RTK": "CDATA_GANALYTICS_RTK"
+        },
+        "env": {
+          "GOOGLE_ANALYTICS_PROPERTY_ID": "123456789"
+        },
+        "notes": [
+          "Schema has a single documented value, GoogleAnalytics4 (also the default).",
+          "PropertyId selects the GA4 property; if omitted the first one returned is used. Values can be read from the Properties table.",
+          "Docs set InitiateOAuth=GETANDREFRESH for the OAuthJWT (JSON key) flow; OAuthJWTSubject is optional and only for domain-wide delegation.",
+          "No Readonly connection property is documented.",
+          "The only secret is the service-account JSON key file on disk; nothing but RTK is passed as a connection property."
+        ]
+      },
+      "dependencies": [
+        "Google service-account JSON key file at the OAuthJWTCert path"
+      ],
+      "notes": [
+        "Strict limit of nine dimensions and 10 metrics per query unless a view page says otherwise.",
+        "Base views default to all-time data aggregated to one row; predefined '...report' views default to a daily breakdown; docs also note the default time interval for views is 30 days.",
+        "Date ranges: filter on Date (or StartDate/EndDate as in the doc examples); DefaultStartDate/DefaultEndDate connection properties apply to all queries unless overridden.",
+        "Pagesize default is 10000."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "API quota / rate limits are not documented on the pages read.",
+        "Docs' service-account setup walks through enabling domain-wide delegation; whether plain property-level access for the service account suffices was not verified.",
+        "Not tested against a live driver."
+      ]
+    },
+    {
+      "id": "googlecalendar",
+      "name": "Google Calendar",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/googlecalendar/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "doubleclick",
+      "name": "Google Campaign Manager 360",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/doubleclick/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "googlecloudstorage",
+      "name": "Google Cloud Storage",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/googlecloudstorage/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "googlecontacts",
+      "name": "Google Contacts",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/googlecontacts/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "googledirectory",
+      "name": "Google Directory",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/googledirectory/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "googledrive",
+      "name": "Google Drive",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/googledrive/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "googlesearch",
+      "name": "Google Search",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/googlesearch/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "gsheets",
+      "name": "Google Sheets",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/gsheets/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "googlespanner",
+      "name": "Google Spanner",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/googlespanner/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "graphql",
+      "name": "GraphQL",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/graphql/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "greenhouse",
+      "name": "Greenhouse",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/greenhouse/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "greenplum",
+      "name": "Greenplum",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/greenplum/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "hbase",
+      "name": "HBase",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/hbase/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "domino",
+      "name": "HCL Domino",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/domino/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "hdfs",
+      "name": "HDFS",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/hdfs/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "highrise",
+      "name": "Highrise",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/highrise/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "hive",
+      "name": "Hive",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/hive/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "hubdb",
+      "name": "HubDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/hubdb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "hubspot",
+      "name": "HubSpot",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/hubspot/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.hubspot.HubSpotDriver",
+      "jar": "cdata.jdbc.hubspot.jar",
+      "urlPrefix": "jdbc:hubspot:",
+      "docs": "https://cdn.cdata.com/help/DHN/jdbc/",
+      "auth": [
+        {
+          "scheme": "PrivateAppToken",
+          "managedBy": "driver",
+          "note": "Access token of a HubSpot private app"
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Authorization code grant; needs a browser once, then a refresh token"
+        }
+      ],
+      "template": {
+        "authScheme": "PrivateAppToken",
+        "connectionUrl": "jdbc:hubspot:AuthScheme=PrivateAppToken;Timeout=60",
+        "connectionProperties": {
+          "PrivateAppToken": "HUBSPOT_PRIVATE_APP_TOKEN",
+          "RTK": "CDATA_HUBSPOT_RTK"
+        },
+        "env": {},
+        "notes": []
+      },
+      "dependencies": [],
+      "notes": [
+        "API version is selected with the Schema property; HubSpot, HubSpotV3 and HubSpotV4 are marked deprecated",
+        "MaxThreads default 5"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected"
+    },
+    {
+      "id": "ibmcloudobjectstorage",
+      "name": "IBM Cloud Object Storage",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ibmcloudobjectstorage/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "ibminformix",
+      "name": "IBM Informix",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ibminformix/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "impala",
+      "name": "Impala",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/impala/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "inforfsm",
+      "name": "Infor FSM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/inforfsm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "instagram",
+      "name": "Instagram",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/instagram/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "jdedwards",
+      "name": "JD Edwards",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/jdedwards/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "bridge",
+      "name": "JDBC-ODBC Bridge",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/bridge/jdbc/jdbc/",
+      "status": "blocked",
+      "blockedBy": "Not a data source: a bridge to native ODBC drivers, which a Trino plugin cannot use"
+    },
+    {
+      "id": "jira",
+      "name": "Jira",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/jira/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.jira.JIRADriver",
+      "jar": "cdata.jdbc.jira.jar",
+      "urlPrefix": "jdbc:jira:",
+      "docs": "https://cdn.cdata.com/help/BJN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Default. Jira 3LO OAuth 2.0; browser login, or headless via OAuthVerifier / copied OAuthSettingsLocation file with InitiateOAuth=REFRESH. Cloud and Data Center."
+        },
+        {
+          "scheme": "APIToken",
+          "managedBy": "driver",
+          "note": "User + APIToken. Jira Cloud only. Non-interactive."
+        },
+        {
+          "scheme": "PAT",
+          "managedBy": "driver",
+          "note": "Personal Access Token in PAT property. Jira Data Center only. Non-interactive."
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "User + Password. Jira Data Center only."
+        },
+        {
+          "scheme": "LDAP",
+          "managedBy": "driver",
+          "note": "User + Password of an LDAP user. Jira Data Center only."
+        },
+        {
+          "scheme": "Crowd",
+          "managedBy": "driver",
+          "note": "Crowd SSO: User, Password, SSOLoginURL, SSOAppName, SSOAppPassword, SSOExchangeURL."
+        },
+        {
+          "scheme": "Okta",
+          "managedBy": "driver",
+          "note": "Okta SSO: User, Password, SSOLoginURL, SSOExchangeURL; MFA via SSOProperties."
+        },
+        {
+          "scheme": "Anonymous",
+          "managedBy": "driver",
+          "note": "No credentials; Data Center public endpoints only; docs say also set Timezone."
+        }
+      ],
+      "template": {
+        "authScheme": "APIToken",
+        "connectionUrl": "jdbc:jira:AuthScheme=APIToken;URL=${ENV:JIRA_URL};User=${ENV:JIRA_USER};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "APIToken": "JIRA_API_TOKEN",
+          "RTK": "CDATA_JIRA_RTK"
+        },
+        "env": {
+          "JIRA_URL": "https://yoursitename.atlassian.net",
+          "JIRA_USER": "admin@example.com"
+        },
+        "notes": [
+          "APIToken scheme is 'only available in Jira Cloud'; for Jira Data Center use AuthScheme=PAT with the PAT property instead.",
+          "APITokenType defaults to Basic, which requires both User and APIToken.",
+          "AuthScheme must be set explicitly: its default is OAuth."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two data models: Jira Cloud schema and Jira (Data Center) schema; Issues is a table, e.g. Dashboards a view.",
+        "Pagesize default 5000 (max results requested per page).",
+        "RateLimitTimeout default 120: driver retries on Jira rate limit until this elapses, then errors; docs mention point-based limits that may reset hourly.",
+        "Custom fields are controlled by IncludeCustomFields (property listed; details not read).",
+        "pg_jars.htm also lists the license file cdata.jdbc.jira.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Default value of Timeout and Readonly pages not read (only their presence in Connection.htm).",
+        "IncludeCustomFields default and per-table required filters not read.",
+        "Unit of RateLimitTimeout not stated on the page read."
+      ]
+    },
+    {
+      "id": "jiraassets",
+      "name": "Jira Assets",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/jiraassets/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "json",
+      "name": "JSON",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/json/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "kafka",
+      "name": "Kafka",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/kafka/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "kintone",
+      "name": "Kintone",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/kintone/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "klaviyo",
+      "name": "Klaviyo",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/klaviyo/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.klaviyo.KlaviyoDriver",
+      "jar": "cdata.jdbc.klaviyo.jar",
+      "urlPrefix": "jdbc:klaviyo:",
+      "docs": "https://cdn.cdata.com/help/KXN/jdbc/",
+      "auth": [
+        {
+          "scheme": "APIKey",
+          "managedBy": "driver",
+          "note": "Default. Private API key in APIKey; needs at least 'Accounts: Read' access for a successful test connection. Non-interactive."
+        },
+        {
+          "scheme": "OAuthPKCE",
+          "managedBy": "driver",
+          "note": "Custom OAuth app required: InitiateOAuth=GETANDREFRESH with OAuthClientId, optional OAuthClientSecret, CallbackURL; interactive browser login (headless via OAuthVerifier+PKCEVerifier or copied settings file)."
+        }
+      ],
+      "template": {
+        "authScheme": "APIKey",
+        "connectionUrl": "jdbc:klaviyo:AuthScheme=APIKey;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "APIKey": "KLAVIYO_API_KEY",
+          "RTK": "CDATA_KLAVIYO_RTK"
+        },
+        "env": {},
+        "notes": [
+          "Create a Private API Key in Klaviyo; the key is shown only once. Grant read access to the objects to be queried ('Accounts: Read' is the documented minimum for the test connection).",
+          "Schema selects the Klaviyo API revision: Klaviyo20260115 (default) or Klaviyo20250415 (deprecated).",
+          "Readonly=true allows only SELECT; INSERT/UPDATE/DELETE and stored procedures fail."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Common tables: Profiles, Events, Campaigns, CampaignStats, Lists, Segments, Metrics, Flows, Templates, CatalogItems.",
+        "Only system fields are exposed by default; IncludeCustomFields=true scans RowScanDepth records to detect custom fields (RowScanDepth=0 scans all and may hurt performance).",
+        "ListDynamicViews=true exposes each list and segment as List_{ListName} / Segment_{SegmentName} views."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "No Pagesize property is listed; page size and rate limits are not documented on the pages read.",
+        "Per-table required filters (e.g. for CampaignStats) were not read.",
+        "Not tested against a live driver."
+      ]
+    },
+    {
+      "id": "lakebase",
+      "name": "Lakebase",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/lakebase/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "ldap",
+      "name": "LDAP",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ldap/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "linear",
+      "name": "Linear",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/linear/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "linkedin",
+      "name": "LinkedIn",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/linkedin/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "linkedinads",
+      "name": "LinkedIn Ads",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/linkedinads/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.linkedinads.LinkedInAdsDriver",
+      "jar": "cdata.jdbc.linkedinads.jar",
+      "urlPrefix": "jdbc:linkedinads:",
+      "docs": "https://cdn.cdata.com/help/EBN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth (no AuthScheme property)",
+          "managedBy": "driver",
+          "note": "Only method ('supports OAuth authentication only'). Desktop: InitiateOAuth=GETANDREFRESH opens a browser. Headless: InitiateOAuth=REFRESH with OAuthVerifier or a copied OAuthSettingsLocation file. Embedded app available; custom app uses OAuthClientId/OAuthClientSecret/CallbackURL."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth (InitiateOAuth=REFRESH with pre-obtained refresh token)",
+        "connectionUrl": "jdbc:linkedinads:InitiateOAuth=REFRESH;OAuthSettingsLocation=/data/trino/cdata/linkedinads-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "LINKEDIN_ADS_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "LINKEDIN_ADS_OAUTH_CLIENT_SECRET",
+          "OAuthRefreshToken": "LINKEDIN_ADS_OAUTH_REFRESH_TOKEN",
+          "RTK": "CDATA_LINKEDINADS_RTK"
+        },
+        "env": {},
+        "notes": [
+          "The refresh token must be obtained once, interactively, with a custom OAuth app (GetOAuthAuthorizationURL then GetOAuthAccessToken).",
+          "With InitiateOAuth=REFRESH the driver uses OAuthRefreshToken to get an access token, then saves updated tokens to OAuthSettingsLocation and uses those on later connections; the file must be writable.",
+          "Documented alternative: authenticate on a machine with a browser and copy its OAuth settings file to the OAuthSettingsLocation path; then OAuthRefreshToken is not needed (and OAuthClientId/OAuthClientSecret only for a custom app).",
+          "Readonly=true allows only SELECT."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Product is named 'LinkedIn Marketing Solutions' in the docs; data is modeled as tables, views and stored procedures.",
+        "Supported filters are pushed to the API; other filters are processed client-side in the driver.",
+        "Views include Analytics (account/campaign/creative performance), AdFormResponses, AudienceCount, BudgetPricing.",
+        "Pagesize default is 100."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "No non-interactive auth is documented; first authorization needs a browser.",
+        "The headless section of the connection page only describes the verifier and settings-file options; use of OAuthRefreshToken with REFRESH comes from the OAuthRefreshToken property page.",
+        "Refresh-token lifetime, required filters for Analytics and rate limits were not read. Not tested against a live driver."
+      ]
+    },
+    {
+      "id": "mailchimp",
+      "name": "MailChimp",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/mailchimp/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.mailchimp.MailChimpDriver",
+      "jar": "cdata.jdbc.mailchimp.jar",
+      "urlPrefix": "jdbc:mailchimp:",
+      "docs": "https://cdn.cdata.com/help/CMN/jdbc/",
+      "auth": [
+        {
+          "scheme": "APIKey",
+          "managedBy": "driver",
+          "note": "Default. Set APIKey (Account > Extras > API Keys); grants full access to the account. Non-interactive."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Custom OAuth app: InitiateOAuth=GETANDREFRESH with OAuthClientId, OAuthClientSecret, CallbackURL; interactive browser login (headless via OAuthVerifier or copied settings file)."
+        },
+        {
+          "scheme": "Transactional API key (Schema=Transactional)",
+          "managedBy": "driver",
+          "note": "For the Mailchimp Transactional (Mandrill) API: set TransactionalAPIKey and Schema=Transactional. Non-interactive."
+        }
+      ],
+      "template": {
+        "authScheme": "APIKey",
+        "connectionUrl": "jdbc:mailchimp:AuthScheme=APIKey;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "APIKey": "MAILCHIMP_API_KEY",
+          "RTK": "CDATA_MAILCHIMP_RTK"
+        },
+        "env": {},
+        "notes": [
+          "APIKey is the only credential needed; Datacenter defaults to None, in which case the driver detects the data center automatically.",
+          "Schema defaults to MailChimp (Marketing API); Transactional is a separate schema that needs TransactionalAPIKey instead.",
+          "Readonly=true allows only SELECT; INSERT/UPDATE/DELETE and stored procedures fail."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two schemas: MailChimp (Marketing API: Campaigns, Lists, ListMembers, Reports, Ecommerce*) and Transactional.",
+        "Supported filters are pushed to the Mailchimp API; other filters are processed client-side.",
+        "ListActivity exposes at most 180 days of daily aggregated activity.",
+        "Pagesize default is 1000."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate limits and per-table required filters were not read.",
+        "Not tested against a live driver."
+      ]
+    },
+    {
+      "id": "mariadb",
+      "name": "MariaDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/mariadb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "marketo",
+      "name": "Marketo",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/marketo/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.marketo.MarketoDriver",
+      "jar": "cdata.jdbc.marketo.jar",
+      "urlPrefix": "jdbc:marketo:",
+      "docs": "https://cdn.cdata.com/help/DKN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth client credentials (no AuthScheme property)",
+          "managedBy": "driver",
+          "note": "Only method. Requires URL (REST API endpoint), OAuthClientId and OAuthClientSecret from a Marketo Custom Service (LaunchPoint). Non-interactive."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth client credentials (Custom Service)",
+        "connectionUrl": "jdbc:marketo:URL=${ENV:MARKETO_URL};InitiateOAuth=GETANDREFRESH;OAuthSettingsLocation=/data/trino/cdata/marketo-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "MARKETO_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "MARKETO_OAUTH_CLIENT_SECRET",
+          "RTK": "CDATA_MARKETO_RTK"
+        },
+        "env": {
+          "MARKETO_URL": "https://123-abc-456.mktorest.com/"
+        },
+        "notes": [
+          "URL is the REST API service URL from Admin -> Integration -> Web Services -> REST API (e.g. https://123-abc-456.mktorest.com/ or .../rest).",
+          "OAuthClientId/OAuthClientSecret come from Admin -> LaunchPoint -> the custom service -> View Details; creating the service needs an Admin user and an API-access role.",
+          "InitiateOAuth=GETANDREFRESH is the documented default for this driver; it is written out so the token cache location is explicit.",
+          "Readonly=true allows only SELECT; stored procedures (including Bulk API export procedures) then fail."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Leads, Companies, Opportunities, CustomObjects, CustomActivities, ProgramMembers and similar tables are dynamic: the actual model is read from the Marketo instance.",
+        "Activities views (Activities_NewLead etc.) retrieve activities after a specific datetime.",
+        "UseBulkAPI defaults to False (values Auto, True, False); the data model may differ when the Bulk API is used.",
+        "Pagesize default is 300; MaxThreads (concurrent requests) default is 2."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Marketo API daily quota / rate limits are not documented on the pages read.",
+        "No SOAP schema or AuthScheme property exists in the current build's property list (older builds had SOAP).",
+        "Not tested against a live driver."
+      ]
+    },
+    {
+      "id": "marklogic",
+      "name": "MarkLogic",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/marklogic/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "bingads",
+      "name": "Microsoft Ads",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/bingads/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "dataverse",
+      "name": "Microsoft Dataverse",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/dataverse/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "azureactivedirectory",
+      "name": "Microsoft Entra ID",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/azureactivedirectory/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "exchange",
+      "name": "Microsoft Exchange",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/exchange/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "onedrive",
+      "name": "Microsoft OneDrive",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/onedrive/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "msplanner",
+      "name": "Microsoft Planner",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/msplanner/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "msteams",
+      "name": "Microsoft Teams",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/msteams/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "monday",
+      "name": "Monday.com",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/monday/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.monday.MondayDriver",
+      "jar": "cdata.jdbc.monday.jar",
+      "urlPrefix": "jdbc:monday:",
+      "docs": "https://cdn.cdata.com/help/MON/jdbc/",
+      "auth": [
+        {
+          "scheme": "Token",
+          "managedBy": "driver",
+          "note": "Default. APIToken = personal API token (GraphQL API) or AuditLog API token (AuditLog API; also needs Schema=AuditLog and URL). Non-interactive."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "OAuth 2.0 with a custom OAuth app (OAuthClientId, OAuthClientSecret); browser login, or headless via OAuthVerifier / copied settings file with InitiateOAuth=REFRESH."
+        }
+      ],
+      "template": {
+        "authScheme": "Token",
+        "connectionUrl": "jdbc:monday:AuthScheme=Token;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "APIToken": "MONDAY_API_TOKEN",
+          "RTK": "CDATA_MONDAY_RTK"
+        },
+        "env": {},
+        "notes": [
+          "APIToken is the personal API token (Administration > Connections > API, or Developers > My access tokens).",
+          "The URL property (https://{accountName}.monday.com/) is only required when Schema is set to AuditLog, which needs an AuditLog API token and an enterprise subscription.",
+          "Product name in the docs is 'Monday' (cdata.jdbc.monday.jar, jdbc:monday:)."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Schemas: 'Information' (account-level), 'AuditLog', and one schema per workspace named after the workspace ('Main workspace' for older accounts); the Schema property restricts listing to one.",
+        "MaxPointsPerCall default 100000: driver keeps each API call at or below this many Monday complexity points where possible.",
+        "Documented Monday limits: 5,000,000 points per query; personal tokens 10,000,000 points/minute (1,000,000 for trial/free); OAuth 5,000,000 points/minute.",
+        "Selecting only needed columns reduces API call complexity.",
+        "pg_jars.htm also lists the license file cdata.jdbc.monday.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Page-size defaults not read (GraphQL page sizes are computed by the driver; tunable via pageSizeWeights/pageSizes).",
+        "Timeout/Readonly defaults not read (presence only)."
+      ]
+    },
+    {
+      "id": "mongodb",
+      "name": "MongoDB",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/mongodb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "myobaccountright",
+      "name": "MYOB AccountRight",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/myobaccountright/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "mysql",
+      "name": "MySQL",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/mysql/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "ncino",
+      "name": "nCino",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ncino/",
+      "status": "listed"
+    },
+    {
+      "id": "neo4j",
+      "name": "Neo4J",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/neo4j/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "netsuite",
+      "name": "NetSuite",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/netsuite/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.netsuite.NetSuiteDriver",
+      "jar": "cdata.jdbc.netsuite.jar",
+      "urlPrefix": "jdbc:netsuite:",
+      "docs": "https://cdn.cdata.com/help/DNN/jdbc/",
+      "auth": [
+        {
+          "scheme": "Token",
+          "managedBy": "driver",
+          "note": "Token-based authentication: consumer key and secret, token id and secret"
+        },
+        {
+          "scheme": "OAuthJWT",
+          "managedBy": "driver",
+          "note": "OAuth 2.0 client credentials with a signed JWT; SuiteQL schema only"
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Authorization code grant; SuiteQL schema only"
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "Deprecated"
+        }
+      ],
+      "template": {
+        "authScheme": "Token",
+        "connectionUrl": "jdbc:netsuite:AccountId=${ENV:NETSUITE_ACCOUNT_ID};Schema=SuiteQL;AuthScheme=Token;Readonly=true",
+        "connectionProperties": {
+          "OAuthClientId": "NETSUITE_CONSUMER_KEY",
+          "OAuthClientSecret": "NETSUITE_CONSUMER_SECRET",
+          "OAuthAccessToken": "NETSUITE_TOKEN_ID",
+          "OAuthAccessTokenSecret": "NETSUITE_TOKEN_SECRET",
+          "RTK": "CDATA_NETSUITE_RTK"
+        },
+        "env": {
+          "NETSUITE_ACCOUNT_ID": "XABC123456"
+        },
+        "notes": []
+      },
+      "dependencies": [],
+      "notes": [
+        "Schema SuiteQL is read-only with server-side joins and aggregation; SuiteTalk (driver default) is slower and joins client-side",
+        "Timeout default is 300 seconds and applies to the whole operation",
+        "The role needs the SOAP and REST web services permissions"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected"
+    },
+    {
+      "id": "odata",
+      "name": "OData",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/odata/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "odoo",
+      "name": "Odoo",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/odoo/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "office365",
+      "name": "Office 365",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/office365/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "okta",
+      "name": "Okta",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/okta/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "onenote",
+      "name": "OneNote",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/onenote/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "openaiadmin",
+      "name": "OpenAI Administration",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/openaiadmin/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "oracledb",
+      "name": "Oracle",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/oracledb/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "eloqua",
+      "name": "Oracle Eloqua",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/eloqua/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "eloquareporting",
+      "name": "Oracle Eloqua Reporting",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/eloquareporting/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "oracleerp",
+      "name": "Oracle Financials Cloud",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/oracleerp/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "oraclehcm",
+      "name": "Oracle HCM Cloud",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/oraclehcm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "oraclehealth",
+      "name": "Oracle Health",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/oraclehealth/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "oraclesalescloud",
+      "name": "Oracle Sales",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/oraclesalescloud/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "oraclescm",
+      "name": "Oracle SCM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/oraclescm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "oracleservicecloud",
+      "name": "Oracle Service Cloud",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/oracleservicecloud/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "outreach",
+      "name": "Outreach.io",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/outreach/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "parquet",
+      "name": "Parquet",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/parquet/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "paylocity",
+      "name": "Paylocity",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/paylocity/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "paypal",
+      "name": "PayPal",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/paypal/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.paypal.PayPalDriver",
+      "jar": "cdata.jdbc.paypal.jar",
+      "urlPrefix": "jdbc:paypal:",
+      "docs": "https://cdn.cdata.com/help/BPN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuthClient",
+          "managedBy": "driver",
+          "note": "Default value. REST API. OAuth using the client credentials grant type: OAuthClientId + OAuthClientSecret of a custom PayPal app, with InitiateOAuth."
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "SOAP (Classic) API, documented as deprecated: User, Password and Signature API credentials; non-interactive."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthClient",
+        "connectionUrl": "jdbc:paypal:AuthScheme=OAuthClient;Schema=REST;InitiateOAuth=GETANDREFRESH;UseSandbox=${ENV:PAYPAL_USE_SANDBOX};OAuthSettingsLocation=/data/trino/cdata/paypal-oauth.txt;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "PAYPAL_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "PAYPAL_OAUTH_CLIENT_SECRET",
+          "RTK": "CDATA_PAYPAL_RTK"
+        },
+        "env": {
+          "PAYPAL_USE_SANDBOX": "false"
+        },
+        "notes": [
+          "No Readonly property is listed for this driver, so the URL does not set it.",
+          "The AuthScheme page describes OAuthClient as OAuth using the client credentials grant type; the documented example URL is Schema=REST;InitiateOAuth=GETANDREFRESH;OAuthClientId=...;OAuthClientSecret=...;UseSandbox=true.",
+          "OAuthClientId and OAuthClientSecret come from a custom OAuth application registered with PayPal.",
+          "Set UseSandbox to True only with Sandbox credentials.",
+          "The driver writes OAuth values to OAuthSettingsLocation; the location must be readable and writable by the driver."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two schemas selected by the Schema property: REST (default) and SOAP (deprecated Classic API).",
+        "The REST API lists only transactions and actions made via the REST API; it excludes those made in the UI or via the SOAP API.",
+        "The SOAP API has full transaction information (UI, REST and SOAP) but needs AuthScheme=Basic with User, Password and Signature.",
+        "No Readonly and no page-size property are listed for this driver."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "The docs are inconsistent on whether GETANDREFRESH needs a browser: the AuthScheme page says client credentials grant, but the 'Headless Machines' section says to authenticate on a machine with a browser and copy the OAuth settings file, then use InitiateOAuth=REFRESH. Needs a live test",
+        "Whether CallbackURL is required with OAuthClient on a server is not clear (it is listed only under 'Desktop Applications')",
+        "API rate limits and throttling behaviour not found on the pages read"
+      ]
+    },
+    {
+      "id": "phoenix",
+      "name": "Phoenix",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/phoenix/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "pingone",
+      "name": "PingOne",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/pingone/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "pinterest",
+      "name": "Pinterest",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/pinterest/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "pipedrive",
+      "name": "Pipedrive",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/pipedrive/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.pipedrive.PipedriveDriver",
+      "jar": "cdata.jdbc.pipedrive.jar",
+      "urlPrefix": "jdbc:pipedrive:",
+      "docs": "https://cdn.cdata.com/help/KDN/jdbc/",
+      "auth": [
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "Default. Non-interactive. Needs APIToken and CompanyDomain."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Requires a custom OAuth application; interactive browser login or headless verifier / settings-file transfer."
+        }
+      ],
+      "template": {
+        "authScheme": "Basic",
+        "connectionUrl": "jdbc:pipedrive:AuthScheme=Basic;CompanyDomain=${ENV:PIPEDRIVE_COMPANY_DOMAIN};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "APIToken": "PIPEDRIVE_API_TOKEN",
+          "RTK": "CDATA_PIPEDRIVE_RTK"
+        },
+        "env": {
+          "PIPEDRIVE_COMPANY_DOMAIN": "https://yourcompany.pipedrive.com"
+        },
+        "notes": [
+          "The API token is generated in Pipedrive under Company Settings > Personal Preferences > API.",
+          "CompanyDomain accepts the full URL or just the subdomain (documented examples: https://cdata-sandbox.pipedrive.com and cdata-sandbox).",
+          "Schema selects the API version: Pipedrive (V1, default) or PipedriveV2; the docs describe the V2 API as currently in beta."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two data models selected by Schema: Pipedrive (API V1, default) and PipedriveV2 (API V2, beta per the docs).",
+        "IncludeCustomFields is a documented connection property."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate limits, page size and required filters were not read (the Data Model overview page only links to the per-schema pages)."
+      ]
+    },
+    {
+      "id": "postgresql",
+      "name": "PostgreSQL",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/postgresql/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "powerbixmla",
+      "name": "Power BI XMLA",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/powerbixmla/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "presto",
+      "name": "Presto",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/presto/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "quickbase",
+      "name": "Quickbase",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/quickbase/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "quickbooks",
+      "name": "QuickBooks",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/quickbooks/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "qbonline",
+      "name": "QuickBooks Online",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/qbonline/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.quickbooksonline.QuickBooksOnlineDriver",
+      "jar": "cdata.jdbc.quickbooksonline.jar",
+      "urlPrefix": "jdbc:quickbooksonline:",
+      "docs": "https://cdn.cdata.com/help/RNN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth (embedded app)",
+          "managedBy": "driver",
+          "note": "No AuthScheme property. CData-embedded OAuth credentials, described as limited functionality; interactive login or headless verifier / settings-file transfer."
+        },
+        {
+          "scheme": "OAuth (custom app)",
+          "managedBy": "driver",
+          "note": "No AuthScheme property. OAuthClientId, OAuthClientSecret, CallbackURL of a custom app (full functionality); unattended with InitiateOAuth=REFRESH and pre-obtained tokens."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth (custom app, InitiateOAuth=REFRESH)",
+        "connectionUrl": "jdbc:quickbooksonline:InitiateOAuth=REFRESH;CompanyId=${ENV:QBONLINE_COMPANY_ID};OAuthSettingsLocation=/data/trino/cdata/qbonline-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "QBONLINE_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "QBONLINE_OAUTH_CLIENT_SECRET",
+          "OAuthRefreshToken": "QBONLINE_OAUTH_REFRESH_TOKEN",
+          "RTK": "CDATA_QBONLINE_RTK"
+        },
+        "env": {
+          "QBONLINE_COMPANY_ID": "1234567890123456789"
+        },
+        "notes": [
+          "The driver has no AuthScheme property; authentication is always OAuth.",
+          "The documentation requires CompanyId (the Realm ID) to be set manually when InitiateOAuth is OFF or REFRESH.",
+          "The refresh token must be obtained once on a machine with a browser (GetOAuthAuthorizationURL and GetOAuthAccessToken stored procedures, or the OAuthVerifier flow).",
+          "For the first connection the walkthrough lists OAuthAccessToken; the OAuthRefreshToken page states that with InitiateOAuth=REFRESH the driver uses the refresh token to retrieve a new access token.",
+          "The OAuthSettingsLocation file must be readable and writable by the driver.",
+          "Set UseSandbox=true for a sandbox company (default false) and CountryCode (US, AU, CA, UK; default US) to match the company edition."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Single data model of tables, views (including report views such as BalanceSheetSummaryReport) and stored procedures.",
+        "Filters supported by the QuickBooks Online API are pushed down; unsupported filters are processed client-side in the driver.",
+        "Pagesize, MaxThreads, MinorVersion and IncludeCustomFields connection properties are listed in the docs."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Whether a refresh token alone (without OAuthAccessToken) is sufficient on first connect is implied by the OAuthRefreshToken page but not shown in the connection walkthrough.",
+        "QuickBooks Online refresh-token lifetime and API rate limits were not read."
+      ]
+    },
+    {
+      "id": "tsheets",
+      "name": "QuickBooks Time",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/tsheets/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "raisersedgenxt",
+      "name": "Raisers Edge NXT",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/raisersedgenxt/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "reckon",
+      "name": "Reckon",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/reckon/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "reckonaccountshosted",
+      "name": "Reckon Accounts Hosted",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/reckonaccountshosted/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "redis",
+      "name": "Redis",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/redis/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "redshift",
+      "name": "Redshift",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/redshift/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "rest",
+      "name": "REST",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/rest/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "rss",
+      "name": "RSS",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/rss/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sage200",
+      "name": "Sage 200",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sage200/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sage300",
+      "name": "Sage 300",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sage300/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sagecloudaccounting",
+      "name": "Sage Cloud Accounting",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sagecloudaccounting/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "intacct",
+      "name": "Sage Intacct",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/intacct/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.sageintacct.SageIntacctDriver",
+      "jar": "cdata.jdbc.sageintacct.jar",
+      "urlPrefix": "jdbc:sageintacct:",
+      "docs": "https://cdn.cdata.com/help/CTN/jdbc/",
+      "auth": [
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "Default. Non-interactive. CompanyID, User, Password; optional SenderID and SenderPassword (otherwise embedded sender CData-AI must be authorized by an admin)."
+        },
+        {
+          "scheme": "Okta",
+          "managedBy": "driver",
+          "note": "SSO. CompanyID, User, Password, SSOLoginURL, SSOProperties (IntacctUserID)."
+        },
+        {
+          "scheme": "AzureAD",
+          "managedBy": "driver",
+          "note": "SSO. CompanyID, SSOLoginURL, OAuthClientId, OAuthClientSecret, SSOProperties (IntacctUserID, Resource, AzureTenant)."
+        },
+        {
+          "scheme": "OneLogin",
+          "managedBy": "driver",
+          "note": "SSO. CompanyID, SSOLoginURL, OAuthClientId, OAuthClientSecret, User, Password, SSOProperties (IntacctUserID, Subdomain, AppId)."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Authorization code grant, REST schema only (Schema=SageIntacctRest); interactive, or headless via transferred settings file."
+        },
+        {
+          "scheme": "OAuthClient",
+          "managedBy": "driver",
+          "note": "Client credentials grant, REST schema only (Schema=SageIntacctRest); non-interactive. OAuthClientId, OAuthClientSecret plus User or SessionID."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthClient",
+        "connectionUrl": "jdbc:sageintacct:AuthScheme=OAuthClient;Schema=SageIntacctRest;InitiateOAuth=GETANDREFRESH;User=${ENV:INTACCT_USER};OAuthSettingsLocation=/data/trino/cdata/intacct-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "INTACCT_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "INTACCT_OAUTH_CLIENT_SECRET",
+          "RTK": "CDATA_INTACCT_RTK"
+        },
+        "env": {
+          "INTACCT_USER": "wsuser@YourCompanyId"
+        },
+        "notes": [
+          "The documentation requires Schema=SageIntacctRest for AuthScheme=OAuthClient; this selects the REST data model, not the default XML data model.",
+          "The documentation requires a custom OAuth application registered in the Sage Intacct developer portal, authorized for the client credentials grant.",
+          "User must be the Web Services user in the format UserId@CompanyId or UserId@CompanyId|entityId (alternatively SessionID).",
+          "To use the default XML data model (Schema=SageIntacct) unattended, the documented scheme is AuthScheme=Basic with CompanyID, User, Password and optionally SenderID and SenderPassword; without your own sender credentials an admin must authorize sender ID CData-AI under Web Services authorizations.",
+          "The Web Services subscription must be enabled in Sage Intacct before connecting to Web Services."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two data models selected by Schema: SageIntacct (XML API, default, dynamic) and SageIntacctRest (REST API, header and line tables such as Bill and BillLine).",
+        "A licensed driver includes a yearly allowance of 300,000 Sage Intacct API calls; more requires an API quota token set in APIQuotaLicense.",
+        "With UseLegacy=false (default) the driver supports server-side filtering, ORDER BY, offset pagination and COUNT/AVG/MIN/MAX/SUM pushdown; UseLegacy=true uses the legacy XML implementation."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Whether the driver writes OAuthSettingsLocation for the client credentials flow is not stated.",
+        "REST data model coverage versus the XML data model was not compared.",
+        "Page size and Sage Intacct-side rate limits were not read."
+      ]
+    },
+    {
+      "id": "sagex3cloud",
+      "name": "Sage X3 Cloud",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sagex3cloud/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "salesforce",
+      "name": "Salesforce",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/salesforce/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.salesforce.SalesforceDriver",
+      "jar": "cdata.jdbc.salesforce.jar",
+      "urlPrefix": "jdbc:salesforce:",
+      "docs": "https://cdn.cdata.com/help/RFN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuthClient",
+          "managedBy": "driver",
+          "note": "OAuth client credentials with a custom app; needs LoginURL"
+        },
+        {
+          "scheme": "OAuthJWT",
+          "managedBy": "driver",
+          "note": "JWT bearer with a certificate file; never issues a refresh token"
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Authorization code grant with a custom app"
+        },
+        {
+          "scheme": "OAuthPKCE",
+          "managedBy": "driver",
+          "note": "Driver default; interactive"
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "Deprecated; unsupported from API version 65.0"
+        },
+        {
+          "scheme": "OAuthPassword",
+          "managedBy": "driver",
+          "note": "Deprecated"
+        },
+        {
+          "scheme": "OneLogin, PingFederate, Okta, ADFS, AzureAD",
+          "managedBy": "driver",
+          "note": "Single sign-on schemes, not reviewed"
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthClient",
+        "connectionUrl": "jdbc:salesforce:AuthScheme=OAuthClient;LoginURL=${ENV:SALESFORCE_LOGIN_URL};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "SALESFORCE_CLIENT_ID",
+          "OAuthClientSecret": "SALESFORCE_CLIENT_SECRET",
+          "RTK": "CDATA_SALESFORCE_RTK"
+        },
+        "env": {
+          "SALESFORCE_LOGIN_URL": "https://yourdomain.my.salesforce.com"
+        },
+        "notes": []
+      },
+      "dependencies": [],
+      "notes": [
+        "Dynamic data model, custom objects and fields included",
+        "SQL is translated to SOQL; UseBulkAPI switches reads to the Bulk API, which falls back to SOAP for joins and aggregations"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected"
+    },
+    {
+      "id": "tableaucrm",
+      "name": "Salesforce CRM Analytics",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/tableaucrm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "salesforcedc",
+      "name": "Salesforce Data 360",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/salesforcedc/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "salesforcefsc",
+      "name": "Salesforce Financial Service Cloud",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/salesforcefsc/",
+      "status": "listed"
+    },
+    {
+      "id": "salesforcemarketing",
+      "name": "Salesforce Marketing",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/salesforcemarketing/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "salesforcemcae",
+      "name": "Salesforce Marketing Cloud Account Engagement",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/salesforcemcae/",
+      "status": "listed"
+    },
+    {
+      "id": "pardot",
+      "name": "Salesforce Pardot",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/pardot/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "salesloft",
+      "name": "Salesloft",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/salesloft/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sap",
+      "name": "SAP",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sap/jdbc/",
+      "status": "blocked",
+      "driverClass": "cdata.jdbc.saperp.SAPERPDriver",
+      "jar": "cdata.jdbc.saperp.jar",
+      "urlPrefix": "jdbc:saperp:",
+      "docs": "https://cdn.cdata.com/help/RYN/jdbc/",
+      "auth": [
+        {
+          "scheme": "User and password",
+          "managedBy": "driver",
+          "note": "User, Password, Client. The driver has no AuthScheme property and no OAuth"
+        },
+        {
+          "scheme": "X509Certificate",
+          "managedBy": "driver",
+          "note": "With SNC properties"
+        }
+      ],
+      "template": {
+        "authScheme": "User and password",
+        "connectionUrl": "jdbc:saperp:Host=${ENV:SAP_HOST};SystemNumber=${ENV:SAP_SYSTEM_NUMBER};Client=${ENV:SAP_CLIENT};ConnectionType=JCo;Timeout=60",
+        "connectionProperties": {
+          "User": "SAP_USER",
+          "Password": "SAP_PASSWORD",
+          "RTK": "CDATA_SAPERP_RTK"
+        },
+        "env": {
+          "SAP_HOST": "sap.example.com",
+          "SAP_SYSTEM_NUMBER": "00",
+          "SAP_CLIENT": "100"
+        },
+        "notes": []
+      },
+      "dependencies": [
+        "sapjco3.jar (SAP Java Connector), downloaded from SAP with an S-user ID",
+        "Native JCo library next to sapjco3.jar: libsapjco3.so on Linux"
+      ],
+      "notes": [
+        "Tables are read through RFC_READ_TABLE or a custom function module, as read-only views",
+        "Paging by row count and offset can duplicate or miss rows under concurrent changes",
+        "The catalog entry \"SAP\" is taken to be this driver; that mapping is inferred"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "blockedBy": "Needs SAP JCo, which only SAP distributes. Loading its native library from the Trino plugin directory is untested. ConnectionType=Soap (RFCURL) may avoid JCo; the documentation does not say"
+    },
+    {
+      "id": "saparibaprocurement",
+      "name": "SAP Ariba Procurement",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/saparibaprocurement/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "saparibasource",
+      "name": "SAP Ariba Source",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/saparibasource/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sapbusinessone",
+      "name": "SAP Business One",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapbusinessone/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sapbusinesswarehouse",
+      "name": "SAP Business Warehouse",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapbusinesswarehouse/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sapbusinessobjectsbi",
+      "name": "SAP BusinessObjects BI",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapbusinessobjectsbi/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sapbydesign",
+      "name": "SAP ByDesign",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapbydesign/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "concur",
+      "name": "SAP Concur",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/concur/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sapfieldglass",
+      "name": "SAP Fieldglass",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapfieldglass/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "saphana",
+      "name": "SAP HANA",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/saphana/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "saphanaxsa",
+      "name": "SAP HANA XS Advanced",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/saphanaxsa/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "saphybris",
+      "name": "SAP Hybris C4C",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/saphybris/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sapgateway",
+      "name": "SAP Netweaver Gateway",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapgateway/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sapsuccessfactors",
+      "name": "SAP SuccessFactors",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapsuccessfactors/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.sapsuccessfactors.SAPSuccessFactorsDriver",
+      "jar": "cdata.jdbc.sapsuccessfactors.jar",
+      "urlPrefix": "jdbc:sapsuccessfactors:",
+      "docs": "https://cdn.cdata.com/help/GBN/jdbc/",
+      "auth": [
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "Default. User and Password. Deprecated: docs state SAP removes Basic authentication for API access after November 13, 2026."
+        },
+        {
+          "scheme": "OAuthClient",
+          "managedBy": "driver",
+          "note": "Deprecated. Client grant type, LMS instances only; SAP deletes the Learning OAuth Token Server on November 12, 2027."
+        },
+        {
+          "scheme": "OAuthSAML2",
+          "managedBy": "driver",
+          "note": "OAuth with saml2-bearer grant type; OAuthClientId plus PrivateKey (PrivateKeyType PEMKEY_FILE or PEMKEY_BLOB) from a custom OAuth application."
+        },
+        {
+          "scheme": "EntraSSO",
+          "managedBy": "driver",
+          "note": "SSO through Entra ID (see SSOProperties); browser-based."
+        },
+        {
+          "scheme": "EntraSSOPassword",
+          "managedBy": "driver",
+          "note": "SSO password authentication through Entra ID (see SSOProperties)."
+        },
+        {
+          "scheme": "SAPIAS",
+          "managedBy": "driver",
+          "note": "SAP IAS, OAuth authorization code grant; interactive, or headless via transferred settings file."
+        },
+        {
+          "scheme": "SAPIASPassword",
+          "managedBy": "driver",
+          "note": "SAP IAS, OAuth password grant; no browser. OAuthClientId, SAPIASBaseURL, SSOProperties (IAS OAuthClientId/OAuthClientSecret), User, Password."
+        },
+        {
+          "scheme": "SAPIASOIDCClient",
+          "managedBy": "driver",
+          "note": "SAP IAS OIDC client credentials; non-interactive. SAPIASBaseURL, OAuthClientId, OAuthClientSecret, Resource, InitiateOAuth=GETANDREFRESH."
+        }
+      ],
+      "template": {
+        "authScheme": "SAPIASOIDCClient",
+        "connectionUrl": "jdbc:sapsuccessfactors:AuthScheme=SAPIASOIDCClient;InitiateOAuth=GETANDREFRESH;URL=${ENV:SAPSUCCESSFACTORS_URL};CompanyId=${ENV:SAPSUCCESSFACTORS_COMPANY_ID};SAPIASBaseURL=${ENV:SAPSUCCESSFACTORS_IAS_BASE_URL};Resource=${ENV:SAPSUCCESSFACTORS_IAS_RESOURCE};OAuthSettingsLocation=/data/trino/cdata/sapsuccessfactors-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "SAPSUCCESSFACTORS_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "SAPSUCCESSFACTORS_OAUTH_CLIENT_SECRET",
+          "RTK": "CDATA_SAPSUCCESSFACTORS_RTK"
+        },
+        "env": {
+          "SAPSUCCESSFACTORS_URL": "https://api4.successfactors.com",
+          "SAPSUCCESSFACTORS_COMPANY_ID": "YourCompanyId",
+          "SAPSUCCESSFACTORS_IAS_BASE_URL": "https://yourtenant.accounts.ondemand.com",
+          "SAPSUCCESSFACTORS_IAS_RESOURCE": "urn:sap:identity:application:provider:name:SF-EC-TA"
+        },
+        "notes": [
+          "The documentation requires URL and CompanyId for every authentication scheme.",
+          "The documentation requires Resource when AuthScheme is SAPIASOIDCClient, in the form urn:sap:identity:application:provider:name:<DependencyName>.",
+          "OAuthClientId and OAuthClientSecret are those of the SAP IAS OpenID Connect application, which needs the SAP SuccessFactors sf_technical_access API as a dependency.",
+          "This flow requires the SAP SuccessFactors instance to be linked to the SAP IAS tenant with OIDC API access enabled, and the IAS client mapped to a technical user under Manage OIDC OAuth Client Application; a missing mapping returns HTTP 403.",
+          "For each entity to read, the user's permission role must have the entity's Export permission enabled."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "The driver uses the SAP SuccessFactors OData API; table definitions are obtained dynamically from the OData service metadata.",
+        "Navigation properties are modelled as separate views by default.",
+        "LMS instances need the full microservice URL in URL and may need LMSTokenURL.",
+        "Pagesize, UseClientSidePaging, UseEffectiveDate and DataFormat connection properties are listed in the docs."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "The Establishing a Connection page names an Azure AD scheme with AuthScheme=AzureAD, while the AuthScheme property page lists EntraSSO/EntraSSOPassword and no AzureAD value; the auth list here follows the property page.",
+        "Exact property set for a fully unattended OAuthSAML2 connection was not confirmed (the walkthrough describes browser-based flows).",
+        "Whether the driver writes OAuthSettingsLocation for the OIDC client credentials flow is not stated.",
+        "Rate limits and default page size were not read."
+      ]
+    },
+    {
+      "id": "sapsuccessfactorslms",
+      "name": "SAP SuccessFactors LMS",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sapsuccessfactorslms/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sasdatasets",
+      "name": "SAS Data Sets",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sasdatasets/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sasxpt",
+      "name": "SAS xpt",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sasxpt/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sendgrid",
+      "name": "SendGrid",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sendgrid/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "servicenow",
+      "name": "ServiceNow",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/servicenow/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.servicenow.ServiceNowDriver",
+      "jar": "cdata.jdbc.servicenow.jar",
+      "urlPrefix": "jdbc:servicenow:",
+      "docs": "https://cdn.cdata.com/help/BNN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuthClient",
+          "managedBy": "driver",
+          "note": "OAuth client credentials; needs glide.oauth.inbound.client.credential.grant_type.enabled=true at the instance"
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "User and Password"
+        },
+        {
+          "scheme": "OAuthJWT",
+          "managedBy": "driver",
+          "note": "JWT bearer with a certificate file"
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Authorization code grant with a custom app"
+        },
+        {
+          "scheme": "OAuthPassword",
+          "managedBy": "driver",
+          "note": "Password grant"
+        },
+        {
+          "scheme": "AzureAD, Okta, ADFS, OneLogin, PingFederate",
+          "managedBy": "driver",
+          "note": "Single sign-on schemes, not reviewed"
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthClient",
+        "connectionUrl": "jdbc:servicenow:URL=${ENV:SERVICENOW_URL};AuthScheme=OAuthClient;InitiateOAuth=GETANDREFRESH;OAuthSettingsLocation=/data/trino/cdata/servicenow-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "SERVICENOW_CLIENT_ID",
+          "OAuthClientSecret": "SERVICENOW_CLIENT_SECRET",
+          "RTK": "CDATA_SERVICENOW_RTK"
+        },
+        "env": {
+          "SERVICENOW_URL": "https://yourinstance.service-now.com/"
+        },
+        "notes": []
+      },
+      "dependencies": [],
+      "notes": [
+        "Metadata through the SOAP API, data through the REST API; dynamic schema with custom tables",
+        "Default page size 5000"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected"
+    },
+    {
+      "id": "sftp",
+      "name": "SFTP",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sftp/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sharepoint",
+      "name": "SharePoint",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sharepoint/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.sharepoint.SharePointDriver",
+      "jar": "cdata.jdbc.sharepoint.jar",
+      "urlPrefix": "jdbc:sharepoint:",
+      "docs": "https://cdn.cdata.com/help/RSN/jdbc/",
+      "auth": [
+        {
+          "scheme": "AzureAD",
+          "managedBy": "driver",
+          "note": "Online (REST), default. Entra ID OAuth; browser login, or headless via OAuthVerifier / copied settings file with InitiateOAuth=REFRESH."
+        },
+        {
+          "scheme": "AzureServicePrincipalCert",
+          "managedBy": "driver",
+          "note": "Online (REST). App-only service principal with certificate: AzureTenant, OAuthJWTIssuer (client id), OAuthJWTCert, OAuthJWTCertType, OAuthJWTCertPassword. Non-interactive. (Connection page still names this section 'OAUTHJWT'.)"
+        },
+        {
+          "scheme": "AzurePassword",
+          "managedBy": "driver",
+          "note": "Online (REST). OAuth password grant: User, Password, AzureTenant; docs warn to use only when other schemes are not viable."
+        },
+        {
+          "scheme": "AzureMSI",
+          "managedBy": "driver",
+          "note": "Online (REST). Managed identity; only when running on an Azure VM."
+        },
+        {
+          "scheme": "ADFS",
+          "managedBy": "driver",
+          "note": "SSO with ADFS (online and on-premises): User, Password, SSOLoginURL/SSOProperties."
+        },
+        {
+          "scheme": "Okta",
+          "managedBy": "driver",
+          "note": "Online SSO with Okta."
+        },
+        {
+          "scheme": "PingFederate",
+          "managedBy": "driver",
+          "note": "Online SSO with PingFederate."
+        },
+        {
+          "scheme": "OneLogin",
+          "managedBy": "driver",
+          "note": "Online SSO with OneLogin."
+        },
+        {
+          "scheme": "NTLM",
+          "managedBy": "driver",
+          "note": "On-premises default: Windows User + Password. Deprecated for SharePoint Online (SOAP)."
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "On-premises HTTP Basic. Deprecated for SharePoint Online (SOAP)."
+        },
+        {
+          "scheme": "Negotiate",
+          "managedBy": "driver",
+          "note": "On-premises; Kerberos."
+        },
+        {
+          "scheme": "None",
+          "managedBy": "driver",
+          "note": "On-premises anonymous access to public sites."
+        }
+      ],
+      "template": {
+        "authScheme": "AzureServicePrincipalCert",
+        "connectionUrl": "jdbc:sharepoint:AuthScheme=AzureServicePrincipalCert;URL=${ENV:SHAREPOINT_URL};SharePointEdition=SharePoint Online;Schema=REST;AzureTenant=${ENV:SHAREPOINT_AZURE_TENANT};OAuthJWTIssuer=${ENV:SHAREPOINT_CLIENT_ID};OAuthJWTCert=${ENV:SHAREPOINT_CERT_PATH};OAuthJWTCertType=PFXFile;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthJWTCertPassword": "SHAREPOINT_CERT_PASSWORD",
+          "RTK": "CDATA_SHAREPOINT_RTK"
+        },
+        "env": {
+          "SHAREPOINT_URL": "https://yourtenant.sharepoint.com/sites/yourSite/",
+          "SHAREPOINT_AZURE_TENANT": "c9d7b8e4-1234-4f90-bc1a-2a28e0f9e9e0",
+          "SHAREPOINT_CLIENT_ID": "00000000-0000-0000-0000-000000000000",
+          "SHAREPOINT_CERT_PATH": "/data/trino/cdata/sharepoint-app.pfx"
+        },
+        "notes": [
+          "Template is for SharePoint Online; property set copied from 'Setting Up App-Only Permissions for an Azure AD App' (URL, SharePointEdition=SharePoint Online, Schema=REST, AzureTenant, OAuthJWTIssuer, AuthScheme=AzureServicePrincipalCert, OAuthJWTCert, OAuthJWTCertType=PFXFile, OAuthJWTCertPassword).",
+          "OAuthJWTIssuer is the Entra application (client) ID; it 'replaces OAuthClientId for the AzureServicePrincipalCert authentication scheme'.",
+          "OAuthJWTCert is the absolute path to the .PFX file; the public .CER must be uploaded to the Entra app and the app granted SharePoint API application permissions (Sites.Selected or Sites.FullControl.All), not Microsoft Graph permissions.",
+          "The same .PFX path must exist on every Trino node. OAuthJWTCertType=PFXBLOB with a Base64 certificate is the documented file-less alternative.",
+          "On-premises SharePoint needs a different template (SharePointEdition on-premises, NTLM/Basic/Negotiate/ADFS with User and Password)."
+        ]
+      },
+      "dependencies": [
+        "PFX certificate file for the Entra app (path given in OAuthJWTCert); not needed if OAuthJWTCertType=PFXBLOB is used"
+      ],
+      "notes": [
+        "URL selects scope: site collection URL for the global site, or an individual site URL.",
+        "REST schema: SharePoint lists are dynamically generated as tables; common views include AllFiles, AllLists, Attachments, Comments, Files, Groups, Lists, ListItems.",
+        "Schema=REST is the only supported option for SharePoint Online; SOAP is on-premises only.",
+        "Legacy (Basic/NTLM over SOAP) authentication to SharePoint Online is blocked by default from 2026-01-31 and retired 2026-05-01 per the docs.",
+        "Pagesize property exists (default not read).",
+        "pg_jars.htm also lists the license file cdata.jdbc.sharepoint.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Docs are inconsistent on the scheme name: pg_connectionj.htm says 'Set the AuthScheme to OAUTHJWT' while the AuthScheme reference and app-only page use AzureServicePrincipalCert (the latter states the scheme name 'has been updated').",
+        "The exact SharePointEdition on-premises literal differs between pages ('SharePoint OnPremise' vs 'SharePoint On-Premises'); not needed for this template.",
+        "No client-secret (non-certificate) service principal scheme is listed in the AuthScheme reference.",
+        "List view threshold / throttling and Pagesize default not read."
+      ]
+    },
+    {
+      "id": "excelservices",
+      "name": "SharePoint Excel Services",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/excelservices/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "shipstation",
+      "name": "ShipStation",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/shipstation/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.shipstation.ShipStationDriver",
+      "jar": "cdata.jdbc.shipstation.jar",
+      "urlPrefix": "jdbc:shipstation:",
+      "docs": "https://cdn.cdata.com/help/HSN/jdbc/",
+      "auth": [
+        {
+          "scheme": "API key and secret (Schema=ShipStation)",
+          "managedBy": "driver",
+          "note": "No AuthScheme property exists. HTTP Basic auth with APIKey + APISecret from Account > API Settings; non-interactive."
+        },
+        {
+          "scheme": "API key only (Schema=ShipStationV2)",
+          "managedBy": "driver",
+          "note": "No AuthScheme property exists. Only APIKey is required; APISecret is not used by the V2 API; non-interactive."
+        }
+      ],
+      "template": {
+        "authScheme": "API key and secret (Schema=ShipStation)",
+        "connectionUrl": "jdbc:shipstation:Schema=ShipStation;Timeout=60",
+        "connectionProperties": {
+          "APIKey": "SHIPSTATION_API_KEY",
+          "APISecret": "SHIPSTATION_API_SECRET",
+          "RTK": "CDATA_SHIPSTATION_RTK"
+        },
+        "env": {},
+        "notes": [
+          "No Readonly property and no AuthScheme property are listed for this driver, so the URL sets neither.",
+          "APIKey and APISecret are on the ShipStation API Settings page (settings icon > Account > API Settings).",
+          "Schema=ShipStation is the default (original API: Customers, Orders, Shipments, Tags); for Schema=ShipStationV2 only APIKey is needed and APISecret can be dropped.",
+          "The docs recommend ShipStationV2 for new connections unless tables only in the original API (such as Customers or Tags) are needed."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two schemas selected by the Schema property: ShipStation (default, original API) and ShipStationV2 (Manifests, Pickups, Inventory, Labels, Shipments and more).",
+        "PageSize default is 500; values above 500 are capped at 500 by ShipStation; a lower value can work around ShipStation throttling.",
+        "MaxThreads (default 4) sets the number of concurrent requests."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Whether the same API key works for both schemas is not stated on the pages read",
+        "API rate limits and throttling behaviour not found on the pages read"
+      ]
+    },
+    {
+      "id": "shopify",
+      "name": "Shopify",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/shopify/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.shopify.ShopifyDriver",
+      "jar": "cdata.jdbc.shopify.jar",
+      "urlPrefix": "jdbc:shopify:",
+      "docs": "https://cdn.cdata.com/help/FON/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuthClient",
+          "managedBy": "driver",
+          "note": "OAuth client credentials. Only for apps of your own organization on stores you own"
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Authorization code grant with a custom app. Needs a browser once, then a refresh token"
+        },
+        {
+          "scheme": "AccessToken",
+          "managedBy": "driver",
+          "note": "Deprecated"
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthClient",
+        "connectionUrl": "jdbc:shopify:ShopUrl=${ENV:SHOPIFY_SHOP_URL};AuthScheme=OAuthClient;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "SHOPIFY_CLIENT_ID",
+          "OAuthClientSecret": "SHOPIFY_CLIENT_SECRET",
+          "RTK": "CDATA_SHOPIFY_RTK"
+        },
+        "env": {
+          "SHOPIFY_SHOP_URL": "https://yourstore.myshopify.com"
+        },
+        "notes": []
+      },
+      "dependencies": [],
+      "notes": [
+        "GraphQL Admin API only; the API version is selected with the Schema property",
+        "Rate limit is cost based (MaxPointsPerCall, default 50); large tables are documented as slow"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected"
+    },
+    {
+      "id": "singlestore",
+      "name": "SingleStore",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/singlestore/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "slack",
+      "name": "Slack",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/slack/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.slack.SlackDriver",
+      "jar": "cdata.jdbc.slack.jar",
+      "urlPrefix": "jdbc:slack:",
+      "docs": "https://cdn.cdata.com/help/FCN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Default. Slack V2 OAuth 2.0 or OpenID Connect (OAuthVersion=v2 or openid); browser login, embedded or custom app; supports token rotation."
+        },
+        {
+          "scheme": "Token",
+          "managedBy": "driver",
+          "note": "Non-expiring OAuth token of an installed Slack app in the Token property (bot, workflow, user, configuration, app-level, service tokens). Non-interactive. Tokens with rotation enabled are not supported."
+        },
+        {
+          "scheme": "UserToken",
+          "managedBy": "driver",
+          "note": "DEPRECATED ('Use the Token Auth Scheme instead'); non-expiring user token in UserToken."
+        }
+      ],
+      "template": {
+        "authScheme": "Token",
+        "connectionUrl": "jdbc:slack:AuthScheme=Token;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "Token": "SLACK_TOKEN",
+          "RTK": "CDATA_SLACK_RTK"
+        },
+        "env": {},
+        "notes": [
+          "Create a Slack OAuth app, add scopes, install it to the workspace, then copy Features > OAuth & Permissions > OAuth Tokens > User OAuth Token into Token.",
+          "Token auth does not support tokens with token rotation enabled; use AuthScheme=OAuth for rotating tokens.",
+          "AuthScheme must be set explicitly: its default is OAuth."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Slack APIs are modelled as tables, views and stored procedures defined in static schema files.",
+        "ChannelAPIType (default List) selects how channels are listed: List, User (authenticated user's channels) or AdminSearch (Enterprise org search); UseSearch is deprecated in its favour.",
+        "Accessible data depends on the scopes granted to the app (User Token Scopes vs Bot Token Scopes).",
+        "pg_jars.htm also lists the license file cdata.jdbc.slack.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate limits, page size and required filters (e.g. on Messages) not read.",
+        "Exact scope list per table not captured.",
+        "Timeout/Readonly defaults not read (presence only)."
+      ]
+    },
+    {
+      "id": "smartsheet",
+      "name": "Smartsheet",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/smartsheet/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.smartsheet.SmartsheetDriver",
+      "jar": "cdata.jdbc.smartsheet.jar",
+      "urlPrefix": "jdbc:smartsheet:",
+      "docs": "https://cdn.cdata.com/help/BSN/jdbc/",
+      "auth": [
+        {
+          "scheme": "PersonalAccessToken",
+          "managedBy": "driver",
+          "note": "Default. Token generated in Smartsheet (Account > Personal Settings > API Access) in the PersonalAccessToken property. Non-interactive."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "OAuth 2.0 (embedded or custom app: OAuthClientId, OAuthClientSecret, CallbackURL); browser login, or headless via OAuthVerifier / copied settings file with InitiateOAuth=REFRESH."
+        }
+      ],
+      "template": {
+        "authScheme": "PersonalAccessToken",
+        "connectionUrl": "jdbc:smartsheet:AuthScheme=PersonalAccessToken;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "PersonalAccessToken": "SMARTSHEET_PERSONAL_ACCESS_TOKEN",
+          "RTK": "CDATA_SMARTSHEET_RTK"
+        },
+        "env": {},
+        "notes": [
+          "PersonalAccessToken is required when AuthScheme=PersonalAccessToken; replace it if the token expires or is revoked.",
+          "Accounts hosted outside the global region must add Region (GLOBAL default, EU, GOV, AU); this applies to every authentication method.",
+          "Docs position the personal access token as for testing and accessing your own data."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Dynamic model: each sheet is a table Sheet_{SheetName}, each report a read-only view Report_{ReportName}; static tables/views are prefixed Info_.",
+        "UseIdAsTableName=true names tables by sheet/report Id instead of name.",
+        "Pagesize default 1000; for most Info_ entities it must be between 100 and 10000, and some (Info_Workspaces, Info_Objects, Info_Folders, Info_Templates) always use 1000.",
+        "Column types are detected (TypeDetectionScheme, RowScanDepth properties listed; pages not read).",
+        "pg_jars.htm also lists the license file cdata.jdbc.smartsheet.lic ('must be placed in same folder as the JAR'); the template supplies RTK instead."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Rate limits and the 'API Restrictions' section of the data model page not read.",
+        "Timeout/Readonly defaults not read (presence only)."
+      ]
+    },
+    {
+      "id": "snapchatads",
+      "name": "Snapchat Ads",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/snapchatads/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "snowflake",
+      "name": "Snowflake",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/snowflake/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "spark",
+      "name": "Spark",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/spark/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "splunk",
+      "name": "Splunk",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/splunk/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "ssas",
+      "name": "SQL Analysis Services",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/ssas/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sql",
+      "name": "SQL Server",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sql/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "square",
+      "name": "Square",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/square/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.square.SquareDriver",
+      "jar": "cdata.jdbc.square.jar",
+      "urlPrefix": "jdbc:square:",
+      "docs": "https://cdn.cdata.com/help/CRN/jdbc/",
+      "auth": [
+        {
+          "scheme": "Personal access token",
+          "managedBy": "driver",
+          "note": "No AuthScheme property exists. Set OAuthAccessToken to the production or sandbox access token from the Square Developer Dashboard (Credentials tab); non-interactive."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "No AuthScheme property exists. Embedded or custom OAuth app with InitiateOAuth=GETANDREFRESH; interactive browser login, or headless via OAuthVerifier / transferred OAuth settings file with InitiateOAuth=REFRESH."
+        }
+      ],
+      "template": {
+        "authScheme": "Personal access token",
+        "connectionUrl": "jdbc:square:UseSandbox=${ENV:SQUARE_USE_SANDBOX};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthAccessToken": "SQUARE_ACCESS_TOKEN",
+          "RTK": "CDATA_SQUARE_RTK"
+        },
+        "env": {
+          "SQUARE_USE_SANDBOX": "false"
+        },
+        "notes": [
+          "The driver has no AuthScheme property; a personal access token is passed in OAuthAccessToken.",
+          "Get the token in the Square Developer Dashboard: open the application, Credentials tab, Production (or Sandbox) toggle.",
+          "For a sandbox token also set UseSandbox to True.",
+          "Optional LocationId sets a default business location; Location Ids come from the Locations table."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "PageSize default is 1000 and must be between 1 and 1000; 1 to 300 is recommended for order-related endpoints, otherwise the API may time out.",
+        "LocationId can be set in the connection or in the WHERE clause; a value in the query overrides the connection value.",
+        "Several locations can be queried with LocationId IN (...), except for tables/views like Customers, Employees, Orders and OrderItems."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Default value of InitiateOAuth for this driver not read (template relies on it not starting an OAuth flow when only OAuthAccessToken is set)",
+        "Whether a personal access token expires is not stated on the pages read",
+        "API rate limits and throttling behaviour not found on the pages read"
+      ]
+    },
+    {
+      "id": "stripe",
+      "name": "Stripe",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/stripe/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.stripe.StripeDriver",
+      "jar": "cdata.jdbc.stripe.jar",
+      "urlPrefix": "jdbc:stripe:",
+      "docs": "https://cdn.cdata.com/help/BON/jdbc/",
+      "auth": [
+        {
+          "scheme": "APIKey",
+          "managedBy": "driver",
+          "note": "Default value. LiveAPIKey = the Stripe secret key; non-interactive."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Embedded or custom OAuth app; interactive browser login, or headless via OAuthVerifier / transferred OAuth settings file with InitiateOAuth=REFRESH."
+        }
+      ],
+      "template": {
+        "authScheme": "APIKey",
+        "connectionUrl": "jdbc:stripe:AuthScheme=APIKey;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "LiveAPIKey": "STRIPE_API_KEY",
+          "RTK": "CDATA_STRIPE_RTK"
+        },
+        "env": {},
+        "notes": [
+          "LiveAPIKey is the secret key from the Stripe dashboard: Developers > API keys > Secret key > Reveal live API Key.",
+          "StripeV2 entities cannot be read with secret keys created in test mode (live or sandbox keys work) and cannot be read with restricted keys.",
+          "Optional AccountId restricts data to one Stripe Connected account (for example acct_1234567890abcdef).",
+          "Optional Schema: Dahlia (default), Stripe, StripeV2."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Three schemas selected by the Schema property: Dahlia (default, unifies Stripe v1 and v2 API namespaces), Stripe (v1 only), StripeV2 (v2 only).",
+        "Pagesize default is 100 records per page.",
+        "LiveAPIKey is documented as necessary to generate and view reports."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "API rate limits and throttling behaviour not found on the pages read"
+      ]
+    },
+    {
+      "id": "sugarcrm",
+      "name": "Sugar CRM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sugarcrm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "suitecrm",
+      "name": "SuiteCRM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/suitecrm/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "surveymonkey",
+      "name": "SurveyMonkey",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/surveymonkey/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sybase",
+      "name": "Sybase",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sybase/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "sybaseiq",
+      "name": "Sybase IQ",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/sybaseiq/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "talkdesk",
+      "name": "Talkdesk",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/talkdesk/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "tally",
+      "name": "Tally",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/tally/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "taxjar",
+      "name": "TaxJar",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/taxjar/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "teradata",
+      "name": "Teradata",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/teradata/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "tier1",
+      "name": "Tier1",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/tier1/",
+      "status": "listed"
+    },
+    {
+      "id": "tigergraph",
+      "name": "TigerGraph",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/tigergraph/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "trello",
+      "name": "Trello",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/trello/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "trino",
+      "name": "Trino",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/trino/",
+      "status": "listed"
+    },
+    {
+      "id": "twilio",
+      "name": "Twilio",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/twilio/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "twitterads",
+      "name": "Twitter Ads",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/twitterads/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "veeva",
+      "name": "Vault CRM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/veeva/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "wavefinancial",
+      "name": "Wave Financial",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/wavefinancial/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "woocommerce",
+      "name": "WooCommerce",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/woocommerce/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.woocommerce.WooCommerceDriver",
+      "jar": "cdata.jdbc.woocommerce.jar",
+      "urlPrefix": "jdbc:woocommerce:",
+      "docs": "https://cdn.cdata.com/help/UZN/jdbc/",
+      "auth": [
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "ConsumerKey and ConsumerSecret. HTTPS only; the keys are sent as query parameters with every request"
+        },
+        {
+          "scheme": "OAuthOneLegged",
+          "managedBy": "driver",
+          "note": "OAuth 1.0 with the same keys"
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Needs the WooCommerce OAuth2 plugin"
+        }
+      ],
+      "template": {
+        "authScheme": "Basic",
+        "connectionUrl": "jdbc:woocommerce:URL=${ENV:WOOCOMMERCE_URL};AuthScheme=Basic;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "ConsumerKey": "WOOCOMMERCE_CONSUMER_KEY",
+          "ConsumerSecret": "WOOCOMMERCE_CONSUMER_SECRET",
+          "RTK": "CDATA_WOOCOMMERCE_RTK"
+        },
+        "env": {
+          "WOOCOMMERCE_URL": "https://shop.example.com/"
+        },
+        "notes": []
+      },
+      "dependencies": [],
+      "notes": [
+        "Single schema; default page size 100"
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help (build 26.0) on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected"
+    },
+    {
+      "id": "wordpress",
+      "name": "WordPress",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/wordpress/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "workday",
+      "name": "Workday",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/workday/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.workday.WorkdayDriver",
+      "jar": "cdata.jdbc.workday.jar",
+      "urlPrefix": "jdbc:workday:",
+      "docs": "https://cdn.cdata.com/help/JWN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Default. OAuthClientId and OAuthClientSecret of a custom API client; users log in interactively with a browser (headless via verifier / settings-file transfer)."
+        },
+        {
+          "scheme": "OAuthISU",
+          "managedBy": "driver",
+          "note": "Non-interactive, integration system users. OAuthClientId, OAuthClientSecret and OAuthRefreshToken from Manage Refresh Tokens for Integrations."
+        },
+        {
+          "scheme": "OAuthJWT",
+          "managedBy": "driver",
+          "note": "Non-interactive, ISUs only. JWT bearer flow with an x509 certificate: OAuthJWTCertType, OAuthJWTCert, OAuthJWTCertPassword, OAuthJWTIssuer, OAuthJWTSubject."
+        },
+        {
+          "scheme": "AzureAD",
+          "managedBy": "driver",
+          "note": "SSO via Azure AD; normal users only, requires interactive login. Uses SSOProperties."
+        },
+        {
+          "scheme": "Basic",
+          "managedBy": "driver",
+          "note": "User and Password; only when ConnectionType is SOAP or Reports."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuthJWT",
+        "connectionUrl": "jdbc:workday:AuthScheme=OAuthJWT;ConnectionType=WQL;Tenant=${ENV:WORKDAY_TENANT};BaseURL=${ENV:WORKDAY_BASE_URL};OAuthJWTCertType=PFXFILE;OAuthJWTCert=${ENV:WORKDAY_JWT_CERT_PATH};OAuthJWTSubject=${ENV:WORKDAY_ISU_USERNAME};Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthJWTIssuer": "WORKDAY_OAUTH_CLIENT_ID",
+          "OAuthJWTCertPassword": "WORKDAY_JWT_CERT_PASSWORD",
+          "RTK": "CDATA_WORKDAY_RTK"
+        },
+        "env": {
+          "WORKDAY_TENANT": "mycompany",
+          "WORKDAY_BASE_URL": "https://wd3-impl-services1.workday.com",
+          "WORKDAY_JWT_CERT_PATH": "/data/trino/cdata/workday-jwt.pfx",
+          "WORKDAY_ISU_USERNAME": "ISU_Trino"
+        },
+        "notes": [
+          "The documentation requires an API Client for Integrations with grant type JWT Bearer Grant, registered with a specific ISU, and an x509 public key registered in Workday.",
+          "OAuthJWTIssuer is the client Id from the View API Clients page; OAuthJWTSubject is the ISU username.",
+          "The certificate should be in PKCS12 (.pfx) format; OAuthJWTCertType=PFXFILE when created with keytool or openssl pkcs12, and OAuthJWTCert is the file path.",
+          "BaseURL and Tenant come from the Workday REST API Endpoint on the View API Clients screen: for https://wd3-impl-services1.workday.com/ccx/api/v1/mycompany the BaseURL is https://wd3-impl-services1.workday.com and the Tenant is mycompany.",
+          "ConnectionType=WQL (the default) requires the WQL service to be enabled for the user; only one ConnectionType per connection.",
+          "Documented alternative without a key file: AuthScheme=OAuthISU with OAuthClientId, OAuthClientSecret and OAuthRefreshToken."
+        ]
+      },
+      "dependencies": [
+        "PKCS12 (.pfx) certificate file referenced by OAuthJWTCert, present at the same path on every node"
+      ],
+      "notes": [
+        "Four data models selected by ConnectionType: WQL (default, read-only views), Reports (RaaS reports as views, needs a custom report), REST (tables and views), SOAP (views).",
+        "The docs recommend WQL over SOAP for performance because WQL supports server-side filtering and aggregation.",
+        "EnforceWQLRowLimit, Pagesize, TablePageSizes and WQLDataSourceFilters connection properties are listed in the docs."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "The docs do not list InitiateOAuth or OAuthSettingsLocation for OAuthJWT, so neither is in the template; whether one is needed is unverified.",
+        "WQL row limits and Workday rate limits were not read.",
+        "ISU security-domain permissions required per data source were not read."
+      ]
+    },
+    {
+      "id": "xbase",
+      "name": "xBase",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/xbase/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "xero",
+      "name": "Xero",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/xero/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.xero.XeroDriver",
+      "jar": "cdata.jdbc.xero.jar",
+      "urlPrefix": "jdbc:xero:",
+      "docs": "https://cdn.cdata.com/help/DXN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuthPKCE",
+          "managedBy": "driver",
+          "note": "Default. OAuth 2.0 with client ID only; intended for client-side apps, interactive."
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "OAuth 2.0 with OAuthClientId and OAuthClientSecret of a custom Auth Code app; interactive login, or headless with InitiateOAuth=REFRESH after a verifier exchange / settings-file transfer."
+        },
+        {
+          "scheme": "OAuthClient",
+          "managedBy": "driver",
+          "note": "Client credentials, no user interaction; only available with a Custom Connection license from Xero (free for demo organizations)."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth",
+        "connectionUrl": "jdbc:xero:AuthScheme=OAuth;InitiateOAuth=REFRESH;Schema=ACCOUNTING;Tenant=${ENV:XERO_TENANT_ID};OAuthSettingsLocation=/data/trino/cdata/xero-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "XERO_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "XERO_OAUTH_CLIENT_SECRET",
+          "OAuthRefreshToken": "XERO_OAUTH_REFRESH_TOKEN",
+          "RTK": "CDATA_XERO_RTK"
+        },
+        "env": {
+          "XERO_TENANT_ID": "d75cc47e-d749-4c93-b050-3177ad62f6d2"
+        },
+        "notes": [
+          "The documentation requires a custom OAuth application (type Auth Code) for AuthScheme=OAuth.",
+          "The refresh token must be obtained once on a machine with a browser (GetOAuthAuthorizationURL and GetOAuthAccessToken stored procedures, or the OAuthVerifier flow).",
+          "For the first connection the walkthrough lists OAuthAccessToken; the OAuthRefreshToken page states that with InitiateOAuth=REFRESH the driver uses the refresh token to retrieve a new access token.",
+          "The OAuthSettingsLocation file must be readable and writable by the driver.",
+          "Tenant is the organization name or tenant ID (ID recommended); if unset the first authorized tenant is used. Tenant IDs can be read from the Tenants view.",
+          "Only one Schema (ACCOUNTING, ASSETS, PAYROLLAUS, FILES, PROJECTS) per connection; use one catalog per Xero API.",
+          "AuthScheme=OAuthClient (client credentials) is the documented fully unattended option but needs a Custom Connection license; the docs do not state the InitiateOAuth value for it, so it is not used in this template."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Five APIs modelled as separate schemas: Accounting, Australian Payroll, Files, Fixed Assets, Projects; one schema per connection.",
+        "Documented Xero limits per application and organization: 5 concurrent calls, 60 calls per minute, 5000 calls per day; uncertified OAuth apps are limited to 25 connections.",
+        "History tables, some reports and AutoExpandDetails make one API call per record and can exhaust the daily limit.",
+        "On tables above Xero's high volume threshold, queries using filters outside Xero's optimized-filter list are blocked by the API (see UseOptimizedFiltersOnly)."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Connection properties required for AuthScheme=OAuthClient (InitiateOAuth value, Tenant handling) are not described on the pages read.",
+        "Whether a refresh token alone (without OAuthAccessToken) is sufficient on first connect is implied by the OAuthRefreshToken page but not shown in the connection walkthrough.",
+        "Current docs are Build 26.0.9770, slightly older than the other drivers' pages."
+      ]
+    },
+    {
+      "id": "xml",
+      "name": "XML",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/xml/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "youtubeanalytics",
+      "name": "YouTube Analytics",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/youtubeanalytics/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "zendesk",
+      "name": "Zendesk",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/zendesk/jdbc/",
+      "status": "validated",
+      "driverClass": "cdata.jdbc.zendesk.ZendeskDriver",
+      "jar": "cdata.jdbc.zendesk.jar",
+      "urlPrefix": "jdbc:zendesk:",
+      "docs": "https://cdn.cdata.com/help/FZN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth",
+          "managedBy": "connector",
+          "note": "Client credentials grant against /oauth/tokens through cdata.oauth.token-url; the driver gets the access token with InitiateOAuth=OFF"
+        },
+        {
+          "scheme": "OAuth",
+          "managedBy": "driver",
+          "note": "Access and refresh token in cdata.connection-properties, used by TestCDataZendeskIntegration"
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth",
+        "connectionUrl": "jdbc:zendesk:URL=${ENV:ZENDESK_URL};AuthScheme=OAuth;InitiateOAuth=OFF;Readonly=true;Timeout=60;MaxThreads=8",
+        "connectionProperties": {
+          "OAuthClientId": "ZENDESK_CLIENT_ID",
+          "OAuthClientSecret": "ZENDESK_CLIENT_SECRET",
+          "RTK": "CDATA_ZENDESK_RTK"
+        },
+        "env": {
+          "ZENDESK_URL": "https://yoursubdomain.zendesk.com",
+          "ZENDESK_OAUTH_TOKEN_URL": "https://yoursubdomain.zendesk.com/oauth/tokens"
+        },
+        "notes": [
+          "The catalog in docker/cdata/catalog/zendesk.properties takes the whole URL from ZENDESK_JDBC_URL instead"
+        ]
+      },
+      "catalogProperties": {
+        "cdata.oauth.token-url": "${ENV:ZENDESK_OAUTH_TOKEN_URL}",
+        "cdata.oauth.scope": "read"
+      },
+      "dependencies": [],
+      "notes": [
+        "113 tables listed; 19 are refused by the Zendesk API for this account (HTTP 40002) or need a parent key filter",
+        "Equality and IN on key columns become API lookups; ranges are applied by the driver after reading the table"
+      ],
+      "evidence": "Driver 26.0.9839 on Trino 484-1342-g0c5e086 (485-SNAPSHOT build), 2026-12-23: research/cdata/validation/zendesk.md (all checks passed on one node); queries and a join also ran with one worker, both nodes logging the same driver build; the access check of the SQL workbench found 94 of 113 tables readable",
+      "pending": [
+        "Sustained run with workers: token renewal over more than one token lifetime",
+        "Behaviour at the Zendesk rate limit under concurrent queries",
+        "A second CData driver JAR in the same plugin directory",
+        "License terms for a multi-node deployment"
+      ]
+    },
+    {
+      "id": "zohobooks",
+      "name": "Zoho Books",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/zohobooks/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "zohocreator",
+      "name": "Zoho Creator",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/zohocreator/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "zohocrm",
+      "name": "Zoho CRM",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/zohocrm/jdbc/",
+      "status": "configured",
+      "driverClass": "cdata.jdbc.zohocrm.ZohoCRMDriver",
+      "jar": "cdata.jdbc.zohocrm.jar",
+      "urlPrefix": "jdbc:zohocrm:",
+      "docs": "https://cdn.cdata.com/help/CZN/jdbc/",
+      "auth": [
+        {
+          "scheme": "OAuth (embedded app)",
+          "managedBy": "driver",
+          "note": "No AuthScheme property. CData-embedded OAuth app with InitiateOAuth=GETANDREFRESH; interactive browser login, or headless via OAuthVerifier / transferred OAuth settings file."
+        },
+        {
+          "scheme": "OAuth (custom app)",
+          "managedBy": "driver",
+          "note": "No AuthScheme property. OAuthClientId, OAuthClientSecret, CallbackURL of an app registered in the Zoho console; unattended with InitiateOAuth=REFRESH and pre-obtained tokens."
+        }
+      ],
+      "template": {
+        "authScheme": "OAuth (custom app, InitiateOAuth=REFRESH)",
+        "connectionUrl": "jdbc:zohocrm:InitiateOAuth=REFRESH;Region=${ENV:ZOHOCRM_REGION};OAuthSettingsLocation=/data/trino/cdata/zohocrm-oauth.txt;Readonly=true;Timeout=60",
+        "connectionProperties": {
+          "OAuthClientId": "ZOHOCRM_OAUTH_CLIENT_ID",
+          "OAuthClientSecret": "ZOHOCRM_OAUTH_CLIENT_SECRET",
+          "OAuthRefreshToken": "ZOHOCRM_OAUTH_REFRESH_TOKEN",
+          "RTK": "CDATA_ZOHOCRM_RTK"
+        },
+        "env": {
+          "ZOHOCRM_REGION": "US"
+        },
+        "notes": [
+          "The driver has no AuthScheme property; authentication is always OAuth.",
+          "The refresh token must be obtained once on a machine with a browser (GetOAuthAuthorizationURL and GetOAuthAccessToken stored procedures, or the OAuthVerifier flow).",
+          "For the first connection the documentation lists OAuthAccessToken together with OAuthRefreshToken; the OAuthRefreshToken page states that with InitiateOAuth=REFRESH the driver uses the refresh token to retrieve a new access token.",
+          "The OAuthSettingsLocation file must be readable and writable by the driver so it can persist refreshed tokens.",
+          "Documented Region values: US, Europe, India, Australia, Japan, China, Canada (default US).",
+          "Set InstanceType (Production, Sandbox, Developer; default Production) to the instance selected during authorization.",
+          "Schema defaults to v8; v4 is deprecated."
+        ]
+      },
+      "dependencies": [],
+      "notes": [
+        "Two schemas (v4 deprecated, v8 default), each with its own data model; switching to v8 may require re-authentication for extra OAuth scopes.",
+        "ReadAPI selects COQL (default), Bulk or REST. Documented limits: COQL 100,000 rows and 50 columns (200 for v8); REST 10,000 rows and 50 columns; Bulk over 100,000 rows and at most 200 columns.",
+        "UseServerSideFiltering defaults to True and the docs warn it might return incorrect results; ModifiedTime filters can be inconsistent shortly after writes.",
+        "Custom views are exposed only when IncludeCustomViews=true."
+      ],
+      "evidence": "Driver class, JAR, URL prefix and authentication schemes read from the CData JDBC help on 2026-12-23. No driver JAR, license or account was available: never loaded, never connected",
+      "pending": [
+        "Whether a refresh token alone (without OAuthAccessToken) is sufficient on first connect is implied by the OAuthRefreshToken page but not shown in the connection walkthrough.",
+        "The Region page says Region is only needed with InitiateOAuth=Off; whether it is needed with REFRESH and a supplied refresh token is not stated.",
+        "Zoho API credit/rate limits were not read."
+      ]
+    },
+    {
+      "id": "zohoinventory",
+      "name": "Zoho Inventory",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/zohoinventory/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "zohoprojects",
+      "name": "Zoho Projects",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/zohoprojects/jdbc/",
+      "status": "listed"
+    },
+    {
+      "id": "zuora",
+      "name": "Zuora",
+      "category": null,
+      "productUrl": "https://www.cdata.com/drivers/zuora/jdbc/",
+      "status": "listed"
+    }
+  ]
+}

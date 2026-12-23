@@ -103,8 +103,10 @@ unsupported-type-handling=CONVERT_TO_VARCHAR
 | `cdata.limit-pushdown.enabled` | Push down `LIMIT` | `true` |
 | `cdata.fetch-size` | JDBC fetch size hint. Not set on the statement unless configured | |
 | `cdata.query-timeout` | JDBC query timeout. Not set on the statement unless configured | |
-| `cdata.oauth.token-url` | OAuth token endpoint (https). When set, the connector obtains and renews the access token with the client credentials grant | |
-| `cdata.oauth.scope` | Scope requested with the client credentials grant | |
+| `cdata.oauth.token-url` | OAuth token endpoint (https). When set, the connector obtains and renews the access token, and passes it to the driver as `OAuthAccessToken` | |
+| `cdata.oauth.grant-type` | `CLIENT_CREDENTIALS` uses `OAuthClientId` and `OAuthClientSecret` from `cdata.connection-properties`. `REFRESH_TOKEN` uses `OAuthClientId`, `OAuthRefreshToken` and, when present, `OAuthClientSecret`. A refresh token rotated by the endpoint is kept in memory only | `CLIENT_CREDENTIALS` |
+| `cdata.oauth.client-authentication` | `BODY` sends the client ID and secret in the form body, `BASIC` as HTTP Basic authentication | `BODY` |
+| `cdata.oauth.scope` | Scope requested from the token endpoint | |
 
 All general JDBC connector properties also apply, in particular `metadata.cache-ttl`,
 `case-insensitive-name-matching`, `unsupported-type-handling`, `jdbc-types-mapped-to-varchar`,
@@ -285,17 +287,42 @@ Zendesk, and "other filters are processed client-side within the driver".
 | `Broken pipe` stack trace from `ServerRuntime$Responder` in the server log | A client (browser tab, `curl`) closed the connection while Trino was writing a response. Harmless |
 | Authentication fails after some time | Access token expired, see [OAuth](#oauth-authentication-for-zendesk) |
 
+## Authentication schemes
+
+How a source is authenticated is decided by the driver's own properties, which the connector
+passes through. Put anything secret in `cdata.connection-properties`, the rest in `connection-url`.
+
+| Scheme | Where it is configured | Renewal |
+| --- | --- | --- |
+| API key, private app token, personal access token | Driver property in `cdata.connection-properties` | None needed |
+| User and password | `User` and `Password` in `cdata.connection-properties` | None needed |
+| OAuth client credentials, done by the driver | `AuthScheme` of the driver (often `OAuthClient`) in `connection-url`, client ID and secret in `cdata.connection-properties` | Driver, per node |
+| OAuth with a refresh token, done by the driver | `InitiateOAuth=REFRESH` and `OAuthSettingsLocation` in `connection-url`, tokens in `cdata.connection-properties` | Driver, stored in a file per node |
+| OAuth done by the connector | `InitiateOAuth=OFF` in `connection-url`, and `cdata.oauth.*` | Connector, in memory per node, at half of the token lifetime |
+| Service account or JWT with a key file | Driver properties such as `OAuthJWTCert`. Mount the key file at the same path on every node | Driver, per node |
+
+Schemes that open a browser cannot be used. The scheme names and properties of a driver are in its
+CData documentation; those reviewed so far are in the [driver registry](registry/README.md).
+
 ## Adding another CData source
 
-1. Install the driver JAR in `plugin/cdata` on every node.
-2. Create a catalog file with `cdata.driver-class`, for example
-   `cdata.jdbc.salesforce.SalesforceDriver`, a `connection-url` with the driver's prefix, and the
-   source's secrets in `cdata.connection-properties`.
-3. Run the end-to-end validation, and check type mapping and pushed-down predicates for that
-   source. If a source cannot evaluate them correctly, set
-   `cdata.predicate-pushdown.enabled=false` or `cdata.limit-pushdown.enabled=false`.
+No code change and no new plugin is needed: a source is a catalog.
 
-No code change is needed unless the driver deviates from the common CData SQL dialect.
+1. Look the driver up in the [driver registry](registry/README.md). It records the driver class,
+   URL format, authentication schemes and what has been verified. When the driver is only
+   `listed`, take these from its CData documentation.
+2. Install the driver JAR in `plugin/cdata` on every node, with the same version on all of them.
+   Every node logs `Loaded CData JDBC driver ... version ...` when the catalog is created.
+3. Create the catalog file. With the local stack, `make catalog SOURCE=<id>` in `docker/cdata`
+   writes it from the registry.
+4. Validate: `make validate CATALOG=<name>` against the local stack, or `TestCDataLiveDriver`
+   (see its Javadoc for the environment variables). Both only read.
+5. Check type mapping and pushed-down predicates for that source. If a source cannot evaluate
+   them correctly, set `cdata.predicate-pushdown.enabled=false` or
+   `cdata.limit-pushdown.enabled=false`.
+6. Record the result in the registry.
+
+Background and open questions: [`research/cdata`](../../research/cdata/README.md).
 
 ## Contributing
 
