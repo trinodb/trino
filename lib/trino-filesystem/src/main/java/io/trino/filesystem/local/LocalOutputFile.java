@@ -23,6 +23,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 
 import static io.trino.filesystem.local.LocalUtils.handleException;
@@ -66,9 +67,19 @@ public class LocalOutputFile
     {
         try {
             Files.createDirectories(path.getParent());
-            OutputStream stream = Files.newOutputStream(path);
-            try (OutputStream out = new LocalOutputStream(location, path, stream)) {
-                out.write(data);
+            // Moving a complete file into place means that readers never see a partly written file
+            Path tempPath = path.resolveSibling(".tmp.%s.%s".formatted(path.getFileName(), randomUUID()));
+            try {
+                Files.write(tempPath, data, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                Files.move(tempPath, path, StandardCopyOption.ATOMIC_MOVE);
+            }
+            finally {
+                try {
+                    Files.deleteIfExists(tempPath);
+                }
+                catch (IOException _) {
+                    // A leftover temporary file is never read
+                }
             }
         }
         catch (IOException e) {

@@ -19,6 +19,7 @@ import io.trino.filesystem.AbstractTestTrinoFileSystem;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoInputStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -30,8 +31,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.stream.Stream;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.function.Predicate.not;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -133,6 +138,36 @@ public class TestLocalFileSystem
                 builder.add(iterator.next().location());
             }
             assertThat(builder.build()).containsExactlyInAnyOrder(file1, file2);
+        }
+    }
+
+    @Test
+    void testCreateOrOverwriteIsAtomic()
+            throws Exception
+    {
+        ExecutorService executor = newSingleThreadExecutor();
+        try (TempBlob tempBlob = randomBlobLocation("outputFile")) {
+            byte[] content = "a".repeat(1024 * 1024).getBytes(US_ASCII);
+            tempBlob.outputFile().createOrOverwrite(content);
+            Future<?> writes = executor.submit(() -> {
+                for (int i = 0; i < 100; i++) {
+                    tempBlob.outputFile().createOrOverwrite(content);
+                }
+                return null;
+            });
+            int shortReads = 0;
+            while (!writes.isDone()) {
+                try (TrinoInputStream input = tempBlob.inputFile().newStream()) {
+                    if (input.readAllBytes().length != content.length) {
+                        shortReads++;
+                    }
+                }
+            }
+            writes.get();
+            assertThat(shortReads).isZero();
+        }
+        finally {
+            executor.shutdownNow();
         }
     }
 
