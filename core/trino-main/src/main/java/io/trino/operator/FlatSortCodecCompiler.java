@@ -295,15 +295,21 @@ public final class FlatSortCodecCompiler
      * which size the output pages: the bytes of every string, including a short string kept in its slot, of packed
      * values, and of the variable parts of generic values.
      */
-    record CompiledSort(FlatSortRowLayout rowLayout, FlatSortKeyLayout keyLayout, FlatSortCodec codec, List<MethodHandle> measureColumns, List<MethodHandle> ingestColumns)
+    public static final class CompiledSort
     {
-        CompiledSort
+        private final FlatSortRowLayout rowLayout;
+        private final FlatSortKeyLayout keyLayout;
+        private final FlatSortCodec codec;
+        private final List<MethodHandle> measureColumns;
+        private final List<MethodHandle> ingestColumns;
+
+        CompiledSort(FlatSortRowLayout rowLayout, FlatSortKeyLayout keyLayout, FlatSortCodec codec, List<MethodHandle> measureColumns, List<MethodHandle> ingestColumns)
         {
-            requireNonNull(rowLayout, "rowLayout is null");
-            requireNonNull(keyLayout, "keyLayout is null");
-            requireNonNull(codec, "codec is null");
-            measureColumns = ImmutableList.copyOf(measureColumns);
-            ingestColumns = ImmutableList.copyOf(ingestColumns);
+            this.rowLayout = requireNonNull(rowLayout, "rowLayout is null");
+            this.keyLayout = requireNonNull(keyLayout, "keyLayout is null");
+            this.codec = requireNonNull(codec, "codec is null");
+            this.measureColumns = ImmutableList.copyOf(measureColumns);
+            this.ingestColumns = ImmutableList.copyOf(ingestColumns);
             checkArgument(
                     measureColumns.size() == rowLayout.variableColumns().size(),
                     "expected a measure loop for each of the %s variable-width columns, got %s",
@@ -314,6 +320,31 @@ public final class FlatSortCodecCompiler
                     "expected an ingest loop for each of the %s columns, got %s",
                     rowLayout.columns().size(),
                     ingestColumns.size());
+        }
+
+        FlatSortRowLayout rowLayout()
+        {
+            return rowLayout;
+        }
+
+        FlatSortKeyLayout keyLayout()
+        {
+            return keyLayout;
+        }
+
+        FlatSortCodec codec()
+        {
+            return codec;
+        }
+
+        List<MethodHandle> measureColumns()
+        {
+            return measureColumns;
+        }
+
+        List<MethodHandle> ingestColumns()
+        {
+            return ingestColumns;
         }
     }
 
@@ -350,7 +381,7 @@ public final class FlatSortCodecCompiler
      * The compiled specification, or empty when a sort key is a ROW or ARRAY or the codec cannot be generated, so the
      * rows must be sorted another way.
      */
-    Optional<CompiledSort> compile(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders)
+    public Optional<CompiledSort> compile(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders)
     {
         // a ROW or ARRAY key is compared by reading each value back into a block, which allocates on every comparison
         if (sortChannels.stream().map(types::get).anyMatch(type -> type instanceof RowType || type instanceof ArrayType)) {
