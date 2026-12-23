@@ -1641,11 +1641,12 @@ public class TestPostgreSqlConnectorTest
     @Override
     public void testCollatedVarcharJoinPushdownCorrectness()
     {
-        // TODO Correctness issue: the connector pushes = and <> joins down for columns with a nondeterministic collation
+        // TODO Correctness issue: the connector pushes =, <> and IS NOT DISTINCT FROM joins down for columns with a nondeterministic collation
         assertThatThrownBy(super::testCollatedVarcharJoinPushdownCorrectness)
-                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(2))
+                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(3))
                 .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l JOIN %1$s r ON l.v = r.v]")
-                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v <> r.v]");
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v <> r.v]")
+                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v IS NOT DISTINCT FROM r.v]");
     }
 
     @Test

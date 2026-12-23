@@ -5672,6 +5672,7 @@ public abstract class BaseConnectorTest
             assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l JOIN %1$s r ON l.v = r.v");
             assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v <> r.v");
             assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v < r.v");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v IS NOT DISTINCT FROM r.v");
             softly.assertAll();
         }
     }
