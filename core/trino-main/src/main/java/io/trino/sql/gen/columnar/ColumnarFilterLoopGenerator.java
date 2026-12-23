@@ -107,6 +107,11 @@ final class ColumnarFilterLoopGenerator
 
     record InputChannel(int field, Type type, Class<? extends ValueBlock> valueBlockClass, Optional<RawBlockKind> rawBlockKind, boolean nullChecked)
     {
+        boolean isIntWidthRaw()
+        {
+            return rawBlockKind.map(RawBlockKind::isIntWidth).orElse(false);
+        }
+
         // Raw kinds index the values and the validity words with the same offset
         Variable validityOffset(Scope scope)
         {
@@ -190,6 +195,14 @@ final class ColumnarFilterLoopGenerator
                     || (type instanceof IntervalDayTimeType intervalDayTimeType && intervalDayTimeType.isShort());
         }
 
+        boolean isIntWidth()
+        {
+            return switch (this) {
+                case BYTE, SHORT, INT -> true;
+                case LONG, DOUBLE -> false;
+            };
+        }
+
         BytecodeExpression readValue(Variable rawValues, Variable rawValuesOffset, BytecodeExpression position)
         {
             BytecodeExpression element = rawValues.getElement(add(rawValuesOffset, position));
@@ -197,6 +210,16 @@ final class ColumnarFilterLoopGenerator
                 case BYTE, SHORT, INT -> element.cast(long.class);
                 case LONG -> element;
                 case DOUBLE -> invokeStatic(Double.class, "longBitsToDouble", double.class, element);
+            };
+        }
+
+        BytecodeExpression readIntValue(Variable rawValues, Variable rawValuesOffset, BytecodeExpression position)
+        {
+            BytecodeExpression element = rawValues.getElement(add(rawValuesOffset, position));
+            return switch (this) {
+                case BYTE, SHORT -> element.cast(int.class);
+                case INT -> element;
+                case LONG, DOUBLE -> throw new IllegalStateException("Not an int-width raw block: " + this);
             };
         }
     }
@@ -223,6 +246,12 @@ final class ColumnarFilterLoopGenerator
         {
             RawBlockKind kind = channels.get(field).rawBlockKind().orElseThrow();
             return kind.readValue(scope.getVariable("values_" + field), scope.getVariable("valuesOffset_" + field), valuePosition(field));
+        }
+
+        BytecodeExpression rawIntValue(int field)
+        {
+            RawBlockKind kind = channels.get(field).rawBlockKind().orElseThrow();
+            return kind.readIntValue(scope.getVariable("values_" + field), scope.getVariable("valuesOffset_" + field), valuePosition(field));
         }
 
         BytecodeExpression rawValueIsNull(int field)

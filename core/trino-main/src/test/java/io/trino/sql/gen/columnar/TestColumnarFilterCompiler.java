@@ -46,10 +46,12 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperatorDeclaration;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
@@ -69,9 +71,11 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
+import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongDecimalSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongDecimalsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
@@ -88,7 +92,9 @@ import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclarati
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.supportsRawRead;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.lang.invoke.MethodHandles.lookup;
@@ -299,6 +305,79 @@ public class TestColumnarFilterCompiler
     }
 
     @Test
+    public void testSameColumnRangeFilter()
+    {
+        ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Reference column = new Reference(BIGINT, "$col_0");
+
+        // values 0..4: 1 <= value <= 3 keeps 1, 2, 3
+        assertThat(filterPositions(compiler, layout, between(column, new Constant(BIGINT, 1L), new Constant(BIGINT, 3L)))).isEqualTo(3);
+        // same structure with different constants shares the compiled template
+        assertThat(filterPositions(compiler, layout, between(column, new Constant(BIGINT, 2L), new Constant(BIGINT, 4L)))).isEqualTo(3);
+        assertThat(compiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+
+        // non-cached Long bounds outside [-128, 127] must still match by object identity and share the template
+        ColumnarFilterCompiler largeBoundsCompiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        Block largeBlock = createLongSequenceBlock(1000, 1010);
+        assertMatchCount(
+                largeBoundsCompiler.generateFilter(CHAR_VARCHAR_COERCION, between(column, new Constant(BIGINT, 1002L), new Constant(BIGINT, 1005L)), layout).orElseThrow().get(),
+                largeBlock,
+                4);
+        assertMatchCount(
+                largeBoundsCompiler.generateFilter(CHAR_VARCHAR_COERCION, between(column, new Constant(BIGINT, 1003L), new Constant(BIGINT, 1008L)), layout).orElseThrow().get(),
+                largeBlock,
+                6);
+        assertThat(largeBoundsCompiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(largeBoundsCompiler.getFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(largeBoundsCompiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+
+        // equal literals deduplicate into one class data slot, so the cache refuses reuse for unequal bounds
+        // and recompiles, as in TestPageFunctionCompiler.testTemplateAliasedLiterals
+        ColumnarFilterCompiler equalBoundsCompiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        assertThat(filterPositions(equalBoundsCompiler, layout, between(column, new Constant(BIGINT, 2L), new Constant(BIGINT, 2L)))).isEqualTo(1);
+        assertThat(filterPositions(equalBoundsCompiler, layout, between(column, new Constant(BIGINT, 1L), new Constant(BIGINT, 3L)))).isEqualTo(3);
+    }
+
+    @Test
+    public void testSameColumnRangeBounds()
+    {
+        ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Reference column = new Reference(BIGINT, "$col_0");
+        Block block = createLongsBlock(Long.MIN_VALUE, Long.MIN_VALUE + 1, -1L, 0L, 1L, Long.MAX_VALUE - 1, Long.MAX_VALUE, null);
+
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, Long.MIN_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Long.MAX_VALUE, 7);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN, Long.MIN_VALUE, LESS_THAN, Long.MAX_VALUE, 5);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, Long.MIN_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Long.MIN_VALUE, 1);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, Long.MAX_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Long.MAX_VALUE, 1);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN, Long.MAX_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Long.MAX_VALUE, 0);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, Long.MIN_VALUE, LESS_THAN, Long.MIN_VALUE, 0);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, -1L, ComparisonOperator.LESS_THAN_OR_EQUAL, 1L, 3);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN, -1L, LESS_THAN, 1L, 1);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, -1L, ComparisonOperator.LESS_THAN_OR_EQUAL, Long.MAX_VALUE, 5);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, Long.MIN_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, 1L, 5);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN_OR_EQUAL, 10L, ComparisonOperator.LESS_THAN_OR_EQUAL, 5L, 0);
+        assertRangeMatchCount(compiler, layout, block, column, GREATER_THAN, 0L, LESS_THAN, 1L, 0);
+
+        Map<Symbol, Integer> intLayout = ImmutableMap.of(new Symbol(INTEGER, "$col_0"), 0);
+        Reference intColumn = new Reference(INTEGER, "$col_0");
+        Block intBlock = createIntsBlock(Integer.MIN_VALUE, Integer.MIN_VALUE + 1, -1, 0, 1, Integer.MAX_VALUE - 1, Integer.MAX_VALUE, null);
+
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, Integer.MIN_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Integer.MAX_VALUE, 7);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN, Integer.MIN_VALUE, LESS_THAN, Integer.MAX_VALUE, 5);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, Integer.MIN_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Integer.MIN_VALUE, 1);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, Integer.MAX_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Integer.MAX_VALUE, 1);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN, Integer.MAX_VALUE, ComparisonOperator.LESS_THAN_OR_EQUAL, Integer.MAX_VALUE, 0);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, Integer.MIN_VALUE, LESS_THAN, Integer.MIN_VALUE, 0);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, -1, ComparisonOperator.LESS_THAN_OR_EQUAL, 1, 3);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, -1, ComparisonOperator.LESS_THAN_OR_EQUAL, Integer.MAX_VALUE, 5);
+        assertRangeMatchCount(compiler, intLayout, intBlock, intColumn, GREATER_THAN_OR_EQUAL, 10, ComparisonOperator.LESS_THAN_OR_EQUAL, 5, 0);
+    }
+
+    @Test
     public void testInFilterNotTemplated()
     {
         ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
@@ -381,7 +460,28 @@ public class TestColumnarFilterCompiler
 
         Expression lessThan = IrExpressions.comparison(functionResolution.getMetadata(), CHAR_VARCHAR_COERCION, LESS_THAN, column, new Constant(type, 5L));
         assertMatchCount(compiler.generateFilter(CHAR_VARCHAR_COERCION, lessThan, layout).orElseThrow().get(), block, 2);
+        Expression range = Logical.and(
+                IrExpressions.comparison(functionResolution.getMetadata(), CHAR_VARCHAR_COERCION, GREATER_THAN_OR_EQUAL, column, new Constant(type, 2L)),
+                IrExpressions.comparison(functionResolution.getMetadata(), CHAR_VARCHAR_COERCION, LESS_THAN, column, new Constant(type, 5L)));
+        assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, range, layout)).isEmpty();
         assertMatchCount(compiler.generateFilter(CHAR_VARCHAR_COERCION, inExpression(type, 4294967295L, 7L), layout).orElseThrow().get(), block, 2);
+    }
+
+    private static void assertRangeMatchCount(
+            ColumnarFilterCompiler compiler,
+            Map<Symbol, Integer> layout,
+            Block block,
+            Reference column,
+            ComparisonOperator lowerOp,
+            long low,
+            ComparisonOperator upperOp,
+            long high,
+            int expected)
+    {
+        Expression expression = Logical.and(
+                comparison(lowerOp, column, new Constant(column.type(), low)),
+                comparison(upperOp, column, new Constant(column.type(), high)));
+        assertMatchCount(compiler.generateFilter(CHAR_VARCHAR_COERCION, expression, layout).orElseThrow().get(), block, expected);
     }
 
     private static int filterGreaterThan(ColumnarFilterCompiler compiler, Map<Symbol, Integer> layout, long value)

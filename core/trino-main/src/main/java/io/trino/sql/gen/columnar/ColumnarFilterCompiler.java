@@ -36,6 +36,7 @@ import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.CompilerConfig;
 import io.trino.sql.planner.Symbol;
@@ -250,6 +251,8 @@ public class ColumnarFilterCompiler
                     yield Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), layout, functionManager).generateColumnarFilter(filterTemplates, call));
                 }
                 case IsNull isNull -> Optional.of(createIsNullColumnarFilter(isNull));
+                // a lower and an upper bound on one column, paired by SameColumnRange.fuseTerms, run as one kernel
+                case Logical logical when SameColumnRange.matchFusedRange(logical) instanceof SameColumnRange.Range range -> Optional.of(new RangeColumnarFilterGenerator(range, layout).generateColumnarFilter(filterTemplates, logical));
                 case In in -> Optional.of(new InColumnarFilterGenerator(in, layout, metadata, charVarcharCoercion, functionManager, plannerContext.getTypeOperators()).generateColumnarFilter(filterTemplates, in));
                 case Reference reference when reference.type().equals(BOOLEAN) -> Optional.of(BooleanColumnarFilter.class);
                 default -> Optional.empty();
