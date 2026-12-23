@@ -1,0 +1,378 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+import { create } from 'zustand'
+import { persist } from 'zustand/middleware'
+import { metadataCache } from './metadataCache'
+import {
+    Column,
+    runStatement,
+    Session,
+    StatementError,
+    StatementHttpError,
+    StatementStats,
+    StatementWarning,
+} from './statementClient'
+
+export interface QueryTab {
+    id: string
+    name: string
+    sql: string
+    savedId?: string
+    session: Session
+}
+
+export interface SavedQuery {
+    id: string
+    name: string
+    sql: string
+    updatedAt: number
+}
+
+export interface HistoryEntry {
+    id: string
+    sql: string
+    startedAt: number
+    elapsedMillis: number
+    status: RunStatus
+    queryId?: string
+    rows: number
+    error?: string
+}
+
+export const DEFAULT_PREFERENCES = {
+    rowLimit: 10_000,
+    maxResultMegabytes: 64,
+    timeoutSeconds: 0,
+    metadataTtlMinutes: 5,
+    pageSize: 500,
+    fontSize: 13,
+    wordWrap: false,
+    resultsHeight: 320,
+}
+
+export type Preferences = typeof DEFAULT_PREFERENCES
+
+const MAX_HISTORY = 200
+
+const newId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
+
+const newTab = (count: number, values: Partial<QueryTab> = {}): QueryTab => ({
+    id: newId(),
+    name: `Query ${count}`,
+    sql: '',
+    session: {},
+    ...values,
+})
+
+interface WorkbenchState {
+    tabs: QueryTab[]
+    activeTabId: string
+    tabCounter: number
+    saved: SavedQuery[]
+    history: HistoryEntry[]
+    preferences: Preferences
+    openTab: (values?: Partial<QueryTab>) => QueryTab
+    closeTab: (id: string) => void
+    updateTab: (id: string, values: Partial<QueryTab>) => void
+    setActiveTab: (id: string) => void
+    saveQuery: (tabId: string, name: string) => void
+    renameSaved: (id: string, name: string) => void
+    deleteSaved: (id: string) => void
+    openSaved: (id: string) => void
+    addHistory: (entry: Omit<HistoryEntry, 'id'>) => void
+    clearHistory: () => void
+    setPreferences: (values: Partial<Preferences>) => void
+}
+
+const initialTab = newTab(1)
+
+// Only query text, names, session defaults and preferences are persisted. The Web UI
+// session lives in an HttpOnly cookie, so no credential is ever available to this store.
+export const useWorkbenchStore = create<WorkbenchState>()(
+    persist(
+        (set, get) => ({
+            tabs: [initialTab],
+            activeTabId: initialTab.id,
+            tabCounter: 1,
+            saved: [],
+            history: [],
+            preferences: DEFAULT_PREFERENCES,
+
+            openTab(values) {
+                const tabCounter = get().tabCounter + 1
+                const tab = newTab(tabCounter, values)
+                set((state) => ({ tabs: [...state.tabs, tab], activeTabId: tab.id, tabCounter }))
+                return tab
+            },
+
+            closeTab(id) {
+                cancelRun(id)
+                useRunStore.getState().clearRun(id)
+                const { tabs, activeTabId, tabCounter } = get()
+                const index = tabs.findIndex((tab) => tab.id === id)
+                const remaining = tabs.filter((tab) => tab.id !== id)
+                if (remaining.length === 0) {
+                    const tab = newTab(tabCounter + 1)
+                    set({ tabs: [tab], activeTabId: tab.id, tabCounter: tabCounter + 1 })
+                    return
+                }
+                set({
+                    tabs: remaining,
+                    activeTabId: activeTabId === id ? remaining[Math.min(index, remaining.length - 1)].id : activeTabId,
+                })
+            },
+
+            updateTab(id, values) {
+                set((state) => ({ tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, ...values } : tab)) }))
+            },
+
+            setActiveTab(id) {
+                set({ activeTabId: id })
+            },
+
+            saveQuery(tabId, name) {
+                const tab = get().tabs.find((item) => item.id === tabId)
+                if (!tab) return
+                const id = tab.savedId && get().saved.some((item) => item.id === tab.savedId) ? tab.savedId : newId()
+                const query: SavedQuery = { id, name, sql: tab.sql, updatedAt: Date.now() }
+                set((state) => ({
+                    saved: [query, ...state.saved.filter((item) => item.id !== id)],
+                    tabs: state.tabs.map((item) => (item.id === tabId ? { ...item, name, savedId: id } : item)),
+                }))
+            },
+
+            renameSaved(id, name) {
+                set((state) => ({
+                    saved: state.saved.map((item) => (item.id === id ? { ...item, name } : item)),
+                    tabs: state.tabs.map((item) => (item.savedId === id ? { ...item, name } : item)),
+                }))
+            },
+
+            deleteSaved(id) {
+                set((state) => ({
+                    saved: state.saved.filter((item) => item.id !== id),
+                    tabs: state.tabs.map((item) => (item.savedId === id ? { ...item, savedId: undefined } : item)),
+                }))
+            },
+
+            openSaved(id) {
+                const existing = get().tabs.find((tab) => tab.savedId === id)
+                if (existing) {
+                    set({ activeTabId: existing.id })
+                    return
+                }
+                const query = get().saved.find((item) => item.id === id)
+                if (query) {
+                    get().openTab({ name: query.name, sql: query.sql, savedId: query.id })
+                }
+            },
+
+            addHistory(entry) {
+                set((state) => ({ history: [{ ...entry, id: newId() }, ...state.history].slice(0, MAX_HISTORY) }))
+            },
+
+            clearHistory() {
+                set({ history: [] })
+            },
+
+            setPreferences(values) {
+                set((state) => ({ preferences: { ...state.preferences, ...values } }))
+            },
+        }),
+        {
+            name: 'trino-workbench',
+            version: 1,
+            partialize: (state) => ({
+                tabs: state.tabs.map((tab) => ({
+                    ...tab,
+                    // a transaction does not outlive the page that started it
+                    session: { ...tab.session, transactionId: undefined },
+                })),
+                activeTabId: state.activeTabId,
+                tabCounter: state.tabCounter,
+                saved: state.saved,
+                history: state.history,
+                preferences: state.preferences,
+            }),
+            merge: (persisted, current) => {
+                const state = { ...current, ...(persisted as Partial<WorkbenchState>) }
+                state.preferences = { ...DEFAULT_PREFERENCES, ...state.preferences }
+                return state
+            },
+        }
+    )
+)
+
+export type RunStatus = 'running' | 'finished' | 'failed' | 'canceled'
+
+export interface Position {
+    lineNumber: number
+    column: number
+}
+
+export interface Run {
+    status: RunStatus
+    sql: string
+    // position of the statement in the editor, used to place error markers
+    origin: Position
+    queryId?: string
+    columns?: Column[]
+    // appended to in place as pages arrive; rowCount changes whenever it grows
+    rows: unknown[][]
+    rowCount: number
+    bytes: number
+    stats?: StatementStats
+    error?: StatementError
+    warnings: StatementWarning[]
+    updateType?: string
+    updateCount?: number
+    truncated?: string
+    startedAt: number
+    elapsedMillis?: number
+}
+
+export interface PlanState {
+    loading: boolean
+    text?: string
+    error?: string
+}
+
+interface RunState {
+    runs: Record<string, Run>
+    setRun: (tabId: string, run: Run) => void
+    patchRun: (tabId: string, values: Partial<Run>) => void
+    clearRun: (tabId: string) => void
+}
+
+export const useRunStore = create<RunState>()((set) => ({
+    runs: {},
+    setRun: (tabId, run) => set((state) => ({ runs: { ...state.runs, [tabId]: run } })),
+    patchRun: (tabId, values) =>
+        set((state) =>
+            state.runs[tabId] ? { runs: { ...state.runs, [tabId]: { ...state.runs[tabId], ...values } } } : state
+        ),
+    clearRun: (tabId) =>
+        set((state) => {
+            const runs = { ...state.runs }
+            delete runs[tabId]
+            return { runs }
+        }),
+}))
+
+const controllers = new Map<string, AbortController>()
+
+export function cancelRun(tabId: string): void {
+    controllers.get(tabId)?.abort()
+}
+
+export function cancelAllRuns(): void {
+    controllers.forEach((controller) => controller.abort())
+}
+
+const METADATA_CHANGE = /^\s*(create|drop|alter|comment)\b/i
+
+/**
+ * Runs a statement for a tab, appending rows as pages arrive. Fetching stops, and the
+ * query is canceled on the server, once the row, memory or time limit is reached.
+ */
+export async function executeStatement(tabId: string, sql: string, origin: Position): Promise<void> {
+    cancelRun(tabId)
+    const controller = new AbortController()
+    controllers.set(tabId, controller)
+
+    const workbench = useWorkbenchStore.getState()
+    const { rowLimit, maxResultMegabytes, timeoutSeconds } = workbench.preferences
+    const session = workbench.tabs.find((tab) => tab.id === tabId)?.session ?? {}
+    const maxBytes = maxResultMegabytes * 1024 * 1024
+    const startedAt = Date.now()
+    const rows: unknown[][] = []
+    let run: Run = { status: 'running', sql, origin, rows, rowCount: 0, bytes: 0, warnings: [], startedAt }
+    const { setRun } = useRunStore.getState()
+    const update = (values: Partial<Run>) => {
+        run = { ...run, ...values }
+        // a newer run for the same tab owns the state from the moment it starts
+        if (controllers.get(tabId) === controller) setRun(tabId, run)
+    }
+    update({})
+
+    let timedOut = false
+    const timer =
+        timeoutSeconds > 0 ? setTimeout(() => ((timedOut = true), controller.abort()), timeoutSeconds * 1000) : null
+
+    try {
+        const pages = runStatement(sql, session, {
+            signal: controller.signal,
+            onSession: (updated) => useWorkbenchStore.getState().updateTab(tabId, { session: updated }),
+        })
+        for await (const page of pages) {
+            let truncated: string | undefined
+            const dataBytes = page.data ? page.bytes : 0
+            if (page.data) {
+                for (const row of page.data) {
+                    if (rows.length >= rowLimit) {
+                        truncated = `Result limited to ${rowLimit.toLocaleString()} rows`
+                        break
+                    }
+                    rows.push(row)
+                }
+            }
+            if (!truncated && run.bytes + dataBytes > maxBytes) {
+                truncated = `Result limited to ${maxResultMegabytes} MB`
+            }
+            update({
+                queryId: page.id,
+                columns: page.columns ?? run.columns,
+                rowCount: rows.length,
+                bytes: run.bytes + dataBytes,
+                stats: page.stats ?? run.stats,
+                error: page.error,
+                warnings: page.warnings ?? run.warnings,
+                updateType: page.updateType ?? run.updateType,
+                updateCount: page.updateCount ?? run.updateCount,
+                truncated,
+            })
+            if (truncated) break
+        }
+        update({ status: run.error ? 'failed' : 'finished' })
+    } catch (error) {
+        if (controller.signal.aborted) {
+            update({
+                status: 'canceled',
+                truncated: timedOut ? `Canceled after the ${timeoutSeconds} s execution limit` : undefined,
+            })
+        } else {
+            const expired = error instanceof StatementHttpError && error.status === 401
+            const message = expired
+                ? 'Your session has expired. Reload the page to log in again.'
+                : String((error as Error).message)
+            update({ status: 'failed', error: { message } })
+        }
+    } finally {
+        if (timer) clearTimeout(timer)
+        update({ elapsedMillis: Date.now() - startedAt })
+        if (controllers.get(tabId) === controller) controllers.delete(tabId)
+        useWorkbenchStore.getState().addHistory({
+            sql,
+            startedAt,
+            elapsedMillis: Date.now() - startedAt,
+            status: run.status,
+            queryId: run.queryId,
+            rows: rows.length,
+            error: run.error?.message,
+        })
+        if (run.status === 'finished' && METADATA_CHANGE.test(sql)) {
+            metadataCache.invalidate()
+        }
+    }
+}

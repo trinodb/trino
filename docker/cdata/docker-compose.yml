@@ -1,0 +1,30 @@
+# Single node Trino with the Zendesk catalog, for local testing.
+# Usage: create .env, fill it in, copy the driver into drivers/, then: docker compose up --build
+services:
+  trino:
+    build:
+      context: .
+      args:
+        TRINO_IMAGE: ${TRINO_IMAGE:?set TRINO_IMAGE in .env}
+    ports:
+      - "8080:8080"
+    environment:
+      ZENDESK_JDBC_URL: ${ZENDESK_JDBC_URL:?set ZENDESK_JDBC_URL in .env}
+      ZENDESK_CLIENT_ID: ${ZENDESK_CLIENT_ID:-}
+      ZENDESK_CLIENT_SECRET: ${ZENDESK_CLIENT_SECRET:-}
+      ZENDESK_OAUTH_TOKEN_URL: ${ZENDESK_OAUTH_TOKEN_URL:?set ZENDESK_OAUTH_TOKEN_URL in .env}
+      CDATA_ZENDESK_RTK: ${CDATA_ZENDESK_RTK:-}
+    volumes:
+      # keeps refreshed OAuth tokens across restarts
+      - cdata-oauth:/data/trino/cdata
+    # The image health check (/usr/lib/trino/bin/health-check) is inherited from the base image.
+    # This one additionally requires the zendesk catalog to be loaded.
+    healthcheck:
+      test: ["CMD-SHELL", "trino --execute 'SHOW CATALOGS' | grep -q zendesk"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+volumes:
+  cdata-oauth:

@@ -361,9 +361,14 @@ development server:
 
 Open `http://localhost:5173/ui` in your browser. The Vite development server
 provides Hot Module Replacement for quick iteration. By default, requests to
-`/ui/auth` and `/ui/api` are proxied to `http://127.0.0.1:8080`. To use a
-different backend, update `VITE_PROXY_TARGET` in
-`core/trino-web-ui/src/main/resources/webapp/.env.development`.
+`/ui/auth`, `/ui/api` and `/v1/statement` are proxied to
+`http://127.0.0.1:8080`. To use a different backend, update `VITE_PROXY_TARGET`
+in `core/trino-web-ui/src/main/resources/webapp/.env.development`.
+
+The SQL workbench is part of the same application and is available at
+`http://localhost:5173/ui/workbench` in development mode, and at
+`http://localhost:8080/ui/workbench` on any running coordinator. Its unit tests
+run with `bun test`, and are included in `bun run verify`.
 
 To build the Web UI locally, run:
 

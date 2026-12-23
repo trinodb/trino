@@ -38,6 +38,12 @@
         </artifact>
     </artifactSet>
 
+    <artifactSet to="plugin/cdata">
+        <artifact id="${project.groupId}:trino-cdata:zip:${project.version}">
+            <unpack />
+        </artifact>
+    </artifactSet>
+
     <artifactSet to="plugin/clickhouse">
         <artifact id="${project.groupId}:trino-clickhouse:zip:${project.version}">
             <unpack />

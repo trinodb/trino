@@ -39,6 +39,11 @@ export default defineConfig((mode: ConfigEnv) => {
                     target: proxyTarget,
                     changeOrigin: true,
                 },
+                // the SQL workbench follows the client protocol nextUri of the statements it submits
+                ['/v1/statement']: {
+                    target: proxyTarget,
+                    changeOrigin: true,
+                },
             },
         },
     }

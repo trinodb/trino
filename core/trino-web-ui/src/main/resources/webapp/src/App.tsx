@@ -11,6 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+import { lazy, Suspense } from 'react'
 import { HashRouter as Router, Routes, Route, Navigate, Link } from 'react-router-dom'
 import { Box, Button, Container, CssBaseline, Grid, ThemeProvider, Typography, useMediaQuery } from '@mui/material'
 import { Auth } from './components/Auth'
@@ -26,6 +27,11 @@ import { QueryDetails } from './components/QueryDetails'
 import { WorkerStatus } from './components/WorkerStatus'
 import { loader } from '@monaco-editor/react'
 import * as monaco from './monaco'
+
+// The SQL workbench is served at <base>/workbench by the same application. It is loaded
+// lazily, so the cluster monitoring UI does not download the editor and workbench code.
+const Workbench = lazy(() => import('./workbench/Workbench'))
+const isWorkbench = window.location.pathname.replace(/\/+$/, '').endsWith('/workbench')
 
 const App = () => {
     const config = useConfigStore()
@@ -62,6 +68,14 @@ const Screen = () => {
     const { authInfo } = useAuth()
 
     if (!authInfo?.authenticated) return <Auth />
+
+    if (isWorkbench) {
+        return (
+            <Suspense fallback={null}>
+                <Workbench />
+            </Suspense>
+        )
+    }
 
     return (
         <Layout>

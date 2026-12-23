@@ -84,6 +84,47 @@ available in the summary section: task execution and timeline. The full JSON doc
 information and statistics about the query is available by clicking the *JSON* link. These visualizations
 and other statistics can be used to analyze where time is being spent for a query.
 
+(web-ui-sql-workbench)=
+## SQL workbench
+
+The Web UI includes a SQL workbench at `/ui/workbench`, linked from the
+navigation of the Web UI. Use it to browse catalogs, schemas, tables and
+columns, and to write and run SQL statements:
+
+* The data explorer loads each level of the catalog, schema, table and column
+  hierarchy when you expand it, using `SHOW CATALOGS`, `SHOW SCHEMAS`,
+  `SHOW TABLES` and `DESCRIBE`. It works with every configured catalog.
+* The editor supports multiple tabs, autocompletion of SQL keywords and object
+  names, formatting, and running the selected text or the statement at the
+  cursor with {kbd}`Ctrl+Enter` or {kbd}`Cmd+Enter`.
+* Results are fetched incrementally and shown in a grid with sorting,
+  filtering, paging, and export to CSV and JSON. Further tabs show query
+  statistics, errors and warnings, and the `EXPLAIN` plan.
+* Tabs, saved queries, query history and settings are stored in the local
+  storage of the browser. Credentials are never stored.
+
+Statements run as the user authenticated in the Web UI and are subject to the
+same [access control](/security/built-in-system-access-control) as statements
+from any other client. Statements that change data, metadata or privileges
+require a confirmation in the workbench. This confirmation is a convenience
+only, and authorization is always enforced by the server.
+
+The workbench stops fetching results and cancels the query when a result
+exceeds the row limit, result memory limit or execution time limit configured
+in its settings. These limits apply in the browser only. Use
+[resource groups](/admin/resource-groups) and
+[query management properties](/admin/properties-query-management) to enforce
+limits on the cluster.
+
+The workbench is available whenever the Web UI is enabled, including in the
+Docker image:
+
+```text
+docker run -p 8080:8080 --name trino trinodb/trino
+```
+
+Then open `http://localhost:8080/ui/workbench`.
+
 ## Configuring query history
 
 The following configuration properties affect {doc}`how query history

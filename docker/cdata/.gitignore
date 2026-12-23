@@ -1,0 +1,8 @@
+# Credentials and proprietary CData files must never be committed
+.env
+drivers/*
+!drivers/README.md
+plugin/
+.claude-flow/
+.swarm/
+.workbench/
