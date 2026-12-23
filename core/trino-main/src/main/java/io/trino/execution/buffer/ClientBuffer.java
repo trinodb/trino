@@ -183,6 +183,7 @@ class ClientBuffer
         pagesSupplier.ifPresent(supplier -> loadPagesIfNecessary(supplier, maxSize));
 
         PendingRead oldPendingRead = null;
+        ListenableFuture<BufferResult> resultFuture;
         try {
             synchronized (this) {
                 // save off the old pending read so we can abort it out side of the lock
@@ -197,7 +198,7 @@ class ClientBuffer
 
                 // otherwise, wait for more data to arrive
                 pendingRead = new PendingRead(taskInstanceId, sequenceId, maxSize);
-                return pendingRead.getResultFuture();
+                resultFuture = pendingRead.getResultFuture();
             }
         }
         finally {
@@ -207,6 +208,10 @@ class ClientBuffer
                 oldPendingRead.completeResultFutureWithEmpty();
             }
         }
+
+        // load pages added to the supplier before the pending read was registered
+        pagesSupplier.ifPresent(this::loadPagesIfNecessary);
+        return resultFuture;
     }
 
     public void setNoMorePages()

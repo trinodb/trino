@@ -176,6 +176,30 @@ public class TestClientBuffer
     }
 
     @Test
+    public void testPageAddedBeforeReadIsPending()
+    {
+        ClientBuffer buffer = new ClientBuffer(TASK_INSTANCE_ID, BUFFER_ID, NOOP_RELEASE_LISTENER);
+        TestingPagesSupplier supplier = new TestingPagesSupplier()
+        {
+            private boolean pageAdded;
+
+            @Override
+            public synchronized List<SerializedPageReference> getPages(DataSize maxSize)
+            {
+                List<SerializedPageReference> pages = super.getPages(maxSize);
+                if (!pageAdded) {
+                    pageAdded = true;
+                    addPage(createPage(0));
+                    buffer.loadPagesIfNecessary(this);
+                }
+                return pages;
+            }
+        };
+
+        assertBufferResultEquals(TYPES, getBufferResult(buffer, supplier, 0, sizeOfPages(1), NO_WAIT), bufferResult(0, createPage(0)));
+    }
+
+    @Test
     public void testDuplicateRequests()
     {
         ClientBuffer buffer = new ClientBuffer(TASK_INSTANCE_ID, BUFFER_ID, NOOP_RELEASE_LISTENER);
