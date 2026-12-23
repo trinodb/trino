@@ -18,6 +18,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -66,9 +67,9 @@ public final class ExchangeStreamFrames
     static final int BODY_LENGTH_OFFSET = 4;
     static final int SEQUENCE_ID_OFFSET = 8;
 
-    static final byte GRANT = 0x01;
-    static final byte KEEPALIVE = 0x03;
-    static final byte CLOSE = 0x04;
+    public static final byte GRANT = 0x01;
+    public static final byte KEEPALIVE = 0x03;
+    public static final byte CLOSE = 0x04;
     static final byte NOTIFY = 0x11;
     static final byte PAGE_BATCH = 0x12;
     static final byte COMPLETE = 0x13;
@@ -79,13 +80,22 @@ public final class ExchangeStreamFrames
     static final int NOTIFY_BODY_SIZE = Integer.BYTES;
     static final int PAGE_BATCH_HEADER_SIZE = Integer.BYTES + Long.BYTES;
     // the most the pages of one PAGE_BATCH can hold, which bounds the largest page a stream can carry
-    static final int MAX_PAGE_BYTES = Integer.MAX_VALUE - PAGE_BATCH_HEADER_SIZE;
+    public static final int MAX_PAGE_BYTES = Integer.MAX_VALUE - PAGE_BATCH_HEADER_SIZE;
     static final int STREAM_FAILED_HEADER_SIZE = Integer.BYTES + Integer.BYTES;
     // a UTF-16 char encodes to at most 3 bytes of UTF-8
     static final int MAX_STREAM_FAILED_MESSAGE_LENGTH = 16 * 1024;
     static final int MAX_STREAM_FAILED_BODY_SIZE = STREAM_FAILED_HEADER_SIZE + 3 * MAX_STREAM_FAILED_MESSAGE_LENGTH;
 
     private ExchangeStreamFrames() {}
+
+    /**
+     * Returns the type of the frame that starts at the position of the buffer.
+     */
+    public static byte frameType(ByteBuffer frame)
+    {
+        requireNonNull(frame, "frame is null");
+        return frame.get(frame.position() + TYPE_OFFSET);
+    }
 
     public static Slice encodeGrant(long ackSequenceId, long grantedBytes)
     {

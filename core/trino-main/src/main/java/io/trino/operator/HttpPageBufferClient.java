@@ -746,7 +746,7 @@ public final class HttpPageBufferClient
 
                 // otherwise we must have gotten an OK response, everything else is considered fatal
                 if (response.getStatusCode() != OK.code()) {
-                    return new ErrorBodyConsumer(uri, response.getStatusCode());
+                    return new ErrorBodyConsumer<>(uri, response.getStatusCode());
                 }
 
                 // invalid content type can happen when an error page is returned, but is unlikely given the above 200
@@ -792,8 +792,11 @@ public final class HttpPageBufferClient
             }
         }
 
-        private static class ErrorBodyConsumer
-                implements BodyConsumer<PagesResponse, RuntimeException>
+        /**
+         * Reads the start of the body of an unexpected response, and fails with it.
+         */
+        static class ErrorBodyConsumer<T>
+                implements BodyConsumer<T, RuntimeException>
         {
             private static final int MAX_REPORTED_BODY_SIZE = 100 * 1024;
 
@@ -802,7 +805,7 @@ public final class HttpPageBufferClient
             private final byte[] content = new byte[MAX_REPORTED_BODY_SIZE];
             private int contentSize;
 
-            private ErrorBodyConsumer(URI uri, int statusCode)
+            ErrorBodyConsumer(URI uri, int statusCode)
             {
                 this.uri = requireNonNull(uri, "uri is null");
                 this.statusCode = statusCode;
@@ -819,7 +822,7 @@ public final class HttpPageBufferClient
             }
 
             @Override
-            public PagesResponse complete()
+            public T complete()
             {
                 StringBuilder body = new StringBuilder();
                 try (BufferedReader reader = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(content, 0, contentSize), UTF_8))) {
@@ -920,7 +923,7 @@ public final class HttpPageBufferClient
                     .orElseThrow(() -> new PageTransportErrorException(fromUri(uri), format("Expected %s header", TRINO_TASK_FAILED_HEADER))));
         }
 
-        private static boolean mediaTypeMatches(String value, MediaType range)
+        static boolean mediaTypeMatches(String value, MediaType range)
         {
             try {
                 return MediaType.parse(value).is(range);
