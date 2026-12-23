@@ -17,7 +17,9 @@ import io.airlift.slice.DynamicSliceOutput;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.spi.block.BlockTestUtils.assertBlockEquals;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestDictionaryBlockEncoding
@@ -72,6 +74,35 @@ final class TestDictionaryBlockEncoding
         Block actualBlock = roundTripBlock(dictionaryBlock);
         assertThat(actualBlock).isInstanceOf(VariableWidthBlock.class);
         assertBlockEquals(VARCHAR, actualBlock, dictionary.getPositions(ids, 0, 4));
+    }
+
+    @Test
+    public void testDictionaryIsKeptWhenFlattenedSizeExceedsPageSize()
+    {
+        BlockBuilder dictionaryBuilder = VARCHAR.createBlockBuilder(null, 2);
+        VARCHAR.writeString(dictionaryBuilder, "a".repeat(1000));
+        VARCHAR.writeString(dictionaryBuilder, "b".repeat(1000));
+        Block largeDictionary = dictionaryBuilder.build();
+        // the largest number of positions that flatten to at most a page
+        int flattenedPositionCount = toIntExact(DEFAULT_MAX_PAGE_SIZE_IN_BYTES * 2L / largeDictionary.getSizeInBytes());
+
+        Block flattened = roundTripBlock(alternatingDictionaryBlock(largeDictionary, flattenedPositionCount));
+        assertThat(flattened).isInstanceOf(VariableWidthBlock.class);
+        assertBlockEquals(VARCHAR, flattened, alternatingDictionaryBlock(largeDictionary, flattenedPositionCount));
+
+        Block kept = roundTripBlock(alternatingDictionaryBlock(largeDictionary, flattenedPositionCount + 1));
+        assertThat(kept).isInstanceOf(DictionaryBlock.class);
+        assertThat(((DictionaryBlock) kept).getDictionary().getPositionCount()).isEqualTo(2);
+        assertBlockEquals(VARCHAR, kept, alternatingDictionaryBlock(largeDictionary, flattenedPositionCount + 1));
+    }
+
+    private static Block alternatingDictionaryBlock(Block dictionary, int positionCount)
+    {
+        int[] ids = new int[positionCount];
+        for (int i = 0; i < positionCount; i++) {
+            ids[i] = i % dictionary.getPositionCount();
+        }
+        return DictionaryBlock.create(positionCount, dictionary, ids);
     }
 
     private Block roundTripBlock(Block block)
