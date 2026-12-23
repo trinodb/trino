@@ -594,6 +594,17 @@ public final class AccumulatorCompiler
         parameters.add(arguments);
         parameters.add(mask);
 
+        BytecodeExpression fromPosition = constantInt(0);
+        BytecodeExpression toPosition = mask.invoke("getPositionCount", int.class);
+        if (grouped) {
+            Parameter fromPositionParameter = arg("fromPosition", int.class);
+            parameters.add(fromPositionParameter);
+            fromPosition = fromPositionParameter;
+            Parameter toPositionParameter = arg("toPosition", int.class);
+            parameters.add(toPositionParameter);
+            toPosition = toPositionParameter;
+        }
+
         MethodDefinition method = definition.method("addInput", void.class, parameters.toArray(Parameter[]::new)).access(PUBLIC);
         CodeBlock.Builder body = method.body();
         List<Variable> blocks = new ArrayList<>(argumentNullable.size());
@@ -609,6 +620,8 @@ public final class AccumulatorCompiler
                         blocks,
                         lambdaProviderFields,
                         mask,
+                        fromPosition,
+                        toPosition,
                         Optional.ofNullable(groupIds)))
                 .ret();
     }
@@ -621,12 +634,16 @@ public final class AccumulatorCompiler
             List<Variable> parameterVariables,
             List<FieldDefinition> lambdaProviderFields,
             Parameter mask,
+            BytecodeExpression fromPosition,
+            BytecodeExpression toPosition,
             Optional<Parameter> groupIds)
     {
         if (specializedLoops && parameterVariables.size() <= MAX_SPECIALIZED_LOOP_ARGUMENTS) {
             MethodHandle mainLoop = buildLoop(inputFunction, stateFields.size(), parameterVariables.size(), groupIds.isPresent());
             List<BytecodeExpression> parameters = new ArrayList<>();
             parameters.add(mask);
+            parameters.add(fromPosition);
+            parameters.add(toPosition);
             groupIds.ifPresent(parameters::add);
             for (FieldDefinition stateField : stateFields) {
                 parameters.add(thisVariable.getField(stateField));
@@ -653,7 +670,7 @@ public final class AccumulatorCompiler
         }
 
         Variable position = body.declare(int.class, "position");
-        Variable rows = body.declare(int.class, "rows");
+        Variable end = body.declare(int.class, "end");
         Variable selectedPositions = body.declare(int[].class, "selectedPositions");
         Variable selectedPosition = body.declare(int.class, "selectedPosition");
 
@@ -661,10 +678,10 @@ public final class AccumulatorCompiler
 
         Statement selectAllLoop = ForLoop.builder()
                 .initialize(blockBuilder()
-                        .append(rows.set(mask.invoke("getPositionCount", int.class)))
-                        .append(position.set(constantInt(0)))
+                        .append(end.set(toPosition))
+                        .append(position.set(fromPosition))
                         .build())
-                .condition(position.lessThan(rows))
+                .condition(position.lessThan(end))
                 .update(position.increment())
                 .body(generateInvokeInputFunction(
                         thisVariable,
@@ -679,11 +696,11 @@ public final class AccumulatorCompiler
 
         Statement selectedLoop = ForLoop.builder()
                 .initialize(blockBuilder()
-                        .append(rows.set(mask.invoke("getSelectedPositionCount", int.class)))
+                        .append(end.set(mask.invoke("countSelectedPositionsBefore", int.class, toPosition)))
                         .append(selectedPositions.set(mask.invoke("getSelectedPositions", int[].class)))
-                        .append(position.set(constantInt(0)))
+                        .append(position.set(mask.invoke("countSelectedPositionsBefore", int.class, fromPosition)))
                         .build())
-                .condition(position.lessThan(rows))
+                .condition(position.lessThan(end))
                 .update(position.increment())
                 .body(blockBuilder()
                         .append(selectedPosition.set(selectedPositions.getElement(position)))
@@ -876,6 +893,16 @@ public final class AccumulatorCompiler
         }
         Parameter block = arg("block", Block.class);
         parameters.add(block);
+        BytecodeExpression fromPosition = constantInt(0);
+        BytecodeExpression toPosition = block.invoke("getPositionCount", int.class);
+        if (grouped) {
+            Parameter fromPositionParameter = arg("fromPosition", int.class);
+            parameters.add(fromPositionParameter);
+            fromPosition = fromPositionParameter;
+            Parameter toPositionParameter = arg("toPosition", int.class);
+            parameters.add(toPositionParameter);
+            toPosition = toPositionParameter;
+        }
         MethodDefinition method = definition.method("addIntermediate", void.class, parameters.toArray(Parameter[]::new)).access(PUBLIC);
         if (combineFunction.isEmpty()) {
             method.body().throwObject(newInstance(
@@ -936,10 +963,10 @@ public final class AccumulatorCompiler
         }
         loopBody.append(boundMethodHandle(combineFunction.orElseThrow()).invoke(combineArguments.toArray(BytecodeExpression[]::new)));
 
-        Variable rows = body.declare("rows", block.invoke("getPositionCount", int.class));
+        Variable end = body.declare("end", toPosition);
         body.append(ForLoop.builder()
-                        .initialize(position.set(constantInt(0)))
-                        .condition(position.lessThan(rows))
+                        .initialize(position.set(fromPosition))
+                        .condition(position.lessThan(end))
                         .update(position.increment())
                         .body(IfStatement.builder()
                                 .condition(block.invoke("isNull", boolean.class, position))

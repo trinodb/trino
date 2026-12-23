@@ -21,6 +21,7 @@ import jakarta.annotation.Nullable;
 import java.util.Arrays;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkPositionIndex;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static java.util.Objects.requireNonNull;
@@ -114,6 +115,26 @@ public final class AggregationMask
     {
         checkState(!isSelectAll(), "getSelectedPositions not available when in selectAll mode");
         return selectedPositions;
+    }
+
+    /**
+     * Returns the number of selected positions before the given position, which is the index of the
+     * first selected position at or after it. In selectAll mode, this is the position itself.
+     */
+    public int countSelectedPositionsBefore(int position)
+    {
+        checkPositionIndex(position, positionCount);
+        if (isSelectAll() || position == 0) {
+            return position;
+        }
+        if (position == positionCount) {
+            return selectedPositionCount;
+        }
+        int index = Arrays.binarySearch(selectedPositions, 0, selectedPositionCount, position);
+        if (index < 0) {
+            return -index - 1;
+        }
+        return index;
     }
 
     public void unselectNullPositions(Block block)

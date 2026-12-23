@@ -87,11 +87,7 @@ public class GroupedAggregator
 
         if (step.isInputRaw()) {
             Page arguments = page.getColumns(inputChannels);
-            Optional<Block> maskBlock = Optional.empty();
-            if (maskChannel.isPresent()) {
-                maskBlock = Optional.of(page.getBlock(maskChannel.orElseThrow()));
-            }
-            AggregationMask mask = maskBuilder.buildAggregationMask(arguments, maskBlock);
+            AggregationMask mask = buildAggregationMask(page, arguments);
 
             if (mask.isSelectNone()) {
                 return;
@@ -105,6 +101,38 @@ public class GroupedAggregator
             accumulator.addIntermediate(groupIds, page.getBlock(inputChannels[0]));
             metrics.recordAccumulatorUpdateTimeSince(start);
         }
+    }
+
+    /**
+     * Selects the aggregation's input in the page once, and grows the states to hold
+     * {@code groupCount} groups, so that the page can be added in ranges of positions. Only an
+     * aggregation over flat states may be added in ranges: its accumulator is compiled, and so
+     * adds ranges, since a distinct or ordered aggregation never has flat states.
+     */
+    public PageInput prepareInput(int groupCount, Page page)
+    {
+        accumulator.setGroupCount(groupCount);
+
+        if (step.isInputRaw()) {
+            Page arguments = page.getColumns(inputChannels);
+            AggregationMask mask = buildAggregationMask(page, arguments);
+            return (groupIds, fromPosition, toPosition) -> {
+                if (!mask.isSelectNone()) {
+                    accumulator.addInput(groupIds, arguments, mask, fromPosition, toPosition);
+                }
+            };
+        }
+        Block block = page.getBlock(inputChannels[0]);
+        return (groupIds, fromPosition, toPosition) -> accumulator.addIntermediate(groupIds, block, fromPosition, toPosition);
+    }
+
+    private AggregationMask buildAggregationMask(Page page, Page arguments)
+    {
+        Optional<Block> maskBlock = Optional.empty();
+        if (maskChannel.isPresent()) {
+            maskBlock = Optional.of(page.getBlock(maskChannel.orElseThrow()));
+        }
+        return maskBuilder.buildAggregationMask(arguments, maskBlock);
     }
 
     public void prepareFinal(UpdateMemory updateMemory)
@@ -131,5 +159,14 @@ public class GroupedAggregator
     public Type getSpillType()
     {
         return intermediateType;
+    }
+
+    public interface PageInput
+    {
+        /**
+         * Adds the input at the positions from {@code fromPosition}, inclusive, to {@code toPosition},
+         * exclusive.
+         */
+        void addPositions(int[] groupIds, int fromPosition, int toPosition);
     }
 }
