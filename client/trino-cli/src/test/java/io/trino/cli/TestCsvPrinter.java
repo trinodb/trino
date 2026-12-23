@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.io.Writer;
 import java.util.List;
 
 import static io.trino.cli.CsvPrinter.CsvOutputFormat.NO_HEADER;
@@ -30,6 +31,7 @@ import static io.trino.cli.TestAlignedTablePrinter.row;
 import static io.trino.cli.TestAlignedTablePrinter.rows;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestCsvPrinter
 {
@@ -219,9 +221,64 @@ public class TestCsvPrinter
         assertThat(writer.getBuffer().toString()).isEqualTo(expected);
     }
 
+    @Test
+    public void testCsvPrintingFlushesOncePerBatch()
+            throws IOException
+    {
+        FlushCountingWriter writer = new FlushCountingWriter();
+        OutputPrinter printer = new CsvPrinter(ImmutableList.of("first", "last"), writer, NO_HEADER);
+
+        printer.printRows(rows(row("hello", "world"), row("a", null), row("bye", "done")), false);
+
+        assertThat(writer.getBuffer().toString()).isEqualTo("\"hello\",\"world\"\n\"a\",\"\"\n\"bye\",\"done\"\n");
+        assertThat(writer.flushCount()).isEqualTo(1);
+    }
+
+    @Test
+    public void testCsvPrintingWriteFailure()
+    {
+        Writer writer = new Writer()
+        {
+            @Override
+            public void write(char[] buffer, int offset, int length)
+                    throws IOException
+            {
+                throw new IOException("write failed");
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        OutputPrinter printer = new CsvPrinter(ImmutableList.of("first", "last"), writer, NO_HEADER);
+
+        assertThatThrownBy(() -> printer.printRows(rows(row("hello", "world"), row("bye", "done")), false))
+                .isInstanceOf(IOException.class)
+                .hasMessage("error writing to output");
+    }
+
     private static void printRows(OutputPrinter printer, List<?>... rows)
             throws IOException
     {
         printer.printRows(rows(rows), true);
+    }
+
+    static class FlushCountingWriter
+            extends StringWriter
+    {
+        private int flushCount;
+
+        @Override
+        public void flush()
+        {
+            flushCount++;
+        }
+
+        public int flushCount()
+        {
+            return flushCount;
+        }
     }
 }

@@ -85,8 +85,9 @@ public class CsvPrinter
         for (List<?> row : rows) {
             array = toStrings(row, array);
             writer.writeNext(array);
-            checkError();
         }
+        // checking for errors flushes the writer, so it runs once per batch
+        checkError();
     }
 
     @Override
