@@ -11,254 +11,509 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { ReactNode, useCallback, useEffect, useRef, useState } from 'react'
-import { Box, CircularProgress, IconButton, Stack, Tooltip, Typography } from '@mui/material'
+import { ReactNode, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import {
+    Box,
+    Divider,
+    IconButton,
+    InputAdornment,
+    Menu,
+    MenuItem,
+    Stack,
+    TextField,
+    Tooltip,
+    Typography,
+} from '@mui/material'
 import ChevronRightIcon from '@mui/icons-material/ChevronRight'
-import CodeIcon from '@mui/icons-material/Code'
-import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore'
 import FolderOutlinedIcon from '@mui/icons-material/FolderOutlined'
+import HistoryIcon from '@mui/icons-material/History'
+import MoreVertIcon from '@mui/icons-material/MoreVert'
 import RefreshIcon from '@mui/icons-material/Refresh'
-import StorageOutlinedIcon from '@mui/icons-material/StorageOutlined'
+import SearchIcon from '@mui/icons-material/Search'
+import StarIcon from '@mui/icons-material/Star'
+import StorageIcon from '@mui/icons-material/Storage'
 import TableChartOutlinedIcon from '@mui/icons-material/TableChartOutlined'
-import VisibilityOutlinedIcon from '@mui/icons-material/VisibilityOutlined'
-import { DebouncedTextField } from '../components/DebouncedTextField'
+import TableViewOutlinedIcon from '@mui/icons-material/TableViewOutlined'
+import ViewColumnOutlinedIcon from '@mui/icons-material/ViewColumnOutlined'
 import { useSnackbar } from '../components/SnackbarContext'
-import { ColumnInfo, metadataCache } from './metadataCache'
+import { flattenTree, keyOf, LEVELS, NodeState, TreeChild, TreeRow } from './explorerTree'
+import { metadataCache } from './metadataCache'
 import { qualifiedName } from './sql'
-
-interface NodeState {
-    loading?: boolean
-    error?: string
-    children?: ColumnInfo[]
-}
+import { useWorkbenchStore } from './store'
+import { useViewport } from './virtual'
 
 interface ExplorerProps {
     onOpenQuery: (name: string, sql: string, run: boolean) => void
 }
 
-const keyOf = (path: string[]) => JSON.stringify(path)
+type Access = 'queryable' | 'refused' | 'unknown'
 
-async function loadChildren(path: string[]): Promise<ColumnInfo[]> {
-    const named = (names: string[]) => names.map((name) => ({ name, type: '' }))
+const ROW_HEIGHT = 24
+// ponytail: each table costs one statement, so very large schemas are listed unchecked;
+// a server-side bulk check would be needed to cover them
+const MAX_CHECKED_TABLES = 500
+
+async function loadChildren(path: string[]): Promise<TreeChild[]> {
     switch (path.length) {
         case 0:
-            return named(await metadataCache.catalogs())
+            return (await metadataCache.catalogs()).map((name) => ({ name }))
         case 1:
-            return named(await metadataCache.schemas(path[0]))
+            return (await metadataCache.schemas(path[0])).map((name) => ({ name }))
         case 2:
-            return named(await metadataCache.tables(path[0], path[1]))
+            return metadataCache.tables(path[0], path[1])
         default:
             return metadataCache.columns(path[0], path[1], path[2])
     }
 }
 
-const ICONS = [StorageOutlinedIcon, FolderOutlinedIcon, TableChartOutlinedIcon]
+const isView = (type?: string) => Boolean(type?.includes('VIEW'))
+
+const iconOf = (row: TreeRow) => {
+    const sx = { fontSize: 16, color: 'text.secondary', flexShrink: 0 }
+    switch (row.path.length) {
+        case 1:
+            return <StorageIcon sx={sx} />
+        case 2:
+            return <FolderOutlinedIcon sx={sx} />
+        case 3:
+            return isView(row.type) ? <TableViewOutlinedIcon sx={sx} /> : <TableChartOutlinedIcon sx={sx} />
+        default:
+            return <ViewColumnOutlinedIcon sx={sx} />
+    }
+}
+
+interface MenuState {
+    path: string[]
+    type?: string
+    anchor: { left: number; top: number }
+}
 
 /**
- * Catalog → schema → table → column tree. Each level is fetched only when its
- * parent is expanded, with the statements any Trino client would use.
+ * Catalog → schema → table → column tree. Each level is fetched only when its parent is
+ * expanded, with the statements any Trino client would use, so it works with every connector.
  */
 export const Explorer = ({ onOpenQuery }: ExplorerProps) => {
     const { showSnackbar } = useSnackbar()
+    const checkTableAccess = useWorkbenchStore((state) => state.preferences.checkTableAccess)
+    const favorites = useWorkbenchStore((state) => state.favorites)
+    const recents = useWorkbenchStore((state) => state.recents)
+    const { toggleFavorite, addRecent } = useWorkbenchStore.getState()
     const [nodes, setNodes] = useState<Record<string, NodeState>>({})
     const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+    const [access, setAccess] = useState<Record<string, Access>>({})
     const [search, setSearch] = useState('')
-    // results of lookups started before a refresh are discarded
+    const [menu, setMenu] = useState<MenuState | null>(null)
+    const [reveal, setReveal] = useState<string | null>(null)
+    const filter = useDeferredValue(search)
+    const viewport = useViewport<HTMLDivElement>()
+    // bumped by a full refresh, so that responses to requests made before it are dropped
     const generation = useRef(0)
+    // read through a ref so that changing the setting does not reload the tree
+    const checkAccess = useRef(checkTableAccess)
+    checkAccess.current = checkTableAccess
 
     const load = useCallback((path: string[]) => {
         const key = keyOf(path)
         const current = generation.current
-        setNodes((state) => ({ ...state, [key]: { loading: true } }))
+        setNodes((state) => ({ ...state, [key]: { ...state[key], loading: true, error: undefined } }))
         loadChildren(path).then(
-            (children) => current === generation.current && setNodes((state) => ({ ...state, [key]: { children } })),
+            (children) => {
+                if (current !== generation.current) return
+                setNodes((state) => ({ ...state, [key]: { children } }))
+                if (path.length !== 2 || !checkAccess.current || children.length > MAX_CHECKED_TABLES) return
+                // Listing a table does not mean it can be read: a data source may refuse it only
+                // when it is queried. So each table is read once, and shown only if that works.
+                children.forEach((table) => {
+                    const record = (result: Access) =>
+                        current === generation.current &&
+                        setAccess((state) => ({ ...state, [keyOf([...path, table.name])]: result }))
+                    metadataCache.isQueryable(path[0], path[1], table.name).then(
+                        (queryable) => record(queryable ? 'queryable' : 'refused'),
+                        // no clear answer (timeout, busy cluster): show the table rather than hide it wrongly
+                        () => record('unknown')
+                    )
+                })
+            },
             (error: Error) =>
                 current === generation.current && setNodes((state) => ({ ...state, [key]: { error: error.message } }))
         )
     }, [])
 
-    useEffect(() => {
-        load([])
-        return () => {
-            // a counter, not a DOM node: bumping the latest value is what discards pending lookups
-            // eslint-disable-next-line react-hooks/exhaustive-deps
+    useEffect(() => load([]), [load])
+
+    const refresh = (path: string[]) => {
+        metadataCache.invalidate(...path)
+        if (path.length === 0) {
             generation.current++
+            setExpanded({})
+            setNodes({})
+            setAccess({})
+        } else {
+            // forget everything loaded below the node
+            const prefix = keyOf(path).slice(0, -1) + ','
+            const below = (key: string) => key.startsWith(prefix)
+            setNodes((state) => Object.fromEntries(Object.entries(state).filter(([key]) => !below(key))))
+            setExpanded((state) => Object.fromEntries(Object.entries(state).filter(([key]) => !below(key))))
+            setAccess((state) => Object.fromEntries(Object.entries(state).filter(([key]) => !below(key))))
         }
-    }, [load])
-
-    const refresh = () => {
-        generation.current++
-        metadataCache.invalidate()
-        setExpanded({})
-        setNodes({})
-        load([])
+        load(path)
     }
 
-    const toggle = (path: string[]) => {
+    const expand = (path: string[]) => {
         const key = keyOf(path)
-        const open = !expanded[key]
-        setExpanded({ ...expanded, [key]: open })
-        if (open && !nodes[key]?.children && !nodes[key]?.loading) {
-            load(path)
-        }
+        setExpanded((state) => ({ ...state, [key]: true }))
+        if (!nodes[key]?.children && !nodes[key]?.loading) load(path)
     }
 
-    const filter = search.trim().toLowerCase()
+    const toggle = (row: TreeRow) =>
+        row.expanded ? setExpanded((state) => ({ ...state, [row.key]: false })) : expand(row.path)
 
-    // a node is shown when it, or anything already loaded beneath it, matches the search
-    const matches = (path: string[]): boolean =>
-        path[path.length - 1].toLowerCase().includes(filter) ||
-        (nodes[keyOf(path)]?.children ?? []).some((child) => matches([...path, child.name]))
-
-    const generateSelect = async (path: string[]) => {
-        try {
-            const columns = await metadataCache.columns(path[0], path[1], path[2])
-            const list = columns.map((column) => `    ${qualifiedName(column.name)}`).join(',\n')
-            onOpenQuery(path[2], `SELECT\n${list}\nFROM ${qualifiedName(...path)}\nLIMIT 100`, false)
-        } catch (error) {
-            showSnackbar((error as Error).message, 'error')
-        }
+    // expands the ancestors of a table and scrolls to it once it is listed
+    const revealTable = (path: string[]) => {
+        setSearch('')
+        expand(path.slice(0, 1))
+        expand(path.slice(0, 2))
+        setReveal(keyOf(path))
     }
 
-    const copyName = (path: string[]) =>
-        navigator.clipboard.writeText(qualifiedName(...path)).then(
-            () => showSnackbar('Table name copied', 'success'),
+    const checked = (schemaPath: string[]) => {
+        const count = nodes[keyOf(schemaPath)]?.children?.length ?? 0
+        return checkTableAccess && count > 0 && count <= MAX_CHECKED_TABLES
+    }
+
+    const rows = useMemo(
+        () =>
+            flattenTree({
+                nodes,
+                expanded,
+                filter,
+                hidden: (path) => {
+                    if (path.length !== 3 || !checked(path.slice(0, 2))) return false
+                    const result = access[keyOf(path)]
+                    return result !== 'queryable' && result !== 'unknown'
+                },
+                note: (path) => {
+                    if (path.length !== 2 || !checked(path)) return undefined
+                    const tables = nodes[keyOf(path)]?.children ?? []
+                    const results = tables.map((table) => access[keyOf([...path, table.name])])
+                    const pending = results.filter((result) => !result).length
+                    const refused = results.filter((result) => result === 'refused').length
+                    return (
+                        [
+                            pending > 0 && `Checking access: ${tables.length - pending} of ${tables.length}`,
+                            refused > 0 && `${refused} hidden, not queryable`,
+                        ]
+                            .filter(Boolean)
+                            .join(' · ') || undefined
+                    )
+                },
+            }),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [nodes, expanded, filter, access, checkTableAccess]
+    )
+
+    useEffect(() => {
+        if (!reveal) return
+        const index = rows.findIndex((row) => row.key === reveal)
+        if (index >= 0) {
+            viewport.ref.current?.scrollTo({ top: Math.max(0, (index - 2) * ROW_HEIGHT) })
+            setReveal(null)
+        }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [rows, reveal])
+
+    const copy = (text: string) =>
+        navigator.clipboard.writeText(text).then(
+            () => showSnackbar('Copied', 'success'),
             () => showSnackbar('Clipboard is not available', 'error')
         )
 
-    const action = (title: string, icon: ReactNode, onClick: () => void) => (
-        <Tooltip title={title}>
-            <IconButton
-                size="small"
-                aria-label={title}
-                sx={{ p: 0.25 }}
-                onClick={(event) => {
-                    event.stopPropagation()
-                    onClick()
+    const tableActions = (path: string[], type?: string): [string, () => void][] => {
+        const name = qualifiedName(...path)
+        const table = path[2]
+        const used = (action: () => void) => () => {
+            addRecent(path)
+            action()
+        }
+        return [
+            ['Preview data', used(() => onOpenQuery(table, `SELECT * FROM ${name} LIMIT 100`, true))],
+            ['Describe table', used(() => onOpenQuery(`${table} columns`, `DESCRIBE ${name}`, true))],
+            [
+                'Show DDL',
+                used(() =>
+                    metadataCache.ddl(path[0], path[1], table, type).then(
+                        (ddl) => onOpenQuery(`${table} DDL`, ddl, false),
+                        (error: Error) => showSnackbar(`Unable to show DDL: ${error.message}`, 'error')
+                    )
+                ),
+            ],
+            [
+                'Generate SELECT query',
+                used(() =>
+                    metadataCache.columns(path[0], path[1], table).then(
+                        (columns) => {
+                            const list = columns.map((column) => `    ${qualifiedName(column.name)}`).join(',\n')
+                            onOpenQuery(table, `SELECT\n${list}\nFROM ${name}\nLIMIT 100`, false)
+                        },
+                        (error: Error) => showSnackbar(`Unable to list columns: ${error.message}`, 'error')
+                    )
+                ),
+            ],
+        ]
+    }
+
+    const isFavorite = (path: string[]) => favorites.some((item) => keyOf(item) === keyOf(path))
+
+    const menuItems = (): ReactNode[] => {
+        if (!menu) return []
+        const { path, type } = menu
+        const item = (label: string, action: () => void) => (
+            <MenuItem
+                key={label}
+                dense
+                onClick={() => {
+                    setMenu(null)
+                    action()
                 }}
             >
-                {icon}
-            </IconButton>
-        </Tooltip>
-    )
+                {label}
+            </MenuItem>
+        )
+        const items: ReactNode[] = []
+        if (path.length === 3) {
+            items.push(...tableActions(path, type).map(([label, action]) => item(label, action)))
+            items.push(<Divider key="divider" />)
+            items.push(
+                item(isFavorite(path) ? 'Remove from favorites' : 'Add to favorites', () => toggleFavorite(path))
+            )
+        }
+        if (path.length === 2) {
+            items.push(
+                item('Use as default schema', () => {
+                    const { tabs, activeTabId, updateTab } = useWorkbenchStore.getState()
+                    const tab = tabs.find((candidate) => candidate.id === activeTabId)
+                    if (tab) updateTab(tab.id, { session: { ...tab.session, catalog: path[0], schema: path[1] } })
+                })
+            )
+        }
+        // a column is copied by its own name, everything else by its qualified name
+        items.push(
+            item(path.length === 4 ? 'Copy column name' : 'Copy qualified name', () =>
+                copy(qualifiedName(...(path.length === 4 ? path.slice(3) : path)))
+            )
+        )
+        if (path.length < 4) items.push(item(`Refresh ${LEVELS[path.length - 1]}`, () => refresh(path)))
+        return items
+    }
 
-    const renderChildren = (path: string[]): ReactNode => {
-        const node = nodes[keyOf(path)]
-        const indent = { pl: 1 + path.length * 1.75 }
-        if (!node || node.loading) {
-            return (
-                <Box sx={{ ...indent, py: 0.5 }}>
-                    <CircularProgress size={14} />
-                </Box>
-            )
-        }
-        if (node.error) {
-            return (
-                <Typography variant="caption" color="error" sx={{ ...indent, display: 'block', py: 0.5, pr: 1 }}>
-                    {node.error}
+    const openMenu = (event: React.MouseEvent, row: TreeRow) => {
+        event.preventDefault()
+        event.stopPropagation()
+        setMenu({ path: row.path, type: row.type, anchor: { left: event.clientX, top: event.clientY } })
+    }
+
+    const shortcuts = (title: string, icon: ReactNode, paths: string[][]) =>
+        paths.length > 0 && (
+            <Box
+                sx={{
+                    borderBottom: 1,
+                    borderColor: 'divider',
+                    py: 0.5,
+                    flexShrink: 0,
+                    maxHeight: 132,
+                    overflow: 'auto',
+                }}
+            >
+                <Typography
+                    variant="caption"
+                    color="text.secondary"
+                    sx={{ px: 1, fontWeight: 600, letterSpacing: 0.4 }}
+                >
+                    {title.toUpperCase()}
                 </Typography>
-            )
-        }
-        const children = (node.children ?? []).filter((child) => !filter || matches([...path, child.name]))
-        if (children.length === 0) {
-            return (
-                <Typography variant="caption" color="text.secondary" sx={{ ...indent, display: 'block', py: 0.5 }}>
-                    {filter ? 'No matches' : 'Empty'}
-                </Typography>
-            )
-        }
-        return children.map((child) => {
-            const childPath = [...path, child.name]
-            const key = keyOf(childPath)
-            const isColumn = childPath.length === 4
-            const Icon = ICONS[childPath.length - 1]
-            const hasLoadedMatch = Boolean(filter) && Boolean(nodes[key]?.children) && matches(childPath)
-            const open = expanded[key] || hasLoadedMatch
-            return (
-                <Box key={key}>
-                    <Box
-                        role={isColumn ? undefined : 'button'}
-                        tabIndex={isColumn ? undefined : 0}
-                        onClick={isColumn ? undefined : () => toggle(childPath)}
-                        onKeyDown={isColumn ? undefined : (event) => event.key === 'Enter' && toggle(childPath)}
+                {paths.map((path) => (
+                    <Stack
+                        key={keyOf(path)}
+                        direction="row"
+                        spacing={0.5}
+                        role="button"
+                        tabIndex={0}
+                        title={`Show ${path.join('.')} in the tree. Right-click for actions.`}
+                        onClick={() => revealTable(path)}
+                        onKeyDown={(event) => event.key === 'Enter' && revealTable(path)}
+                        onContextMenu={(event) => {
+                            event.preventDefault()
+                            setMenu({ path, anchor: { left: event.clientX, top: event.clientY } })
+                        }}
                         sx={{
-                            ...indent,
-                            pr: 0.5,
-                            minHeight: 26,
-                            display: 'flex',
+                            px: 1,
+                            height: ROW_HEIGHT,
                             alignItems: 'center',
-                            gap: 0.5,
-                            cursor: isColumn ? 'default' : 'pointer',
+                            cursor: 'pointer',
                             '&:hover': { bgcolor: 'action.hover' },
-                            '& .actions': { display: 'none' },
-                            '&:hover .actions, &:focus-within .actions': { display: 'flex' },
                         }}
                     >
-                        {isColumn ? (
-                            <Box sx={{ width: 18 }} />
-                        ) : open ? (
-                            <ExpandMoreIcon sx={{ fontSize: 18 }} />
-                        ) : (
-                            <ChevronRightIcon sx={{ fontSize: 18 }} />
-                        )}
-                        {Icon && <Icon sx={{ fontSize: 16, color: 'text.secondary' }} />}
-                        <Typography variant="body2" noWrap sx={{ flexGrow: 1, fontSize: 13 }} title={child.name}>
-                            {child.name}
+                        {icon}
+                        <Typography noWrap sx={{ fontSize: 13 }}>
+                            {path[2]}
                         </Typography>
-                        {isColumn && (
-                            <Typography
-                                variant="caption"
-                                noWrap
-                                color="text.secondary"
-                                title={child.type}
-                                sx={{ fontFamily: 'monospace', maxWidth: '50%' }}
-                            >
-                                {child.type}
-                            </Typography>
-                        )}
-                        {childPath.length === 3 && (
-                            <Box className="actions">
-                                {action('Preview data', <VisibilityOutlinedIcon sx={{ fontSize: 16 }} />, () =>
-                                    onOpenQuery(
-                                        child.name,
-                                        `SELECT * FROM ${qualifiedName(...childPath)} LIMIT 100`,
-                                        true
-                                    )
-                                )}
-                                {action('Copy qualified name', <ContentCopyIcon sx={{ fontSize: 16 }} />, () =>
-                                    copyName(childPath)
-                                )}
-                                {action('Generate SELECT', <CodeIcon sx={{ fontSize: 16 }} />, () =>
-                                    generateSelect(childPath)
-                                )}
-                            </Box>
-                        )}
-                    </Box>
-                    {!isColumn && open && renderChildren(childPath)}
-                </Box>
-            )
-        })
-    }
+                        <Typography noWrap variant="caption" color="text.secondary" sx={{ flexShrink: 2 }}>
+                            {path[0]}.{path[1]}
+                        </Typography>
+                    </Stack>
+                ))}
+            </Box>
+        )
+
+    const { first, last } = viewport.range(ROW_HEIGHT, rows.length)
 
     return (
         <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
-            <Stack direction="row" spacing={0.5} sx={{ p: 1, alignItems: 'center' }}>
-                <DebouncedTextField
+            <Stack direction="row" spacing={0.5} sx={{ px: 1, py: 0.5, alignItems: 'center', flexShrink: 0 }}>
+                <TextField
                     size="small"
                     fullWidth
-                    placeholder="Search loaded datasets"
-                    debounceTime={250}
+                    variant="standard"
+                    placeholder="Search loaded objects"
                     value={search}
                     onChange={(event) => setSearch(event.target.value)}
+                    slotProps={{
+                        htmlInput: { 'aria-label': 'Search data explorer' },
+                        input: {
+                            startAdornment: (
+                                <InputAdornment position="start">
+                                    <SearchIcon sx={{ fontSize: 16 }} />
+                                </InputAdornment>
+                            ),
+                        },
+                    }}
                 />
-                <Tooltip title="Refresh metadata">
-                    <IconButton size="small" aria-label="Refresh metadata" onClick={refresh}>
-                        <RefreshIcon fontSize="small" />
+                <Tooltip title="Refresh all metadata">
+                    <IconButton size="small" aria-label="Refresh all metadata" onClick={() => refresh([])}>
+                        <RefreshIcon sx={{ fontSize: 18 }} />
                     </IconButton>
                 </Tooltip>
             </Stack>
-            <Box sx={{ flex: 1, minHeight: 0, overflow: 'auto', pb: 1 }}>{renderChildren([])}</Box>
+            {shortcuts('Favorites', <StarIcon sx={{ fontSize: 14, color: 'warning.main' }} />, favorites)}
+            {shortcuts('Recent', <HistoryIcon sx={{ fontSize: 14, color: 'text.secondary' }} />, recents)}
+            <Box
+                ref={viewport.ref}
+                role="tree"
+                aria-label="Catalogs"
+                onScroll={viewport.onScroll}
+                sx={{ flex: 1, minHeight: 0, overflow: 'auto' }}
+            >
+                <Box sx={{ position: 'relative', height: rows.length * ROW_HEIGHT }}>
+                    {rows.slice(first, last).map((row, offset) => {
+                        const position = {
+                            position: 'absolute',
+                            top: (first + offset) * ROW_HEIGHT,
+                            height: ROW_HEIGHT,
+                            left: 0,
+                            right: 0,
+                        }
+                        const indent = 6 + row.depth * 14
+                        if (row.message !== undefined) {
+                            return (
+                                <Typography
+                                    key={row.key}
+                                    noWrap
+                                    variant="caption"
+                                    title={row.message}
+                                    color={row.error ? 'error' : 'text.secondary'}
+                                    sx={{ ...position, pl: `${indent + 20}px`, pr: 1, lineHeight: `${ROW_HEIGHT}px` }}
+                                >
+                                    {row.message}
+                                </Typography>
+                            )
+                        }
+                        const leaf = row.path.length === LEVELS.length
+                        return (
+                            <Stack
+                                key={row.key}
+                                direction="row"
+                                spacing={0.5}
+                                role="treeitem"
+                                aria-expanded={leaf ? undefined : row.expanded}
+                                aria-level={row.depth + 1}
+                                tabIndex={0}
+                                title={row.type ? `${row.name} · ${row.type.toLowerCase()}` : row.name}
+                                onClick={() => !leaf && toggle(row)}
+                                onDoubleClick={() => row.path.length === 3 && tableActions(row.path, row.type)[0][1]()}
+                                onContextMenu={(event) => openMenu(event, row)}
+                                onKeyDown={(event) => {
+                                    if (event.key === 'Enter' && !leaf) toggle(row)
+                                    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                                        const box = event.currentTarget.getBoundingClientRect()
+                                        event.preventDefault()
+                                        setMenu({
+                                            path: row.path,
+                                            type: row.type,
+                                            anchor: { left: box.left + 40, top: box.bottom },
+                                        })
+                                    }
+                                }}
+                                sx={{
+                                    ...position,
+                                    pl: `${indent}px`,
+                                    pr: 0.5,
+                                    alignItems: 'center',
+                                    cursor: leaf ? 'default' : 'pointer',
+                                    '&:hover, &:focus-visible': { bgcolor: 'action.hover', outline: 'none' },
+                                    '& .row-menu': { visibility: 'hidden' },
+                                    '&:hover .row-menu, &:focus-within .row-menu': { visibility: 'visible' },
+                                }}
+                            >
+                                {leaf ? (
+                                    <Box sx={{ width: 16, flexShrink: 0 }} />
+                                ) : row.expanded ? (
+                                    <ExpandMoreIcon sx={{ fontSize: 16, flexShrink: 0 }} />
+                                ) : (
+                                    <ChevronRightIcon sx={{ fontSize: 16, flexShrink: 0 }} />
+                                )}
+                                {iconOf(row)}
+                                <Typography noWrap sx={{ fontSize: 13, flexGrow: 1, minWidth: 40 }}>
+                                    {row.name}
+                                </Typography>
+                                {row.path.length === 3 && isFavorite(row.path) && (
+                                    <StarIcon
+                                        aria-label="Favorite"
+                                        sx={{ fontSize: 13, color: 'warning.main', flexShrink: 0 }}
+                                    />
+                                )}
+                                {(leaf || isView(row.type)) && (
+                                    <Typography
+                                        noWrap
+                                        variant="caption"
+                                        color="text.secondary"
+                                        sx={{ fontFamily: 'monospace', fontSize: 11, maxWidth: '50%', flexShrink: 1 }}
+                                    >
+                                        {row.type?.toLowerCase()}
+                                    </Typography>
+                                )}
+                                <IconButton
+                                    className="row-menu"
+                                    size="small"
+                                    aria-label={`Actions for ${row.name}`}
+                                    onClick={(event) => openMenu(event, row)}
+                                    sx={{ p: 0, flexShrink: 0 }}
+                                >
+                                    <MoreVertIcon sx={{ fontSize: 16 }} />
+                                </IconButton>
+                            </Stack>
+                        )
+                    })}
+                </Box>
+            </Box>
+            <Menu
+                open={Boolean(menu)}
+                onClose={() => setMenu(null)}
+                anchorReference="anchorPosition"
+                anchorPosition={menu?.anchor}
+            >
+                {menuItems()}
+            </Menu>
         </Box>
     )
 }

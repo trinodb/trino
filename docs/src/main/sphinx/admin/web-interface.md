@@ -91,17 +91,50 @@ The Web UI includes a SQL workbench at `/ui/workbench`, linked from the
 navigation of the Web UI. Use it to browse catalogs, schemas, tables and
 columns, and to write and run SQL statements:
 
-* The data explorer loads each level of the catalog, schema, table and column
-  hierarchy when you expand it, using `SHOW CATALOGS`, `SHOW SCHEMAS`,
-  `SHOW TABLES` and `DESCRIBE`. It works with every configured catalog.
-* The editor supports multiple tabs, autocompletion of SQL keywords and object
-  names, formatting, and running the selected text or the statement at the
-  cursor with {kbd}`Ctrl+Enter` or {kbd}`Cmd+Enter`.
-* Results are fetched incrementally and shown in a grid with sorting,
-  filtering, paging, and export to CSV and JSON. Further tabs show query
-  statistics, errors and warnings, and the `EXPLAIN` plan.
-* Tabs, saved queries, query history and settings are stored in the local
-  storage of the browser. Credentials are never stored.
+* The data explorer is a searchable tree of catalogs, schemas, tables and
+  columns, with table types and column data types. Each level is loaded when
+  you expand its parent, using `SHOW CATALOGS`, `SHOW SCHEMAS`,
+  `information_schema.tables` and `DESCRIBE`, and cached for the metadata cache
+  lifetime in the settings. It works with every configured catalog. Refresh a
+  single catalog, schema or table from its menu, or everything with the refresh
+  button.
+* Right-click a table, or use its menu button, to preview its data, describe
+  it, show its DDL with `SHOW CREATE TABLE`, copy its qualified name, generate
+  a `SELECT` query, or add it to the favorites. Favorite and recently used
+  tables are listed above the tree. The menu of a schema sets it as the default
+  catalog and schema of the active query tab.
+* The explorer only shows tables you can query. When you expand a schema, it
+  reads one row of each table with `SELECT 1 FROM <table> LIMIT 1`, and hides
+  the tables for which this fails. This runs one statement per table, so you can
+  turn it off with **Only show tables I can query** in the settings. Schemas
+  with more than 500 tables are not checked.
+* The editor supports multiple tabs that you can rename, duplicate and close
+  from their context menu. A dot marks tabs with text that is not saved as a
+  query. The editor autocompletes SQL keywords and object names, and marks the
+  location of an error reported by the server. The toolbar shows the default
+  catalog and schema of the tab, and the result row limit.
+* Results are fetched incrementally and shown in a grid with resizable columns,
+  sorting, filtering, paging, copying of cells, rows and results, and export to
+  CSV, JSON and Excel. The header shows the query ID, execution time, returned
+  rows, scanned data, status, and the progress of a running query. Further tabs
+  show query statistics, errors and warnings, and the execution plan as stages
+  and operators, produced with `EXPLAIN (TYPE DISTRIBUTED, FORMAT JSON)`.
+* The top bar shows whether the coordinator is reachable, and the number of
+  active workers, running queries and queued queries.
+* The sidebar and the results panel can be resized and collapsed, and the
+  results can be maximized over the editor. The theme follows the system, or
+  can be switched to light or dark.
+* Tabs, saved queries, favorites, the searchable query history and settings are
+  stored in the local storage of the browser. Credentials are never stored.
+
+The editor uses the following keyboard shortcuts:
+
+| Shortcut | Action |
+| --- | --- |
+| {kbd}`Ctrl+Enter` or {kbd}`Cmd+Enter` | Run the selected SQL, or the statement at the cursor |
+| {kbd}`Ctrl+Shift+E` or {kbd}`Cmd+Shift+E` | Show the execution plan of the statement |
+| {kbd}`Shift+Alt+F` | Format the SQL text |
+| {kbd}`Ctrl+S` or {kbd}`Cmd+S` | Save the query |
 
 Statements run as the user authenticated in the Web UI and are subject to the
 same [access control](/security/built-in-system-access-control) as statements

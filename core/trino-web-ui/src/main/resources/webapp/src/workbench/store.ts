@@ -14,6 +14,7 @@
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { metadataCache } from './metadataCache'
+import { PlanStage } from './plan'
 import {
     Column,
     runStatement,
@@ -58,12 +59,27 @@ export const DEFAULT_PREFERENCES = {
     pageSize: 500,
     fontSize: 13,
     wordWrap: false,
+    // hide tables the user cannot read, found out by reading one row of each table of an expanded schema
+    checkTableAccess: true,
     resultsHeight: 320,
+    sidebarWidth: 300,
+    sidebarOpen: true,
+    // 'collapsed' shows only the results header, 'maximized' hides the editor
+    resultsMode: 'split' as 'split' | 'collapsed' | 'maximized',
 }
 
 export type Preferences = typeof DEFAULT_PREFERENCES
 
 const MAX_HISTORY = 200
+const MAX_RECENTS = 10
+
+const samePath = (left: string[], right: string[]) => left.join('\u0000') === right.join('\u0000')
+
+/** Whether the tab holds text that is not in a saved query. */
+export function isDirty(tab: QueryTab, saved: SavedQuery[]): boolean {
+    const query = tab.savedId ? saved.find((item) => item.id === tab.savedId) : undefined
+    return query ? query.sql !== tab.sql : tab.sql.trim() !== ''
+}
 
 const newId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
 
@@ -82,6 +98,14 @@ interface WorkbenchState {
     saved: SavedQuery[]
     history: HistoryEntry[]
     preferences: Preferences
+    // catalog, schema, table paths
+    favorites: string[][]
+    recents: string[][]
+    duplicateTab: (id: string) => void
+    closeOtherTabs: (id: string) => void
+    removeHistory: (id: string) => void
+    toggleFavorite: (path: string[]) => void
+    addRecent: (path: string[]) => void
     openTab: (values?: Partial<QueryTab>) => QueryTab
     closeTab: (id: string) => void
     updateTab: (id: string, values: Partial<QueryTab>) => void
@@ -108,6 +132,37 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             saved: [],
             history: [],
             preferences: DEFAULT_PREFERENCES,
+            favorites: [],
+            recents: [],
+
+            duplicateTab(id) {
+                const tab = get().tabs.find((item) => item.id === id)
+                if (tab) get().openTab({ name: `${tab.name} copy`, sql: tab.sql, session: tab.session })
+            },
+
+            closeOtherTabs(id) {
+                get()
+                    .tabs.filter((tab) => tab.id !== id)
+                    .forEach((tab) => get().closeTab(tab.id))
+            },
+
+            removeHistory(id) {
+                set((state) => ({ history: state.history.filter((entry) => entry.id !== id) }))
+            },
+
+            toggleFavorite(path) {
+                set((state) => ({
+                    favorites: state.favorites.some((item) => samePath(item, path))
+                        ? state.favorites.filter((item) => !samePath(item, path))
+                        : [...state.favorites, path],
+                }))
+            },
+
+            addRecent(path) {
+                set((state) => ({
+                    recents: [path, ...state.recents.filter((item) => !samePath(item, path))].slice(0, MAX_RECENTS),
+                }))
+            },
 
             openTab(values) {
                 const tabCounter = get().tabCounter + 1
@@ -204,6 +259,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                 saved: state.saved,
                 history: state.history,
                 preferences: state.preferences,
+                favorites: state.favorites,
+                recents: state.recents,
             }),
             merge: (persisted, current) => {
                 const state = { ...current, ...(persisted as Partial<WorkbenchState>) }
@@ -238,13 +295,15 @@ export interface Run {
     updateType?: string
     updateCount?: number
     truncated?: string
+    // the coordinator could not be reached, as opposed to the query failing
+    connectionLost?: boolean
     startedAt: number
     elapsedMillis?: number
 }
 
 export interface PlanState {
     loading: boolean
-    text?: string
+    stages?: PlanStage[]
     error?: string
 }
 
@@ -353,10 +412,14 @@ export async function executeStatement(tabId: string, sql: string, origin: Posit
             })
         } else {
             const expired = error instanceof StatementHttpError && error.status === 401
+            // fetch rejects with a TypeError when no response arrives at all
+            const connectionLost = error instanceof TypeError
             const message = expired
                 ? 'Your session has expired. Reload the page to log in again.'
-                : String((error as Error).message)
-            update({ status: 'failed', error: { message } })
+                : connectionLost
+                  ? 'The Trino coordinator cannot be reached. Check that it is running, then run the query again.'
+                  : String((error as Error).message)
+            update({ status: 'failed', error: { message }, connectionLost })
         }
     } finally {
         if (timer) clearTimeout(timer)

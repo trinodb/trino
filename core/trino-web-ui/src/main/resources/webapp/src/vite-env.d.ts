@@ -7,3 +7,6 @@ declare module 'monaco-editor/esm/vs/editor/edcore.main.js' {
 }
 declare module 'monaco-editor/esm/vs/basic-languages/*'
 declare module 'monaco-editor/esm/vs/language/json/monaco.contribution.js'
+
+// Monaco editor contributions imported for their registration side effect only
+declare module 'monaco-editor/editor/contrib/*'

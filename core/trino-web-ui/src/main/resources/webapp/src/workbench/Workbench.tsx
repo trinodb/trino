@@ -11,7 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
     AppBar,
     Box,
@@ -26,39 +26,52 @@ import {
     MenuItem,
     Stack,
     Switch,
-    Tab,
-    Tabs,
     TextField,
     Toolbar,
     Tooltip,
     Typography,
 } from '@mui/material'
-import DeleteOutlineIcon from '@mui/icons-material/DeleteOutlined'
-import EditOutlinedIcon from '@mui/icons-material/EditOutlined'
+import BookmarkBorderIcon from '@mui/icons-material/BookmarkBorder'
+import BrightnessAutoOutlinedIcon from '@mui/icons-material/BrightnessAutoOutlined'
+import DarkModeOutlinedIcon from '@mui/icons-material/DarkModeOutlined'
+import HistoryIcon from '@mui/icons-material/History'
+import LightModeOutlinedIcon from '@mui/icons-material/LightModeOutlined'
 import LogoutIcon from '@mui/icons-material/Logout'
 import SettingsOutlinedIcon from '@mui/icons-material/SettingsOutlined'
+import StorageIcon from '@mui/icons-material/Storage'
 import { statsApi } from '../api/webapp/api'
 import trinoLogo from '../assets/trino.svg'
 import { useAuth } from '../components/AuthContext'
 import { Theme as ThemeStore, useConfigStore } from '../store'
-import { formatDuration, formatShortDateTime } from '../utils/utils'
 import { Explorer } from './Explorer'
 import { metadataCache } from './metadataCache'
-import { NameDialog } from './NameDialog'
+import { History, SavedQueries } from './QueryLists'
 import { QueryArea } from './QueryArea'
+import { Splitter } from './Splitter'
 import { cancelAllRuns, DEFAULT_PREFERENCES, executeStatement, Preferences, useWorkbenchStore } from './store'
 
-const SIDEBAR_WIDTH = 320
-const STATUS_INTERVAL_MILLIS = 10_000
+const MIN_SIDEBAR_WIDTH = 200
+const MAX_SIDEBAR_WIDTH = 640
+const STATUS_INTERVAL_MILLIS = 5_000
 
 const useClusterStatus = () => {
-    const [status, setStatus] = useState<{ connected: boolean; workers?: number } | null>(null)
+    const [status, setStatus] = useState<{
+        connected: boolean
+        workers?: number
+        running?: number
+        queued?: number
+    } | null>(null)
     useEffect(() => {
         let active = true
         const check = () =>
             statsApi().then((response) => {
                 if (active) {
-                    setStatus({ connected: response.status === 200, workers: response.data?.activeWorkers })
+                    setStatus({
+                        connected: response.status === 200,
+                        workers: response.data?.activeWorkers,
+                        running: response.data?.runningQueries,
+                        queued: response.data?.queuedQueries,
+                    })
                 }
             })
         check()
@@ -124,6 +137,18 @@ const SettingsDialog = ({ onClose }: { onClose: () => void }) => {
                             />
                         }
                     />
+                    <FormControlLabel
+                        label="Only show tables I can query"
+                        control={
+                            <Switch
+                                checked={draft.checkTableAccess}
+                                onChange={(event) => setDraft({ ...draft, checkTableAccess: event.target.checked })}
+                            />
+                        }
+                    />
+                    <Typography variant="caption" color="text.secondary">
+                        Checking access reads one row of each table when a schema is expanded.
+                    </Typography>
                     <Typography variant="caption" color="text.secondary">
                         Tabs, saved queries, history and these settings are stored in this browser only. Credentials are
                         never stored.
@@ -131,7 +156,18 @@ const SettingsDialog = ({ onClose }: { onClose: () => void }) => {
                 </Stack>
             </DialogContent>
             <DialogActions>
-                <Button onClick={() => setDraft({ ...DEFAULT_PREFERENCES, resultsHeight: draft.resultsHeight })}>
+                <Button
+                    onClick={() =>
+                        // the layout is not a setting of this dialog
+                        setDraft({
+                            ...DEFAULT_PREFERENCES,
+                            resultsHeight: draft.resultsHeight,
+                            resultsMode: draft.resultsMode,
+                            sidebarWidth: draft.sidebarWidth,
+                            sidebarOpen: draft.sidebarOpen,
+                        })
+                    }
+                >
                     Reset
                 </Button>
                 <Box sx={{ flexGrow: 1 }} />
@@ -151,140 +187,32 @@ const SettingsDialog = ({ onClose }: { onClose: () => void }) => {
     )
 }
 
-const rowSx = {
-    px: 1.5,
-    py: 0.75,
-    cursor: 'pointer',
-    borderBottom: 1,
-    borderColor: 'divider',
-    '&:hover': { bgcolor: 'action.hover' },
-}
+const THEMES = [
+    [ThemeStore.Auto, 'System theme', <BrightnessAutoOutlinedIcon fontSize="small" key="auto" />],
+    [ThemeStore.Light, 'Light theme', <LightModeOutlinedIcon fontSize="small" key="light" />],
+    [ThemeStore.Dark, 'Dark theme', <DarkModeOutlinedIcon fontSize="small" key="dark" />],
+] as const
 
-const Empty = ({ children }: { children: string }) => (
-    <Typography variant="body2" color="text.secondary" sx={{ p: 2 }}>
-        {children}
-    </Typography>
-)
-
-const SavedQueries = () => {
-    const { saved, openSaved, renameSaved, deleteSaved } = useWorkbenchStore()
-    const [renaming, setRenaming] = useState<string | null>(null)
-    const [deleting, setDeleting] = useState<string | null>(null)
-    const target = (id: string | null) => saved.find((item) => item.id === id)
-    if (saved.length === 0) return <Empty>Saved queries appear here. Use Save in the editor toolbar.</Empty>
-    return (
-        <Box sx={{ overflow: 'auto', flex: 1, minHeight: 0 }}>
-            {saved.map((query) => (
-                <Stack
-                    key={query.id}
-                    direction="row"
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => openSaved(query.id)}
-                    onKeyDown={(event) => event.key === 'Enter' && openSaved(query.id)}
-                    sx={{ ...rowSx, alignItems: 'center' }}
-                >
-                    <Box sx={{ flexGrow: 1, minWidth: 0 }}>
-                        <Typography variant="body2" noWrap>
-                            {query.name}
-                        </Typography>
-                        <Typography variant="caption" color="text.secondary" noWrap sx={{ display: 'block' }}>
-                            {formatShortDateTime(new Date(query.updatedAt))} · {query.sql.trim().split('\n')[0]}
-                        </Typography>
-                    </Box>
-                    <IconButton
-                        size="small"
-                        aria-label={`Rename ${query.name}`}
-                        onClick={(event) => {
-                            event.stopPropagation()
-                            setRenaming(query.id)
-                        }}
-                    >
-                        <EditOutlinedIcon sx={{ fontSize: 16 }} />
-                    </IconButton>
-                    <IconButton
-                        size="small"
-                        aria-label={`Delete ${query.name}`}
-                        onClick={(event) => {
-                            event.stopPropagation()
-                            setDeleting(query.id)
-                        }}
-                    >
-                        <DeleteOutlineIcon sx={{ fontSize: 16 }} />
-                    </IconButton>
-                </Stack>
-            ))}
-            {renaming && (
-                <NameDialog
-                    title="Rename saved query"
-                    initial={target(renaming)?.name ?? ''}
-                    onClose={() => setRenaming(null)}
-                    onSubmit={(name) => renameSaved(renaming, name)}
-                />
-            )}
-            <Dialog open={Boolean(deleting)} onClose={() => setDeleting(null)}>
-                <DialogTitle>Delete “{target(deleting)?.name}”?</DialogTitle>
-                <DialogActions>
-                    <Button onClick={() => setDeleting(null)}>Cancel</Button>
-                    <Button
-                        color="error"
-                        onClick={() => {
-                            if (deleting) deleteSaved(deleting)
-                            setDeleting(null)
-                        }}
-                    >
-                        Delete
-                    </Button>
-                </DialogActions>
-            </Dialog>
-        </Box>
-    )
-}
-
-const History = () => {
-    const { history, openTab, clearHistory } = useWorkbenchStore()
-    if (history.length === 0) return <Empty>Queries you run appear here.</Empty>
-    return (
-        <Box sx={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-            <Box sx={{ overflow: 'auto', flex: 1, minHeight: 0 }}>
-                {history.map((entry) => (
-                    <Box
-                        key={entry.id}
-                        role="button"
-                        tabIndex={0}
-                        title={entry.error ?? entry.sql}
-                        onClick={() => openTab({ sql: entry.sql })}
-                        onKeyDown={(event) => event.key === 'Enter' && openTab({ sql: entry.sql })}
-                        sx={rowSx}
-                    >
-                        <Typography variant="body2" noWrap sx={{ fontFamily: 'monospace', fontSize: 12 }}>
-                            {entry.sql.replace(/\s+/g, ' ')}
-                        </Typography>
-                        <Typography
-                            variant="caption"
-                            color={entry.status === 'failed' ? 'error' : 'text.secondary'}
-                            noWrap
-                            sx={{ display: 'block' }}
-                        >
-                            {entry.status} · {formatShortDateTime(new Date(entry.startedAt))} ·{' '}
-                            {formatDuration(entry.elapsedMillis)} · {entry.rows.toLocaleString()} rows
-                        </Typography>
-                    </Box>
-                ))}
-            </Box>
-            <Button size="small" onClick={clearHistory} sx={{ m: 0.5 }}>
-                Clear history
-            </Button>
-        </Box>
-    )
-}
+const PANELS = [
+    ['explorer', 'Data explorer', <StorageIcon fontSize="small" key="explorer" />],
+    ['saved', 'Saved queries', <BookmarkBorderIcon fontSize="small" key="saved" />],
+    ['history', 'Query history', <HistoryIcon fontSize="small" key="history" />],
+] as const
 
 export const Workbench = () => {
     const { authInfo, logout } = useAuth()
     const status = useClusterStatus()
+    const config = useConfigStore()
     const openTab = useWorkbenchStore((state) => state.openTab)
-    const metadataTtlMinutes = useWorkbenchStore((state) => state.preferences.metadataTtlMinutes)
-    const [sidebar, setSidebar] = useState('explorer')
+    const setPreferences = useWorkbenchStore((state) => state.setPreferences)
+    const saved = useWorkbenchStore((state) => state.saved)
+    const history = useWorkbenchStore((state) => state.history)
+    const { metadataTtlMinutes, sidebarOpen } = useWorkbenchStore((state) => state.preferences)
+    const storedWidth = useWorkbenchStore((state) => state.preferences.sidebarWidth)
+    const [sidebar, setSidebar] = useState<(typeof PANELS)[number][0]>('explorer')
+    const [sidebarWidth, setSidebarWidth] = useState(storedWidth)
+    // the drag handlers are captured when a drag starts, so they share state through a ref
+    const drag = useRef({ origin: storedWidth, width: storedWidth })
     const [settingsOpen, setSettingsOpen] = useState(false)
 
     useEffect(() => {
@@ -308,40 +236,69 @@ export const Workbench = () => {
         }
     }
 
+    const themeIndex = Math.max(
+        0,
+        THEMES.findIndex(([theme]) => theme === config.theme)
+    )
+    const nextTheme = THEMES[(themeIndex + 1) % THEMES.length]
+
+    const statusText =
+        status === null
+            ? 'Connecting…'
+            : status.connected
+              ? `${status.workers ?? 0} workers · ${status.running ?? 0} running · ${status.queued ?? 0} queued`
+              : 'Disconnected'
+
     return (
-        <Box sx={{ display: 'flex', flexDirection: 'column', height: '100vh' }}>
+        <Box sx={{ display: 'flex', flexDirection: 'column', height: '100vh', fontSize: 13 }}>
             <AppBar position="static" elevation={0}>
-                <Toolbar variant="dense" sx={{ gap: 1.5 }}>
-                    <Box component="img" sx={{ height: 34 }} alt="" src={trinoLogo} />
-                    <Typography variant="h6" noWrap sx={{ fontWeight: 400 }}>
+                <Toolbar variant="dense" disableGutters sx={{ gap: 1, minHeight: 40, height: 40, px: 1 }}>
+                    <Box component="img" sx={{ height: 28 }} alt="" src={trinoLogo} />
+                    <Typography noWrap sx={{ fontSize: 15, fontWeight: 500 }}>
                         Trino SQL Workbench
                     </Typography>
-                    <Button color="inherit" size="small" href="./" sx={{ textTransform: 'none' }}>
+                    <Button color="inherit" size="small" href="./" sx={{ textTransform: 'none', opacity: 0.85 }}>
                         Cluster UI
                     </Button>
                     <Box sx={{ flexGrow: 1 }} />
-                    <Chip
-                        size="small"
-                        color={status === null ? 'default' : status.connected ? 'success' : 'error'}
-                        label={
-                            status === null
-                                ? 'Connecting…'
-                                : status.connected
-                                  ? `Connected · ${status.workers ?? 0} workers`
-                                  : 'Disconnected'
-                        }
-                    />
+                    <Tooltip title="Cluster status: active workers, running queries and queued queries">
+                        <Chip
+                            size="small"
+                            component="a"
+                            href="./"
+                            clickable
+                            color={status === null ? 'default' : status.connected ? 'success' : 'error'}
+                            label={statusText}
+                            sx={{ height: 22 }}
+                        />
+                    </Tooltip>
                     <Typography variant="body2" noWrap title="Current user">
                         {authInfo?.username}
                     </Typography>
+                    <Tooltip title={`${THEMES[themeIndex][1]}. Switch to ${nextTheme[1].toLowerCase()}`}>
+                        <IconButton
+                            color="inherit"
+                            size="small"
+                            aria-label={`Switch to ${nextTheme[1].toLowerCase()}`}
+                            onClick={() => config.update((value) => (value.theme = nextTheme[0]))}
+                        >
+                            {THEMES[themeIndex][2]}
+                        </IconButton>
+                    </Tooltip>
                     <Tooltip title="Settings">
-                        <IconButton color="inherit" aria-label="Settings" onClick={() => setSettingsOpen(true)}>
+                        <IconButton
+                            color="inherit"
+                            size="small"
+                            aria-label="Settings"
+                            onClick={() => setSettingsOpen(true)}
+                        >
                             <SettingsOutlinedIcon fontSize="small" />
                         </IconButton>
                     </Tooltip>
                     <Tooltip title="Log out">
                         <IconButton
                             color="inherit"
+                            size="small"
                             aria-label="Log out"
                             onClick={() => logout({ redirect: authInfo?.authType != 'form' })}
                         >
@@ -351,43 +308,89 @@ export const Workbench = () => {
                 </Toolbar>
             </AppBar>
             <Box sx={{ display: 'flex', flex: 1, minHeight: 0 }}>
-                <Box
+                {/* selecting the open panel again collapses the sidebar */}
+                <Stack
+                    component="nav"
+                    aria-label="Sidebar panels"
+                    spacing={0.5}
                     sx={{
-                        width: SIDEBAR_WIDTH,
+                        width: 40,
                         flexShrink: 0,
-                        display: 'flex',
-                        flexDirection: 'column',
+                        py: 0.5,
+                        alignItems: 'center',
                         borderRight: 1,
                         borderColor: 'divider',
                         bgcolor: 'background.paper',
                     }}
                 >
-                    <Tabs
-                        value={sidebar}
-                        onChange={(_, value) => setSidebar(value)}
-                        variant="fullWidth"
-                        sx={{ minHeight: 36, borderBottom: 1, borderColor: 'divider' }}
-                    >
-                        {[
-                            ['explorer', 'Explorer'],
-                            ['saved', 'Saved'],
-                            ['history', 'History'],
-                        ].map(([value, label]) => (
-                            <Tab
+                    {PANELS.map(([value, label, icon]) => {
+                        const active = sidebarOpen && sidebar === value
+                        return (
+                            <Tooltip
                                 key={value}
-                                value={value}
-                                label={label}
-                                sx={{ minHeight: 36, py: 0, textTransform: 'none' }}
-                            />
-                        ))}
-                    </Tabs>
-                    {/* the explorer stays mounted so its expanded tree survives switching sidebar tabs */}
+                                title={active ? `Hide ${label.toLowerCase()}` : label}
+                                placement="right"
+                            >
+                                <IconButton
+                                    size="small"
+                                    aria-label={label}
+                                    aria-pressed={active}
+                                    color={active ? 'secondary' : 'default'}
+                                    onClick={() => {
+                                        setPreferences({ sidebarOpen: !active })
+                                        setSidebar(value)
+                                    }}
+                                >
+                                    {icon}
+                                </IconButton>
+                            </Tooltip>
+                        )
+                    })}
+                </Stack>
+                {/* the explorer stays mounted so its expanded tree survives hiding and switching panels */}
+                <Box
+                    sx={{
+                        width: sidebarWidth,
+                        flexShrink: 0,
+                        display: sidebarOpen ? 'flex' : 'none',
+                        flexDirection: 'column',
+                        bgcolor: 'background.paper',
+                        minWidth: 0,
+                    }}
+                >
+                    <Typography
+                        variant="caption"
+                        color="text.secondary"
+                        sx={{ px: 1, pt: 0.5, fontWeight: 600, letterSpacing: 0.4 }}
+                    >
+                        {PANELS.find(([value]) => value === sidebar)![1].toUpperCase()}
+                    </Typography>
                     <Box sx={{ display: sidebar === 'explorer' ? 'block' : 'none', flex: 1, minHeight: 0 }}>
                         <Explorer onOpenQuery={openQuery} />
                     </Box>
-                    {sidebar === 'saved' && <SavedQueries />}
-                    {sidebar === 'history' && <History />}
+                    {sidebar === 'saved' && (
+                        <SavedQueries items={saved} onRun={(name, sql) => openQuery(name, sql, true)} />
+                    )}
+                    {sidebar === 'history' && (
+                        <History items={history} onRun={(name, sql) => openQuery(name, sql, true)} />
+                    )}
                 </Box>
+                {sidebarOpen && (
+                    <Splitter
+                        orientation="vertical"
+                        label="Resize sidebar"
+                        onStart={() => (drag.current.origin = sidebarWidth)}
+                        onDrag={(delta) => {
+                            const width = Math.max(
+                                MIN_SIDEBAR_WIDTH,
+                                Math.min(MAX_SIDEBAR_WIDTH, drag.current.origin + delta)
+                            )
+                            drag.current.width = width
+                            setSidebarWidth(width)
+                        }}
+                        onEnd={() => setPreferences({ sidebarWidth: drag.current.width })}
+                    />
+                )}
                 <QueryArea />
             </Box>
             {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}

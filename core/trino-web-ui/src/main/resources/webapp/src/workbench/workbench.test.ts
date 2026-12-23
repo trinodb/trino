@@ -14,7 +14,18 @@
 import { describe, expect, test } from 'bun:test'
 import { isDestructive, qualifiedName, splitStatements, statementAt, toCsv } from './sql'
 import { MetadataCache } from './metadataCache'
-import { applySessionHeaders, parseResults, runStatement, sessionHeaders, Session } from './statementClient'
+import { flattenTree, keyOf } from './explorerTree'
+import { estimateOf, parsePlan } from './plan'
+import { isDirty, useWorkbenchStore } from './store'
+import { crc32, toXlsx } from './xlsx'
+import {
+    applySessionHeaders,
+    parseResults,
+    QueryFailedError,
+    runStatement,
+    sessionHeaders,
+    Session,
+} from './statementClient'
 
 describe('sql', () => {
     test('splits statements ignoring semicolons in literals and comments', () => {
@@ -87,6 +98,37 @@ describe('metadata cache', () => {
 
         cache.invalidate('c', 's')
         expect(cache.size).toBe(0)
+    })
+
+    test('checks whether tables can be queried', async () => {
+        let running = 0
+        let peak = 0
+        const calls: string[] = []
+        const cache = new MetadataCache(async (sql) => {
+            calls.push(sql)
+            peak = Math.max(peak, ++running)
+            await new Promise((resolve) => setTimeout(resolve, 1))
+            running--
+            if (sql.includes('refused')) {
+                throw new QueryFailedError({ message: 'not enabled', errorType: 'EXTERNAL', errorName: 'JDBC_ERROR' })
+            }
+            if (sql.includes('busy')) {
+                throw new QueryFailedError({ message: 'queue full', errorType: 'INSUFFICIENT_RESOURCES' })
+            }
+            return [[1]]
+        })
+        const names = ['a', 'b', 'c', 'd', 'e', 'f', 'refused']
+        const results = await Promise.all(names.map((name) => cache.isQueryable('c', 's', name)))
+        expect(results).toEqual([true, true, true, true, true, true, false])
+        expect(peak).toBeLessThanOrEqual(4)
+        expect(calls[0]).toBe('SELECT 1 FROM c.s.a LIMIT 1')
+
+        // a refusal is remembered, an unknown outcome is asked again
+        await cache.isQueryable('c', 's', 'refused')
+        expect(calls).toHaveLength(7)
+        await expect(cache.isQueryable('c', 's', 'busy')).rejects.toThrow('queue full')
+        await expect(cache.isQueryable('c', 's', 'busy')).rejects.toThrow('queue full')
+        expect(calls).toHaveLength(9)
     })
 
     test('does not cache failures', async () => {
@@ -177,5 +219,184 @@ describe('statement client', () => {
     test('keeps large integers exact', () => {
         const results = parseResults('{"id":"q","data":[[9007199254740993, 42, 1.5]]}')
         expect(results.data).toEqual([['9007199254740993', 42, 1.5]])
+    })
+})
+
+describe('metadata', () => {
+    test('lists tables with their type, falling back to SHOW TABLES', async () => {
+        const calls: string[] = []
+        const cache = new MetadataCache(async (sql) => {
+            calls.push(sql)
+            if (sql.includes('information_schema') && sql.includes('legacy.')) {
+                throw new QueryFailedError({ message: 'not supported', errorType: 'USER_ERROR' })
+            }
+            return sql.startsWith('SHOW TABLES')
+                ? [['t1']]
+                : [
+                      ['orders', 'BASE TABLE'],
+                      ['recent', 'VIEW'],
+                  ]
+        })
+        expect(await cache.tables('tpch', "it's")).toEqual([
+            { name: 'orders', type: 'BASE TABLE' },
+            { name: 'recent', type: 'VIEW' },
+        ])
+        expect(calls[0]).toContain("FROM tpch.information_schema.tables WHERE table_schema = 'it''s'")
+        expect(await cache.tableNames('tpch', "it's")).toEqual(['orders', 'recent'])
+        expect(calls).toHaveLength(1)
+        expect(await cache.tables('legacy', 's')).toEqual([{ name: 't1', type: '' }])
+    })
+
+    test('finds the DDL of tables, views and materialized views', async () => {
+        const calls: string[] = []
+        const cache = new MetadataCache(async (sql) => {
+            calls.push(sql)
+            if (sql.startsWith('SHOW CREATE TABLE c.s.mv'))
+                throw new QueryFailedError({ message: 'is a materialized view' })
+            if (sql.startsWith('SHOW CREATE TABLE c.s.gone')) throw new QueryFailedError({ message: 'does not exist' })
+            if (sql.includes('c.s.gone')) throw new QueryFailedError({ message: 'other' })
+            return [[`-- ${sql}`]]
+        })
+        expect(await cache.ddl('c', 's', 't', 'BASE TABLE')).toBe('-- SHOW CREATE TABLE c.s.t')
+        expect(await cache.ddl('c', 's', 'v', 'VIEW')).toBe('-- SHOW CREATE VIEW c.s.v')
+        expect(await cache.ddl('c', 's', 'mv')).toBe('-- SHOW CREATE MATERIALIZED VIEW c.s.mv')
+        await expect(cache.ddl('c', 's', 'gone')).rejects.toThrow('does not exist')
+    })
+})
+
+describe('explorer tree', () => {
+    const nodes = {
+        [keyOf([])]: { children: [{ name: 'tpch' }, { name: 'system' }] },
+        [keyOf(['tpch'])]: { children: [{ name: 'tiny' }, { name: 'sf1' }] },
+        [keyOf(['tpch', 'tiny'])]: {
+            children: [
+                { name: 'orders', type: 'BASE TABLE' },
+                { name: 'secret', type: 'BASE TABLE' },
+                { name: 'recent_orders', type: 'VIEW' },
+            ],
+        },
+        [keyOf(['tpch', 'sf1'])]: { loading: true },
+        [keyOf(['system'])]: { error: 'Access Denied' },
+    }
+    const names = (rows: ReturnType<typeof flattenTree>) => rows.map((row) => row.message ?? `${row.depth}:${row.name}`)
+
+    test('lists only expanded levels, with loading and error lines', () => {
+        const expanded = { [keyOf(['tpch'])]: true, [keyOf(['tpch', 'sf1'])]: true, [keyOf(['system'])]: true }
+        expect(names(flattenTree({ nodes, expanded }))).toEqual([
+            '0:tpch',
+            '1:tiny',
+            '1:sf1',
+            'Loading…',
+            '0:system',
+            'Access Denied',
+        ])
+        expect(names(flattenTree({ nodes: {}, expanded: {} }))).toEqual(['Loading…'])
+    })
+
+    test('filters to matches with their ancestors expanded, and hides refused tables', () => {
+        const rows = flattenTree({
+            nodes,
+            expanded: {},
+            filter: 'ORDERS',
+            hidden: (path) => path[2] === 'secret',
+            note: (path) => (path.length === 2 ? '1 hidden' : undefined),
+        })
+        expect(names(rows)).toEqual(['0:tpch', '1:tiny', '1 hidden', '2:orders', '2:recent_orders'])
+        expect(rows[4].type).toBe('VIEW')
+        expect(names(flattenTree({ nodes, expanded: {}, filter: 'nothing' }))).toEqual([
+            'No matches in the loaded objects',
+        ])
+    })
+})
+
+describe('plan', () => {
+    test('parses stages, their sources and estimates', () => {
+        const node = (name: string, children: unknown[] = [], extra = {}) => ({
+            id: name,
+            name,
+            descriptor: {},
+            outputs: [],
+            details: [],
+            estimates: [{ outputRowCount: 'NaN', outputSizeInBytes: 12 }],
+            children,
+            ...extra,
+        })
+        const stages = parsePlan(
+            JSON.stringify({
+                '1': node('TableScan'),
+                '0': node('Output', [node('RemoteSource', [], { descriptor: { sourceFragmentIds: '[1, 2]' } })]),
+            })
+        )
+        expect(stages.map((stage) => [stage.id, stage.operators, stage.sources])).toEqual([
+            ['0', 2, ['1', '2']],
+            ['1', 1, []],
+        ])
+        expect(estimateOf(stages[0].root, 'outputRowCount')).toBeUndefined()
+        expect(estimateOf(stages[0].root, 'outputSizeInBytes')).toBe(12)
+    })
+})
+
+describe('xlsx', () => {
+    test('writes a readable workbook', () => {
+        expect(crc32(new TextEncoder().encode('123456789'))).toBe(0xcbf43926)
+        const bytes = toXlsx(
+            ['id', 'na<me'],
+            [
+                [1, 'a & b'],
+                [null, 12345678901234567890n],
+                [true, { k: 'v' }],
+            ]
+        )
+        // entries are stored, so the archive can be read as text
+        const text = new TextDecoder().decode(bytes)
+        expect(Array.from(bytes.slice(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04])
+        expect(text.split('PK\u0003\u0004')).toHaveLength(6)
+        expect(text.split('PK\u0001\u0002')).toHaveLength(6)
+        expect(new DataView(bytes.buffer).getUint16(bytes.length - 12, true)).toBe(5)
+        expect(text).toContain('<row><c t="inlineStr"><is><t xml:space="preserve">id</t></is></c>')
+        expect(text).toContain('na&lt;me')
+        expect(text).toContain(
+            '<row><c><v>1</v></c><c t="inlineStr"><is><t xml:space="preserve">a &amp; b</t></is></c></row>'
+        )
+        expect(text).toContain(
+            '<row><c/><c t="inlineStr"><is><t xml:space="preserve">12345678901234567890</t></is></c></row>'
+        )
+        expect(text).toContain('<c t="b"><v>1</v></c>')
+    })
+})
+
+describe('store', () => {
+    test('duplicates tabs, tracks unsaved text, favorites and recent tables', () => {
+        const store = () => useWorkbenchStore.getState()
+        const tab = store().openTab({ name: 'Q', sql: 'SELECT 1', session: { catalog: 'tpch' } })
+        expect(isDirty(tab, store().saved)).toBe(true)
+        store().saveQuery(tab.id, 'Saved')
+        const savedTab = store().tabs.find((item) => item.id === tab.id)!
+        expect(isDirty(savedTab, store().saved)).toBe(false)
+        expect(isDirty({ ...savedTab, sql: 'SELECT 2' }, store().saved)).toBe(true)
+
+        store().duplicateTab(tab.id)
+        const copy = store().tabs[store().tabs.length - 1]
+        expect([copy.name, copy.sql, copy.session.catalog, copy.savedId]).toEqual([
+            'Saved copy',
+            'SELECT 1',
+            'tpch',
+            undefined,
+        ])
+        store().closeOtherTabs(copy.id)
+        expect(store().tabs.map((item) => item.id)).toEqual([copy.id])
+
+        store().toggleFavorite(['c', 's', 't'])
+        store().toggleFavorite(['c', 's', 'u'])
+        store().toggleFavorite(['c', 's', 't'])
+        expect(store().favorites).toEqual([['c', 's', 'u']])
+        for (let i = 0; i < 12; i++) store().addRecent(['c', 's', `t${i}`])
+        store().addRecent(['c', 's', 't5'])
+        expect(store().recents).toHaveLength(10)
+        expect(store().recents[0]).toEqual(['c', 's', 't5'])
+
+        store().addHistory({ sql: 'SELECT 1', startedAt: 0, elapsedMillis: 1, status: 'finished', rows: 1 })
+        store().removeHistory(store().history[0].id)
+        expect(store().history).toHaveLength(0)
     })
 })

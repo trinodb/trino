@@ -91,8 +91,17 @@ export function registerCompletion(monaco: typeof Monaco, getSession: () => Sess
                 labels.forEach((label) =>
                     suggestions.push({ label, kind, detail, range, insertText: label, sortText: rank + label })
                 )
-            const addColumns = async (path: [string, string, string]) =>
-                (await metadataCache.columns(...path)).forEach((column) =>
+            // each lookup fails on its own: a table that is still being typed, or metadata the
+            // user cannot read, must not suppress the other suggestions
+            const optional = <T>(lookup: Promise<T[]>): Promise<T[]> => lookup.catch(() => [])
+            const addColumns = async (path: [string, string, string]) => {
+                // a name that is still being typed is checked against the cached table list,
+                // so it never reaches the cluster as a failing DESCRIBE statement
+                if (!(await optional(metadataCache.tableNames(path[0], path[1]))).includes(path[2])) {
+                    return
+                }
+                const columns = await optional(metadataCache.columns(...path))
+                columns.forEach((column) =>
                     suggestions.push({
                         label: column.name,
                         kind: CompletionItemKind.Field,
@@ -102,45 +111,52 @@ export function registerCompletion(monaco: typeof Monaco, getSession: () => Sess
                         sortText: '0' + column.name,
                     })
                 )
+            }
 
-            try {
-                const references = referencedTables(model.getValue(), session)
-                if (qualifier) {
-                    const parts = splitName(qualifier)
-                    if (parts.length === 3) {
-                        await addColumns(parts as [string, string, string])
-                    } else if (parts.length === 2) {
-                        add(await metadataCache.tables(parts[0], parts[1]), CompletionItemKind.Struct, 'table', '1')
-                    } else {
-                        const [name] = parts
-                        const reference = references.find((item) => item.alias === name || item.path[2] === name)
-                        if (reference) {
-                            await addColumns(reference.path)
-                        } else if ((await metadataCache.catalogs()).includes(name)) {
-                            add(await metadataCache.schemas(name), CompletionItemKind.Module, 'schema', '1')
-                        } else if (session.catalog) {
-                            add(
-                                await metadataCache.tables(session.catalog, name),
-                                CompletionItemKind.Struct,
-                                'table',
-                                '1'
-                            )
-                        }
-                    }
+            const references = referencedTables(model.getValue(), session)
+            if (qualifier) {
+                const parts = splitName(qualifier)
+                if (parts.length === 3) {
+                    await addColumns(parts as [string, string, string])
+                } else if (parts.length === 2) {
+                    add(
+                        await optional(metadataCache.tableNames(parts[0], parts[1])),
+                        CompletionItemKind.Struct,
+                        'table',
+                        '1'
+                    )
                 } else {
-                    add(KEYWORDS, CompletionItemKind.Keyword, 'keyword', '4')
-                    await Promise.all(references.map((reference) => addColumns(reference.path)))
-                    if (session.catalog && session.schema) {
-                        const tables = await metadataCache.tables(session.catalog, session.schema)
-                        add(tables, CompletionItemKind.Struct, 'table', '1')
+                    const [name] = parts
+                    const reference = references.find((item) => item.alias === name || item.path[2] === name)
+                    if (reference) {
+                        await addColumns(reference.path)
+                    } else if ((await optional(metadataCache.catalogs())).includes(name)) {
+                        add(await optional(metadataCache.schemas(name)), CompletionItemKind.Module, 'schema', '1')
+                    } else if (session.catalog) {
+                        add(
+                            await optional(metadataCache.tableNames(session.catalog, name)),
+                            CompletionItemKind.Struct,
+                            'table',
+                            '1'
+                        )
                     }
-                    if (session.catalog) {
-                        add(await metadataCache.schemas(session.catalog), CompletionItemKind.Module, 'schema', '2')
-                    }
-                    add(await metadataCache.catalogs(), CompletionItemKind.Module, 'catalog', '3')
                 }
-            } catch {
-                // metadata the user cannot read simply yields no suggestions
+            } else {
+                add(KEYWORDS, CompletionItemKind.Keyword, 'keyword', '4')
+                await Promise.all(references.map((reference) => addColumns(reference.path)))
+                if (session.catalog && session.schema) {
+                    const tables = await optional(metadataCache.tableNames(session.catalog, session.schema))
+                    add(tables, CompletionItemKind.Struct, 'table', '1')
+                }
+                if (session.catalog) {
+                    add(
+                        await optional(metadataCache.schemas(session.catalog)),
+                        CompletionItemKind.Module,
+                        'schema',
+                        '2'
+                    )
+                }
+                add(await optional(metadataCache.catalogs()), CompletionItemKind.Module, 'catalog', '3')
             }
             return { suggestions }
         },

@@ -109,6 +109,30 @@ class TestUiStatementResource
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void testExplorerAndPlanStatements()
+    {
+        // table types of the explorer tree
+        List<List<Object>> tables = run("SELECT table_name, table_type FROM tpch.information_schema.tables WHERE table_schema = 'tiny' ORDER BY 1");
+        assertThat(tables).contains(ImmutableList.of("nation", "BASE TABLE"), ImmutableList.of("orders", "BASE TABLE"));
+
+        // the check that a listed table can be read
+        assertThat(run("SELECT 1 FROM tpch.tiny.nation LIMIT 1")).containsExactly(ImmutableList.of(1));
+
+        assertThat((String) run("SHOW CREATE TABLE tpch.tiny.nation").getFirst().getFirst())
+                .startsWith("CREATE TABLE tpch.tiny.nation (")
+                .contains("nationkey bigint");
+
+        // the visual plan is built from one operator tree per stage
+        String plan = (String) run("EXPLAIN (TYPE DISTRIBUTED, FORMAT JSON) SELECT regionkey, count(*) FROM tpch.tiny.nation GROUP BY regionkey").getFirst().getFirst();
+        Map<String, Object> stages = RESULTS_CODEC.fromJson(plan);
+        assertThat(stages).containsKey("0");
+        assertThat(stages.values()).allSatisfy(stage -> assertThat((Map<String, Object>) stage)
+                .containsKeys("name", "descriptor", "outputs", "details", "estimates", "children"));
+        assertThat(plan).contains("\"RemoteSource\"").contains("sourceFragmentIds");
+    }
+
+    @Test
     void testRunsAsWebUiUser()
     {
         assertThat(run("SELECT current_user")).containsExactly(ImmutableList.of(USER));
