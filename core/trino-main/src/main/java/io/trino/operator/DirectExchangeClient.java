@@ -49,6 +49,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.math.LongMath.saturatedMultiply;
 import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
@@ -120,6 +121,7 @@ public class DirectExchangeClient
         this.buffer = requireNonNull(buffer, "buffer is null");
         this.maxResponseSize = maxResponseSize;
         this.maxResponseContentLength = requireNonNull(maxResponseContentLength, "maxResponseContentLength is null");
+        checkArgument(concurrentRequestMultiplier > 0, "concurrentRequestMultiplier must be at least 1: %s", concurrentRequestMultiplier);
         this.concurrentRequestMultiplier = concurrentRequestMultiplier;
         this.maxErrorDuration = maxErrorDuration;
         this.acknowledgePages = acknowledgePages;
@@ -289,13 +291,14 @@ public class DirectExchangeClient
         long reservedBytesForScheduledClients = runningClients.stream()
                 .mapToLong(HttpPageBufferClient::getAverageRequestSizeInBytes)
                 .sum();
+        long maxBytesToRequest = saturatedMultiply(neededBytes, concurrentRequestMultiplier) - reservedBytesForScheduledClients;
         long projectedBytesToBeRequested = 0;
         int clientCount = 0;
 
         Iterator<HttpPageBufferClient> clientIterator = queuedClients.iterator();
         while (clientIterator.hasNext()) {
             HttpPageBufferClient client = clientIterator.next();
-            if (projectedBytesToBeRequested >= neededBytes * concurrentRequestMultiplier - reservedBytesForScheduledClients) {
+            if (projectedBytesToBeRequested >= maxBytesToRequest) {
                 break;
             }
             projectedBytesToBeRequested += client.getAverageRequestSizeInBytes();
