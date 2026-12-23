@@ -28,18 +28,25 @@ import java.net.http.HttpRequest.BodyPublishers;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.time.Duration;
+import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.trino.plugin.jdbc.JdbcErrorCode.JDBC_ERROR;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
-/// Supplies the `OAuthAccessToken` connection property from the OAuth client credentials grant.
+/// Supplies the `OAuthAccessToken` connection property from the OAuth client credentials or
+/// refresh token grant.
 ///
 /// The token is requested on first use and again once half of its lifetime has passed,
 /// so that a query started with it can finish before it expires.
+///
+/// When the token endpoint rotates the refresh token, the new one is kept in memory only. It is
+/// lost on restart, and not shared with other nodes.
 public class CDataOAuthTokenProvider
         implements CredentialPropertiesProvider
 {
@@ -47,18 +54,49 @@ public class CDataOAuthTokenProvider
     private static final Duration TIMEOUT = Duration.ofSeconds(30);
     private static final long DEFAULT_LIFETIME_SECONDS = 60;
 
+    public enum GrantType
+    {
+        CLIENT_CREDENTIALS,
+        REFRESH_TOKEN,
+    }
+
+    public enum ClientAuthentication
+    {
+        /// `client_id` and `client_secret` in the form body
+        BODY,
+        /// HTTP Basic authentication
+        BASIC,
+    }
+
     private final URI tokenUrl;
-    private final String requestBody;
+    private final Optional<String> authorization;
+    private final String clientParameters;
 
     private volatile String token;
+    private volatile Optional<String> refreshToken;
     private long renewAtNanos;
 
     public CDataOAuthTokenProvider(URI tokenUrl, String clientId, String clientSecret, Optional<String> scope)
     {
+        this(tokenUrl, ClientAuthentication.BODY, clientId, Optional.of(clientSecret), Optional.empty(), scope);
+    }
+
+    /// @param refreshToken selects the refresh token grant when present, and the client credentials grant otherwise
+    public CDataOAuthTokenProvider(
+            URI tokenUrl,
+            ClientAuthentication clientAuthentication,
+            String clientId,
+            Optional<String> clientSecret,
+            Optional<String> refreshToken,
+            Optional<String> scope)
+    {
         this.tokenUrl = requireNonNull(tokenUrl, "tokenUrl is null");
-        this.requestBody = "grant_type=client_credentials" +
-                "&client_id=" + encode(clientId) +
-                "&client_secret=" + encode(clientSecret) +
+        this.refreshToken = requireNonNull(refreshToken, "refreshToken is null");
+        this.authorization = switch (clientAuthentication) {
+            case BODY -> Optional.empty();
+            case BASIC -> Optional.of("Basic " + Base64.getEncoder().encodeToString((encode(clientId) + ":" + encode(clientSecret.orElse(""))).getBytes(UTF_8)));
+        };
+        this.clientParameters = (authorization.isPresent() ? "" : "&client_id=" + encode(clientId) + clientSecret.map(value -> "&client_secret=" + encode(value)).orElse("")) +
                 scope.map(value -> "&scope=" + encode(value)).orElse("");
     }
 
@@ -68,9 +106,10 @@ public class CDataOAuthTokenProvider
         return ImmutableMap.of("OAuthAccessToken", getToken());
     }
 
-    public Optional<String> currentToken()
+    /// The secrets obtained at run time, which are not part of the configuration
+    public List<String> currentSecrets()
     {
-        return Optional.ofNullable(token);
+        return Stream.concat(Optional.ofNullable(token).stream(), refreshToken.stream()).toList();
     }
 
     public synchronized String getToken()
@@ -83,11 +122,13 @@ public class CDataOAuthTokenProvider
 
     private void requestToken()
     {
-        HttpRequest request = HttpRequest.newBuilder(tokenUrl)
+        String grant = refreshToken.map(value -> "grant_type=refresh_token&refresh_token=" + encode(value)).orElse("grant_type=client_credentials");
+        HttpRequest.Builder builder = HttpRequest.newBuilder(tokenUrl)
                 .timeout(TIMEOUT)
                 .header("Content-Type", "application/x-www-form-urlencoded")
-                .POST(BodyPublishers.ofString(requestBody))
-                .build();
+                .POST(BodyPublishers.ofString(grant + clientParameters));
+        authorization.ifPresent(value -> builder.header("Authorization", value));
+        HttpRequest request = builder.build();
         HttpResponse<String> response;
         try (HttpClient client = HttpClient.newBuilder().connectTimeout(TIMEOUT).build()) {
             response = client.send(request, BodyHandlers.ofString());
@@ -116,6 +157,9 @@ public class CDataOAuthTokenProvider
         }
         long lifetimeSeconds = fields.get("expires_in") instanceof Number expiresIn ? expiresIn.longValue() : DEFAULT_LIFETIME_SECONDS;
         token = accessToken;
+        if (refreshToken.isPresent() && fields.get("refresh_token") instanceof String rotated && !rotated.isEmpty()) {
+            refreshToken = Optional.of(rotated);
+        }
         renewAtNanos = System.nanoTime() + Duration.ofSeconds(Math.max(lifetimeSeconds, 0)).dividedBy(2).toNanos();
     }
 

@@ -15,6 +15,8 @@ package io.trino.plugin.cdata;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
+import io.trino.plugin.cdata.CDataOAuthTokenProvider.ClientAuthentication;
+import io.trino.plugin.cdata.CDataOAuthTokenProvider.GrantType;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
@@ -46,7 +48,9 @@ final class TestCDataConfig
                 .setFetchSize(null)
                 .setQueryTimeout(null)
                 .setOauthTokenUrl(null)
-                .setOauthScope(null));
+                .setOauthScope(null)
+                .setOauthGrantType(GrantType.CLIENT_CREDENTIALS)
+                .setOauthClientAuthentication(ClientAuthentication.BODY));
     }
 
     @Test
@@ -54,24 +58,28 @@ final class TestCDataConfig
     {
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("cdata.driver-class", "cdata.jdbc.zendesk.ZendeskDriver")
-                .put("cdata.connection-properties", "OAuthClientId=id;OAuthClientSecret=abc;RTK=xyz")
+                .put("cdata.connection-properties", "OAuthClientId=id;OAuthRefreshToken=abc;RTK=xyz")
                 .put("cdata.predicate-pushdown.enabled", "false")
                 .put("cdata.limit-pushdown.enabled", "false")
                 .put("cdata.fetch-size", "500")
                 .put("cdata.query-timeout", "2m")
                 .put("cdata.oauth.token-url", "https://example.zendesk.com/oauth/tokens")
                 .put("cdata.oauth.scope", "read")
+                .put("cdata.oauth.grant-type", "REFRESH_TOKEN")
+                .put("cdata.oauth.client-authentication", "BASIC")
                 .buildOrThrow();
 
         CDataConfig expected = new CDataConfig()
                 .setDriverClass("cdata.jdbc.zendesk.ZendeskDriver")
-                .setConnectionProperties("OAuthClientId=id;OAuthClientSecret=abc;RTK=xyz")
+                .setConnectionProperties("OAuthClientId=id;OAuthRefreshToken=abc;RTK=xyz")
                 .setPredicatePushdownEnabled(false)
                 .setLimitPushdownEnabled(false)
                 .setFetchSize(500)
                 .setQueryTimeout(new Duration(2, MINUTES))
                 .setOauthTokenUrl(URI.create("https://example.zendesk.com/oauth/tokens"))
-                .setOauthScope("read");
+                .setOauthScope("read")
+                .setOauthGrantType(GrantType.REFRESH_TOKEN)
+                .setOauthClientAuthentication(ClientAuthentication.BASIC);
 
         assertFullMapping(properties, expected);
     }
@@ -114,17 +122,19 @@ final class TestCDataConfig
     {
         URI tokenUrl = URI.create("https://example.zendesk.com/oauth/tokens");
         assertValidates(config().setOauthTokenUrl(tokenUrl).setConnectionProperties("OAuthClientId=id;OAuthClientSecret=secret"));
+        assertValidates(config().setOauthTokenUrl(tokenUrl).setOauthGrantType(GrantType.REFRESH_TOKEN).setConnectionProperties("OAuthClientId=id;OAuthRefreshToken=refresh"));
 
         for (CDataConfig invalid : new CDataConfig[] {
                 config().setOauthTokenUrl(tokenUrl),
                 config().setOauthTokenUrl(tokenUrl).setConnectionProperties("OAuthClientId=id"),
+                config().setOauthTokenUrl(tokenUrl).setOauthGrantType(GrantType.REFRESH_TOKEN).setConnectionProperties("OAuthClientId=id;OAuthClientSecret=secret"),
                 config().setOauthTokenUrl(tokenUrl).setConnectionProperties("OAuthClientId=id;OAuthClientSecret=secret;OAuthAccessToken=token"),
                 config().setOauthTokenUrl(URI.create("http://example.zendesk.com/oauth/tokens")).setConnectionProperties("OAuthClientId=id;OAuthClientSecret=secret"),
         }) {
             assertFailsValidation(
                     invalid,
                     "oauthTokenUrlValid",
-                    "cdata.oauth.token-url must be an https URL, and requires OAuthClientId and OAuthClientSecret but no OAuthAccessToken in cdata.connection-properties",
+                    "cdata.oauth.token-url must be an https URL, and requires OAuthClientId but no OAuthAccessToken in cdata.connection-properties, with OAuthClientSecret for the client credentials grant, or OAuthRefreshToken for the refresh token grant",
                     AssertTrue.class);
         }
     }

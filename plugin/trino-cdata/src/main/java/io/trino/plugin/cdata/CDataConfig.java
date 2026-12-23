@@ -20,6 +20,8 @@ import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.ConfigSecuritySensitive;
 import io.airlift.units.Duration;
 import io.airlift.units.MinDuration;
+import io.trino.plugin.cdata.CDataOAuthTokenProvider.ClientAuthentication;
+import io.trino.plugin.cdata.CDataOAuthTokenProvider.GrantType;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
@@ -46,6 +48,8 @@ public class CDataConfig
     private Optional<Duration> queryTimeout = Optional.empty();
     private Optional<URI> oauthTokenUrl = Optional.empty();
     private Optional<String> oauthScope = Optional.empty();
+    private GrantType oauthGrantType = GrantType.CLIENT_CREDENTIALS;
+    private ClientAuthentication oauthClientAuthentication = ClientAuthentication.BODY;
 
     @NotNull
     @Pattern(regexp = DRIVER_CLASS_PATTERN, message = "must be a CData JDBC driver class, for example cdata.jdbc.zendesk.ZendeskDriver")
@@ -164,7 +168,7 @@ public class CDataConfig
     }
 
     @Config("cdata.oauth.token-url")
-    @ConfigDescription("OAuth token endpoint. When set, the connector obtains and renews the access token with the client credentials grant, using OAuthClientId and OAuthClientSecret from cdata.connection-properties")
+    @ConfigDescription("OAuth token endpoint. When set, the connector obtains and renews the access token, using OAuthClientId and OAuthClientSecret from cdata.connection-properties")
     public CDataConfig setOauthTokenUrl(URI oauthTokenUrl)
     {
         this.oauthTokenUrl = Optional.ofNullable(oauthTokenUrl);
@@ -184,7 +188,35 @@ public class CDataConfig
         return this;
     }
 
-    @AssertTrue(message = "cdata.oauth.token-url must be an https URL, and requires OAuthClientId and OAuthClientSecret but no OAuthAccessToken in cdata.connection-properties")
+    @NotNull
+    public GrantType getOauthGrantType()
+    {
+        return oauthGrantType;
+    }
+
+    @Config("cdata.oauth.grant-type")
+    @ConfigDescription("Grant used with cdata.oauth.token-url. REFRESH_TOKEN uses OAuthRefreshToken from cdata.connection-properties")
+    public CDataConfig setOauthGrantType(GrantType oauthGrantType)
+    {
+        this.oauthGrantType = oauthGrantType;
+        return this;
+    }
+
+    @NotNull
+    public ClientAuthentication getOauthClientAuthentication()
+    {
+        return oauthClientAuthentication;
+    }
+
+    @Config("cdata.oauth.client-authentication")
+    @ConfigDescription("How the client authenticates to cdata.oauth.token-url: in the form body, or with HTTP Basic authentication")
+    public CDataConfig setOauthClientAuthentication(ClientAuthentication oauthClientAuthentication)
+    {
+        this.oauthClientAuthentication = oauthClientAuthentication;
+        return this;
+    }
+
+    @AssertTrue(message = "cdata.oauth.token-url must be an https URL, and requires OAuthClientId but no OAuthAccessToken in cdata.connection-properties, with OAuthClientSecret for the client credentials grant, or OAuthRefreshToken for the refresh token grant")
     public boolean isOauthTokenUrlValid()
     {
         if (oauthTokenUrl.isEmpty()) {
@@ -201,7 +233,7 @@ public class CDataConfig
         return "https".equalsIgnoreCase(oauthTokenUrl.get().getScheme()) &&
                 oauthTokenUrl.get().getHost() != null &&
                 properties.containsKey("OAuthClientId") &&
-                properties.containsKey("OAuthClientSecret") &&
+                properties.containsKey(oauthGrantType == GrantType.REFRESH_TOKEN ? "OAuthRefreshToken" : "OAuthClientSecret") &&
                 !properties.containsKey("OAuthAccessToken");
     }
 }
