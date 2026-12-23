@@ -33,6 +33,7 @@ import io.trino.plugin.iceberg.IcebergConnector;
 import io.trino.plugin.iceberg.IcebergPlugin;
 import io.trino.plugin.iceberg.IcebergTableHandle;
 import io.trino.plugin.iceberg.TestingIcebergConnectorFactory;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
@@ -61,6 +62,7 @@ import java.nio.file.Files;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.function.Predicate;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
@@ -152,7 +154,8 @@ public class TestConnectorPushdownRulesWithIceberg
 
         Type baseType = ROW_TYPE;
 
-        IcebergColumnHandle partialColumn = IcebergColumnHandle.optional(new ColumnIdentity(3, "struct_of_int", STRUCT, ImmutableList.of(primitiveColumnIdentity(1, "a"), primitiveColumnIdentity(2, "b"))))
+        ColumnIdentity structIdentity = new ColumnIdentity(3, "struct_of_int", STRUCT, ImmutableList.of(primitiveColumnIdentity(1, "a"), primitiveColumnIdentity(2, "b")));
+        IcebergColumnHandle partialColumn = IcebergColumnHandle.optional(structIdentity)
                 .fieldType(baseType, BIGINT)
                 .path(1)
                 .build();
@@ -181,7 +184,9 @@ public class TestConnectorPushdownRulesWithIceberg
                 Optional.of(false));
         TableHandle table = new TableHandle(catalogHandle, icebergTable, new HiveTransactionHandle(false));
 
-        IcebergColumnHandle fullColumn = partialColumn.getBaseColumn();
+        IcebergColumnHandle fullColumn = IcebergColumnHandle.optional(structIdentity)
+                .columnType(baseType)
+                .build();
 
         // Test projected columns pushdown to IcebergTableHandle in case of full column references
         tester().assertThat(pushProjectionIntoTableScan)
@@ -229,7 +234,7 @@ public class TestConnectorPushdownRulesWithIceberg
                         tableScan(
                                 icebergTable.withProjectedColumns(ImmutableSet.of(partialColumn))::equals,
                                 TupleDomain.all(),
-                                ImmutableMap.of("struct_of_int#a", partialColumn::equals))));
+                                ImmutableMap.of("struct_of_int#a", projectedColumn(partialColumn, new ColumnIdentity(3, "struct_of_int", STRUCT, ImmutableList.of(primitiveColumnIdentity(1, "a"))))))));
 
         metastore.dropTable(SCHEMA_NAME, tableName, true);
     }
@@ -384,7 +389,11 @@ public class TestConnectorPushdownRulesWithIceberg
         TableHandle table = new TableHandle(catalogHandle, icebergTable, new HiveTransactionHandle(false));
 
         IcebergColumnHandle bigintColumn = IcebergColumnHandle.optional(primitiveColumnIdentity(1, "just_bigint")).columnType(BIGINT).build();
-        IcebergColumnHandle partialColumn = IcebergColumnHandle.optional(new ColumnIdentity(3, "struct_of_bigint", STRUCT, ImmutableList.of(primitiveColumnIdentity(1, "a"), primitiveColumnIdentity(2, "b"))))
+        ColumnIdentity structIdentity = new ColumnIdentity(3, "struct_of_bigint", STRUCT, ImmutableList.of(primitiveColumnIdentity(1, "a"), primitiveColumnIdentity(2, "b")));
+        IcebergColumnHandle fullColumn = IcebergColumnHandle.optional(structIdentity)
+                .columnType(ROW_TYPE)
+                .build();
+        IcebergColumnHandle partialColumn = IcebergColumnHandle.optional(structIdentity)
                 .fieldType(ROW_TYPE, BIGINT)
                 .path(1)
                 .build();
@@ -430,7 +439,7 @@ public class TestConnectorPushdownRulesWithIceberg
                             p.tableScan(
                                     table,
                                     ImmutableList.of(p.symbol("struct_of_bigint", ROW_TYPE)),
-                                    ImmutableMap.of(p.symbol("struct_of_bigint", ROW_TYPE), partialColumn.getBaseColumn())));
+                                    ImmutableMap.of(p.symbol("struct_of_bigint", ROW_TYPE), fullColumn)));
                 })
                 .matches(project(
                         ImmutableMap.of(
@@ -439,9 +448,14 @@ public class TestConnectorPushdownRulesWithIceberg
                         tableScan(
                                 icebergTable.withProjectedColumns(ImmutableSet.of(partialColumn))::equals,
                                 TupleDomain.all(),
-                                ImmutableMap.of("struct_of_bigint#a", partialColumn::equals))));
+                                ImmutableMap.of("struct_of_bigint#a", projectedColumn(partialColumn, new ColumnIdentity(3, "struct_of_bigint", STRUCT, ImmutableList.of(primitiveColumnIdentity(1, "a"))))))));
 
         metastore.dropTable(SCHEMA_NAME, tableName, true);
+    }
+
+    private static Predicate<ColumnHandle> projectedColumn(IcebergColumnHandle expected, ColumnIdentity baseColumnIdentity)
+    {
+        return column -> column.equals(expected) && ((IcebergColumnHandle) column).getBaseColumnIdentity().equals(baseColumnIdentity);
     }
 
     @AfterAll

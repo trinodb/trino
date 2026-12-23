@@ -6364,6 +6364,118 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testProjectionPushdownWithOverlappingNestedFields()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_overlapping_",
+                "(id INT, a ROW(b INT, c ROW(d INT, e VARCHAR, f ROW(g INT, h INT)), i INT))",
+                ImmutableList.of(
+                        "1, ROW(2, ROW(3, 'x', ROW(4, 5)), 6)",
+                        "11, ROW(12, ROW(13, 'y', NULL), 16)",
+                        "21, NULL"))) {
+            // Fields of one row in an order different from the declared order
+            assertThat(query("SELECT a.i, a.c.f.h, a.c.d, id, a.b FROM " + table.getName()))
+                    .matches("VALUES (6, 5, 3, 1, 2), (16, NULL, 13, 11, 12), (NULL, NULL, NULL, 21, NULL)");
+            // A nested field together with the row fields that contain it
+            assertThat(query("SELECT a.c.f.g, CAST(a.c AS JSON), a.i, CAST(a AS JSON) FROM " + table.getName() + " WHERE a.c.e = 'x'"))
+                    .matches("VALUES (4, JSON '{\"d\":3,\"e\":\"x\",\"f\":{\"g\":4,\"h\":5}}', 6, JSON '{\"b\":2,\"c\":{\"d\":3,\"e\":\"x\",\"f\":{\"g\":4,\"h\":5}},\"i\":6}')");
+            assertThat(query("SELECT a.c.f.h, a.c.f, a.c.e FROM " + table.getName() + " WHERE a.c.d = 3"))
+                    .matches("VALUES (5, CAST(ROW(4, 5) AS ROW(g INT, h INT)), VARCHAR 'x')");
+            // The filter reads a field the output drops
+            assertThat(query("SELECT a.i, a.c.f.g FROM " + table.getName() + " WHERE a.c.d = 3 AND a.b = 2"))
+                    .matches("VALUES (6, 4)");
+            // Nested fields of a table with row-level deletes
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE a.c.d = 3", 1);
+            assertThat(query("SELECT a.c.e, a.i, a.c.d FROM " + table.getName()))
+                    .matches("VALUES (VARCHAR 'y', 16, 13), (NULL, NULL, NULL)");
+        }
+    }
+
+    @Test
+    public void testProjectionPushdownWithNestedSchemaEvolution()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_evolution_",
+                "(id INT, a ROW(b INT, c ROW(d INT, e VARCHAR), f VARCHAR))",
+                ImmutableList.of("1, ROW(10, ROW(100, 'x'), 'k1')"))) {
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.g INT");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.c.h INT");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, ROW(20, ROW(200, 'y', 2000), 'k2', 2))", 1);
+            // Added fields together with fields of the first file
+            assertQuery("SELECT id, a.g, a.c.h, a.b, a.c.d FROM " + table.getName(), "VALUES (1, NULL, NULL, 10, 100), (2, 2, 2000, 20, 200)");
+            assertQuery("SELECT a.c.d, a.f FROM " + table.getName() + " WHERE a.g IS NULL AND a.c.h IS NULL", "VALUES (100, 'k1')");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN a.f TO renamed");
+            assertUpdate("ALTER TABLE " + table.getName() + " ALTER COLUMN a.b SET DATA TYPE BIGINT");
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN a.c.e");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.c.e VARCHAR");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, ROW(30, ROW(300, 3000, 'z'), 'k3', 3))", 1);
+            // Renamed, widened and re-added fields
+            assertQuery(
+                    "SELECT id, a.renamed, a.b, a.c.e, a.c.d FROM " + table.getName(),
+                    "VALUES (1, 'k1', 10, NULL, 100), (2, 'k2', 20, NULL, 200), (3, 'k3', 30, 'z', 300)");
+            assertQuery("SELECT a.c.e, a.g, a.c.h FROM " + table.getName() + " WHERE a.renamed <> 'k1' AND a.b >= 20", "VALUES (NULL, 2, 2000), ('z', 3, 3000)");
+            // The whole row together with its fields
+            assertThat(query("SELECT a.c.e, CAST(a AS JSON), a.g FROM " + table.getName() + " WHERE a.c.d = 300"))
+                    .matches("VALUES (VARCHAR 'z', JSON '{\"b\":30,\"c\":{\"d\":300,\"h\":3000,\"e\":\"z\"},\"renamed\":\"k3\",\"g\":3}', 3)");
+        }
+    }
+
+    @Test
+    public void testProjectionPushdownWithNestedFieldsTimeTravel()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_time_travel_",
+                "(id INT, a ROW(b INT, c ROW(d INT, e VARCHAR), f VARCHAR))",
+                ImmutableList.of("1, ROW(10, ROW(100, 'x'), 'k1')"))) {
+            long firstSnapshotId = getCurrentSnapshotId(table.getName());
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN a.b");
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN a.f TO renamed");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN a.c.g INT");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, ROW(ROW(200, 'y', 2000), 'k2'))", 1);
+            long secondSnapshotId = getCurrentSnapshotId(table.getName());
+
+            // The first snapshot is read with its own fields
+            assertQuery("SELECT id, a.f, a.b, a.c.e, a.c.d FROM " + table.getName() + " FOR VERSION AS OF " + firstSnapshotId, "VALUES (1, 'k1', 10, 'x', 100)");
+            assertQuery("SELECT a.c.d, a.b FROM " + table.getName() + " FOR VERSION AS OF " + firstSnapshotId + " WHERE a.f = 'k1' AND a.c.e = 'x'", "VALUES (100, 10)");
+            assertQuery(
+                    "SELECT id, a.renamed, a.c.g, a.c.d FROM " + table.getName() + " FOR VERSION AS OF " + secondSnapshotId,
+                    "VALUES (1, 'k1', NULL, 100), (2, 'k2', 2000, 200)");
+            // Both snapshots in one query
+            assertQuery(
+                    "SELECT new.id, old.a.b, new.a.c.g, old.a.c.d, new.a.renamed " +
+                            "FROM " + table.getName() + " FOR VERSION AS OF " + firstSnapshotId + " old " +
+                            "JOIN " + table.getName() + " new ON old.a.c.d = new.a.c.d",
+                    "VALUES (1, 10, NULL, 100, 'k1')");
+        }
+    }
+
+    @Test
+    public void testProjectionPushdownWithNestedPartitionField()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_projection_pushdown_nested_partition_",
+                "(id INT, a ROW(b INT, part VARCHAR, c ROW(d INT, inner_part INT, e VARCHAR))) WITH (partitioning = ARRAY['\"a.part\"', '\"a.c.inner_part\"'])",
+                ImmutableList.of(
+                        "1, ROW(10, 'p1', ROW(100, 1000, 'x'))",
+                        "2, ROW(20, 'p2', ROW(200, 2000, 'y'))",
+                        "3, ROW(30, 'p1', ROW(300, NULL, 'z'))"))) {
+            // Partition fields together with fields read from the file
+            assertQuery(
+                    "SELECT a.part, a.b, a.c.inner_part, id, a.c.e FROM " + table.getName(),
+                    "VALUES ('p1', 10, 1000, 1, 'x'), ('p2', 20, 2000, 2, 'y'), ('p1', 30, NULL, 3, 'z')");
+            assertQuery("SELECT a.c.d, a.part FROM " + table.getName() + " WHERE a.part = 'p1' AND a.b > 10", "VALUES (300, 'p1')");
+            assertQuery("SELECT a.b, a.c.e FROM " + table.getName() + " WHERE a.c.inner_part = 2000", "VALUES (20, 'y')");
+            // A partition field together with the rows that contain it
+            assertThat(query("SELECT a.c.inner_part, CAST(a.c AS JSON), a.part, CAST(a AS JSON) FROM " + table.getName() + " WHERE a.c.d = 100"))
+                    .matches("VALUES (1000, JSON '{\"d\":100,\"inner_part\":1000,\"e\":\"x\"}', VARCHAR 'p1', JSON '{\"b\":10,\"part\":\"p1\",\"c\":{\"d\":100,\"inner_part\":1000,\"e\":\"x\"}}')");
+            // Nested fields of a partitioned table with row-level deletes
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE a.c.d = 100", 1);
+            assertQuery("SELECT a.part, a.c.e, a.b FROM " + table.getName(), "VALUES ('p2', 'y', 20), ('p1', 'z', 30)");
+        }
+    }
+
+    @Test
     public void testReadArrayOfRowsWithoutReadableFields()
     {
         try (TestTable table = newTrinoTable(

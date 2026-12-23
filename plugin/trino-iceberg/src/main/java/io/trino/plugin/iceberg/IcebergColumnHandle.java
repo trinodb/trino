@@ -25,14 +25,20 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
+import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.STRUCT;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.FILE_MODIFIED_TIME;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.FILE_PATH;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.LAST_UPDATED_SEQUENCE_NUMBER;
@@ -41,6 +47,7 @@ import static io.trino.plugin.iceberg.IcebergMetadataColumn.ROW_ID;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.isMetadataColumnId;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static java.util.Objects.requireNonNull;
+import static java.util.stream.Collectors.groupingBy;
 import static org.apache.iceberg.MetadataColumns.IS_DELETED;
 import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
 
@@ -70,6 +77,8 @@ public class IcebergColumnHandle
     public static final int TRINO_MERGE_FILE_SIZE = Integer.MIN_VALUE + 9;
     public static final int TRINO_MERGE_FILE_FORMAT = Integer.MIN_VALUE + 10;
 
+    // The top-level column. A projected column keeps the row fields on its path and every field below the projected field.
+    // Fields below an array or a map on the path are all kept.
     private final ColumnIdentity baseColumnIdentity;
     private final Type baseType;
     // The list of field ids to indicate the projected part of the top-level column represented by baseColumnIdentity
@@ -119,22 +128,23 @@ public class IcebergColumnHandle
         return type;
     }
 
+    /**
+     * The identity of the top-level column. A projected column keeps only the row fields on its path and every field below the projected field.
+     * Fields below an array or a map on the path are all kept.
+     */
     @JsonProperty
     public ColumnIdentity getBaseColumnIdentity()
     {
         return baseColumnIdentity;
     }
 
+    /**
+     * The type of the top-level column, with the same fields as {@link #getBaseColumnIdentity()}.
+     */
     @JsonProperty
     public Type getBaseType()
     {
         return baseType;
-    }
-
-    @JsonIgnore
-    public IcebergColumnHandle getBaseColumn()
-    {
-        return new IcebergColumnHandle(getBaseColumnIdentity(), getBaseType(), ImmutableList.of(), getBaseType(), isNullable(), Optional.empty());
     }
 
     @JsonProperty
@@ -402,6 +412,57 @@ public class IcebergColumnHandle
         return getColumnIdentity().getId() == FILE_PATH.getId();
     }
 
+    /**
+     * Merges the base columns of the given columns into one base column per base column id.
+     * A merged base column contains the fields of every given column with that base column id.
+     * It describes what to read from a data file and is not a column of the table to plan with.
+     */
+    public static Map<Integer, IcebergColumnHandle> mergeBaseColumns(Collection<IcebergColumnHandle> columns)
+    {
+        Map<Integer, ImmutableList<IcebergColumnHandle>> columnsByBaseId = columns.stream()
+                .collect(groupingBy(IcebergColumnHandle::getBaseColumnId, LinkedHashMap::new, toImmutableList()));
+        return columnsByBaseId.entrySet().stream()
+                .collect(toImmutableMap(Map.Entry::getKey, entry -> mergeBaseColumn(entry.getValue())));
+    }
+
+    private static IcebergColumnHandle mergeBaseColumn(List<IcebergColumnHandle> columns)
+    {
+        ColumnBranch merged = merge(columns.stream()
+                .map(column -> new ColumnBranch(column.baseColumnIdentity, RowType.field(column.baseType), column.path))
+                .collect(toImmutableList()));
+        Type mergedType = merged.field().getType();
+        return optional(merged.identity())
+                .columnType(mergedType)
+                .build();
+    }
+
+    // Keeps the row fields on the path of the branch and every field below the end of the path
+    private static ColumnBranch prune(ColumnBranch branch)
+    {
+        if (branch.isComplete()) {
+            return branch;
+        }
+        return branch.withChildren(ImmutableList.of(prune(branch.child())));
+    }
+
+    // Merges branches of the same node. A complete branch is returned as is.
+    // Fields keep the order in which the branches first reach them.
+    private static ColumnBranch merge(List<ColumnBranch> branches)
+    {
+        Optional<ColumnBranch> complete = branches.stream()
+                .filter(ColumnBranch::isComplete)
+                .findFirst();
+        if (complete.isPresent()) {
+            return complete.get();
+        }
+        Map<Integer, ImmutableList<ColumnBranch>> childrenByFieldId = branches.stream()
+                .map(ColumnBranch::child)
+                .collect(groupingBy(child -> child.identity().getId(), LinkedHashMap::new, toImmutableList()));
+        return branches.getFirst().withChildren(childrenByFieldId.values().stream()
+                .map(IcebergColumnHandle::merge)
+                .collect(toImmutableList()));
+    }
+
     public static Builder builder(ColumnIdentity columnIdentity)
     {
         return new Builder(columnIdentity);
@@ -479,7 +540,46 @@ public class IcebergColumnHandle
 
         public IcebergColumnHandle build()
         {
-            return new IcebergColumnHandle(baseColumnIdentity, baseType, path, type, nullable, comment);
+            if (path.isEmpty()) {
+                return new IcebergColumnHandle(baseColumnIdentity, baseType, path, type, nullable, comment);
+            }
+            // A projected column keeps only its own branch of the base column
+            ColumnBranch branch = prune(new ColumnBranch(baseColumnIdentity, RowType.field(baseType), path));
+            return new IcebergColumnHandle(branch.identity(), branch.field().getType(), path, type, nullable, comment);
+        }
+    }
+
+    // A node of a base column with the field ids leading from it to the projected field
+    private record ColumnBranch(ColumnIdentity identity, RowType.Field field, List<Integer> path)
+    {
+        // The node is complete when its fields cannot be narrowed down by the path
+        public boolean isComplete()
+        {
+            return path.isEmpty() || identity.getTypeCategory() != STRUCT;
+        }
+
+        public ColumnBranch child()
+        {
+            int fieldId = path.getFirst();
+            RowType rowType = (RowType) field.getType();
+            return new ColumnBranch(
+                    identity.getChildByFieldId(fieldId),
+                    rowType.getFields().get(identity.getChildIndexByFieldId(fieldId)),
+                    path.subList(1, path.size()));
+        }
+
+        public ColumnBranch withChildren(List<ColumnBranch> children)
+        {
+            List<ColumnIdentity> childIdentities = children.stream()
+                    .map(ColumnBranch::identity)
+                    .collect(toImmutableList());
+            List<RowType.Field> childFields = children.stream()
+                    .map(ColumnBranch::field)
+                    .collect(toImmutableList());
+            return new ColumnBranch(
+                    new ColumnIdentity(identity.getId(), identity.getName(), STRUCT, childIdentities),
+                    new RowType.Field(field.getName(), RowType.from(childFields)),
+                    ImmutableList.of());
         }
     }
 }
