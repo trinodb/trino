@@ -23,10 +23,12 @@ import com.google.common.collect.Sets;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.connector.DefaultNodeManager;
+import io.trino.execution.scheduler.FlatNetworkTopology;
 import io.trino.execution.scheduler.NetworkLocation;
 import io.trino.execution.scheduler.NetworkTopology;
 import io.trino.execution.scheduler.NodeScheduler;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
+import io.trino.execution.scheduler.NodeSchedulerConfig.NodeSchedulerPolicy;
 import io.trino.execution.scheduler.NodeSelector;
 import io.trino.execution.scheduler.NodeSelectorFactory;
 import io.trino.execution.scheduler.SplitPlacementResult;
@@ -53,6 +55,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -66,6 +70,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -166,6 +171,93 @@ public class TestNodeScheduler
         Map.Entry<InternalNode, Split> assignment = getOnlyElement(computeSingleAssignment(nodeSelector, split).entries());
         assertThat(assignment.getKey().getHostAndPort()).isEqualTo(split.getAddresses().get(0));
         assertThat(assignment.getValue()).isEqualTo(split);
+    }
+
+    @ParameterizedTest
+    @EnumSource(NodeSchedulerPolicy.class)
+    public void testBlockedSplitWaitsForActiveWorker(NodeSchedulerPolicy policy)
+    {
+        InternalNode activeNode = new InternalNode("node1", "node1-instance", URI.create("http://10.0.0.1:11"), NodeVersion.UNKNOWN, false);
+        InternalNode drainingNode = new InternalNode("node2", "node2-instance", URI.create("http://10.0.0.2:12"), NodeVersion.UNKNOWN, false);
+        nodeManager.addNodes(activeNode, drainingNode);
+
+        MockRemoteTaskFactory taskFactory = new MockRemoteTaskFactory(remoteTaskExecutor, remoteTaskScheduledExecutor);
+        StageId stageId = new StageId("test", 1);
+        TaskId activeTaskId = new TaskId(stageId, 0, 0);
+        TaskId drainingTaskId = new TaskId(stageId, 1, 0);
+        MockRemoteTaskFactory.MockRemoteTask activeTask = taskFactory.createTableScanTask(
+                activeTaskId,
+                activeNode,
+                IntStream.range(0, nodeSchedulerConfig.getMaxSplitsPerNode())
+                        .mapToObj(_ -> new Split(TEST_CATALOG_HANDLE, new TestSplitRemote()))
+                        .collect(toImmutableList()),
+                nodeTaskMap.createPartitionedSplitCountTracker(activeNode, activeTaskId));
+        MockRemoteTaskFactory.MockRemoteTask drainingTask = taskFactory.createTableScanTask(
+                drainingTaskId,
+                drainingNode,
+                ImmutableList.of(new Split(TEST_CATALOG_HANDLE, new TestSplitRemote())),
+                nodeTaskMap.createPartitionedSplitCountTracker(drainingNode, drainingTaskId));
+        nodeTaskMap.addTask(activeNode, activeTask);
+        nodeTaskMap.addTask(drainingNode, drainingTask);
+        drainingTask.startSplits(1);
+
+        nodeManager.removeNode(drainingNode);
+        NodeSelector selector = createNodeSelector(policy, session);
+        Set<Split> pendingSplits = ImmutableSet.of(new Split(TEST_CATALOG_HANDLE, new TestSplitRemote()));
+        List<RemoteTask> existingTasks = ImmutableList.of(activeTask, drainingTask);
+        SplitPlacementResult result = selector.computeAssignments(pendingSplits, existingTasks);
+        Assertions.assertThat(result.getAssignments()).isEmpty();
+        assertThat(result.getBlocked()).isNotDone();
+
+        activeTask.startSplits(nodeSchedulerConfig.getMaxSplitsPerNode());
+        assertThat(result.getBlocked()).isDone();
+        Assertions.assertThat(selector.computeAssignments(pendingSplits, existingTasks).getAssignments())
+                .hasSameEntriesAs(ImmutableMultimap.of(activeNode, getOnlyElement(pendingSplits)));
+        assertThat(drainingTask.getTaskStatus().runningPartitionedDrivers()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(NodeSchedulerPolicy.class)
+    public void testWildcardWaitIncludesBlockedCoordinatorSplit(NodeSchedulerPolicy policy)
+    {
+        InternalNode worker = new InternalNode("worker1", "worker1-instance", URI.create("http://10.0.0.1:11"), NodeVersion.UNKNOWN, false);
+        nodeManager.addNodes(worker);
+        nodeSchedulerConfig.setMinCandidates(1);
+
+        MockRemoteTaskFactory taskFactory = new MockRemoteTaskFactory(remoteTaskExecutor, remoteTaskScheduledExecutor);
+        StageId stageId = new StageId("test", 1);
+        List<InternalNode> nodes = ImmutableList.of(CURRENT_NODE, worker);
+        List<MockRemoteTaskFactory.MockRemoteTask> tasks = new ArrayList<>();
+        for (int index = 0; index < nodes.size(); index++) {
+            InternalNode node = nodes.get(index);
+            TaskId taskId = new TaskId(stageId, index, 0);
+            MockRemoteTaskFactory.MockRemoteTask task = taskFactory.createTableScanTask(
+                    taskId,
+                    node,
+                    ImmutableList.of(),
+                    nodeTaskMap.createPartitionedSplitCountTracker(node, taskId));
+            task.setMaxUnacknowledgedSplits(1);
+            task.setUnacknowledgedSplits(1);
+            nodeTaskMap.addTask(node, task);
+            tasks.add(task);
+        }
+
+        NodeSelector selector = createNodeSelector(policy, sessionWithMaxUnacknowledgedSplitsPerTask(1));
+        Split wildcardSplit = new Split(TEST_CATALOG_HANDLE, new TestSplitRemote());
+        Split coordinatorSplit = new Split(TEST_CATALOG_HANDLE, new TestSplitLocal(CURRENT_NODE.getHostAndPort()));
+        Set<Split> pendingSplits = ImmutableSet.of(wildcardSplit, coordinatorSplit);
+        List<RemoteTask> existingTasks = ImmutableList.copyOf(tasks);
+        SplitPlacementResult result = selector.computeAssignments(pendingSplits, existingTasks);
+
+        Assertions.assertThat(result.getAssignments()).isEmpty();
+        assertThat(result.getBlocked()).isNotDone();
+
+        tasks.getFirst().setUnacknowledgedSplits(0);
+        assertThat(result.getBlocked()).isDone();
+        Assertions.assertThat(selector.computeAssignments(pendingSplits, existingTasks).getAssignments())
+                .hasSameEntriesAs(ImmutableMultimap.of(CURRENT_NODE, coordinatorSplit));
+
+        tasks.forEach(RemoteTask::abort);
     }
 
     @Test
@@ -627,6 +719,16 @@ public class TestNodeScheduler
     private Multimap<InternalNode, Split> computeSingleAssignment(NodeSelector nodeSelector, Split split)
     {
         return nodeSelector.computeAssignments(ImmutableSet.of(split), ImmutableList.copyOf(taskMap.values())).getAssignments();
+    }
+
+    private NodeSelector createNodeSelector(NodeSchedulerPolicy policy, Session session)
+    {
+        StableHostAddressProvider stableHostAddressProvider = new StableHostAddressProvider(new DefaultNodeManager(CURRENT_NODE, nodeManager, false), new StableHostAddressProviderConfig());
+        NodeSelectorFactory selectorFactory = switch (policy) {
+            case UNIFORM -> new UniformNodeSelectorFactory(CURRENT_NODE, nodeManager, nodeSchedulerConfig, nodeTaskMap, stableHostAddressProvider);
+            case TOPOLOGY -> new TopologyAwareNodeSelectorFactory(new FlatNetworkTopology(), CURRENT_NODE, nodeManager, nodeSchedulerConfig, nodeTaskMap, new TopologyAwareNodeSelectorConfig(), stableHostAddressProvider);
+        };
+        return selectorFactory.createNodeSelector(session);
     }
 
     private static Session sessionWithMaxUnacknowledgedSplitsPerTask(int maxUnacknowledgedSplitsPerTask)
