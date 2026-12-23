@@ -18,11 +18,14 @@ import com.fasterxml.jackson.core.JsonFactoryBuilder;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.google.common.collect.ImmutableList;
+import io.trino.client.Row;
+import io.trino.client.RowField;
 import org.gaul.modernizer_maven_annotations.SuppressModernizer;
 
 import java.io.IOException;
 import java.io.Writer;
 import java.util.List;
+import java.util.Map;
 
 import static io.trino.cli.FormatUtils.formatHexDump;
 import static java.util.Objects.requireNonNull;
@@ -77,12 +80,37 @@ public class JsonPrinter
             }
             jsonGenerator.writeEndArray();
         }
+        else if (value instanceof Map) {
+            jsonGenerator.writeStartObject();
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                jsonGenerator.writeFieldName(formatMapKey(entry.getKey()));
+                writeValue(jsonGenerator, entry.getValue());
+            }
+            jsonGenerator.writeEndObject();
+        }
+        else if (value instanceof Row) {
+            jsonGenerator.writeStartObject();
+            for (RowField field : ((Row) value).getFields()) {
+                // Unnamed fields have an empty name, same as when casting a row to JSON in SQL
+                jsonGenerator.writeFieldName(field.getName().orElse(""));
+                writeValue(jsonGenerator, field.getValue());
+            }
+            jsonGenerator.writeEndObject();
+        }
         else if (value instanceof byte[]) {
             jsonGenerator.writeString(formatHexDump((byte[]) value));
         }
         else {
             jsonGenerator.writeObject(value);
         }
+    }
+
+    private static String formatMapKey(Object key)
+    {
+        if (key instanceof byte[]) {
+            return formatHexDump((byte[]) key);
+        }
+        return key.toString();
     }
 
     @SuppressModernizer
