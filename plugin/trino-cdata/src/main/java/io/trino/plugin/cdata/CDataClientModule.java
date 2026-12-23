@@ -38,6 +38,7 @@ import java.util.Properties;
 
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
+import static io.trino.plugin.cdata.CDataOAuthTokenProvider.GrantType.REFRESH_TOKEN;
 
 public class CDataClientModule
         extends AbstractConfigurationAwareModule
@@ -65,10 +66,17 @@ public class CDataClientModule
         Properties connectionProperties = new Properties();
         connectionProperties.putAll(secretProperties);
 
+        boolean refreshTokenGrant = config.getOauthTokenUrl().isPresent() && config.getOauthGrantType() == REFRESH_TOKEN;
+        if (refreshTokenGrant) {
+            // the connector owns the refresh token, the driver only gets the access token
+            connectionProperties.remove("OAuthRefreshToken");
+        }
         Optional<CDataOAuthTokenProvider> tokenProvider = config.getOauthTokenUrl().map(tokenUrl -> new CDataOAuthTokenProvider(
                 tokenUrl,
+                config.getOauthClientAuthentication(),
                 secretProperties.get("OAuthClientId"),
-                secretProperties.get("OAuthClientSecret"),
+                Optional.ofNullable(secretProperties.get("OAuthClientSecret")),
+                refreshTokenGrant ? Optional.of(secretProperties.get("OAuthRefreshToken")) : Optional.empty(),
                 config.getOauthScope()));
 
         ConnectionFactory connectionFactory = new DriverConnectionFactory(
@@ -79,7 +87,7 @@ public class CDataClientModule
                 openTelemetry);
         return new CDataConnectionFactory(connectionFactory, () -> ImmutableList.<String>builder()
                 .addAll(secretProperties.values())
-                .addAll(tokenProvider.flatMap(CDataOAuthTokenProvider::currentToken).stream().toList())
+                .addAll(tokenProvider.map(CDataOAuthTokenProvider::currentSecrets).orElse(ImmutableList.of()))
                 .build());
     }
 }
