@@ -41,6 +41,7 @@ import java.util.function.BiConsumer;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.parquet.ParquetEncoding.BYTE_STREAM_SPLIT;
 import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
@@ -66,7 +67,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class TestFixedWidthByteArrayValueDecoders
         extends AbstractValueDecodersTest
 {
-    private static final List<ParquetEncoding> ENCODINGS = ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BYTE_ARRAY);
+    private static final List<ParquetEncoding> ENCODINGS = ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT);
 
     private static final BiConsumer<BinaryBuffer, BinaryBuffer> BINARY_ASSERT = (actual, expected) -> {
         assertThat(actual.getOffsets()).containsExactly(expected.getOffsets());
@@ -80,9 +81,11 @@ public final class TestFixedWidthByteArrayValueDecoders
                 generateShortDecimalTests(PLAIN),
                 generateShortDecimalTests(DELTA_BYTE_ARRAY),
                 generateShortDecimalTests(RLE_DICTIONARY),
+                generateShortDecimalTests(BYTE_STREAM_SPLIT),
                 generateLongDecimalTests(PLAIN),
                 generateLongDecimalTests(DELTA_BYTE_ARRAY),
                 generateLongDecimalTests(RLE_DICTIONARY),
+                generateLongDecimalTests(BYTE_STREAM_SPLIT),
                 generateUuidTests(),
                 generateVarbinaryTests(),
                 generateVarcharTests());
@@ -126,7 +129,8 @@ public final class TestFixedWidthByteArrayValueDecoders
 
     private static Object[][] generateVarbinaryTests()
     {
-        int typeLength = 7;
+        // Wider than 16 bytes, so BYTE_STREAM_SPLIT has more than one group of 8 streams followed by leftover streams
+        int typeLength = 20;
         return ENCODINGS.stream()
                 .map(encoding -> new Object[] {
                         createVarbinaryTestType(typeLength),

@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 
+import static io.trino.parquet.ParquetEncoding.BYTE_STREAM_SPLIT;
 import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
 import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
@@ -48,13 +49,21 @@ public class TestColumnReaderBenchmark
     {
         for (int bitWidth = 0; bitWidth <= 8; bitWidth++) {
             for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BINARY_PACKED)) {
-                BenchmarkByteColumnReader benchmark = new BenchmarkByteColumnReader();
-                benchmark.bitWidth = bitWidth;
-                benchmark.encoding = encoding;
-                benchmark.setup();
-                benchmark.read();
+                runByteColumnReaderBenchmark(encoding, bitWidth);
             }
         }
+        // BYTE_STREAM_SPLIT reads every bit width the same way
+        runByteColumnReaderBenchmark(BYTE_STREAM_SPLIT, 8);
+    }
+
+    private static void runByteColumnReaderBenchmark(ParquetEncoding encoding, int bitWidth)
+            throws IOException
+    {
+        BenchmarkByteColumnReader benchmark = new BenchmarkByteColumnReader();
+        benchmark.encoding = encoding;
+        benchmark.bitWidth = bitWidth;
+        benchmark.setup();
+        benchmark.read();
     }
 
     @Test
@@ -63,13 +72,21 @@ public class TestColumnReaderBenchmark
     {
         for (int bitWidth = 0; bitWidth <= 16; bitWidth++) {
             for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BINARY_PACKED)) {
-                BenchmarkShortColumnReader benchmark = new BenchmarkShortColumnReader();
-                benchmark.bitWidth = bitWidth;
-                benchmark.encoding = encoding;
-                benchmark.setup();
-                benchmark.read();
+                runShortColumnReaderBenchmark(encoding, bitWidth);
             }
         }
+        // BYTE_STREAM_SPLIT reads every bit width the same way
+        runShortColumnReaderBenchmark(BYTE_STREAM_SPLIT, 16);
+    }
+
+    private static void runShortColumnReaderBenchmark(ParquetEncoding encoding, int bitWidth)
+            throws IOException
+    {
+        BenchmarkShortColumnReader benchmark = new BenchmarkShortColumnReader();
+        benchmark.encoding = encoding;
+        benchmark.bitWidth = bitWidth;
+        benchmark.setup();
+        benchmark.read();
     }
 
     @Test
@@ -96,20 +113,28 @@ public class TestColumnReaderBenchmark
     {
         for (int bitWidth = 0; bitWidth <= 32; bitWidth++) {
             for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BINARY_PACKED)) {
-                BenchmarkIntColumnReader benchmark = new BenchmarkIntColumnReader();
-                benchmark.bitWidth = bitWidth;
-                benchmark.encoding = encoding;
-                benchmark.setup();
-                benchmark.read();
+                runIntColumnReaderBenchmark(encoding, bitWidth);
             }
         }
+        // BYTE_STREAM_SPLIT reads every bit width the same way
+        runIntColumnReaderBenchmark(BYTE_STREAM_SPLIT, 32);
+    }
+
+    private static void runIntColumnReaderBenchmark(ParquetEncoding encoding, int bitWidth)
+            throws IOException
+    {
+        BenchmarkIntColumnReader benchmark = new BenchmarkIntColumnReader();
+        benchmark.encoding = encoding;
+        benchmark.bitWidth = bitWidth;
+        benchmark.setup();
+        benchmark.read();
     }
 
     @Test
     public void testInt32ToLongColumnReaderBenchmark()
             throws IOException
     {
-        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BINARY_PACKED)) {
+        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT)) {
             BenchmarkInt32ToLongColumnReader benchmark = new BenchmarkInt32ToLongColumnReader();
             benchmark.encoding = encoding;
             benchmark.setup();
@@ -123,12 +148,44 @@ public class TestColumnReaderBenchmark
     {
         for (int bitWidth = 0; bitWidth <= 64; bitWidth++) {
             for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BINARY_PACKED)) {
-                BenchmarkLongColumnReader benchmark = new BenchmarkLongColumnReader();
-                benchmark.bitWidth = bitWidth;
-                benchmark.encoding = encoding;
-                benchmark.setup();
-                benchmark.read();
+                runLongColumnReaderBenchmark(encoding, bitWidth);
             }
+        }
+        // BYTE_STREAM_SPLIT reads every bit width the same way
+        runLongColumnReaderBenchmark(BYTE_STREAM_SPLIT, 64);
+    }
+
+    private static void runLongColumnReaderBenchmark(ParquetEncoding encoding, int bitWidth)
+            throws IOException
+    {
+        BenchmarkLongColumnReader benchmark = new BenchmarkLongColumnReader();
+        benchmark.encoding = encoding;
+        benchmark.bitWidth = bitWidth;
+        benchmark.setup();
+        benchmark.read();
+    }
+
+    @Test
+    public void testFloatColumnReaderBenchmark()
+            throws IOException
+    {
+        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, BYTE_STREAM_SPLIT)) {
+            BenchmarkFloatColumnReader benchmark = new BenchmarkFloatColumnReader();
+            benchmark.encoding = encoding;
+            benchmark.setup();
+            benchmark.read();
+        }
+    }
+
+    @Test
+    public void testDoubleColumnReaderBenchmark()
+            throws IOException
+    {
+        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, BYTE_STREAM_SPLIT)) {
+            BenchmarkDoubleColumnReader benchmark = new BenchmarkDoubleColumnReader();
+            benchmark.encoding = encoding;
+            benchmark.setup();
+            benchmark.read();
         }
     }
 
@@ -136,7 +193,7 @@ public class TestColumnReaderBenchmark
     public void testLongDecimalColumnReaderBenchmark()
             throws IOException
     {
-        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BYTE_ARRAY)) {
+        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT)) {
             BenchmarkLongDecimalColumnReader benchmark = new BenchmarkLongDecimalColumnReader();
             benchmark.encoding = encoding;
             benchmark.setup();
@@ -148,7 +205,7 @@ public class TestColumnReaderBenchmark
     public void testUuidColumnReaderBenchmark()
             throws IOException
     {
-        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BYTE_ARRAY)) {
+        for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT)) {
             BenchmarkUuidColumnReader benchmark = new BenchmarkUuidColumnReader();
             benchmark.encoding = encoding;
             benchmark.setup();

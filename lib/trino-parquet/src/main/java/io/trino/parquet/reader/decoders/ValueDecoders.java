@@ -18,8 +18,6 @@ import io.trino.parquet.ParquetEncoding;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.SimpleSliceInputStream;
 import io.trino.parquet.reader.decoders.ApacheParquetValueDecoders.BooleanApacheParquetValueDecoder;
-import io.trino.parquet.reader.decoders.ApacheParquetValueDecoders.DoubleApacheParquetValueDecoder;
-import io.trino.parquet.reader.decoders.ApacheParquetValueDecoders.FloatApacheParquetValueDecoder;
 import io.trino.parquet.reader.decoders.DeltaBinaryPackedDecoders.DeltaBinaryPackedByteDecoder;
 import io.trino.parquet.reader.decoders.DeltaBinaryPackedDecoders.DeltaBinaryPackedIntDecoder;
 import io.trino.parquet.reader.decoders.DeltaBinaryPackedDecoders.DeltaBinaryPackedLongDecoder;
@@ -64,7 +62,6 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.joda.time.DateTimeZone;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.trino.parquet.ParquetEncoding.BYTE_STREAM_SPLIT;
 import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetReaderUtils.toByteExact;
@@ -114,24 +111,20 @@ public final class ValueDecoders
 
     public ValueDecoder<long[]> getDoubleDecoder(ParquetEncoding encoding)
     {
-        if (PLAIN.equals(encoding)) {
-            return new LongPlainValueDecoder();
-        }
-        else if (BYTE_STREAM_SPLIT.equals(encoding)) {
-            return new DoubleApacheParquetValueDecoder(getApacheParquetReader(encoding));
-        }
-        throw wrongEncoding(encoding);
+        return switch (encoding) {
+            case PLAIN -> new LongPlainValueDecoder();
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new LongPlainValueDecoder(), Double.BYTES);
+            default -> throw wrongEncoding(encoding);
+        };
     }
 
     public ValueDecoder<int[]> getRealDecoder(ParquetEncoding encoding)
     {
-        if (PLAIN.equals(encoding)) {
-            return new IntPlainValueDecoder();
-        }
-        else if (BYTE_STREAM_SPLIT.equals(encoding)) {
-            return new FloatApacheParquetValueDecoder(getApacheParquetReader(encoding));
-        }
-        throw wrongEncoding(encoding);
+        return switch (encoding) {
+            case PLAIN -> new IntPlainValueDecoder();
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new IntPlainValueDecoder(), Float.BYTES);
+            default -> throw wrongEncoding(encoding);
+        };
     }
 
     public ValueDecoder<long[]> getShortDecimalDecoder(ParquetEncoding encoding)
@@ -164,6 +157,7 @@ public final class ValueDecoders
         return switch (encoding) {
             case PLAIN -> new UuidPlainValueDecoder();
             case DELTA_BYTE_ARRAY -> getDeltaUuidDecoder(encoding);
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new UuidPlainValueDecoder(), field.getDescriptor().getPrimitiveType().getTypeLength());
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -173,6 +167,7 @@ public final class ValueDecoders
         return switch (encoding) {
             case PLAIN -> new LongPlainValueDecoder();
             case DELTA_BINARY_PACKED -> new DeltaBinaryPackedLongDecoder();
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new LongPlainValueDecoder(), Long.BYTES);
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -229,27 +224,33 @@ public final class ValueDecoders
 
     public ValueDecoder<long[]> getFixedWidthShortDecimalDecoder(ParquetEncoding encoding)
     {
+        ColumnDescriptor descriptor = field.getDescriptor();
         return switch (encoding) {
-            case PLAIN -> new ShortDecimalFixedLengthByteArrayDecoder(field.getDescriptor());
+            case PLAIN -> new ShortDecimalFixedLengthByteArrayDecoder(descriptor);
             case DELTA_BYTE_ARRAY -> getDeltaFixedWidthShortDecimalDecoder(encoding);
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new ShortDecimalFixedLengthByteArrayDecoder(descriptor), descriptor.getPrimitiveType().getTypeLength());
             default -> throw wrongEncoding(encoding);
         };
     }
 
     public ValueDecoder<long[]> getFixedWidthLongDecimalDecoder(ParquetEncoding encoding)
     {
+        int typeLength = field.getDescriptor().getPrimitiveType().getTypeLength();
         return switch (encoding) {
-            case PLAIN -> new LongDecimalPlainValueDecoder(field.getDescriptor().getPrimitiveType().getTypeLength());
+            case PLAIN -> new LongDecimalPlainValueDecoder(typeLength);
             case DELTA_BYTE_ARRAY -> getDeltaFixedWidthLongDecimalDecoder(encoding);
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new LongDecimalPlainValueDecoder(typeLength), typeLength);
             default -> throw wrongEncoding(encoding);
         };
     }
 
     public ValueDecoder<BinaryBuffer> getFixedWidthBinaryDecoder(ParquetEncoding encoding)
     {
+        int typeLength = field.getDescriptor().getPrimitiveType().getTypeLength();
         return switch (encoding) {
-            case PLAIN -> new FixedLengthPlainValueDecoder(field.getDescriptor().getPrimitiveType().getTypeLength());
+            case PLAIN -> new FixedLengthPlainValueDecoder(typeLength);
             case DELTA_BYTE_ARRAY -> new BinaryDeltaByteArrayDecoder();
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new FixedLengthPlainValueDecoder(typeLength), typeLength);
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -299,6 +300,7 @@ public final class ValueDecoders
         return switch (encoding) {
             case PLAIN -> new IntPlainValueDecoder();
             case DELTA_BINARY_PACKED -> new DeltaBinaryPackedIntDecoder();
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new IntPlainValueDecoder(), Integer.BYTES);
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -308,6 +310,7 @@ public final class ValueDecoders
         return switch (encoding) {
             case PLAIN -> new IntToShortPlainValueDecoder();
             case DELTA_BINARY_PACKED -> new DeltaBinaryPackedShortDecoder();
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new IntToShortPlainValueDecoder(), Integer.BYTES);
             default -> throw wrongEncoding(encoding);
         };
     }
@@ -317,6 +320,7 @@ public final class ValueDecoders
         return switch (encoding) {
             case PLAIN -> new IntToBytePlainValueDecoder();
             case DELTA_BINARY_PACKED -> new DeltaBinaryPackedByteDecoder();
+            case BYTE_STREAM_SPLIT -> new ByteStreamSplitDecoder<>(new IntToBytePlainValueDecoder(), Integer.BYTES);
             default -> throw wrongEncoding(encoding);
         };
     }

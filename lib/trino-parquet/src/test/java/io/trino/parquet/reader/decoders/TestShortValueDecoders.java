@@ -26,6 +26,7 @@ import java.util.Random;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.trino.parquet.ParquetEncoding.BYTE_STREAM_SPLIT;
 import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
@@ -54,7 +55,7 @@ public final class TestShortValueDecoders
                         ShortApacheParquetValueDecoder::new,
                         SHORT_ADAPTER,
                         (actual, expected) -> assertThat(actual).isEqualTo(expected)),
-                ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED),
+                ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT),
                 generateInputDataProviders());
     }
 

@@ -18,6 +18,7 @@ import io.trino.parquet.PrimitiveField;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.ValuesWriter;
+import org.apache.parquet.column.values.bytestreamsplit.ByteStreamSplitValuesWriter.IntegerByteStreamSplitValuesWriter;
 import org.apache.parquet.column.values.delta.DeltaBinaryPackingValuesWriterForInteger;
 import org.apache.parquet.column.values.plain.PlainValuesWriter;
 import org.apache.parquet.schema.PrimitiveType;
@@ -26,8 +27,6 @@ import org.openjdk.jmh.annotations.Param;
 
 import java.util.Random;
 
-import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
-import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -41,6 +40,7 @@ public class BenchmarkInt32ToLongColumnReader
     @Param({
             "PLAIN",
             "DELTA_BINARY_PACKED",
+            "BYTE_STREAM_SPLIT",
     })
     public ParquetEncoding encoding;
 
@@ -59,13 +59,12 @@ public class BenchmarkInt32ToLongColumnReader
     @Override
     protected ValuesWriter createValuesWriter(int bufferSize)
     {
-        if (encoding == PLAIN) {
-            return new PlainValuesWriter(bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
-        }
-        else if (encoding == DELTA_BINARY_PACKED) {
-            return new DeltaBinaryPackingValuesWriterForInteger(bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
-        }
-        throw new UnsupportedOperationException(format("encoding %s is not supported", encoding));
+        return switch (encoding) {
+            case PLAIN -> new PlainValuesWriter(bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
+            case DELTA_BINARY_PACKED -> new DeltaBinaryPackingValuesWriterForInteger(bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
+            case BYTE_STREAM_SPLIT -> new IntegerByteStreamSplitValuesWriter(bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
+            default -> throw new UnsupportedOperationException(format("encoding %s is not supported", encoding));
+        };
     }
 
     @Override
