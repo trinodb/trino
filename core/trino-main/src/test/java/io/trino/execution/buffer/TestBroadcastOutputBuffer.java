@@ -14,9 +14,12 @@
 package io.trino.execution.buffer;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
@@ -35,10 +38,15 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
@@ -68,8 +76,11 @@ import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADC
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -1203,6 +1214,74 @@ public class TestBroadcastOutputBuffer
     }
 
     @Test
+    public void testConcurrentEnqueueWhileAddingBuffers()
+            throws Exception
+    {
+        List<Slice> pages = IntStream.range(0, 150)
+                .mapToObj(i -> serializePage(createPage(i)))
+                .collect(toImmutableList());
+        List<List<Slice>> producerPages = Lists.partition(pages, 50);
+        List<OutputBufferId> bufferIds = IntStream.range(0, 4)
+                .mapToObj(OutputBufferId::new)
+                .collect(toImmutableList());
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-concurrent-%s"));
+        try {
+            for (int iteration = 0; iteration < 50; iteration++) {
+                BroadcastOutputBuffer buffer = createBroadcastBuffer(PipelinedOutputBuffers.createInitial(BROADCAST), sizeOfPages(pages.size()));
+                CyclicBarrier start = new CyclicBarrier(producerPages.size() + 1 + bufferIds.size());
+
+                List<Future<?>> producers = new ArrayList<>();
+                for (List<Slice> partition : producerPages) {
+                    producers.add(executor.submit(() -> {
+                        start.await();
+                        for (Slice page : partition) {
+                            buffer.enqueue(ImmutableList.of(page));
+                        }
+                        return null;
+                    }));
+                }
+                Future<?> declarer = executor.submit(() -> {
+                    start.await();
+                    PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(BROADCAST);
+                    for (OutputBufferId bufferId : bufferIds) {
+                        outputBuffers = outputBuffers.withBuffer(bufferId, BROADCAST_PARTITION_ID);
+                        buffer.setOutputBuffers(outputBuffers);
+                    }
+                    buffer.setOutputBuffers(outputBuffers.withNoMoreBufferIds());
+                    return null;
+                });
+                // consumers start together with the declarer, so they may create their buffer before it is declared
+                List<Future<List<Slice>>> consumers = new ArrayList<>();
+                for (OutputBufferId bufferId : bufferIds) {
+                    consumers.add(executor.submit(() -> {
+                        start.await();
+                        return readAllPages(buffer, bufferId);
+                    }));
+                }
+
+                for (Future<?> producer : producers) {
+                    producer.get(10, SECONDS);
+                }
+                buffer.setNoMorePages();
+                declarer.get(10, SECONDS);
+
+                // every page reaches every buffer exactly once
+                for (Future<List<Slice>> consumer : consumers) {
+                    assertEqualsIgnoreOrder(consumer.get(30, SECONDS), pages);
+                }
+                // every page reference is released once the consumers acknowledge all pages
+                assertThat(buffer.getMemoryManager().getBufferedBytes()).isZero();
+
+                bufferIds.forEach(buffer::destroy);
+                assertThat(buffer.getState()).isEqualTo(FINISHED);
+            }
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     public void testForceFreeMemory()
     {
         BroadcastOutputBuffer buffer = createBroadcastBuffer(
@@ -1244,5 +1323,22 @@ public class TestBroadcastOutputBuffer
     {
         List<Page> pages = ImmutableList.<Page>builder().add(firstPage).add(otherPages).build();
         return createBufferResult(TASK_INSTANCE_ID, token, pages);
+    }
+
+    private static List<Slice> readAllPages(BroadcastOutputBuffer buffer, OutputBufferId bufferId)
+    {
+        ImmutableList.Builder<Slice> pages = ImmutableList.builder();
+        long token = 0;
+        while (true) {
+            // a client buffer completes a pending read on every enqueue and on no more pages,
+            // so a read that times out is a missed wakeup, not a reason to request again
+            BufferResult result = getBufferResult(buffer, bufferId, token, sizeOfPages(3), new Duration(10, SECONDS));
+            if (result.bufferComplete()) {
+                return pages.build();
+            }
+            pages.addAll(result.serializedPages());
+            token = result.nextToken();
+            buffer.acknowledge(bufferId, token);
+        }
     }
 }

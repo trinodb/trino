@@ -35,6 +35,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -61,7 +63,9 @@ import static io.trino.execution.buffer.PipelinedOutputBuffers.BROADCAST_PARTITI
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -977,6 +981,39 @@ public class TestArbitraryOutputBuffer
 
         // verify second buffer has no results
         assertBufferResultEquals(TYPES, getBufferResult(buffer, SECOND, 0, sizeOfPages(1), NO_WAIT), emptyResults(TASK_INSTANCE_ID, 0, true));
+    }
+
+    @Test
+    public void testFirstReadRacesDeclarationAndEnqueue()
+            throws Exception
+    {
+        PipelinedOutputBuffers undeclared = PipelinedOutputBuffers.createInitial(ARBITRARY);
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-concurrent-%s"));
+        try {
+            for (int iteration = 0; iteration < 20_000; iteration++) {
+                ArbitraryOutputBuffer buffer = createArbitraryBuffer(undeclared, sizeOfPages(10));
+                CyclicBarrier start = new CyclicBarrier(3);
+                Future<?> producer = executor.submit(() -> {
+                    start.await();
+                    addPage(buffer, createPage(0));
+                    return null;
+                });
+                Future<?> declarer = executor.submit(() -> {
+                    start.await();
+                    buffer.setOutputBuffers(undeclared.withBuffer(FIRST, BROADCAST_PARTITION_ID));
+                    return null;
+                });
+                start.await();
+                ListenableFuture<BufferResult> read = buffer.get(FIRST, 0, sizeOfPages(1));
+                producer.get(10, SECONDS);
+                declarer.get(10, SECONDS);
+                // the read is complete once the page is enqueued, without another request
+                assertThat(read.isDone()).isTrue();
+            }
+        }
+        finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test

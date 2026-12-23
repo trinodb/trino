@@ -243,8 +243,9 @@ public class ArbitraryOutputBuffer
         // add pages to the buffer (this will increase the reference count by one)
         masterBuffer.addPages(serializedPageReferences);
 
-        // process any pending reads from the client buffers
-        List<ClientBuffer> buffers = safeGetBuffersSnapshot();
+        // process any pending reads from the client buffers; a buffer created after
+        // this read loads the pages added above on its first read
+        List<ClientBuffer> buffers = this.buffers.values().asList();
         if (buffers.isEmpty()) {
             return;
         }
@@ -403,7 +404,9 @@ public class ArbitraryOutputBuffer
 
     private synchronized List<ClientBuffer> safeGetBuffersSnapshot()
     {
-        return ImmutableList.copyOf(this.buffers.values());
+        // the lock waits for a buffer being created, so the caller sees every buffer
+        // created under a state it has already observed or replaced
+        return this.buffers.values().asList();
     }
 
     private synchronized void noMoreBuffers()
