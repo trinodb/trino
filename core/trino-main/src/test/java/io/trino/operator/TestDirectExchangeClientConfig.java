@@ -26,6 +26,8 @@ import java.util.concurrent.TimeUnit;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.trino.operator.DirectExchangeClientConfig.ExchangeProtocol.PULL;
+import static io.trino.operator.DirectExchangeClientConfig.ExchangeProtocol.STREAM;
 
 public class TestDirectExchangeClientConfig
 {
@@ -40,7 +42,8 @@ public class TestDirectExchangeClientConfig
                 .setPageBufferClientMaxCallbackThreads("25")
                 .setClientThreads("25")
                 .setAcknowledgePages(true)
-                .setDeduplicationBufferSize(DataSize.of(32, Unit.MEGABYTE)));
+                .setDeduplicationBufferSize(DataSize.of(32, Unit.MEGABYTE))
+                .setProtocol(PULL));
     }
 
     @Test
@@ -55,6 +58,7 @@ public class TestDirectExchangeClientConfig
                 .put("exchange.page-buffer-client.max-callback-threads", "16")
                 .put("exchange.acknowledge-pages", "false")
                 .put("exchange.deduplication-buffer-size", "2MB")
+                .put("exchange.protocol", "STREAM")
                 .buildOrThrow();
 
         DirectExchangeClientConfig expected = new DirectExchangeClientConfig()
@@ -65,7 +69,8 @@ public class TestDirectExchangeClientConfig
                 .setClientThreads("2")
                 .setPageBufferClientMaxCallbackThreads("16")
                 .setAcknowledgePages(false)
-                .setDeduplicationBufferSize(DataSize.of(2, Unit.MEGABYTE));
+                .setDeduplicationBufferSize(DataSize.of(2, Unit.MEGABYTE))
+                .setProtocol(STREAM);
 
         assertFullMapping(properties, expected);
     }

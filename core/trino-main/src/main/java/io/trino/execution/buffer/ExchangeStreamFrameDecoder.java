@@ -44,9 +44,8 @@ import static io.trino.execution.buffer.ExchangeStreamFrames.SEQUENCE_ID_OFFSET;
 import static io.trino.execution.buffer.ExchangeStreamFrames.STREAM_FAILED;
 import static io.trino.execution.buffer.ExchangeStreamFrames.STREAM_FAILED_HEADER_SIZE;
 import static io.trino.execution.buffer.ExchangeStreamFrames.TYPE_OFFSET;
-import static io.trino.execution.buffer.PagesSerdeUtil.NO_CHECKSUM;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
-import static io.trino.execution.buffer.PagesSerdeUtil.calculateChecksum;
+import static io.trino.execution.buffer.PagesSerdeUtil.verifyChecksum;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
@@ -251,7 +250,7 @@ public final class ExchangeStreamFrameDecoder
         List<Slice> batch = pages.build();
         pages = null;
         frameHeaderRead = false;
-        verifyChecksum(batch);
+        verifyChecksum(checksum, batch, dataIntegrityVerificationEnabled);
         producerListener.onPageBatch(sequenceId, batch);
     }
 
@@ -261,19 +260,6 @@ public final class ExchangeStreamFrameDecoder
             throw new ProtocolViolationException("Serialized page of %s bytes exceeds the %s bytes left in the exchange stream page batch".formatted(pageBytes, remainingPageBytes));
         }
         remainingPageBytes -= pageBytes;
-    }
-
-    private void verifyChecksum(List<Slice> batch)
-    {
-        if (dataIntegrityVerificationEnabled) {
-            long calculatedChecksum = calculateChecksum(batch);
-            if (checksum != calculatedChecksum) {
-                throw new ChecksumVerificationException("Data corruption, read checksum: 0x%08x, calculated checksum: 0x%08x".formatted(checksum, calculatedChecksum));
-            }
-        }
-        else if (checksum != NO_CHECKSUM) {
-            throw new ChecksumVerificationException("Expected checksum to be NO_CHECKSUM (0x%08x) but is 0x%08x".formatted(NO_CHECKSUM, checksum));
-        }
     }
 
     private void dispatch(Slice body)
@@ -334,19 +320,6 @@ public final class ExchangeStreamFrameDecoder
         }
         position = 0;
         return true;
-    }
-
-    /**
-     * A page batch whose checksum does not match its pages, or whose checksum shows the producer
-     * verifies data integrity differently than the client.
-     */
-    public static class ChecksumVerificationException
-            extends RuntimeException
-    {
-        public ChecksumVerificationException(String message)
-        {
-            super(requireNonNull(message, "message is null"));
-        }
     }
 
     /**

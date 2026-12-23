@@ -40,6 +40,9 @@ import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
+import io.trino.execution.buffer.PartitionedOutputBuffer;
+import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
@@ -65,13 +68,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Maps.uniqueIndex;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -83,6 +89,8 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.exchange.ExchangeId.createRandomExchangeId;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.lang.Math.toIntExact;
+import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -996,6 +1004,136 @@ public class TestDirectExchangeClient
     }
 
     @Test
+    public void testStreamProtocolStaysWithinBudget()
+            throws Exception
+    {
+        // many producers of pages that each take a quarter of the budget
+        assertStreamedWithinBudget(128, 2, DataSize.of(1, Unit.MEGABYTE), DataSize.of(4, Unit.MEGABYTE));
+        // a page larger than the whole budget
+        assertStreamedWithinBudget(1, 1, DataSize.of(4, Unit.MEGABYTE), DataSize.of(1, Unit.MEGABYTE));
+    }
+
+    private void assertStreamedWithinBudget(int producerCount, int pagesPerProducer, DataSize pageSize, DataSize budget)
+            throws Exception
+    {
+        Page page = createPage(toIntExact(pageSize.toBytes() / Long.BYTES) - 64);
+        Slice serializedPage = createTestingPagesSerdeFactory().createSerializer(Optional.empty()).serialize(page);
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        PeakMemoryContext memoryContext = new PeakMemoryContext();
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                new StreamingDirectExchangeBuffer(scheduler, budget),
+                DataSize.of(10, Unit.MEGABYTE),
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(_ -> {
+                    throw new UnsupportedOperationException("streamed pages need no requests");
+                }, scheduler),
+                Optional.of(transport),
+                budget,
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {});
+
+        for (int producer = 0; producer < producerCount; producer++) {
+            URI location = URI.create("http://localhost:8080/" + producer);
+            OutputBufferId bufferId = new OutputBufferId(0);
+            PartitionedOutputBuffer buffer = LoopbackExchangeTransport.createOutputBuffer(bufferId, scheduler);
+            buffer.enqueue(0, nCopies(pagesPerProducer, serializedPage));
+            buffer.setNoMorePages();
+            transport.addProducer(location, buffer, bufferId, "node-instance");
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), producer, 0), location, "node-instance");
+        }
+        exchangeClient.noMoreLocations();
+
+        int pages = 0;
+        long rows = 0;
+        while (!exchangeClient.isFinished()) {
+            Slice received = exchangeClient.pollPage();
+            if (received == null) {
+                exchangeClient.isBlocked().get(10, SECONDS);
+                continue;
+            }
+            pages++;
+            rows += getSerializedPagePositionCount(received);
+        }
+        assertThat(pages).isEqualTo(producerCount * pagesPerProducer);
+        assertThat(rows).isEqualTo((long) producerCount * pagesPerProducer * page.getPositionCount());
+        // every charge, the pages buffered plus the credit granted for pages not yet received, stayed within the budget and one page
+        assertThat(memoryContext.getPeakBytes()).isLessThanOrEqualTo(budget.toBytes() + serializedPage.getRetainedSize());
+
+        exchangeClient.close();
+        transport.close();
+    }
+
+    @Test
+    public void testStreamCreditChargedWhileBufferBusy()
+            throws Exception
+    {
+        // a buffer that spills holds its lock while it writes, so reading its size waits; credit granted meanwhile is
+        // charged before the producer may send pages for it, without waiting for the buffer or for a callback thread
+        Slice serializedPage = createTestingPagesSerdeFactory().createSerializer(Optional.empty()).serialize(createPage(1));
+        CountDownLatch bufferReleased = new CountDownLatch(1);
+        StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(scheduler, DataSize.of(1, Unit.MEGABYTE))
+        {
+            @Override
+            public long getRetainedSizeInBytes()
+            {
+                awaitUninterruptibly(bufferReleased);
+                return super.getRetainedSizeInBytes();
+            }
+        };
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        PeakMemoryContext memoryContext = new PeakMemoryContext();
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                buffer,
+                DataSize.of(10, Unit.MEGABYTE),
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(_ -> {
+                    throw new UnsupportedOperationException("streamed pages need no requests");
+                }, scheduler),
+                Optional.of(transport),
+                DataSize.of(1, Unit.MEGABYTE),
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {});
+
+        URI location = URI.create("http://localhost:8080/0");
+        OutputBufferId bufferId = new OutputBufferId(0);
+        PartitionedOutputBuffer outputBuffer = LoopbackExchangeTransport.createOutputBuffer(bufferId, scheduler);
+        outputBuffer.enqueue(0, ImmutableList.of(serializedPage));
+        outputBuffer.setNoMorePages();
+        transport.addProducer(location, outputBuffer, bufferId, "node-instance");
+        try {
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
+            exchangeClient.noMoreLocations();
+            assertEventually(() -> assertThat(memoryContext.getPeakBytes()).isGreaterThanOrEqualTo(serializedPage.length()));
+        }
+        finally {
+            bufferReleased.countDown();
+        }
+
+        // the page arrives once the buffer takes it
+        assertEventually(() -> assertThat(exchangeClient.pollPage()).isEqualTo(serializedPage));
+        exchangeClient.close();
+        transport.close();
+    }
+
+    @Test
     public void testScheduleWhenOneClientFilledBuffer()
     {
         DataSize maxResponseSize = DataSize.of(8, Unit.MEGABYTE);
@@ -1225,11 +1363,53 @@ public class TestDirectExchangeClient
                 .isEqualTo(httpRequestState);
     }
 
+    private static class PeakMemoryContext
+            implements LocalMemoryContext
+    {
+        private final AtomicLong bytes = new AtomicLong();
+        private final AtomicLong peakBytes = new AtomicLong();
+
+        @Override
+        public long getBytes()
+        {
+            return bytes.get();
+        }
+
+        @Override
+        public ListenableFuture<Void> setBytes(long bytes)
+        {
+            this.bytes.set(bytes);
+            peakBytes.accumulateAndGet(bytes, Math::max);
+            return immediateVoidFuture();
+        }
+
+        @Override
+        public ListenableFuture<Void> addBytes(long delta)
+        {
+            return setBytes(bytes.get() + delta);
+        }
+
+        @Override
+        public boolean trySetBytes(long bytes)
+        {
+            setBytes(bytes);
+            return true;
+        }
+
+        @Override
+        public void close() {}
+
+        public long getPeakBytes()
+        {
+            return peakBytes.get();
+        }
+    }
+
     private static class MockClientCallback
             implements HttpPageBufferClient.ClientCallback
     {
         @Override
-        public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+        public boolean addPages(PageBufferClient client, List<Slice> pages)
         {
             return false;
         }
@@ -1238,9 +1418,9 @@ public class TestDirectExchangeClient
         public void requestComplete(HttpPageBufferClient client) {}
 
         @Override
-        public void clientFinished(HttpPageBufferClient client) {}
+        public void clientFinished(PageBufferClient client) {}
 
         @Override
-        public void clientFailed(HttpPageBufferClient client, Throwable cause) {}
+        public void clientFailed(PageBufferClient client, Throwable cause) {}
     }
 }

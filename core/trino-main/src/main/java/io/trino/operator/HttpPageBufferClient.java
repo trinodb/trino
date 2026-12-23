@@ -39,6 +39,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import io.trino.execution.TaskId;
+import io.trino.execution.buffer.ChecksumVerificationException;
 import io.trino.execution.buffer.PagesSerdeUtil;
 import io.trino.execution.buffer.SerializedPagesDecoder;
 import io.trino.server.remotetask.Backoff;
@@ -50,7 +51,6 @@ import jakarta.annotation.Nullable;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -80,8 +80,7 @@ import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.http.client.ResponseHandlerUtils.propagate;
 import static io.airlift.http.client.StatusResponseHandler.createStatusResponseHandler;
 import static io.trino.TrinoMediaTypes.TRINO_PAGES_TYPE;
-import static io.trino.execution.buffer.PagesSerdeUtil.NO_CHECKSUM;
-import static io.trino.execution.buffer.PagesSerdeUtil.calculateChecksum;
+import static io.trino.execution.buffer.PagesSerdeUtil.verifyChecksum;
 import static io.trino.operator.HttpPageBufferClient.PagesResponse.createEmptyPagesResponse;
 import static io.trino.operator.HttpPageBufferClient.PagesResponse.createPagesResponse;
 import static io.trino.server.InternalHeaders.TRINO_BUFFER_COMPLETE_HEADER;
@@ -106,7 +105,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 @ThreadSafe
 public final class HttpPageBufferClient
-        implements Closeable
+        implements PageBufferClient
 {
     private static final Logger log = Logger.get(HttpPageBufferClient.class);
 
@@ -114,19 +113,11 @@ public final class HttpPageBufferClient
      * For each request, the addPage method will be called zero or more times,
      * followed by either requestComplete or clientFinished (if buffer complete).  If the client is
      * closed, requestComplete or bufferFinished may never be called.
-     * <p>
-     * <b>NOTE:</b> Implementations of this interface are not allowed to perform
-     * blocking operations.
      */
     public interface ClientCallback
+            extends PageBufferClient.ClientCallback
     {
-        boolean addPages(HttpPageBufferClient client, List<Slice> pages);
-
         void requestComplete(HttpPageBufferClient client);
-
-        void clientFinished(HttpPageBufferClient client);
-
-        void clientFailed(HttpPageBufferClient client, Throwable cause);
     }
 
     private final String selfAddress;
@@ -241,6 +232,7 @@ public final class HttpPageBufferClient
         this.ticker = ticker;
     }
 
+    @Override
     public synchronized PageBufferClientStatus getStatus()
     {
         String state;
@@ -282,6 +274,7 @@ public final class HttpPageBufferClient
                 httpRequestState);
     }
 
+    @Override
     public TaskId getRemoteTaskId()
     {
         return remoteTaskId;
@@ -872,24 +865,9 @@ public final class HttpPageBufferClient
             public PagesResponse complete()
             {
                 List<Slice> pages = decoder.finish();
-                verifyChecksum(decoder.getChecksum(), pages);
+                verifyChecksum(decoder.getChecksum(), pages, dataIntegrityVerificationEnabled);
                 checkState(pages.size() == decoder.getPagesCount(), "Wrong number of pages, expected %s, but read %s", decoder.getPagesCount(), pages.size());
                 return createPagesResponse(taskInstanceId, token, nextToken, pages, complete, remoteTaskFailed);
-            }
-        }
-
-        private void verifyChecksum(long readChecksum, List<Slice> pages)
-        {
-            if (dataIntegrityVerificationEnabled) {
-                long calculatedChecksum = calculateChecksum(pages);
-                if (readChecksum != calculatedChecksum) {
-                    throw new ChecksumVerificationException(format("Data corruption, read checksum: 0x%08x, calculated checksum: 0x%08x", readChecksum, calculatedChecksum));
-                }
-            }
-            else {
-                if (readChecksum != NO_CHECKSUM) {
-                    throw new ChecksumVerificationException(format("Expected checksum to be NO_CHECKSUM (0x%08x) but is 0x%08x", NO_CHECKSUM, readChecksum));
-                }
             }
         }
 
@@ -1003,15 +981,6 @@ public final class HttpPageBufferClient
                     .add("clientComplete", clientComplete)
                     .add("taskFailed", taskFailed)
                     .toString();
-        }
-    }
-
-    private static class ChecksumVerificationException
-            extends RuntimeException
-    {
-        public ChecksumVerificationException(String message)
-        {
-            super(requireNonNull(message, "message is null"));
         }
     }
 }

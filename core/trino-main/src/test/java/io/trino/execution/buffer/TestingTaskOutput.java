@@ -31,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Serves exchange streams from a client buffer of an output buffer, for a task that can be failed.
  */
-final class TestingTaskOutput
+public final class TestingTaskOutput
         implements TaskOutput
 {
     private final OutputBuffer buffer;
@@ -43,7 +43,7 @@ final class TestingTaskOutput
     private final CountDownLatch failureCheckHeld = new CountDownLatch(1);
     private final CountDownLatch failureCheckReleased = new CountDownLatch(1);
 
-    TestingTaskOutput(OutputBuffer buffer, OutputBufferId bufferId)
+    public TestingTaskOutput(OutputBuffer buffer, OutputBufferId bufferId)
     {
         this.buffer = requireNonNull(buffer, "buffer is null");
         this.bufferId = requireNonNull(bufferId, "bufferId is null");
@@ -99,7 +99,7 @@ final class TestingTaskOutput
         listeners.forEach(Runnable::run);
     }
 
-    void fail()
+    public void fail()
     {
         failed.set(true);
         stateChanged();

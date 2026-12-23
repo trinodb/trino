@@ -89,6 +89,23 @@ public final class PagesSerdeUtil
         return checksum;
     }
 
+    /**
+     * Verifies the checksum a producer sent with pages, which is {@link #NO_CHECKSUM} when the
+     * producer does not verify data integrity.
+     */
+    public static void verifyChecksum(long checksum, List<Slice> pages, boolean dataIntegrityVerificationEnabled)
+    {
+        if (dataIntegrityVerificationEnabled) {
+            long calculatedChecksum = calculateChecksum(pages);
+            if (checksum != calculatedChecksum) {
+                throw new ChecksumVerificationException("Data corruption, read checksum: 0x%08x, calculated checksum: 0x%08x".formatted(checksum, calculatedChecksum));
+            }
+        }
+        else if (checksum != NO_CHECKSUM) {
+            throw new ChecksumVerificationException("Expected checksum to be NO_CHECKSUM (0x%08x) but is 0x%08x".formatted(NO_CHECKSUM, checksum));
+        }
+    }
+
     public static long writePages(PageSerializer serializer, SliceOutput sliceOutput, Page... pages)
     {
         return writePages(serializer, sliceOutput, asList(pages).iterator());
