@@ -60,7 +60,7 @@ import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
 final class LocalPageBufferClient
-        implements PageBufferClient
+        implements PullPageBufferClient
 {
     private static final Logger log = Logger.get(LocalPageBufferClient.class);
 

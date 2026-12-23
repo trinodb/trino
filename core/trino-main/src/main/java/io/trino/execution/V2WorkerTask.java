@@ -387,6 +387,13 @@ public final class V2WorkerTask
         return outputBuffer.get(bufferId, startingSequenceId, maxSize);
     }
 
+    public ListenableFuture<BufferResult> readAheadTaskResults(OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        requireNonNull(bufferId, "bufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+        return outputBuffer.readAhead(bufferId, readerId, sequenceId, maxBytes);
+    }
+
     public void acknowledgeTaskResults(OutputBufferId bufferId, long sequenceId)
     {
         outputBuffer.acknowledge(requireNonNull(bufferId, "bufferId is null"), sequenceId);
