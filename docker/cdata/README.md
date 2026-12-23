@@ -252,7 +252,10 @@ Local deployment, in `docker/cdata/`:
 | File | Role |
 | --- | --- |
 | `Dockerfile` | Adds the driver JAR and the catalog file to a Trino image |
-| `docker-compose.yml` | Single node: environment variables, port, token volume, health check |
+| `docker-compose.yml` | Coordinator and optional workers: passes `.env` to the containers, port, token volume, health check for every catalog |
+| `etc/worker.properties` | Trino configuration of a worker |
+| `bin/validate.sh` | Read-only validation of a running catalog |
+| `bin/registry.py` | Catalog templates and the inventory from the driver registry |
 | `Makefile` | `start`, `dev`, `image`, `logs`, `stop` |
 | `catalog/zendesk.properties` | The `zendesk` catalog definition |
 | `.env` | Your values, including secrets. Ignored by git. Create it locally; it is not in the repo |
@@ -330,10 +333,14 @@ make start                                        # build the image, start Trino
 
 | Command | Effect |
 | --- | --- |
-| `make start` | Builds the image on `TRINO_IMAGE` from `.env`, starts Trino, waits until `zendesk` is listed |
-| `make dev` | Rebuilds the Web UI and server jars from this checkout, layers them on `BASE_IMAGE`, and starts Trino on the result. Use it to get the current SQL workbench into the local image |
+| `make start` | Builds the image on `TRINO_IMAGE` from `.env`, starts Trino, waits until every catalog of `catalog/` is listed |
+| `make start WORKERS=2` | The same with two workers on the same image |
+| `make validate CATALOG=zendesk TABLE=zendesk.tickets` | Runs read-only checks on a running catalog and writes `research/cdata/validation/<catalog>.md` |
+| `make catalog SOURCE=<id>` | Writes `catalog/<id>.properties` for a driver of the registry and prints the lines to add to `.env` |
+| `make registry` | Regenerates `research/cdata/inventory.md` from the registry |
+| `make dev` | Rebuilds the Web UI, server and `cdata` plugin jars from this checkout, layers them on `BASE_IMAGE`, and starts Trino on the result. Use it to get the current SQL workbench into the local image |
 | `make logs` | Follows the Trino log |
-| `make stop` | Stops and removes the container |
+| `make stop` | Stops and removes the containers |
 
 Then open:
 
@@ -359,7 +366,39 @@ docker compose exec trino trino --execute 'SELECT id, subject, status FROM zende
 
 ## Using another CData source
 
-Nothing in the connector is specific to Zendesk. Add the driver JAR of the source to `drivers/`,
-add a catalog file with its `cdata.driver-class` and `connection-url`, and pass its secrets
-through `cdata.connection-properties`. See
+Nothing in the connector or in this directory is specific to Zendesk. The image takes every file
+of `drivers/` and every catalog of `catalog/`, and the containers get every variable of `.env`.
+
+```bash
+make catalog SOURCE=hubspot                  # writes catalog/hubspot.properties, prints .env lines
+cp /path/to/cdata.jdbc.hubspot.jar drivers/  # plus the .lic file, when used
+# add the printed lines to .env and fill them in
+make start
+make validate CATALOG=hubspot
+```
+
+A catalog file whose variables are missing from `.env` stops Trino from starting; `make logs`
+names the variable. To take a catalog out, move its file out of `catalog/`.
+
+The [driver registry](../../plugin/trino-cdata/registry/README.md) lists the drivers and what is
+verified for each. Only Zendesk has been run; the other templates are written from the CData
+documentation. See [`research/cdata`](../../research/cdata/README.md) and
 [Adding another CData source](../../plugin/trino-cdata/README.md#adding-another-cdata-source).
+
+## Coordinator and workers
+
+`make start WORKERS=2` starts workers from the same image as the coordinator, so every node has the
+same plugin, driver JARs, license files and catalogs, and receives the same `.env`. Table scans
+run on workers, so each worker loads the driver and authenticates on its own:
+
+- Tokens obtained by the connector are held in memory per node. Each node requests its own.
+- Tokens a driver refreshes itself are stored in a file per node. Only the coordinator keeps that
+  file in a volume. A source that replaces the refresh token on every use cannot be shared by
+  several nodes this way.
+- API rate limits of the source are shared by all nodes.
+
+Compare the `Loaded CData JDBC driver` log line of the nodes to confirm they run the same build:
+
+```bash
+docker compose --profile workers logs | grep 'Loaded CData JDBC driver'
+```

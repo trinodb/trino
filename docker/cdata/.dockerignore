@@ -1,0 +1,5 @@
+# Only drivers/ and catalog/ are needed in the image. Secrets never enter the build context.
+*
+!drivers/
+!catalog/
+drivers/README.md
