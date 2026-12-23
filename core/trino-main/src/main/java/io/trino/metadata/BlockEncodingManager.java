@@ -16,7 +16,7 @@ package io.trino.metadata;
 import com.google.inject.Inject;
 import io.trino.json.JsonBlockEncoding;
 import io.trino.simd.BlockEncodingSimdSupport;
-import io.trino.simd.BlockEncodingSimdSupport.SimdSupport;
+import io.trino.simd.SimdSupport;
 import io.trino.spi.block.ArrayBlockEncoding;
 import io.trino.spi.block.BitArrayBlockEncoding;
 import io.trino.spi.block.Block;

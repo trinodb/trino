@@ -14,8 +14,8 @@
 package io.trino.simd;
 
 /**
- * A single block-encoding operation that can be vectorized when the underlying
- * hardware advertises native support for it.
+ * A single vector operation that is worth using when the underlying hardware
+ * advertises native support for it.
  */
 public enum SimdCapability
 {
