@@ -13,13 +13,16 @@
  */
 package io.trino.plugin.cdata;
 
+import io.airlift.log.Logger;
 import io.trino.spi.TrinoException;
 
 import java.sql.Driver;
 import java.sql.SQLException;
+import java.util.Optional;
 
 import static io.trino.plugin.cdata.CDataConfig.DRIVER_CLASS_PATTERN;
 import static io.trino.spi.StandardErrorCode.CONFIGURATION_INVALID;
+import static java.util.Objects.requireNonNullElse;
 
 /// Loads the CData JDBC driver that the operator installed in the plugin directory.
 ///
@@ -28,6 +31,8 @@ import static io.trino.spi.StandardErrorCode.CONFIGURATION_INVALID;
 /// catalog property cannot be used to instantiate an arbitrary class.
 public final class CDataDriverProvider
 {
+    private static final Logger log = Logger.get(CDataDriverProvider.class);
+
     private CDataDriverProvider() {}
 
     public static Driver loadDriver(String driverClass, String connectionUrl)
@@ -62,6 +67,16 @@ public final class CDataDriverProvider
         catch (SQLException e) {
             throw new TrinoException(CONFIGURATION_INVALID, "Driver %s rejected connection-url starting with '%s'".formatted(driverClass, urlPrefix(connectionUrl)));
         }
+        // Every node logs this line, so that the driver builds of coordinator and workers can be compared
+        log.info("Loaded CData JDBC driver %s version %s.%s (%s) from %s",
+                driverClass,
+                driver.getMajorVersion(),
+                driver.getMinorVersion(),
+                requireNonNullElse(driver.getClass().getPackage().getImplementationVersion(), "no implementation version"),
+                Optional.ofNullable(driver.getClass().getProtectionDomain().getCodeSource())
+                        .map(source -> source.getLocation().getPath())
+                        .map(path -> path.substring(path.lastIndexOf('/', path.length() - 2) + 1))
+                        .orElse("unknown location"));
         return driver;
     }
 
