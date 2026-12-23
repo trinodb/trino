@@ -352,7 +352,10 @@ public class TestHashAggregationOperator
                 ImmutableList.of(0),
                 ImmutableList.of(0),
                 ImmutableList.of(ASC_NULLS_LAST),
-                new PagesIndex.TestingFactory(false));
+                new PagesIndex.TestingFactory(false),
+                true,
+                new FlatSortCodecCompiler(new TypeOperators()),
+                DataSize.ofBytes(1)); // report memory after every sorted page
         AggregatorFactory aggregatorFactory = new AggregatorFactory(
                 distinctOrderedFactory,
                 SINGLE,
@@ -391,7 +394,7 @@ public class TestHashAggregationOperator
                 true,
                 ImmutableList.of(aggregatorFactory),
                 OptionalInt.empty(),
-                100_000,
+                1,
                 Optional.of(DataSize.of(16, MEGABYTE)),
                 false,
                 succinctBytes(0),
@@ -402,9 +405,9 @@ public class TestHashAggregationOperator
                 DEFAULT_GRANULARITY);
 
         // while the buffered rows are replayed into the distinct hash, the buffered values,
-        // the pages index addresses and the hash entries must all be reserved at the same time
+        // the sort entries and the hash entries must all be reserved at the same time
         long rows = (long) pageCount * positionsPerPage;
-        long expectedPeak = rows * Long.BYTES + rows * Long.BYTES + rows * 2 * Long.BYTES;
+        long expectedPeak = rows * Long.BYTES + rows * 2 * Long.BYTES + rows * 2 * Long.BYTES;
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             toPages(operator, input.iterator());
             assertThat(operator.getOperatorContext().getOperatorStats().getPeakUserMemoryReservation().toBytes())
@@ -424,6 +427,8 @@ public class TestHashAggregationOperator
                 ImmutableList.of(0),
                 ImmutableList.of(DESC_NULLS_LAST),
                 new PagesIndex.TestingFactory(false),
+                true,
+                new FlatSortCodecCompiler(new TypeOperators()),
                 DataSize.ofBytes(1));
         AggregatorFactory aggregatorFactory = new AggregatorFactory(
                 orderedFactory,

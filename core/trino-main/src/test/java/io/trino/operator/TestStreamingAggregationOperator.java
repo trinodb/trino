@@ -329,7 +329,9 @@ public class TestStreamingAggregationOperator
                 ImmutableList.of(0),
                 ImmutableList.of(0),
                 ImmutableList.of(ordering),
-                new PagesIndex.TestingFactory(false));
+                new PagesIndex.TestingFactory(false),
+                true,
+                new FlatSortCodecCompiler(new TypeOperators()));
         return new AggregatorFactory(
                 distinctOrderedFactory,
                 SINGLE,
