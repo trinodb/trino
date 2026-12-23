@@ -295,6 +295,38 @@ public class TestStreamingPageBufferClient
     }
 
     @Test
+    public void testRedirectReleasesCreditCharge()
+            throws Exception
+    {
+        // the node restarted, and never sends the pages the client granted the old instance credit for; the ordered
+        // controller of a merge grants nothing until the new instance announces a page, so the released credit is no
+        // longer charged once the client moves to the new instance
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        PartitionedOutputBuffer buffer = createBuffer();
+        Producer producer = transport.addProducer(LOCATION, buffer, BUFFER_ID, NODE_INSTANCE_ID);
+        ExchangeCreditController creditController = ExchangeCreditController.createOrdered(DataSize.of(32, MEGABYTE).toBytes());
+        List<Long> charges = new CopyOnWriteArrayList<>();
+        TestingClientCallback callback = new TestingClientCallback();
+        StreamingPageBufferClient client = createClient(transport, ABORT, new Duration(1, MINUTES), creditController, () -> charges.add(creditController.getReservedBytes()), callback);
+
+        client.start();
+        assertEventually(() -> assertThat(client.getStatus().getHttpRequestState()).isEqualTo("streaming"));
+        producer.restartNode("restarted");
+        producer.resetInNextPageBatch(0);
+        buffer.enqueue(0, FIRST_PAGES);
+        buffer.setNoMorePages();
+        callback.awaitDone();
+
+        assertThat(callback.finished.isDone()).isTrue();
+        assertThat(callback.pages).containsExactlyElementsOf(FIRST_PAGES);
+        // the credit for the old instance's page, its release, and the credit for the new instance's page
+        long pageBytes = FIRST_PAGES.getFirst().length();
+        assertThat(charges).containsSubsequence(pageBytes, 0L, pageBytes);
+        client.close();
+        transport.close();
+    }
+
+    @Test
     public void testSlowConsumerKeepsStreamAlive()
             throws Exception
     {
@@ -426,6 +458,54 @@ public class TestStreamingPageBufferClient
             otherClient.close();
             transport.close();
         }
+    }
+
+    @Test
+    public void testMergeSourceFailsWhenReleasedCreditChargeFails()
+            throws Exception
+    {
+        // a source of a merge completes, and the credit it releases tops up the window of the source the merge consumed
+        // from last, whose charge fails, as one past the memory limit does; that source fails with the charge's failure
+        TrinoException chargeFailure = exceededLocalUserMemoryLimit(DataSize.of(4, MEGABYTE), "test");
+        long halfBudget = DataSize.of(2, MEGABYTE).toBytes();
+        LoopbackExchangeTransport transport = new LoopbackExchangeTransport(true);
+        ExchangeCreditController creditController = ExchangeCreditController.createOrdered(2 * halfBudget);
+        Slice page = FIRST_PAGES.getFirst();
+
+        // the merge consumes from the completing source while it is alone, which gives it a window of half the budget
+        PartitionedOutputBuffer completingBuffer = createBuffer();
+        completingBuffer.enqueue(0, ImmutableList.of(page));
+        transport.addProducer(OTHER_LOCATION, completingBuffer, BUFFER_ID, NODE_INSTANCE_ID);
+        TestingClientCallback completingCallback = new TestingClientCallback();
+        StreamingPageBufferClient completingClient = createClient(transport, OTHER_LOCATION, ABORT, new Duration(1, MINUTES), creditController, () -> {}, completingCallback);
+        completingClient.start();
+        completingCallback.awaitPages(1);
+        completingClient.pagesConsumed(page.length());
+        assertThat(creditController.getReservedBytes()).isEqualTo(halfBudget);
+
+        // then from the other source, which gets no window while the windows already granted fill half the budget
+        PartitionedOutputBuffer buffer = createBuffer();
+        buffer.enqueue(0, ImmutableList.of(page));
+        transport.addProducer(LOCATION, buffer, BUFFER_ID, NODE_INSTANCE_ID);
+        AtomicBoolean chargeFails = new AtomicBoolean();
+        TestingClientCallback callback = new TestingClientCallback();
+        StreamingPageBufferClient client = createClient(transport, LOCATION, ABORT, new Duration(1, MINUTES), creditController, () -> {
+            if (chargeFails.get()) {
+                throw chargeFailure;
+            }
+        }, callback);
+        client.start();
+        callback.awaitPages(1);
+        client.pagesConsumed(page.length());
+        assertThat(creditController.getReservedBytes()).isEqualTo(halfBudget);
+
+        chargeFails.set(true);
+        completingBuffer.setNoMorePages();
+
+        assertThat(callback.failure.get(10, SECONDS)).isSameAs(chargeFailure);
+        completingCallback.finished.get(10, SECONDS);
+        completingClient.close();
+        transport.close();
     }
 
     private StreamResult stream(Fault fault)

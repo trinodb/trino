@@ -19,6 +19,8 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.QueryId;
 import io.trino.spi.exchange.ExchangeId;
 
+import java.util.Optional;
+
 public interface DirectExchangeClientSupplier
 {
     DirectExchangeClient get(
@@ -28,4 +30,29 @@ public interface DirectExchangeClientSupplier
             LocalMemoryContext memoryContext,
             TaskFailureListener taskFailureListener,
             RetryPolicy retryPolicy);
+
+    /**
+     * Creates the credit controller that the clients of all sources of one merge share, when
+     * clients stream pages, so the merge has one memory budget rather than one per source.
+     */
+    default Optional<ExchangeCreditController> createMergeCreditController()
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * Creates a client for one source of a merge, which takes its credit from the controller
+     * shared by the merge, if any. A client that pulls pages ignores the controller.
+     */
+    default DirectExchangeClient get(
+            QueryId queryId,
+            ExchangeId exchangeId,
+            Span parentSpan,
+            LocalMemoryContext memoryContext,
+            TaskFailureListener taskFailureListener,
+            RetryPolicy retryPolicy,
+            Optional<ExchangeCreditController> mergeCreditController)
+    {
+        return get(queryId, exchangeId, parentSpan, memoryContext, taskFailureListener, retryPolicy);
+    }
 }

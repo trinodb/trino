@@ -1176,7 +1176,8 @@ public class TestDirectExchangeClient
                 "",
                 Optional.empty(),
                 Optional.of(transport),
-                budget);
+                budget,
+                Optional.empty());
 
         for (int producer = 0; producer < producerCount; producer++) {
             URI location = URI.create("http://localhost:8080/" + producer);
@@ -1249,7 +1250,8 @@ public class TestDirectExchangeClient
                 "",
                 Optional.empty(),
                 Optional.of(transport),
-                DataSize.of(1, Unit.MEGABYTE));
+                DataSize.of(1, Unit.MEGABYTE),
+                Optional.empty());
 
         URI location = URI.create("http://localhost:8080/0");
         OutputBufferId bufferId = new OutputBufferId(0);
@@ -1649,7 +1651,8 @@ public class TestDirectExchangeClient
                 "",
                 Optional.empty(),
                 Optional.of(transport),
-                budget);
+                budget,
+                Optional.empty());
     }
 
     private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, PullPageBufferClient.ClientCallback callback)

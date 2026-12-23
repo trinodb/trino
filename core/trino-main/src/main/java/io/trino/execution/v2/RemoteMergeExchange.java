@@ -26,6 +26,7 @@ import io.trino.metadata.Split;
 import io.trino.operator.DirectExchangeClient;
 import io.trino.operator.DirectExchangeClient.FetchGate;
 import io.trino.operator.DirectExchangeClientSupplier;
+import io.trino.operator.ExchangeCreditController;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.TaskContext;
@@ -46,6 +47,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -81,6 +83,8 @@ public final class RemoteMergeExchange
     @Nullable
     private final FetchGate fetchGate;
     private final ExchangeId exchangeId;
+    // shared by the clients of all upstream tasks, so the merge has one memory budget
+    private final Optional<ExchangeCreditController> creditController;
     private final UncheckedCloser resources = UncheckedCloser.create();
     private final SettableFuture<Void> splitsReady = SettableFuture.create();
     private final SettableFuture<Void> failure = SettableFuture.create();
@@ -122,6 +126,7 @@ public final class RemoteMergeExchange
         this.comparator = requireNonNull(comparator, "comparator is null");
         this.fetchGate = fetchGate;
         exchangeId = new ExchangeId("direct-exchange-merge-%s-%s".formatted(task.getTaskId().stageId().id(), sourceId));
+        creditController = clients.createMergeCreditController();
     }
 
     public synchronized EndpointFactory<Source> source(int operatorId)
@@ -154,7 +159,7 @@ public final class RemoteMergeExchange
         // Each client reports its own buffered bytes, including before the reader binds.
         LocalMemoryContext memory = task.aggregateUserMemoryContext().newLocalMemoryContext(RemoteMergeExchange.class.getSimpleName());
         resources.register(memory::close);
-        DirectExchangeClient client = clients.get(task.getTaskId().queryId(), exchangeId, task.getSession().getQuerySpan(), memory, this::sourceTaskFailed, RetryPolicy.NONE);
+        DirectExchangeClient client = clients.get(task.getTaskId().queryId(), exchangeId, task.getSession().getQuerySpan(), memory, this::sourceTaskFailed, RetryPolicy.NONE, creditController);
         if (fetchGate != null) {
             client.setFetchGate(fetchGate);
         }
@@ -247,6 +252,8 @@ public final class RemoteMergeExchange
             }
             streams.clear();
         }
+        // The credit the closing clients release goes to no other client.
+        creditController.ifPresent(controller -> controller.setMemoryBudget(0));
         // Resources close in reverse order: the clients close first, then the recheck reads the
         // failures they stored. A null recheck is skipped.
         try (UncheckedCloseable _ = recheck; resources) {

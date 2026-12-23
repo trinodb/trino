@@ -40,6 +40,7 @@ import io.trino.spi.QueryId;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -48,6 +49,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -83,9 +85,9 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  * on the thread that writes the producer's frames, like on a transport's response thread.
  * <p>
  * Each {@link Producer} can inject the faults of a real transport and server: a stream broken
- * in the middle of a page batch, a corrupted batch checksum, a lost {@code CLOSE} frame, a
- * restarted node, a replaced or failed task, an unavailable server, a server that never answers,
- * and a failed delete of the buffer. Like a server, each stream's producer learns the client's
+ * in the middle of a page batch, a corrupted batch checksum, page batches held back, a lost
+ * {@code CLOSE} frame, a restarted node, a replaced or failed task, an unavailable server, a
+ * server that never answers, and a failed delete of the buffer. Like a server, each stream's producer learns the client's
  * idle timeout and largest page, and tells the client the keepalive interval it chose.
  */
 final class LoopbackExchangeTransport
@@ -240,6 +242,7 @@ final class LoopbackExchangeTransport
         // bytes of the next page batch to pass before the stream breaks, or -1
         private final AtomicInteger resetInNextPageBatch = new AtomicInteger(-1);
         private final AtomicBoolean corruptNextPageBatch = new AtomicBoolean();
+        private volatile CountDownLatch pageBatchesReleased = new CountDownLatch(0);
         private volatile boolean dropCloseFrames;
         private final AtomicInteger destroyFailures = new AtomicInteger();
         private final AtomicInteger destroyRequests = new AtomicInteger();
@@ -304,6 +307,20 @@ final class LoopbackExchangeTransport
         public void corruptNextPageBatch()
         {
             corruptNextPageBatch.set(true);
+        }
+
+        /**
+         * Holds back the page batches of the streams, like a slow network, until {@link #releasePageBatches}.
+         * The credit for their pages is granted, and the client does not receive them.
+         */
+        public void holdPageBatches()
+        {
+            pageBatchesReleased = new CountDownLatch(1);
+        }
+
+        public void releasePageBatches()
+        {
+            pageBatchesReleased.countDown();
         }
 
         /**
@@ -510,6 +527,9 @@ final class LoopbackExchangeTransport
                 }
                 if (frameRemaining == 0) {
                     startFrame(buffer, offset, length);
+                    if (pageBatch) {
+                        awaitPageBatchRelease();
+                    }
                 }
 
                 int passed = length;
@@ -540,6 +560,21 @@ final class LoopbackExchangeTransport
                     if (producer.corruptNextPageBatch.getAndSet(false)) {
                         buffer[offset + PAGE_BATCH_CHECKSUM_OFFSET] ^= 1;
                     }
+                }
+            }
+
+            private void awaitPageBatchRelease()
+                    throws IOException
+            {
+                try {
+                    producer.pageBatchesReleased.await();
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new InterruptedIOException("Interrupted while holding a page batch");
+                }
+                if (cancelled || failure != null) {
+                    throw new IOException("Exchange stream reset");
                 }
             }
 

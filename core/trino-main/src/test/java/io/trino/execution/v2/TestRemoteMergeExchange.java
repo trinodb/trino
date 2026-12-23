@@ -24,6 +24,7 @@ import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.opentelemetry.api.trace.Span;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import io.trino.exchange.DirectExchangeInput;
 import io.trino.exchange.SpoolingExchangeInput;
@@ -48,7 +49,9 @@ import io.trino.operator.DirectExchangeClient.FetchGate;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.DriverContext;
 import io.trino.operator.DriverYieldScanner;
+import io.trino.operator.ExchangeCreditController;
 import io.trino.operator.PipelineContext;
+import io.trino.operator.RetryPolicy;
 import io.trino.operator.StreamingDirectExchangeBuffer;
 import io.trino.operator.TaskContext;
 import io.trino.operator.TestingExchangeHttpClientHandler;
@@ -56,6 +59,7 @@ import io.trino.operator.TestingTaskBuffer;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.exchange.ExchangeId;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillSpaceTracker;
@@ -385,6 +389,68 @@ public class TestRemoteMergeExchange
     }
 
     @Test
+    public void testReaderKeepsCreditBudgetAfterFactoryCloses()
+            throws Exception
+    {
+        // the clients of the merge share one credit controller, whose budget the reader keeps after the factory that bound it
+        // closes, until the reader closes, when the credit its closing clients release goes to no other client
+        ExchangeCreditController creditController = ExchangeCreditController.createOrdered(DataSize.of(1, MEGABYTE).toBytes());
+        List<Optional<ExchangeCreditController>> passedControllers = new ArrayList<>();
+        DirectExchangeClientSupplier mergeClients = new DirectExchangeClientSupplier()
+        {
+            @Override
+            public DirectExchangeClient get(QueryId queryId, ExchangeId exchangeId, Span parentSpan, LocalMemoryContext memoryContext, TaskFailureListener taskFailureListener, RetryPolicy retryPolicy)
+            {
+                throw new UnsupportedOperationException("a merge passes its credit controller");
+            }
+
+            @Override
+            public Optional<ExchangeCreditController> createMergeCreditController()
+            {
+                return Optional.of(creditController);
+            }
+
+            @Override
+            public DirectExchangeClient get(
+                    QueryId queryId,
+                    ExchangeId exchangeId,
+                    Span parentSpan,
+                    LocalMemoryContext memoryContext,
+                    TaskFailureListener taskFailureListener,
+                    RetryPolicy retryPolicy,
+                    Optional<ExchangeCreditController> mergeCreditController)
+            {
+                passedControllers.add(mergeCreditController);
+                return clients.get(queryId, exchangeId, parentSpan, memoryContext, taskFailureListener, retryPolicy);
+            }
+        };
+        RemoteMergeExchange merge = new RemoteMergeExchange(
+                task,
+                SOURCE_ID,
+                mergeClients,
+                SERDE,
+                TYPES,
+                ORDERING.compilePageWithPositionComparator(TYPES, ImmutableList.of(0, 1), ImmutableList.of(DESC_NULLS_LAST, ASC_NULLS_LAST)));
+        EndpointFactory<Source> mergeFactory = merge.source(0);
+        Page page = rowPagesBuilder(TYPES).row("O", 1).buildPage();
+        upstream.getUnchecked(FIRST).addPage(page, true);
+        merge.addSplit(split(FIRST));
+        assertThat(passedControllers).containsExactly(Optional.of(creditController));
+
+        List<Page> pages = new ArrayList<>();
+        var reader = read(pipeline.addDriverContext(), mergeFactory, new EndpointFactory<>(1, SOURCE_ID, "output", _ -> TestingBatches.collectPages(pages)));
+        reader.assertBlocked(SOURCE);
+        // the factory closed once it bound the reader, and the credit of a page announced now is still granted
+        assertThat(grantsCredit(creditController)).isTrue();
+
+        merge.noMoreSplits();
+        reader.awaitSuccess();
+        assertSameDataInOrder(TYPES, pages, ImmutableList.of(page));
+        assertThat(grantsCredit(creditController)).isFalse();
+        assertReleased();
+    }
+
+    @Test
     public void testNoStreams()
             throws Exception
     {
@@ -699,6 +765,19 @@ public class TestRemoteMergeExchange
                 true,
                 true,
                 BudgetMode.SPILL_AT_BUDGET);
+    }
+
+    /**
+     * Whether a stream that announces its first page is granted credit for it, which a merge does whenever its budget is not zero.
+     */
+    private static boolean grantsCredit(ExchangeCreditController creditController)
+    {
+        AtomicLong grantedBytes = new AtomicLong();
+        ExchangeCreditController.Stream stream = creditController.createStream(grantedBytes::set);
+        stream.start();
+        stream.pageReady(1);
+        stream.finished();
+        return grantedBytes.get() > 0;
     }
 
     private static Split split(TaskId id)
