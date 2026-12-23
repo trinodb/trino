@@ -141,7 +141,8 @@ public class TestPostgreSqlConnectorTest
                  SUPPORTS_MAP_TYPE,
                  SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY,
                  SUPPORTS_RENAME_TABLE_ACROSS_SCHEMAS,
-                 SUPPORTS_ROW_TYPE -> false;
+                 SUPPORTS_ROW_TYPE,
+                 SUPPORTS_TOPN_PUSHDOWN_WITH_CHAR -> false;
             default -> super.hasBehavior(connectorBehavior);
         };
     }
@@ -917,16 +918,6 @@ public class TestPostgreSqlConnectorTest
     }
 
     @Test
-    @Override
-    public void testCharPushdownCorrectness()
-    {
-        // TODO Correctness issue: PostgreSQL compares char values without trailing spaces, so 'a\t' sorts after 'a'
-        assertThatThrownBy(super::testCharPushdownCorrectness)
-                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(1))
-                .hasMessageContaining("[Incorrect results for SELECT v FROM %s ORDER BY v LIMIT 7]");
-    }
-
-    @Test
     public void testIsNullPredicatePushdown()
     {
         assertThat(query("SELECT nationkey FROM nation WHERE name IS NULL")).isFullyPushedDown();
@@ -1663,19 +1654,12 @@ public class TestPostgreSqlConnectorTest
     @Test
     public void testCharPushdownCorrectnessWithCollate()
     {
-        // TODO Correctness issue: PostgreSQL compares char values without trailing spaces, so 'a\t' sorts after 'a'
-        assertThatThrownBy(() -> assertSelectPushdownCorrectness(
+        assertSelectPushdownCorrectness(
                 withCollatePushdown(getSession()),
                 () -> newTrinoTable("test_char_collate_pushdown_correctness", "(k integer, v char(10))"),
                 "char(10)",
                 charPushdownValues(),
-                charPushdownPredicates()))
-                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(5))
-                .hasMessageContaining("[Incorrect results for v <= CHAR 'a']")
-                .hasMessageContaining("[Incorrect results for v > CHAR 'a']")
-                .hasMessageContaining("[Incorrect results for v >= CHAR 'a']")
-                .hasMessageContaining("[Incorrect results for v BETWEEN CHAR 'a' AND CHAR 'b']")
-                .hasMessageContaining("[Incorrect results for SELECT v FROM %s ORDER BY v LIMIT 7]");
+                charPushdownPredicates());
     }
 
     @Test
@@ -1691,17 +1675,11 @@ public class TestPostgreSqlConnectorTest
     @Test
     public void testDeleteWithCharPushdownCorrectnessWithCollate()
     {
-        // TODO Correctness issue: PostgreSQL compares char values without trailing spaces, so 'a\t' sorts after 'a'
-        assertThatThrownBy(() -> assertDeletePushdownCorrectness(
+        assertDeletePushdownCorrectness(
                 withCollatePushdown(getSession()),
                 () -> createTestTableForWrites("test_delete_char_collate_pushdown_correctness", "(k integer, v char(10))", "k"),
                 charPushdownValues(),
-                charPushdownPredicates()))
-                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(4))
-                .hasMessageContaining("[Incorrect results for v <= CHAR 'a']")
-                .hasMessageContaining("[Incorrect results for v > CHAR 'a']")
-                .hasMessageContaining("[Incorrect results for v >= CHAR 'a']")
-                .hasMessageContaining("[Incorrect results for v BETWEEN CHAR 'a' AND CHAR 'b']");
+                charPushdownPredicates());
     }
 
     @Test
@@ -1716,13 +1694,22 @@ public class TestPostgreSqlConnectorTest
     @Test
     public void testCharJoinPushdownCorrectnessWithCollate()
     {
-        // TODO Correctness issue: PostgreSQL compares char values without trailing spaces, so 'a\t' sorts after 'a'
-        assertThatThrownBy(() -> assertJoinPushdownCorrectness(
+        assertJoinPushdownCorrectness(
                 withCollatePushdown(joinPushdownEnabled(getSession())),
                 () -> newTrinoTable("test_char_join_collate_pushdown_correctness", "(k integer, v char(10))"),
-                charPushdownValues()))
-                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(1))
-                .hasMessageContaining("[Incorrect results for SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v < r.v]");
+                charPushdownValues());
+    }
+
+    @Test
+    public void testCharLegacyJoinPushdownCorrectnessWithCollate()
+    {
+        Session legacyJoinPushdown = Session.builder(withCollatePushdown(joinPushdownEnabled(getSession())))
+                .setCatalogSessionProperty("postgresql", "complex_join_pushdown_enabled", "false")
+                .build();
+        assertJoinPushdownCorrectness(
+                legacyJoinPushdown,
+                () -> newTrinoTable("test_char_legacy_join_collate_pushdown_correctness", "(k integer, v char(10))"),
+                charPushdownValues());
     }
 
     private static Session withCollatePushdown(Session session)
