@@ -52,9 +52,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.BiConsumer;
-import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
+import static io.airlift.bytecode.Access.PRIVATE;
 import static io.airlift.bytecode.Access.PUBLIC;
 import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.Parameter.arg;
@@ -83,17 +83,18 @@ import static io.trino.sql.gen.BytecodeUtils.fitsJitCompilableMethod;
  * checked channel feeds an argument that is not nullable, so its null rows are skipped.
  * <pre>
  * if (every block is a value block) {
- *     if (a null checked channel has a validity bitmap) {
- *         for (position) { if (every null checked value is valid) { evaluate(position) } }
+ *     if (a null checked block may have nulls) {
+ *         return flatNullable(...); // for (position) { if (every null checked value is valid) { evaluate(position) } }
  *     }
- *     else {
- *         for (position) { evaluate(position) }
- *     }
+ *     return flatNonNull(...); // for (position) { evaluate(position) }
  * }
- * else {
- *     the same two loops, reading each channel at its value block position
+ * if (a null checked block may have nulls) {
+ *     return mappedNullable(...); // the flatNullable loop, reading each channel at its value block position
  * }
+ * return mappedNonNull(...); // the flatNonNull loop, reading each channel at its value block position
  * </pre>
+ * Each loop is a method of its own. The JIT compiles all the hot loops of a method together, and a loop
+ * is slower when pages of different shapes make it share the compiled method with another one.
  */
 final class ColumnarFilterLoopGenerator
 {
@@ -318,105 +319,156 @@ final class ColumnarFilterLoopGenerator
             BiConsumer<Scope, BytecodeBlock> setup,
             RowEvaluator evaluator)
     {
-        Parameter session = arg("session", ConnectorSession.class);
-        Parameter outputPositions = arg("outputPositions", int[].class);
-        Parameter activePositions = arg("activePositions", int[].class);
-        Parameter offset = arg("offset", int.class);
-        Parameter size = arg("size", int.class);
-        Parameter page = arg("page", SourcePage.class);
-
-        MethodDefinition method;
-        if (positionsList) {
-            method = classDefinition.declareMethod(a(PUBLIC), "filterPositionsList", type(int.class), ImmutableList.of(session, outputPositions, activePositions, offset, size, page));
-        }
-        else {
-            method = classDefinition.declareMethod(a(PUBLIC), "filterPositionsRange", type(int.class), ImmutableList.of(session, outputPositions, offset, size, page));
-        }
+        FilterParameters parameters = FilterParameters.create(positionsList);
+        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), parameters.methodName(), type(int.class), parameters.all());
         Scope scope = method.getScope();
         BytecodeBlock body = method.getBody();
 
         for (InputChannel channel : channels) {
-            declareChannelVariables(channel, page, scope, body);
+            declareBlockVariable(channel, parameters.page(), scope, body);
+        }
+
+        // Value blocks are read at the row position. Dictionary and run-length encoded blocks are read at the position of the row in the value block.
+        body.append(new IfStatement()
+                .condition(allBlocksFlat(channels, scope))
+                .ifTrue(generateAndCallLoopMethods(classDefinition, method, parameters, false, channels, setup, evaluator))
+                .ifFalse(generateAndCallLoopMethods(classDefinition, method, parameters, true, channels, setup, evaluator)));
+        checkMethodSize(body, scope);
+    }
+
+    private static BytecodeNode generateAndCallLoopMethods(
+            ClassDefinition classDefinition,
+            MethodDefinition caller,
+            FilterParameters parameters,
+            boolean mapped,
+            List<InputChannel> channels,
+            BiConsumer<Scope, BytecodeBlock> setup,
+            RowEvaluator evaluator)
+    {
+        MethodDefinition nonNullLoop = generateLoopMethod(classDefinition, parameters, mapped, false, channels, setup, evaluator);
+        BytecodeNode callNonNullLoop = caller.getThis().invoke(nonNullLoop, parameters.all()).ret();
+        Optional<BytecodeExpression> mayHaveNull = mayHaveNull(channels, caller.getScope());
+        if (mayHaveNull.isEmpty()) {
+            return callNonNullLoop;
+        }
+        MethodDefinition nullableLoop = generateLoopMethod(classDefinition, parameters, mapped, true, channels, setup, evaluator);
+        return new IfStatement()
+                .condition(mayHaveNull.get())
+                .ifTrue(caller.getThis().invoke(nullableLoop, parameters.all()).ret())
+                .ifFalse(callNonNullLoop);
+    }
+
+    private static MethodDefinition generateLoopMethod(
+            ClassDefinition classDefinition,
+            FilterParameters parameters,
+            boolean mapped,
+            boolean nullable,
+            List<InputChannel> channels,
+            BiConsumer<Scope, BytecodeBlock> setup,
+            RowEvaluator evaluator)
+    {
+        String name = parameters.methodName() + (mapped ? "Mapped" : "Flat") + (nullable ? "Nullable" : "NonNull");
+        MethodDefinition method = classDefinition.declareMethod(a(PRIVATE), name, type(int.class), parameters.all());
+        Scope scope = method.getScope();
+        BytecodeBlock body = method.getBody();
+
+        for (InputChannel channel : channels) {
+            declareBlockVariable(channel, parameters.page(), scope, body);
+            declareValueVariables(channel, nullable, scope, body);
+            if (mapped) {
+                declarePositionMapping(channel, nullable, scope, body);
+            }
         }
         setup.accept(scope, body);
 
         Variable outputPositionsCount = scope.declareVariable("outputPositionsCount", body, constantInt(0));
-        Variable end = scope.declareVariable("end", body, add(offset, size));
+        Variable end = scope.declareVariable("end", body, add(parameters.offset(), parameters.size()));
         Variable position = scope.declareVariable(int.class, "position");
         Variable result = scope.declareVariable(boolean.class, "result");
 
-        Variable loopVariable;
-        Supplier<BytecodeBlock> rowStart;
-        if (positionsList) {
-            Variable index = scope.declareVariable(int.class, "index");
-            loopVariable = index;
-            rowStart = () -> new BytecodeBlock().append(position.set(activePositions.getElement(index)));
+        Variable loopVariable = position;
+        BytecodeBlock loopBody = new BytecodeBlock();
+        if (parameters.activePositions().isPresent()) {
+            loopVariable = scope.declareVariable(int.class, "index");
+            loopBody.append(position.set(parameters.activePositions().get().getElement(loopVariable)));
+        }
+        if (mapped) {
+            for (InputChannel channel : channels) {
+                loopBody.append(setValuePosition(channel, scope, position));
+            }
+        }
+
+        RowAccess row = new RowAccess(scope, channels, position, mapped);
+        BytecodeBlock evaluateAndRecord = new BytecodeBlock()
+                .append(evaluator.evaluate(scope, row, result))
+                .append(updateOutputPositions(result, position, parameters.outputPositions(), outputPositionsCount));
+        if (nullable) {
+            loopBody.append(new IfStatement()
+                    .condition(rowValid(channels, scope, row))
+                    .ifTrue(evaluateAndRecord));
         }
         else {
-            loopVariable = position;
-            rowStart = BytecodeBlock::new;
+            loopBody.append(evaluateAndRecord);
         }
 
-        // Value blocks are read at the row position
-        RowAccess flatRow = new RowAccess(scope, channels, position, false);
-        BytecodeBlock flatLoops = new BytecodeBlock();
-        appendLoops(
-                flatLoops,
-                anyValidityPresent(channels, scope),
-                () -> rowValid(channels, scope, flatRow),
-                rowStart,
-                () -> new BytecodeBlock()
-                        .append(evaluator.evaluate(scope, flatRow, result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount)),
-                loopVariable,
-                offset,
-                end);
-
-        // Dictionary and run-length encoded blocks are read at the position of the row in the value block
-        RowAccess mappedRow = new RowAccess(scope, channels, position, true);
-        BytecodeBlock mappedLoops = new BytecodeBlock();
-        for (InputChannel channel : channels) {
-            mappedLoops.append(setPositionMapping(channel, scope));
-        }
-        appendLoops(
-                mappedLoops,
-                anyValidityPresent(channels, scope),
-                () -> rowValid(channels, scope, mappedRow),
-                () -> {
-                    BytecodeBlock block = rowStart.get();
-                    for (InputChannel channel : channels) {
-                        block.append(setValuePosition(channel, scope, position));
-                    }
-                    return block;
-                },
-                () -> new BytecodeBlock()
-                        .append(evaluator.evaluate(scope, mappedRow, result))
-                        .append(updateOutputPositions(result, position, outputPositions, outputPositionsCount)),
-                loopVariable,
-                offset,
-                end);
-
-        body.append(new IfStatement()
-                .condition(allBlocksFlat(channels, scope))
-                .ifTrue(flatLoops)
-                .ifFalse(mappedLoops));
+        body.append(new ForLoop(name)
+                .initialize(loopVariable.set(parameters.offset()))
+                .condition(lessThan(loopVariable, end))
+                .update(loopVariable.increment())
+                .body(loopBody));
         body.append(outputPositionsCount.ret());
+        checkMethodSize(body, scope);
+        return method;
+    }
 
-        // Fall back to row-wise evaluation when the generated method is too large to JIT compile or define
+    // Fall back to row-wise evaluation when a generated method is too large to JIT compile or define
+    private static void checkMethodSize(BytecodeBlock body, Scope scope)
+    {
         if (!fitsJitCompilableMethod(body, scope)) {
             throw new FilterMethodTooLargeException();
         }
     }
 
-    private static void declareChannelVariables(InputChannel channel, Parameter page, Scope scope, BytecodeBlock body)
+    private record FilterParameters(Parameter session, Parameter outputPositions, Optional<Parameter> activePositions, Parameter offset, Parameter size, Parameter page)
+    {
+        static FilterParameters create(boolean positionsList)
+        {
+            return new FilterParameters(
+                    arg("session", ConnectorSession.class),
+                    arg("outputPositions", int[].class),
+                    positionsList ? Optional.of(arg("activePositions", int[].class)) : Optional.empty(),
+                    arg("offset", int.class),
+                    arg("size", int.class),
+                    arg("page", SourcePage.class));
+        }
+
+        String methodName()
+        {
+            return activePositions.isPresent() ? "filterPositionsList" : "filterPositionsRange";
+        }
+
+        List<Parameter> all()
+        {
+            ImmutableList.Builder<Parameter> parameters = ImmutableList.builder();
+            parameters.add(session, outputPositions);
+            activePositions.ifPresent(parameters::add);
+            return parameters.add(offset, size, page).build();
+        }
+    }
+
+    private static void declareBlockVariable(InputChannel channel, Parameter page, Scope scope, BytecodeBlock body)
+    {
+        scope.declareVariable("block_" + channel.field(), body, page.invoke("getBlock", Block.class, constantInt(channel.field())));
+    }
+
+    private static void declareValueVariables(InputChannel channel, boolean nullable, Scope scope, BytecodeBlock body)
     {
         int field = channel.field();
         Class<? extends ValueBlock> valueBlockClass = channel.valueBlockClass();
-        Variable block = scope.declareVariable("block_" + field, body, page.invoke("getBlock", Block.class, constantInt(field)));
         Variable valueBlock = scope.declareVariable(
                 "valueBlock_" + field,
                 body,
-                block.invoke("getUnderlyingValueBlock", ValueBlock.class).cast(valueBlockClass));
+                scope.getVariable("block_" + field).invoke("getUnderlyingValueBlock", ValueBlock.class).cast(valueBlockClass));
 
         Optional<RawBlockKind> rawBlockKind = channel.rawBlockKind();
         if (rawBlockKind.isPresent()) {
@@ -424,7 +476,7 @@ final class ColumnarFilterLoopGenerator
             scope.declareVariable("valuesOffset_" + field, body, valueBlock.invoke("getRawValuesOffset", int.class));
             scope.declareVariable("validity_" + field, body, valueBlock.invoke("getRawValueIsValid", long[].class));
         }
-        else if (channel.nullChecked()) {
+        else if (nullable && channel.nullChecked()) {
             Variable bitmap = scope.declareVariable(
                     "bitmap_" + field,
                     body,
@@ -442,22 +494,19 @@ final class ColumnarFilterLoopGenerator
                             .append(validity.set(bitmap.invoke("getRawWords", long[].class)))
                             .append(validityOffset.set(bitmap.invoke("getRawBitOffset", int.class)))));
         }
-        scope.declareVariable(int[].class, "ids_" + field);
-        scope.declareVariable(int.class, "idsOffset_" + field);
-        scope.declareVariable(int.class, "positionMask_" + field);
-        scope.declareVariable(int.class, "valuePosition_" + field);
     }
 
-    private static BytecodeNode setPositionMapping(InputChannel channel, Scope scope)
+    private static void declarePositionMapping(InputChannel channel, boolean nullable, Scope scope, BytecodeBlock body)
     {
         int field = channel.field();
         Variable block = scope.getVariable("block_" + field);
-        Variable ids = scope.getVariable("ids_" + field);
-        Variable idsOffset = scope.getVariable("idsOffset_" + field);
-        Variable positionMask = scope.getVariable("positionMask_" + field);
+        Variable ids = scope.declareVariable(int[].class, "ids_" + field);
+        Variable idsOffset = scope.declareVariable(int.class, "idsOffset_" + field);
+        Variable positionMask = scope.declareVariable(int.class, "positionMask_" + field);
+        scope.declareVariable(int.class, "valuePosition_" + field);
         // The mask keeps the row position for a value block and zeroes it for a run-length encoded block
         BytecodeBlock runLengthEncoded = new BytecodeBlock().append(positionMask.set(constantInt(0)));
-        if (channel.nullChecked()) {
+        if (nullable && channel.nullChecked()) {
             // A null run-length encoded value has no matching rows, and a non-null one needs no row checks
             Variable validity = scope.getVariable("validity_" + field);
             runLengthEncoded.append(new IfStatement()
@@ -467,7 +516,7 @@ final class ColumnarFilterLoopGenerator
                             .ifTrue(validity.set(constantNull(long[].class)))
                             .ifFalse(constantInt(0).ret())));
         }
-        return new IfStatement()
+        body.append(new IfStatement()
                 .condition(block.instanceOf(DictionaryBlock.class))
                 .ifTrue(new BytecodeBlock()
                         .append(ids.set(block.cast(DictionaryBlock.class).invoke("getRawIds", int[].class)))
@@ -479,7 +528,7 @@ final class ColumnarFilterLoopGenerator
                         .append(new IfStatement()
                                 .condition(block.instanceOf(ValueBlock.class))
                                 .ifTrue(positionMask.set(constantInt(-1)))
-                                .ifFalse(runLengthEncoded)));
+                                .ifFalse(runLengthEncoded))));
     }
 
     private static BytecodeNode setValuePosition(InputChannel channel, Scope scope, Variable position)
@@ -511,19 +560,16 @@ final class ColumnarFilterLoopGenerator
     }
 
     // Empty when no channel is null checked
-    private static Optional<BytecodeExpression> anyValidityPresent(List<InputChannel> channels, Scope scope)
+    private static Optional<BytecodeExpression> mayHaveNull(List<InputChannel> channels, Scope scope)
     {
         return channels.stream()
                 .filter(InputChannel::nullChecked)
-                .map(channel -> isNotNull(scope.getVariable("validity_" + channel.field())))
+                .map(channel -> scope.getVariable("block_" + channel.field()).invoke("mayHaveNull", boolean.class))
                 .reduce((left, right) -> or(left, right));
     }
 
     private static BytecodeExpression rowValid(List<InputChannel> channels, Scope scope, RowAccess row)
     {
-        long nullCheckedChannels = channels.stream()
-                .filter(InputChannel::nullChecked)
-                .count();
         BytecodeExpression condition = constantTrue();
         for (InputChannel channel : channels) {
             if (!channel.nullChecked()) {
@@ -532,45 +578,8 @@ final class ColumnarFilterLoopGenerator
             int field = channel.field();
             Variable validity = scope.getVariable("validity_" + field);
             BytecodeExpression valid = invokeStatic(Bitmap.class, "isSet", boolean.class, validity, channel.validityOffset(scope), row.valuePosition(field));
-            // A single null checked channel reaches the nullable loop only with a validity bitmap
-            if (nullCheckedChannels > 1) {
-                valid = or(isNull(validity), valid);
-            }
-            condition = and(condition, valid);
+            condition = and(condition, or(isNull(validity), valid));
         }
         return condition;
-    }
-
-    private static void appendLoops(
-            BytecodeBlock target,
-            Optional<BytecodeExpression> mayHaveNull,
-            Supplier<BytecodeExpression> rowValid,
-            Supplier<BytecodeBlock> rowStart,
-            Supplier<BytecodeBlock> evaluateAndRecord,
-            Variable loopVariable,
-            Parameter offset,
-            Variable end)
-    {
-        ForLoop nonNullLoop = new ForLoop("non-null loop")
-                .initialize(loopVariable.set(offset))
-                .condition(lessThan(loopVariable, end))
-                .update(loopVariable.increment())
-                .body(rowStart.get()
-                        .append(evaluateAndRecord.get()));
-        if (mayHaveNull.isEmpty()) {
-            target.append(nonNullLoop);
-            return;
-        }
-        target.append(new IfStatement()
-                .condition(mayHaveNull.get())
-                .ifTrue(new ForLoop("nullable loop")
-                        .initialize(loopVariable.set(offset))
-                        .condition(lessThan(loopVariable, end))
-                        .update(loopVariable.increment())
-                        .body(rowStart.get()
-                                .append(new IfStatement()
-                                        .condition(rowValid.get())
-                                        .ifTrue(evaluateAndRecord.get()))))
-                .ifFalse(nonNullLoop));
     }
 }
