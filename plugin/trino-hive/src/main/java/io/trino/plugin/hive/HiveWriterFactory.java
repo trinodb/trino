@@ -75,6 +75,8 @@ import static io.trino.plugin.hive.HiveErrorCode.HIVE_PARTITION_SCHEMA_MISMATCH;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_PATH_ALREADY_EXISTS;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_TABLE_READ_ONLY;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_UNSUPPORTED_FORMAT;
+import static io.trino.plugin.hive.HivePageSourceProvider.ORIGINAL_TRANSACTION_CHANNEL;
+import static io.trino.plugin.hive.HivePageSourceProvider.ROW_ID_CHANNEL;
 import static io.trino.plugin.hive.HiveSessionProperties.getInsertExistingPartitionsBehavior;
 import static io.trino.plugin.hive.HiveSessionProperties.getTimestampPrecision;
 import static io.trino.plugin.hive.LocationHandle.WriteMode.DIRECT_TO_TARGET_EXISTING_DIRECTORY;
@@ -141,7 +143,6 @@ public class HiveWriterFactory
     private final OptionalInt bucketCount;
     private final List<SortingColumn> sortedBy;
     private final HiveWriterStats hiveWriterStats;
-    private final Optional<Type> rowType;
     private final Optional<HiveType> hiveRowtype;
 
     public HiveWriterFactory(
@@ -213,11 +214,9 @@ public class HiveWriterFactory
                     .filter(column -> !column.isPartitionKey())
                     .map(column -> new RowType.Field(Optional.of(column.getName()), column.getType()))
                     .collect(toImmutableList()));
-            this.rowType = Optional.of(mergeRowType);
             this.hiveRowtype = Optional.of(toHiveType(mergeRowType));
         }
         else {
-            this.rowType = Optional.empty();
             this.hiveRowtype = Optional.empty();
         }
         this.partitionColumnNames = partitionColumnNames.build();
@@ -550,12 +549,12 @@ public class HiveWriterFactory
     {
         Location parentPath = setSchemeToFileIfAbsent(path.parentDirectory());
         Location tempFilePath = parentPath.appendPath(".tmp-sort." + path.fileName());
-        // The ORC columns are: operation, originalTransaction, bucket, rowId, row
+        // The columns are: originalTransaction, bucket, rowId
         // The deleted rows should be sorted by originalTransaction, then by rowId
-        List<Integer> sortFields = ImmutableList.of(1, 3);
+        List<Integer> sortFields = ImmutableList.of(ORIGINAL_TRANSACTION_CHANNEL, ROW_ID_CHANNEL);
         List<SortOrder> sortOrders = ImmutableList.of(ASC_NULLS_FIRST, ASC_NULLS_FIRST);
         // The types are indexed by sortField in the SortFileWriter stack
-        List<Type> types = ImmutableList.of(INTEGER, BIGINT, INTEGER, BIGINT, BIGINT, rowType.get());
+        List<Type> types = ImmutableList.of(BIGINT, INTEGER, BIGINT);
 
         return new SortingFileWriter(
                 fileSystem,
