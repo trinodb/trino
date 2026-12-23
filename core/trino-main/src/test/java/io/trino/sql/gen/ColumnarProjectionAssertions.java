@@ -26,6 +26,7 @@ import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.ErrorCodeSupplier;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
@@ -35,6 +36,7 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.columnar.PageFilterEvaluator;
+import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions;
@@ -65,6 +67,7 @@ import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 /**
  * Asserts that the columnar projection of an expression produces the result of the generated row evaluation
@@ -80,22 +83,32 @@ public final class ColumnarProjectionAssertions
     private final TestingFunctionResolution functions;
     private final PageFunctionCompiler compiler;
     private final Session session;
+    private final boolean vectorizedExpressionsEnabled;
 
     public ColumnarProjectionAssertions(TestingFunctionResolution functions)
     {
-        this(functions, TEST_SESSION);
+        this(functions, TEST_SESSION, false);
     }
 
-    private ColumnarProjectionAssertions(TestingFunctionResolution functions, Session session)
+    private ColumnarProjectionAssertions(TestingFunctionResolution functions, Session session, boolean vectorizedExpressionsEnabled)
     {
         this.functions = requireNonNull(functions, "functions is null");
         this.compiler = functions.getPageFunctionCompiler();
         this.session = requireNonNull(session, "session is null");
+        this.vectorizedExpressionsEnabled = vectorizedExpressionsEnabled;
     }
 
     public ColumnarProjectionAssertions withSession(Session session)
     {
-        return new ColumnarProjectionAssertions(functions, session);
+        return new ColumnarProjectionAssertions(functions, session, vectorizedExpressionsEnabled);
+    }
+
+    /**
+     * Returns assertions that compile with vectorized expressions enabled, and require the columnar projection to be a tile projection.
+     */
+    public ColumnarProjectionAssertions withVectorizedExpressions()
+    {
+        return new ColumnarProjectionAssertions(functions, session, true);
     }
 
     /**
@@ -152,6 +165,25 @@ public final class ColumnarProjectionAssertions
         assertEquivalent(expression, inputList, ImmutableList.of(
                 Optional.of(invalid.negate()),
                 Optional.of(position -> !invalid.test(position) && position % 2 == 0)));
+    }
+
+    /**
+     * Asserts that the columnar projection fails with the error code and message of the generated row evaluation.
+     */
+    public void assertSameFailure(Expression expression, Input... inputs)
+    {
+        List<Input> inputList = ImmutableList.copyOf(inputs);
+        Page page = page(inputList, Encoding.FLAT);
+        PageProjection columnar = compileColumnar(expression, inputList);
+        PageProjection generated = compileGenerated(expression, inputList);
+
+        TrinoException expected = catchThrowableOfType(
+                TrinoException.class,
+                () -> process(generated, expression.type(), page, Optional.empty(), page.getPositionCount()));
+        assertThat(expected).isNotNull();
+        assertTrinoExceptionThrownBy(() -> process(columnar, expression.type(), page, Optional.empty(), page.getPositionCount()))
+                .hasErrorCode(expected::getErrorCode)
+                .hasMessage(expected.getMessage());
     }
 
     /**
@@ -236,10 +268,8 @@ public final class ColumnarProjectionAssertions
             Page page = page(inputs, encoding);
             for (Optional<IntPredicate> filter : filters) {
                 for (int batchSize : new int[] {1, 2, positionCount}) {
-                    PageProjection columnar = compile(expression, inputs, true);
-                    assertThat(columnar).isNotInstanceOf(GeneratedPageProjection.class);
-                    PageProjection generated = compile(expression, inputs, false);
-                    assertThat(generated).isInstanceOf(GeneratedPageProjection.class);
+                    PageProjection columnar = compileColumnar(expression, inputs);
+                    PageProjection generated = compileGenerated(expression, inputs);
 
                     Block expected = process(generated, expression.type(), page, filter, batchSize);
                     Block actual = process(columnar, expression.type(), page, filter, batchSize);
@@ -249,6 +279,25 @@ public final class ColumnarProjectionAssertions
         }
     }
 
+    private PageProjection compileColumnar(Expression expression, List<Input> inputs)
+    {
+        PageProjection projection = compile(expression, inputs, true);
+        if (vectorizedExpressionsEnabled) {
+            assertThat(projection).isInstanceOf(TilePageProjection.class);
+        }
+        else {
+            assertThat(projection).isNotInstanceOf(GeneratedPageProjection.class);
+        }
+        return projection;
+    }
+
+    private PageProjection compileGenerated(Expression expression, List<Input> inputs)
+    {
+        PageProjection projection = compile(expression, inputs, false);
+        assertThat(projection).isInstanceOf(GeneratedPageProjection.class);
+        return projection;
+    }
+
     private PageProjection compile(Expression expression, List<Input> inputs, boolean preferColumnar)
     {
         ImmutableMap.Builder<Symbol, Integer> layout = ImmutableMap.builder();
@@ -256,7 +305,7 @@ public final class ColumnarProjectionAssertions
             Input input = inputs.get(channel);
             layout.put(new Symbol(input.type(), input.name()), channel);
         }
-        return compiler.compileProjection(expression, layout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), preferColumnar).get();
+        return compiler.compileProjection(expression, layout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), preferColumnar, vectorizedExpressionsEnabled).get();
     }
 
     private Block process(PageProjection projection, Type type, Page page, Optional<IntPredicate> filter, int batchSize)

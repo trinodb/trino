@@ -343,6 +343,7 @@ import static io.trino.SystemSessionProperties.isFlatSortBufferEnabled;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
+import static io.trino.SystemSessionProperties.isVectorizedExpressionsEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
@@ -2162,6 +2163,7 @@ public class LocalExecutionPlanner
                 boolean columnarFilterEvaluationEnabled = isColumnarFilterEvaluationEnabled(session);
                 boolean filterReorderingEnabled = isAdaptiveFilterReorderingEnabled(session);
                 boolean columnarProjectionEnabled = isColumnarProjectionEnabled(session);
+                boolean vectorizedExpressionsEnabled = isVectorizedExpressionsEnabled(session);
                 Optional<DynamicPageFilter> dynamicPageFilterFactory = Optional.empty();
                 if (dynamicFilter != DynamicFilter.EMPTY && isEnableDynamicRowFiltering(session)) {
                     dynamicPageFilterFactory = Optional.of(new DynamicPageFilter(
@@ -2177,6 +2179,7 @@ public class LocalExecutionPlanner
                         columnarFilterEvaluationEnabled,
                         filterReorderingEnabled,
                         columnarProjectionEnabled,
+                        vectorizedExpressionsEnabled,
                         staticFilters,
                         dynamicPageFilterFactory,
                         projections,

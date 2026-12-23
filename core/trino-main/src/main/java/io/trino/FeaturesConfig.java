@@ -128,6 +128,7 @@ public class FeaturesConfig
 
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean columnarProjectionEnabled = true;
+    private boolean vectorizedExpressionsEnabled;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
 
@@ -551,6 +552,19 @@ public class FeaturesConfig
     public FeaturesConfig setColumnarProjectionEnabled(boolean columnarProjectionEnabled)
     {
         this.columnarProjectionEnabled = columnarProjectionEnabled;
+        return this;
+    }
+
+    public boolean isVectorizedExpressionsEnabled()
+    {
+        return vectorizedExpressionsEnabled;
+    }
+
+    @Config("experimental.vectorized-expressions.enabled")
+    @ConfigDescription("Evaluates supported projections one operation at a time over batches of rows; requires columnar projections")
+    public FeaturesConfig setVectorizedExpressionsEnabled(boolean vectorizedExpressionsEnabled)
+    {
+        this.vectorizedExpressionsEnabled = vectorizedExpressionsEnabled;
         return this;
     }
 

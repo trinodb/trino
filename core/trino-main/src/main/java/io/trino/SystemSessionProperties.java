@@ -227,6 +227,7 @@ public final class SystemSessionProperties
     public static final String CLOSE_IDLE_WRITERS_TRIGGER_DURATION = "close_idle_writers_trigger_duration";
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
     public static final String COLUMNAR_PROJECTION_ENABLED = "columnar_projection_enabled";
+    public static final String VECTORIZED_EXPRESSIONS_ENABLED = "vectorized_expressions_enabled";
     public static final String ADAPTIVE_FILTER_REORDERING_ENABLED = "adaptive_filter_reordering_enabled";
     public static final String FLAT_SORT_BUFFER_ENABLED = "flat_sort_buffer_enabled";
     public static final String SPOOLING_ENABLED = "spooling_enabled";
@@ -1164,6 +1165,11 @@ public final class SystemSessionProperties
                         COLUMNAR_PROJECTION_ENABLED,
                         "Enables columnar evaluation of projections",
                         featuresConfig.isColumnarProjectionEnabled(),
+                        false),
+                booleanProperty(
+                        VECTORIZED_EXPRESSIONS_ENABLED,
+                        "Evaluates supported projections one operation at a time over batches of rows; requires columnar projections",
+                        featuresConfig.isVectorizedExpressionsEnabled(),
                         false),
                 booleanProperty(
                         ADAPTIVE_FILTER_REORDERING_ENABLED,
@@ -2117,6 +2123,11 @@ public final class SystemSessionProperties
     public static boolean isColumnarProjectionEnabled(Session session)
     {
         return session.getSystemProperty(COLUMNAR_PROJECTION_ENABLED, Boolean.class);
+    }
+
+    public static boolean isVectorizedExpressionsEnabled(Session session)
+    {
+        return session.getSystemProperty(VECTORIZED_EXPRESSIONS_ENABLED, Boolean.class);
     }
 
     public static boolean isAdaptiveFilterReorderingEnabled(Session session)
