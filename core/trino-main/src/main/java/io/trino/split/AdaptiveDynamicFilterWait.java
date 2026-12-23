@@ -62,6 +62,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  * whichever is longer, from split source creation.</li>
  * <li>{@link DynamicFilterWaitTier#CONNECTOR_BUDGET}: the connector budget from split source creation, as under the fixed policy.</li>
  * </ul>
+ * A filter whose tier the coordinator decides at runtime waits in its tier from the plan until the decision, and in
+ * the decided tier from then on.
  * A connector budget of zero opts out of waiting, and a budget of {@link Long#MAX_VALUE} waits until every filter resolves.
  * Under these rules the scan never waits less than under the fixed policy.
  */
@@ -128,8 +130,8 @@ final class AdaptiveDynamicFilterWait
     }
 
     /**
-     * The future completes when a pending filter resolves or the nearest deadline passes, and is canceled once
-     * the split source closes.
+     * The future completes when a pending filter resolves, its tier is decided, or the nearest deadline passes, and is
+     * canceled once the split source closes.
      */
     @Override
     public synchronized Optional<CompletableFuture<Void>> nextWait()
@@ -170,7 +172,10 @@ final class AdaptiveDynamicFilterWait
                 });
                 continue;
             }
-            RemainingWait remaining = remainingWait(filter.tier(), now);
+            // read the decision once, so that a decision made after this read still wakes the wait below
+            Optional<DynamicFilterWaitTier> decidedTier = decidedTier(filter);
+            DynamicFilterWaitTier effectiveTier = decidedTier.orElse(filter.tier());
+            RemainingWait remaining = remainingWait(effectiveTier, now);
             if (remaining.millis() <= 0) {
                 release(filter, remaining.limitedByMaxWait() ? ReleaseReason.MAX_WAIT : ReleaseReason.DEADLINE);
                 continue;
@@ -179,6 +184,10 @@ final class AdaptiveDynamicFilterWait
                 waitedByTier.merge(filter.tier(), 1L, Long::sum);
             }
             pendingFutures.add(filter.resolved());
+            if (decidedTier.isEmpty()) {
+                // the decision can move the deadline before the filter resolves
+                pendingFutures.add(filter.decided());
+            }
             minRemainingMillis = min(minRemainingMillis, remaining.millis());
         }
 
@@ -274,6 +283,14 @@ final class AdaptiveDynamicFilterWait
     static String releasedMetricName(ReleaseReason reason)
     {
         return RELEASED_METRIC_NAMES.get(reason);
+    }
+
+    /**
+     * The tier the coordinator decided for the filter, or empty until it decides.
+     */
+    private static Optional<DynamicFilterWaitTier> decidedTier(LazyDynamicFilter filter)
+    {
+        return filter.decided().isDone() ? Optional.of(getFutureValue(filter.decided())) : Optional.empty();
     }
 
     @GuardedBy("this")
