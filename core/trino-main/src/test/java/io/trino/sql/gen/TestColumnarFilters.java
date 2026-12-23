@@ -191,6 +191,7 @@ public class TestColumnarFilters
             .scalar(NullableReturnFunction.class)
             .scalar(ConnectorSessionFunction.class)
             .scalar(InstanceFactoryFunction.class)
+            .scalar(EveryOtherCallFunction.class)
             .scalar(CustomIsDistinctFrom.class)
             .scalar(FailOnSentinelFunction.class)
             .scalar(BlockPositionLessThanFunction.class)
@@ -536,6 +537,17 @@ public class TestColumnarFilters
                         && INTEGER.getInt(flat, position) <= INTEGER.getInt(dictionary, position)
                         && INTEGER.getInt(rle, position) < INTEGER.getInt(dictionary, position)
                         && DOUBLE.getDouble(doubles, position) > 0.0);
+    }
+
+    @Test
+    public void testNonDeterministicFilterOnRunLengthEncodedBlock()
+    {
+        // A filter that is not deterministic runs for every row, even when all rows hold the same value
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(INTEGER, "$col_0"), 0);
+        Page page = new Page(RunLengthEncodedBlock.create(INTEGER, 7L, 5));
+        Expression everyOtherCall = call(FUNCTION_RESOLUTION.resolveFunction("every_other_call", fromTypes(INTEGER)), new Reference(INTEGER, "$col_0"));
+        assertThat(evaluate(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, everyOtherCall, layout, COMPILER, false, false).orElseThrow(), page, positionsRange(0, 5)))
+                .containsExactly(0, 2, 4);
     }
 
     @Test
@@ -1570,6 +1582,19 @@ public class TestColumnarFilters
         public boolean isAnswerToUniverse(@SqlType(StandardTypes.INTEGER) long value)
         {
             return precomputed == value;
+        }
+    }
+
+    @ScalarFunction(value = "every_other_call", deterministic = false)
+    public static final class EveryOtherCallFunction
+    {
+        private boolean selected;
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public boolean everyOtherCall(@SqlType(StandardTypes.INTEGER) long value)
+        {
+            selected = !selected;
+            return selected;
         }
     }
 

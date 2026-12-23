@@ -19,7 +19,6 @@ import io.trino.operator.project.InputChannels;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
-import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.security.ConnectorIdentity;
@@ -80,38 +79,6 @@ public class TestDictionaryAwareColumnarFilter
     {
         Block block = createLongSequenceBlock(0, 100);
         testFilter(block, LongArrayBlock.class);
-    }
-
-    @ParameterizedTest
-    @MethodSource("io.trino.testing.DataProviders#trueFalse")
-    public void testRleBlock(boolean usePositionsList)
-    {
-        testRleBlock(true, usePositionsList);
-        testRleBlock(false, usePositionsList);
-    }
-
-    private static void testRleBlock(boolean filterRange, boolean usePositionsList)
-    {
-        DictionaryAwareColumnarFilter filter = createDictionaryAwareColumnarFilter(filterRange, LongArrayBlock.class);
-        RunLengthEncodedBlock match = (RunLengthEncodedBlock) RunLengthEncodedBlock.create(createLongSequenceBlock(4, 5), 100);
-        testFilter(filter, match, filterRange, usePositionsList);
-        RunLengthEncodedBlock noMatch = (RunLengthEncodedBlock) RunLengthEncodedBlock.create(createLongSequenceBlock(0, 1), 100);
-        testFilter(filter, noMatch, filterRange, usePositionsList);
-    }
-
-    @ParameterizedTest
-    @MethodSource("io.trino.testing.DataProviders#trueFalse")
-    public void testRleBlockWithFailure(boolean usePositionsList)
-    {
-        DictionaryAwareColumnarFilter filter = createDictionaryAwareColumnarFilter(true, LongArrayBlock.class);
-        RunLengthEncodedBlock fail = (RunLengthEncodedBlock) RunLengthEncodedBlock.create(createLongSequenceBlock(-10, -9), 100);
-        assertThatThrownBy(() -> testFilter(filter, fail, true, usePositionsList))
-                .isInstanceOf(NegativeValueException.class)
-                .hasMessage("value is negative: -10");
-        // a repeat of the same value block reports the same failure
-        assertThatThrownBy(() -> testFilter(filter, fail, true, usePositionsList))
-                .isInstanceOf(NegativeValueException.class)
-                .hasMessage("value is negative: -10");
     }
 
     @Test
