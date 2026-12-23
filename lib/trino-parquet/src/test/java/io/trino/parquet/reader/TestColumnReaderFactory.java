@@ -18,10 +18,13 @@ import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.flat.FlatColumnReader;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.unknownType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,5 +58,26 @@ public class TestColumnReaderFactory
                 new ColumnDescriptor(new String[] {"topLevelRequiredPrimitiveField test"}, primitiveType, 0, 0),
                 0);
         assertThat(columnReaderFactory.create(topLevelRequiredPrimitiveField, newSimpleAggregatedMemoryContext())).isInstanceOf(FlatColumnReader.class);
+    }
+
+    @Test
+    public void testUnknownLogicalTypeFields()
+    {
+        ColumnReaderFactory columnReaderFactory = new ColumnReaderFactory(UTC, ParquetReaderOptions.defaultOptions());
+        PrimitiveType primitiveType = Types.optional(INT32).as(unknownType()).named("test");
+
+        PrimitiveField flatField = new PrimitiveField(
+                VARCHAR,
+                false,
+                new ColumnDescriptor(new String[] {"test"}, primitiveType, 0, 1),
+                0);
+        assertThat(columnReaderFactory.create(flatField, newSimpleAggregatedMemoryContext())).isInstanceOf(NullOnlyColumnReader.class);
+
+        PrimitiveField nestedField = new PrimitiveField(
+                INTEGER,
+                false,
+                new ColumnDescriptor(new String[] {"struct", "test"}, primitiveType, 0, 2),
+                0);
+        assertThat(columnReaderFactory.create(nestedField, newSimpleAggregatedMemoryContext())).isInstanceOf(NestedColumnReader.class);
     }
 }
