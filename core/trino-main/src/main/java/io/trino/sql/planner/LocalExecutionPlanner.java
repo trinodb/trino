@@ -4009,7 +4009,9 @@ public class LocalExecutionPlanner
                         inputArgumentChannels,
                         inputOrderByChannels,
                         sortOrders,
-                        pagesIndexFactory);
+                        pagesIndexFactory,
+                        isFlatSortBufferEnabled(session),
+                        flatSortCodecCompiler);
             }
 
             List<Type> intermediateTypes = aggregationImplementation.getAccumulatorStateDescriptors().stream()
