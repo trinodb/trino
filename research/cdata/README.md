@@ -8,6 +8,7 @@ One Trino plugin (`plugin/trino-cdata`) for any CData JDBC driver, one catalog p
 | [inventory.md](inventory.md) | All 246 drivers of the CData JDBC catalog with their status. Generated |
 | [compatibility.md](compatibility.md) | Feasibility, compatibility matrix, limitations, licensing |
 | [roadmap.md](roadmap.md) | What is done, what is next, exit criteria per status |
+| [expansion-architecture.md](expansion-architecture.md) | Earlier review of the connector and plan to cover more drivers, with [connector-matrix.md](connector-matrix.md) and [implementation-prompt.md](implementation-prompt.md) |
 | [validation/](validation/) | Reports of `make validate`, one per catalog |
 | [Registry](../../plugin/trino-cdata/registry/README.md) | `drivers.json`, its fields and status definitions |
 
