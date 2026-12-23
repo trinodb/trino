@@ -248,6 +248,22 @@ public class BenchmarkColumnarFilter
                         new Reference(type, COL_0));
             }
         },
+        BOOLEAN_VALUE_OR_FALSE {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return new Coalesce(new Reference(type, COL_0), new Constant(BOOLEAN, false));
+            }
+        },
+        NOT_BOOLEAN_VALUE_OR_FALSE {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return call(
+                        FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)),
+                        BOOLEAN_VALUE_OR_FALSE.getExpression(type));
+            }
+        },
         AND_ROW_WISE_LAST {
             @Override
             Expression getExpression(Type type)
@@ -283,7 +299,7 @@ public class BenchmarkColumnarFilter
         boolean readsBooleanColumn()
         {
             // these filters read a BOOLEAN column whatever the dataType
-            return this == BOOLEAN_VALUE || this == NOT_BOOLEAN_VALUE;
+            return this == BOOLEAN_VALUE || this == NOT_BOOLEAN_VALUE || this == BOOLEAN_VALUE_OR_FALSE || this == NOT_BOOLEAN_VALUE_OR_FALSE;
         }
 
         private static Expression rowWiseTerm(Type type)
