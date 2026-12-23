@@ -56,6 +56,7 @@ import jakarta.annotation.Nullable;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.ByteArrayOutputStream;
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
@@ -108,7 +109,7 @@ import static java.util.UUID.randomUUID;
  * Only metadata, protocol, transaction and log tail entries are held in memory.
  * Add and remove entries of the last checkpoint are copied to the new file as they are read,
  * skipping files that a later commit touched.
- * V2 checkpoints are the exception: their add and remove entries are all held in memory, to sort them over the sidecar files.
+ * V2 checkpoints sorted by partition are the exception: their add and remove entries are all held in memory, to sort them over the sidecar files.
  */
 public class CheckpointWriterManager
 {
@@ -125,6 +126,7 @@ public class CheckpointWriterManager
     private final Executor executorService;
     private final int checkpointProcessingParallelism;
     private final long checkpointSidecarMaxEntries;
+    private final boolean checkpointSidecarSortByPartitionEnabled;
 
     @Inject
     public CheckpointWriterManager(
@@ -173,6 +175,7 @@ public class CheckpointWriterManager
         this.executorService = requireNonNull(executorService, "ExecutorService is null");
         this.checkpointProcessingParallelism = deltaLakeConfig.getCheckpointProcessingParallelism();
         this.checkpointSidecarMaxEntries = deltaLakeConfig.getCheckpointSidecarMaxEntries();
+        this.checkpointSidecarSortByPartitionEnabled = deltaLakeConfig.isCheckpointSidecarSortByPartitionEnabled();
     }
 
     public void writeCheckpoint(ConnectorSession session, TableSnapshot snapshot, Optional<DeltaLakeTableCredentials> tableCredentials)
@@ -242,17 +245,40 @@ public class CheckpointWriterManager
             CheckpointWriter checkpointWriter = checkpointWriterFactory.apply(session);
             LastCheckpoint newLastCheckpoint;
             if (isV2CheckpointEnabled(logTailEntries.metadataEntry(), logTailEntries.protocolEntry())) {
-                // Sorting the file entries over the sidecars requires all of them in memory
-                ImmutableSet.Builder<AddFileEntry> addFileEntries = ImmutableSet.builder();
-                ImmutableSet.Builder<RemoveFileEntry> removeFileEntries = ImmutableSet.builder();
-                readLastCheckpointFileEntries(session, snapshot, fileSystem, lastCheckpointMetadataAndProtocol, logTailEntries, checkpointReadExecutor, addFileEntries::add, removeFileEntries::add);
-                CheckpointEntries checkpointEntries = new CheckpointEntries(
-                        logTailEntries.metadataEntry(),
-                        logTailEntries.protocolEntry(),
-                        logTailEntries.transactionEntries(),
-                        addFileEntries.addAll(logTailEntries.addFileEntries()).build(),
-                        removeFileEntries.addAll(logTailEntries.removeFileEntries()).build());
-                newLastCheckpoint = writeV2Checkpoint(fileSystem, transactionLogDir, newCheckpointVersion, checkpointEntries, checkpointWriter);
+                Sidecars sidecars;
+                if (checkpointSidecarSortByPartitionEnabled) {
+                    // Sorting the file entries over the sidecars requires all of them in memory
+                    ImmutableSet.Builder<AddFileEntry> addFileEntries = ImmutableSet.builder();
+                    ImmutableSet.Builder<RemoveFileEntry> removeFileEntries = ImmutableSet.builder();
+                    readLastCheckpointFileEntries(session, snapshot, fileSystem, lastCheckpointMetadataAndProtocol, logTailEntries, checkpointReadExecutor, addFileEntries::add, removeFileEntries::add);
+                    CheckpointEntries checkpointEntries = new CheckpointEntries(
+                            logTailEntries.metadataEntry(),
+                            logTailEntries.protocolEntry(),
+                            logTailEntries.transactionEntries(),
+                            addFileEntries.addAll(logTailEntries.addFileEntries()).build(),
+                            removeFileEntries.addAll(logTailEntries.removeFileEntries()).build());
+                    sidecars = writeSortedSidecars(fileSystem, transactionLogDir, newCheckpointVersion, checkpointEntries, checkpointWriter);
+                }
+                else {
+                    try (StreamingSidecarWriter sidecarWriter = new StreamingSidecarWriter(
+                            fileSystem,
+                            transactionLogDir,
+                            newCheckpointVersion,
+                            logTailEntries.metadataEntry(),
+                            logTailEntries.protocolEntry(),
+                            checkpointWriter,
+                            checkpointSidecarMaxEntries)) {
+                        readLastCheckpointFileEntries(session, snapshot, fileSystem, lastCheckpointMetadataAndProtocol, logTailEntries, checkpointReadExecutor, sidecarWriter::writeAddFile, sidecarWriter::writeRemoveFile);
+                        for (AddFileEntry addFileEntry : logTailEntries.addFileEntries()) {
+                            sidecarWriter.writeAddFile(addFileEntry);
+                        }
+                        for (RemoveFileEntry removeFileEntry : logTailEntries.removeFileEntries()) {
+                            sidecarWriter.writeRemoveFile(removeFileEntry);
+                        }
+                        sidecars = sidecarWriter.finish();
+                    }
+                }
+                newLastCheckpoint = writeV2Checkpoint(fileSystem, transactionLogDir, newCheckpointVersion, logTailEntries, sidecars);
             }
             else {
                 Location targetFile = transactionLogDir.appendPath("%020d.checkpoint.parquet".formatted(newCheckpointVersion));
@@ -350,10 +376,132 @@ public class CheckpointWriterManager
     }
 
     /**
-     * Writes the add and remove file actions in sidecar files of at most {@code checkpointSidecarMaxEntries} entries each,
+     * The sidecar files of a V2 checkpoint, and the total number of add and remove entries they hold
+     */
+    private record Sidecars(List<SidecarEntry> entries, long fileEntryCount)
+    {
+        private Sidecars
+        {
+            entries = ImmutableList.copyOf(entries);
+        }
+    }
+
+    /**
+     * Writes add and remove entries to sidecar files as it receives them, starting a new file every {@code maxEntriesPerSidecar} entries.
+     * Closing the writer before calling finish discards the open file, but leaves the sidecars already written behind, as unreferenced files.
+     */
+    private static class StreamingSidecarWriter
+            implements Closeable
+    {
+        private final TrinoFileSystem fileSystem;
+        private final Location sidecarsDirectory;
+        private final long version;
+        private final MetadataEntry metadataEntry;
+        private final ProtocolEntry protocolEntry;
+        private final CheckpointWriter checkpointWriter;
+        private final long maxEntriesPerSidecar;
+        private final List<SidecarEntry> sidecarEntries = new ArrayList<>();
+        private long fileEntryCount;
+        @Nullable
+        private String currentName;
+        @Nullable
+        private CheckpointFileWriter currentWriter;
+
+        private StreamingSidecarWriter(
+                TrinoFileSystem fileSystem,
+                Location transactionLogDir,
+                long version,
+                MetadataEntry metadataEntry,
+                ProtocolEntry protocolEntry,
+                CheckpointWriter checkpointWriter,
+                long maxEntriesPerSidecar)
+        {
+            this.fileSystem = requireNonNull(fileSystem, "fileSystem is null");
+            this.sidecarsDirectory = transactionLogDir.appendPath(SIDECARS_DIRECTORY);
+            this.version = version;
+            this.metadataEntry = requireNonNull(metadataEntry, "metadataEntry is null");
+            this.protocolEntry = requireNonNull(protocolEntry, "protocolEntry is null");
+            this.checkpointWriter = requireNonNull(checkpointWriter, "checkpointWriter is null");
+            this.maxEntriesPerSidecar = maxEntriesPerSidecar;
+        }
+
+        public void writeAddFile(AddFileEntry addFileEntry)
+                throws IOException
+        {
+            openSidecarIfNeeded();
+            currentWriter.writeAddFile(addFileEntry);
+            entryWritten();
+        }
+
+        public void writeRemoveFile(RemoveFileEntry removeFileEntry)
+                throws IOException
+        {
+            openSidecarIfNeeded();
+            currentWriter.writeRemoveFile(removeFileEntry);
+            entryWritten();
+        }
+
+        /**
+         * Completes the last sidecar. Without any entry written, there are no sidecars.
+         */
+        public Sidecars finish()
+                throws IOException
+        {
+            if (currentWriter != null) {
+                finishSidecar();
+            }
+            return new Sidecars(sidecarEntries, fileEntryCount);
+        }
+
+        private void openSidecarIfNeeded()
+                throws IOException
+        {
+            if (currentWriter == null) {
+                // The total number of sidecars is not known yet, so unlike for sorted sidecars the name only has the part number
+                currentName = "%020d.checkpoint.%010d.%s.parquet".formatted(version, sidecarEntries.size() + 1, randomUUID());
+                currentWriter = checkpointWriter.createSidecarWriter(metadataEntry, protocolEntry, fileSystem.newOutputFile(sidecarsDirectory.appendPath(currentName)));
+            }
+        }
+
+        private void entryWritten()
+                throws IOException
+        {
+            fileEntryCount++;
+            if (currentWriter.getEntryCount() >= maxEntriesPerSidecar) {
+                finishSidecar();
+            }
+        }
+
+        private void finishSidecar()
+                throws IOException
+        {
+            currentWriter.finish();
+            currentWriter = null;
+            sidecarEntries.add(createSidecarEntry(fileSystem, sidecarsDirectory, currentName));
+        }
+
+        @Override
+        public void close()
+                throws IOException
+        {
+            if (currentWriter != null) {
+                currentWriter.close();
+            }
+        }
+    }
+
+    private static SidecarEntry createSidecarEntry(TrinoFileSystem fileSystem, Location sidecarsDirectory, String sidecarName)
+            throws IOException
+    {
+        TrinoInputFile sidecarFile = fileSystem.newInputFile(sidecarsDirectory.appendPath(sidecarName));
+        return new SidecarEntry(sidecarName, sidecarFile.length(), sidecarFile.lastModified().toEpochMilli(), Optional.empty());
+    }
+
+    /**
+     * Sorts the add and remove file actions and writes them in sidecar files of at most {@code checkpointSidecarMaxEntries} entries each,
      * in parallel. A failed write leaves the sidecars already written behind, as unreferenced files.
      */
-    private List<SidecarEntry> writeSidecars(
+    private Sidecars writeSortedSidecars(
             TrinoFileSystem fileSystem,
             Location transactionLogDir,
             long version,
@@ -365,7 +513,7 @@ public class CheckpointWriterManager
         List<CheckpointEntries> parts = splitFileActions(sortedEntries, checkpointSidecarMaxEntries);
         if (parts.isEmpty()) {
             // A checkpoint without file actions needs no sidecar
-            return ImmutableList.of();
+            return new Sidecars(ImmutableList.of(), 0);
         }
 
         Location sidecarsDirectory = transactionLogDir.appendPath(SIDECARS_DIRECTORY);
@@ -377,10 +525,8 @@ public class CheckpointWriterManager
             CheckpointEntries partEntries = parts.get(part);
             futures.add(CompletableFuture.supplyAsync(() -> {
                 try {
-                    Location sidecarLocation = sidecarsDirectory.appendPath(sidecarName);
-                    checkpointWriter.writeSidecar(partEntries, fileSystem.newOutputFile(sidecarLocation));
-                    TrinoInputFile sidecarFile = fileSystem.newInputFile(sidecarLocation);
-                    return new SidecarEntry(sidecarName, sidecarFile.length(), sidecarFile.lastModified().toEpochMilli(), Optional.empty());
+                    checkpointWriter.writeSidecar(partEntries, fileSystem.newOutputFile(sidecarsDirectory.appendPath(sidecarName)));
+                    return createSidecarEntry(fileSystem, sidecarsDirectory, sidecarName);
                 }
                 catch (IOException e) {
                     throw new UncheckedIOException(e);
@@ -400,9 +546,10 @@ public class CheckpointWriterManager
             throwIfUnchecked(cause);
             throw new RuntimeException(cause);
         }
-        return futures.stream()
+        List<SidecarEntry> sidecarEntries = futures.stream()
                 .map(CompletableFuture::join)
                 .collect(toImmutableList());
+        return new Sidecars(sidecarEntries, (long) entries.addFileEntries().size() + entries.removeFileEntries().size());
     }
 
     /**
@@ -496,16 +643,17 @@ public class CheckpointWriterManager
         return parts.build();
     }
 
-    private LastCheckpoint writeV2Checkpoint(
+    /**
+     * Writes the top-level file of a V2 checkpoint, with the non-file actions of {@code entries} and references to the sidecars holding the file actions
+     */
+    private static LastCheckpoint writeV2Checkpoint(
             TrinoFileSystem fileSystem,
             Location transactionLogDir,
             long version,
             CheckpointEntries entries,
-            CheckpointWriter checkpointWriter)
+            Sidecars sidecars)
             throws IOException
     {
-        List<SidecarEntry> sidecarEntries = writeSidecars(fileSystem, transactionLogDir, version, entries, checkpointWriter);
-
         ByteArrayOutputStream topLevelContents = new ByteArrayOutputStream();
         writeJsonEntry(topLevelContents, checkpointMetadataEntry(new CheckpointMetadataEntry(version, Optional.empty())));
         writeJsonEntry(topLevelContents, metadataEntry(entries.metadataEntry()));
@@ -513,7 +661,7 @@ public class CheckpointWriterManager
         for (TransactionEntry transactionEntry : entries.transactionEntries()) {
             writeJsonEntry(topLevelContents, transactionEntry(transactionEntry));
         }
-        for (SidecarEntry sidecarEntry : sidecarEntries) {
+        for (SidecarEntry sidecarEntry : sidecars.entries()) {
             writeJsonEntry(topLevelContents, sidecarEntry(sidecarEntry));
         }
 
@@ -525,7 +673,7 @@ public class CheckpointWriterManager
         TrinoInputFile checkpointFile = fileSystem.newInputFile(checkpointLocation);
 
         // checkpointMetadata, metaData, protocol and sidecar actions are counted in, as they are actions stored in the checkpoint
-        long size = 3L + entries.transactionEntries().size() + entries.addFileEntries().size() + entries.removeFileEntries().size() + sidecarEntries.size();
+        long size = 3L + entries.transactionEntries().size() + sidecars.fileEntryCount() + sidecars.entries().size();
         return new LastCheckpoint(
                 version,
                 size,

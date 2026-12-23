@@ -80,6 +80,7 @@ public class TestCheckpointWriterManager
             1000);
     private static final ProtocolEntry PROTOCOL_ENTRY = new ProtocolEntry(1, 2, Optional.empty(), Optional.empty());
     private static final String TAIL_ADD_JSON = "{\"add\":{\"path\":\"tail.parquet\",\"partitionValues\":{},\"size\":1000,\"modificationTime\":1001,\"dataChange\":true}}\n";
+    private static final int PREVIOUS_CHECKPOINT_ADDS = 2000;
     private static final LastCheckpoint PREVIOUS_LAST_CHECKPOINT = new LastCheckpoint(0, 3, Optional.empty(), Optional.empty());
 
     private final CheckpointSchemaManager checkpointSchemaManager = new CheckpointSchemaManager(TESTING_TYPE_MANAGER);
@@ -87,6 +88,39 @@ public class TestCheckpointWriterManager
 
     @Test
     public void testPreviousCheckpointEntriesAreCopiedIncrementally(@TempDir Path tableDirectory)
+            throws Exception
+    {
+        testPreviousCheckpointEntriesAreCopiedIncrementally(tableDirectory, METADATA_ENTRY, PROTOCOL_ENTRY);
+
+        assertThat(readLastCheckpoint(fileSystem, tableDirectory.toUri().toString()))
+                .contains(new LastCheckpoint(1, PREVIOUS_CHECKPOINT_ADDS + 3, Optional.empty(), Optional.empty()));
+        assertThat(tableDirectory.resolve("_delta_log/00000000000000000001.checkpoint.parquet")).exists();
+    }
+
+    @Test
+    public void testPreviousCheckpointEntriesAreCopiedIncrementallyToSidecars(@TempDir Path tableDirectory)
+            throws Exception
+    {
+        MetadataEntry metadataEntry = new MetadataEntry(
+                "id",
+                "name",
+                "description",
+                new MetadataEntry.Format("parquet", ImmutableMap.of()),
+                SCHEMA_STRING,
+                ImmutableList.of(),
+                ImmutableMap.of("delta.checkpointPolicy", "v2"),
+                1000);
+        ProtocolEntry protocolEntry = new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("v2Checkpoint")), Optional.of(ImmutableSet.of("v2Checkpoint")));
+        testPreviousCheckpointEntriesAreCopiedIncrementally(tableDirectory, metadataEntry, protocolEntry);
+
+        LastCheckpoint lastCheckpoint = readLastCheckpoint(fileSystem, tableDirectory.toUri().toString()).orElseThrow();
+        assertThat(lastCheckpoint.version()).isEqualTo(1);
+        // checkpointMetadata, metaData, protocol, the add from the log tail and a single sidecar
+        assertThat(lastCheckpoint.size()).isEqualTo(PREVIOUS_CHECKPOINT_ADDS + 5);
+        assertThat(lastCheckpoint.v2Checkpoint()).isPresent();
+    }
+
+    private void testPreviousCheckpointEntriesAreCopiedIncrementally(Path tableDirectory, MetadataEntry metadataEntry, ProtocolEntry protocolEntry)
             throws Exception
     {
         String tableLocation = tableDirectory.toUri().toString();
@@ -100,14 +134,14 @@ public class TestCheckpointWriterManager
         Location transactionLogDirectory = Location.of(tableLocation).appendPath("_delta_log");
 
         // Long incompressible paths keep the row group data far larger than the file footer and fill the writer page buffer early
-        Set<AddFileEntry> previousCheckpointAdds = IntStream.range(0, 2000)
+        Set<AddFileEntry> previousCheckpointAdds = IntStream.range(0, PREVIOUS_CHECKPOINT_ADDS)
                 .mapToObj(index -> addFileEntry(IntStream.range(0, 32)
                         .mapToObj(part -> sha256().hashLong(index * 32L + part).toString())
                         .collect(joining("", "", ".parquet"))))
                 .collect(toImmutableSet());
         ParquetWriterOptions smallRowGroups = ParquetWriterOptions.builder().setMaxRowGroupRowCount(200).build();
         new CheckpointWriter(TESTING_TYPE_MANAGER, checkpointSchemaManager, "test", smallRowGroups).write(
-                new CheckpointEntries(METADATA_ENTRY, PROTOCOL_ENTRY, ImmutableSet.of(), previousCheckpointAdds, ImmutableSet.of()),
+                new CheckpointEntries(metadataEntry, protocolEntry, ImmutableSet.of(), previousCheckpointAdds, ImmutableSet.of()),
                 fileSystem.newOutputFile(transactionLogDirectory.appendPath("00000000000000000000.checkpoint.parquet")));
         long previousCheckpointLength = fileSystem.newInputFile(transactionLogDirectory.appendPath("00000000000000000000.checkpoint.parquet")).length();
         fileSystem.newOutputFile(transactionLogDirectory.appendPath("_last_checkpoint"))
@@ -127,9 +161,6 @@ public class TestCheckpointWriterManager
 
         assertThat(bytesReadBeforeFirstWrite[0]).isPresent();
         assertThat(bytesReadBeforeFirstWrite[0].orElseThrow()).isLessThan(previousCheckpointLength / 2.0);
-        assertThat(readLastCheckpoint(fileSystem, tableLocation))
-                .contains(new LastCheckpoint(1, previousCheckpointAdds.size() + 3, Optional.empty(), Optional.empty()));
-        assertThat(fileSystem.newInputFile(transactionLogDirectory.appendPath("00000000000000000001.checkpoint.parquet")).exists()).isTrue();
     }
 
     @Test

@@ -4320,7 +4320,7 @@ public class TestDeltaLakeBasic
         JsonNode protocol = actions.stream().filter(action -> action.has("protocol")).collect(onlyElement()).get("protocol");
         assertThat(protocol.get("writerFeatures")).extracting(JsonNode::asString).contains("v2Checkpoint");
         JsonNode sidecar = actions.stream().filter(action -> action.has("sidecar")).collect(onlyElement()).get("sidecar");
-        assertThat(sidecar.get("path").asString()).matches("00000000000000000003\\.checkpoint\\.0000000001\\.0000000001\\.[0-9a-f-]{36}\\.parquet");
+        assertThat(sidecar.get("path").asString()).matches("00000000000000000003\\.checkpoint\\.0000000001\\.[0-9a-f-]{36}\\.parquet");
         Path sidecarFile = transactionLogDir.resolve("_sidecars").resolve(sidecar.get("path").asString());
         assertThat(sidecar.get("sizeInBytes").asLong()).isEqualTo(Files.size(sidecarFile));
         assertThat(sidecar.get("modificationTime").asLong()).isPositive();

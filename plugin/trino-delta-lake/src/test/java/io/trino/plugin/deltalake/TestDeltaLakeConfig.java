@@ -86,7 +86,8 @@ public class TestDeltaLakeConfig
                 .setMetadataVirtualThreadsEnabled(true)
                 .setCheckpointProcessingParallelism(4)
                 .setLoadMetadataFromChecksumFile(true)
-                .setCheckpointSidecarMaxEntries(50_000));
+                .setCheckpointSidecarMaxEntries(50_000)
+                .setCheckpointSidecarSortByPartitionEnabled(false));
     }
 
     @Test
@@ -135,6 +136,7 @@ public class TestDeltaLakeConfig
                 .put("delta.checkpoint-processing.parallelism", "8")
                 .put("delta.load-metadata-from-checksum-file", "false")
                 .put("delta.checkpoint-sidecar-max-entries", "1000")
+                .put("delta.checkpoint-sidecar-sort-by-partition.enabled", "true")
                 .buildOrThrow();
 
         DeltaLakeConfig expected = new DeltaLakeConfig()
@@ -179,7 +181,8 @@ public class TestDeltaLakeConfig
                 .setMetadataVirtualThreadsEnabled(false)
                 .setCheckpointProcessingParallelism(8)
                 .setLoadMetadataFromChecksumFile(false)
-                .setCheckpointSidecarMaxEntries(1000);
+                .setCheckpointSidecarMaxEntries(1000)
+                .setCheckpointSidecarSortByPartitionEnabled(true);
 
         assertFullMapping(properties, expected);
     }

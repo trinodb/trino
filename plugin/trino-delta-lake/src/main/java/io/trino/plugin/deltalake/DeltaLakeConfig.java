@@ -102,6 +102,7 @@ public class DeltaLakeConfig
     private int checkpointProcessingParallelism = 4;
     private boolean loadMetadataFromChecksumFile = true;
     private long checkpointSidecarMaxEntries = 50_000;
+    private boolean checkpointSidecarSortByPartitionEnabled;
 
     public Duration getMetadataCacheTtl()
     {
@@ -672,6 +673,19 @@ public class DeltaLakeConfig
     public DeltaLakeConfig setCheckpointSidecarMaxEntries(long checkpointSidecarMaxEntries)
     {
         this.checkpointSidecarMaxEntries = checkpointSidecarMaxEntries;
+        return this;
+    }
+
+    public boolean isCheckpointSidecarSortByPartitionEnabled()
+    {
+        return checkpointSidecarSortByPartitionEnabled;
+    }
+
+    @ConfigDescription("Sort the file entries of V2 checkpoint sidecars by partition values, enabling faster reads but requiring more coordinator memory during writes")
+    @Config("delta.checkpoint-sidecar-sort-by-partition.enabled")
+    public DeltaLakeConfig setCheckpointSidecarSortByPartitionEnabled(boolean checkpointSidecarSortByPartitionEnabled)
+    {
+        this.checkpointSidecarSortByPartitionEnabled = checkpointSidecarSortByPartitionEnabled;
         return this;
     }
 }

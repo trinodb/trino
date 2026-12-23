@@ -226,9 +226,15 @@ values. Typical usage does not require you to configure them.
   - `true`
 * - `delta.checkpoint-sidecar-max-entries`
   - Maximum number of add and remove file entries in a single V2 checkpoint sidecar.
-    Checkpoints of larger tables are split into several sidecar files, written in
-    parallel.
+    Checkpoints of larger tables are split into several sidecar files.
   - `50000`
+* - `delta.checkpoint-sidecar-sort-by-partition.enabled`
+  - Sort the file entries of V2 checkpoint sidecars by partition values. This speeds
+    up reads that filter on partition columns, but consumes more memory on the
+    coordinator as it needs to sort file entries when writing a checkpoint. When
+    disabled, entries are streamed to the sidecar files one file at a time, without
+    sorting.
+  - `false`
 :::
 
 ### Catalog session properties
@@ -636,9 +642,11 @@ When v2 checkpoints are enabled, Trino writes UUID-named json checkpoints with
 parquet sidecars containing actions. Parquet v2 checkpoints, and checkpoints
 with embedded actions, are not supported.
 
-File actions are ordered: first all add actions, then all remove actions. Within
-this, all actions are ordered by `partitionValues`, so that readers that push
-a partition filter into the sidecars are able to skip most of them.
+By default, file actions are streamed to the sidecars in the order they come in.
+Set `delta.checkpoint-sidecar-sort-by-partition.enabled` to `true` to order them
+instead: first all add actions, ordered by `partitionValues`, then all remove
+actions. Readers that push a partition filter into the sidecars are then able to
+skip most of them.
 
 (delta-lake-data-management)=
 ### Data management
