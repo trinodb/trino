@@ -261,7 +261,10 @@ public class JmxMetadata
         }
 
         return tableNames.stream()
-                .map(tableName -> TableColumnsMetadata.forTable(tableName, getTableHandle(session, tableName, Optional.empty(), Optional.empty()).getTableMetadata().getColumns()))
+                // an MBean can be unregistered between the name listing and the lookup of its table handle
+                .flatMap(tableName -> Optional.ofNullable(getTableHandle(session, tableName, Optional.empty(), Optional.empty()))
+                        .map(tableHandle -> TableColumnsMetadata.forTable(tableName, tableHandle.getTableMetadata().getColumns()))
+                        .stream())
                 .iterator();
     }
 

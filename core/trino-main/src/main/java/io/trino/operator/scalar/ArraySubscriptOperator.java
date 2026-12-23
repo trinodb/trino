@@ -18,6 +18,7 @@ import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionDependencyDeclaration;
 import io.trino.spi.function.FunctionMetadata;
@@ -25,6 +26,7 @@ import io.trino.spi.function.Signature;
 import io.trino.spi.type.Type;
 
 import java.lang.invoke.MethodHandle;
+import java.util.Optional;
 
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
@@ -76,6 +78,12 @@ public class ArraySubscriptOperator
                         .build())
                 .nullable()
                 .build());
+    }
+
+    @Override
+    public Optional<ColumnarScalarFunction> getColumnarScalarFunction(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        return ArrayElementBlockProjection.specialize(boundSignature, ArrayElementBlockProjection.Selection.SUBSCRIPT);
     }
 
     @Override

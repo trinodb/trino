@@ -15,7 +15,15 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
+import io.airlift.units.DataSize;
+import io.trino.execution.buffer.ArbitraryOutputBuffer;
+import io.trino.execution.buffer.OutputBufferStateMachine;
+import io.trino.execution.buffer.PageSerializer;
+import io.trino.memory.context.LocalMemoryContext;
+import io.trino.memory.context.SimpleLocalMemoryContext;
+import io.trino.plugin.base.util.Lazy;
 import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -24,16 +32,28 @@ import io.trino.spi.type.Type;
 import io.trino.testing.MaterializedResult;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SequencePageBuilder.createSequencePage;
+import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.PageSplitterUtil.splitPage;
+import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestPageSplitterUtil
 {
@@ -55,6 +75,73 @@ public class TestPageSplitterUtil
         assertThat(actual).containsExactlyElementsOf(expected);
     }
 
+    @Test
+    public void testSerializedPagesAreConsumedAsProduced()
+    {
+        Page page = createSequencePage(ImmutableList.of(BIGINT), 1_000_000, 0);
+        List<String> events = new ArrayList<>();
+
+        splitAndSerializePage(page, new RecordingPageSerializer(events), _ -> events.add("consume"));
+
+        assertThat(events).hasSizeGreaterThan(2);
+        assertThat(events).containsExactlyElementsOf(IntStream.range(0, events.size() / 2).boxed()
+                .flatMap(_ -> Stream.of("serialize", "consume"))
+                .collect(toImmutableList()));
+    }
+
+    @Test
+    public void testConsumerFailureStopsSerialization()
+    {
+        Page page = createSequencePage(ImmutableList.of(BIGINT), 1_000_000, 0);
+        List<String> events = new ArrayList<>();
+
+        assertThatThrownBy(() -> splitAndSerializePage(page, new RecordingPageSerializer(events), _ -> {
+            throw new IllegalStateException("consumer failed");
+        }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("consumer failed");
+
+        assertThat(events).containsExactly("serialize");
+    }
+
+    @Test
+    public void testOutputBufferReservesMemoryBeforeNextPageIsSerialized()
+    {
+        Page page = createSequencePage(ImmutableList.of(BIGINT), 1_000_000, 0);
+        LocalMemoryContext memoryContext = new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test");
+        ArbitraryOutputBuffer outputBuffer = new ArbitraryOutputBuffer(
+                0,
+                new OutputBufferStateMachine(new TaskId(new StageId(new QueryId("query"), 0), 0, 0), directExecutor()),
+                DataSize.of(32, MEGABYTE),
+                Lazy.from(() -> memoryContext),
+                directExecutor());
+        PageSerializer delegate = createTestingPagesSerdeFactory().createSerializer(Optional.empty());
+        List<Long> reservedBytesBeforeSerialize = new ArrayList<>();
+        PageSerializer serializer = new PageSerializer()
+        {
+            @Override
+            public Slice serialize(Page page)
+            {
+                reservedBytesBeforeSerialize.add(memoryContext.getBytes());
+                return delegate.serialize(page);
+            }
+
+            @Override
+            public long getRetainedSizeInBytes()
+            {
+                return delegate.getRetainedSizeInBytes();
+            }
+        };
+
+        splitAndSerializePage(page, serializer, serializedPage -> outputBuffer.enqueue(ImmutableList.of(serializedPage)));
+
+        assertThat(reservedBytesBeforeSerialize)
+                .hasSizeGreaterThan(1)
+                .startsWith(0L)
+                .doesNotHaveDuplicates()
+                .isSorted();
+    }
+
     private static void assertPageSize(List<Page> pages, long maxPageSizeInBytes)
     {
         for (Page page : pages) {
@@ -72,7 +159,7 @@ public class TestPageSplitterUtil
     }
 
     @Test
-    public void testSplitPageNonDecreasingPageSize()
+    public void testSplitPageWithOnlyRepeatedValue()
     {
         int positionCount = 100;
         int maxPageSizeInBytes = 1;
@@ -85,18 +172,95 @@ public class TestPageSplitterUtil
         Page initialPage = new Page(rleBlock);
         List<Page> pages = splitPage(initialPage, maxPageSizeInBytes);
 
-        // the page should only be split in half as the recursion should terminate
-        // after seeing that the size of the Page doesn't decrease
-        assertThat(pages).hasSize(2);
-        Page first = pages.get(0);
-        Page second = pages.get(1);
-
-        // the size of the pages will remain the same and should be greater than the maxPageSizeInBytes
-        assertThat((int) first.getSizeInBytes()).isGreaterThan(maxPageSizeInBytes);
-        assertThat((int) second.getSizeInBytes()).isGreaterThan(maxPageSizeInBytes);
-        assertPositionCount(pages, positionCount);
+        // the page is not split as both halves would repeat the value
+        assertThat(pages).containsExactly(initialPage);
+        assertThat((int) initialPage.getSizeInBytes()).isGreaterThan(maxPageSizeInBytes);
         MaterializedResult actual = toMaterializedResult(types, pages);
         MaterializedResult expected = toMaterializedResult(types, ImmutableList.of(initialPage));
+        assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testSplitPageWithLargeRepeatedValue()
+    {
+        int positionCount = 1024;
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        Page page = new Page(
+                createRepeatedValueBlock(100_000, positionCount),
+                createSequencePage(ImmutableList.of(BIGINT), positionCount, 0).getBlock(0));
+
+        List<Page> pages = splitPage(page, 10_000);
+
+        assertThat(pages).containsExactly(page);
+        MaterializedResult actual = toMaterializedResult(types, pages);
+        MaterializedResult expected = toMaterializedResult(types, ImmutableList.of(page));
+        assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testSplitPageWithRepeatedValueAndLargeColumn()
+    {
+        int positionCount = 1024;
+        long maxPageSizeInBytes = 100;
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        Page page = new Page(
+                createRepeatedValueBlock(1_000, positionCount),
+                createSequencePage(ImmutableList.of(BIGINT), positionCount, 0).getBlock(0));
+
+        List<Page> pages = splitPage(page, maxPageSizeInBytes);
+
+        assertThat(pages).hasSize(128);
+        for (Page splitPage : pages) {
+            assertThat(splitPage.getPositionCount()).isEqualTo(8);
+            assertThat(splitPage.getBlock(1).getSizeInBytes()).isLessThanOrEqualTo(maxPageSizeInBytes);
+        }
+        MaterializedResult actual = toMaterializedResult(types, pages);
+        MaterializedResult expected = toMaterializedResult(types, ImmutableList.of(page));
+        assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testSplitPageWithMultipleRepeatedValues()
+    {
+        int positionCount = 1024;
+        long maxPageSizeInBytes = 100;
+        List<Type> types = ImmutableList.of(VARCHAR, VARCHAR, BIGINT);
+        Page page = new Page(
+                createRepeatedValueBlock(1_000, positionCount),
+                createRepeatedValueBlock(2_000, positionCount),
+                createSequencePage(ImmutableList.of(BIGINT), positionCount, 0).getBlock(0));
+
+        List<Page> pages = splitPage(page, maxPageSizeInBytes);
+
+        assertThat(pages).hasSize(128);
+        for (Page splitPage : pages) {
+            assertThat(splitPage.getPositionCount()).isEqualTo(8);
+        }
+        MaterializedResult actual = toMaterializedResult(types, pages);
+        MaterializedResult expected = toMaterializedResult(types, ImmutableList.of(page));
+        assertThat(actual).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    public void testSplitPageWithRepeatedValueAndDictionary()
+    {
+        int positionCount = 1000;
+        long maxPageSizeInBytes = 1_500;
+        List<Type> types = ImmutableList.of(VARCHAR, VARCHAR);
+        Page page = new Page(
+                createRepeatedValueBlock(10_000, positionCount),
+                createDictionaryPage(2, positionCount).getBlock(0));
+
+        List<Page> pages = splitPage(page, maxPageSizeInBytes);
+
+        assertThat(pages).hasSize(4);
+        for (Page splitPage : pages) {
+            DictionaryBlock dictionaryBlock = (DictionaryBlock) splitPage.getBlock(1);
+            assertThat(dictionaryBlock.getDictionary().getSizeInBytes() + Integer.BYTES * (long) dictionaryBlock.getPositionCount()).isLessThanOrEqualTo(maxPageSizeInBytes);
+        }
+        assertPositionCount(pages, positionCount);
+        MaterializedResult actual = toMaterializedResult(types, pages);
+        MaterializedResult expected = toMaterializedResult(types, ImmutableList.of(page));
         assertThat(actual).containsExactlyElementsOf(expected);
     }
 
@@ -163,5 +327,36 @@ public class TestPageSplitterUtil
             ids[position] = position % dictionarySize;
         }
         return new Page(DictionaryBlock.create(positionCount, dictionaryBuilder.build(), ids));
+    }
+
+    private static Block createRepeatedValueBlock(int valueSize, int positionCount)
+    {
+        VariableWidthBlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, 1, valueSize);
+        blockBuilder.writeEntry(wrappedBuffer("x".repeat(valueSize).getBytes(UTF_8)));
+        return RunLengthEncodedBlock.create(blockBuilder.build(), positionCount);
+    }
+
+    private static class RecordingPageSerializer
+            implements PageSerializer
+    {
+        private final List<String> events;
+
+        private RecordingPageSerializer(List<String> events)
+        {
+            this.events = events;
+        }
+
+        @Override
+        public Slice serialize(Page page)
+        {
+            events.add("serialize");
+            return EMPTY_SLICE;
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return 0;
+        }
     }
 }

@@ -59,13 +59,13 @@ import io.trino.spiller.NodeSpillConfig;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.testing.TestingConnectorContext;
 import io.trino.testing.TestingSession;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.transaction.NoOpTransactionManager;
 import io.trino.transaction.TransactionInfo;
 import io.trino.util.EmbedVersion;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.Optional;
@@ -92,10 +92,9 @@ import static io.trino.metadata.CatalogManager.NO_CATALOGS;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestSqlTaskManagerRaceWithCatalogPrune
 {
     private static final int NUM_TASKS = 20000;

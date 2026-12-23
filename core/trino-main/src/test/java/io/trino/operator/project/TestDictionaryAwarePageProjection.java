@@ -26,6 +26,8 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.concurrent.ScheduledExecutorService;
@@ -206,6 +208,163 @@ public class TestDictionaryAwarePageProjection
         Block secondDictionary = ((DictionaryBlock) secondOutputBlock).getDictionary();
         assertThat(firstDictionary).isSameAs(secondDictionary);
         assertThat(firstDictionary).isSameAs(dictionary);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4, 5, 8})
+    public void testShareDictionaryIds(int arrayLength)
+    {
+        var projectedId = randomDictionaryId();
+        DictionaryAwarePageProjection projection = new DictionaryAwarePageProjection(
+                new TestPageProjection()
+                {
+                    @Override
+                    public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
+                    {
+                        return createLongsBlock(100, 200, 300);
+                    }
+                },
+                _ -> projectedId);
+        int[] ids = Arrays.copyOf(new int[] {2, 0, 1, 0}, arrayLength);
+        Block input = DictionaryBlock.create(4, createLongsBlock(10, 20, 30), ids);
+        DictionaryBlock result = (DictionaryBlock) projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, 4));
+        assertBlockEquals(BIGINT, result, createLongsBlock(300, 100, 200, 100));
+        assertThat(result.getDictionarySourceId()).isEqualTo(projectedId);
+        assertThat(result.getRawIds()).isSameAs(ids);
+    }
+
+    @Test
+    public void testCopyDictionaryIdsWhenLessThanHalfUsed()
+    {
+        int[] ids = Arrays.copyOf(new int[] {2, 0, 1, 0}, 9);
+        Block input = DictionaryBlock.create(4, createLongsBlock(10, 20, 30), ids);
+        DictionaryBlock result = (DictionaryBlock) createProjection().project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, 4));
+        assertBlockEquals(BIGINT, result, input);
+        assertThat(result.getRawIds()).hasSize(4);
+    }
+
+    @Test
+    public void testProjectDictionaryRegionAndList()
+    {
+        DictionaryAwarePageProjection projection = createProjection();
+        int[] ids = {2, 0, 1, 0};
+        Block input = DictionaryBlock.create(ids.length, createLongsBlock(10, 20, 30), ids);
+
+        DictionaryBlock prefix = (DictionaryBlock) projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, 3));
+        assertBlockEquals(BIGINT, prefix, input.getRegion(0, 3));
+        assertThat(prefix.getRawIds()).hasSize(3);
+
+        Block region = input.getRegion(1, 3);
+        DictionaryBlock result = (DictionaryBlock) projection.project(null, SourcePage.create(region), SelectedPositions.positionsRange(0, 3));
+        assertBlockEquals(BIGINT, result, region);
+        assertThat(result.getRawIds()).hasSize(3);
+
+        Block selected = projection.project(null, SourcePage.create(input), SelectedPositions.positionsList(new int[] {3, 1, 0, 2}, 0, 4));
+        assertBlockEquals(BIGINT, selected, createLongsBlock(10, 10, 30, 20));
+        assertThat(ids).containsExactly(2, 0, 1, 0);
+    }
+
+    @Test
+    public void testNestedProjectionPreservesInputIds()
+    {
+        DictionaryAwarePageProjection projection = nestedDictionaryProjection(createLongsBlock(100, 101, 102, 103, 104));
+        int[] ids = {2, 0, 1, 0};
+        Block input = DictionaryBlock.create(ids.length, createLongsBlock(0, 1, 2), ids);
+        Block result = projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, ids.length));
+        assertBlockEquals(BIGINT, result, createLongsBlock(102, 104, 103, 104));
+        assertThat(ids).containsExactly(2, 0, 1, 0);
+
+        DictionaryBlock repeated = (DictionaryBlock) projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, ids.length));
+        assertBlockEquals(BIGINT, repeated.getDictionary(), createLongsBlock(104, 103, 102));
+        assertThat(ids).containsExactly(2, 0, 1, 0);
+    }
+
+    @Test
+    public void testNestedDictionaryOutput()
+    {
+        Block values = createLongsBlock(100, 101, 102, 103, 104);
+        DictionaryAwarePageProjection projection = nestedDictionaryProjection(values);
+        Block dictionary = createLongsBlock(0, 1, 2, 3);
+
+        // the first page maps the ids to the values under the projected dictionary
+        Block firstOutputBlock = projection.project(
+                null,
+                SourcePage.create(DictionaryBlock.create(6, dictionary, new int[] {0, 1, 2, 3, 3, 2})),
+                SelectedPositions.positionsList(new int[] {0, 2, 3, 5}, 0, 4));
+        assertBlockEquals(BIGINT, firstOutputBlock, createLongsBlock(104, 102, 101, 102));
+        assertThat(((DictionaryBlock) firstOutputBlock).getDictionary()).isSameAs(values);
+
+        // the next page that shares the input dictionary copies the projected values once
+        Block secondOutputBlock = projection.project(
+                null,
+                SourcePage.create(DictionaryBlock.create(3, dictionary, new int[] {3, 1, 0})),
+                SelectedPositions.positionsRange(1, 2));
+        assertBlockEquals(BIGINT, secondOutputBlock, createLongsBlock(103, 104));
+        Block copiedValues = ((DictionaryBlock) secondOutputBlock).getDictionary();
+        assertBlockEquals(BIGINT, copiedValues, createLongsBlock(104, 103, 102, 101));
+
+        Block thirdOutputBlock = projection.project(
+                null,
+                SourcePage.create(DictionaryBlock.create(4, dictionary, new int[] {2, 2, 0, 1})),
+                SelectedPositions.positionsList(new int[] {1, 3}, 0, 2));
+        assertBlockEquals(BIGINT, thirdOutputBlock, createLongsBlock(102, 103));
+        assertThat(((DictionaryBlock) thirdOutputBlock).getDictionary()).isSameAs(copiedValues);
+
+        // a new input dictionary is mapped to the values again
+        Block fourthOutputBlock = projection.project(
+                null,
+                SourcePage.create(DictionaryBlock.create(4, createLongsBlock(3, 2, 1, 0), new int[] {0, 1, 2, 3})),
+                SelectedPositions.positionsRange(0, 4));
+        assertBlockEquals(BIGINT, fourthOutputBlock, createLongsBlock(101, 102, 103, 104));
+        assertThat(((DictionaryBlock) fourthOutputBlock).getDictionary()).isSameAs(values);
+    }
+
+    @Test
+    public void testSparseNestedDictionaryOutput()
+    {
+        Block values = createLongsBlock(100, 101, 102, 103, 104);
+        DictionaryAwarePageProjection projection = nestedDictionaryProjection(values);
+        Block dictionary = createLongsBlock(0, 1, 2, 3, 4, 0);
+
+        Block firstOutputBlock = projection.project(
+                null,
+                SourcePage.create(DictionaryBlock.create(6, dictionary, new int[] {0, 1, 2, 3, 4, 5})),
+                SelectedPositions.positionsList(new int[] {1, 4}, 0, 2));
+        assertBlockEquals(BIGINT, firstOutputBlock, createLongsBlock(103, 100));
+
+        // the pages have selected fewer positions than the input dictionary has, so the ids are still mapped
+        Block secondOutputBlock = projection.project(
+                null,
+                SourcePage.create(DictionaryBlock.create(6, dictionary, new int[] {5, 4, 3, 2, 1, 0})),
+                SelectedPositions.positionsList(new int[] {0, 2}, 0, 2));
+        assertBlockEquals(BIGINT, secondOutputBlock, createLongsBlock(104, 101));
+        assertThat(((DictionaryBlock) secondOutputBlock).getDictionary()).isSameAs(values);
+
+        // once the pages have selected as many positions as the input dictionary has, the projected values are copied
+        Block thirdOutputBlock = projection.project(
+                null,
+                SourcePage.create(DictionaryBlock.create(6, dictionary, new int[] {0, 1, 2, 3, 4, 5})),
+                SelectedPositions.positionsList(new int[] {2, 5}, 0, 2));
+        assertBlockEquals(BIGINT, thirdOutputBlock, createLongsBlock(102, 104));
+        assertBlockEquals(BIGINT, ((DictionaryBlock) thirdOutputBlock).getDictionary(), createLongsBlock(104, 103, 102, 101, 100, 104));
+    }
+
+    // The projection returns a dictionary over its own values, as the columnar array element functions do
+    private static DictionaryAwarePageProjection nestedDictionaryProjection(Block values)
+    {
+        return new DictionaryAwarePageProjection(
+                new TestPageProjection()
+                {
+                    @Override
+                    public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
+                    {
+                        Block block = super.project(session, page, selectedPositions);
+                        int[] ids = new int[block.getPositionCount()];
+                        Arrays.setAll(ids, position -> 4 - (int) BIGINT.getLong(block, position));
+                        return DictionaryBlock.create(ids.length, values, ids);
+                    }
+                },
+                _ -> randomDictionaryId());
     }
 
     private static Block createDictionaryBlock(int dictionarySize, int blockSize)

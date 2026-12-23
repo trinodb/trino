@@ -371,7 +371,9 @@ public final class AggregationTestUtils
 
         for (Page page : pages) {
             GroupedAggregator partialAggregator = partialFactory.createGroupedAggregator(new AggregationMetrics());
-            partialAggregator.processPage(0, createGroupByIdBlock(0, page.getPositionCount()), page);
+            partialAggregator.processPage(2, createGroupByIdBlock(0, page.getPositionCount()), page);
+            // A second group with the same input catches intermediate results that include values from other groups
+            partialAggregator.processPage(2, createGroupByIdBlock(1, page.getPositionCount()), page);
             Block partialBlock = getIntermediateBlock(function.getIntermediateType(), partialAggregator);
             finalAggregator.processPage(0, createGroupByIdBlock(0, partialBlock.getPositionCount()), new Page(partialBlock));
         }

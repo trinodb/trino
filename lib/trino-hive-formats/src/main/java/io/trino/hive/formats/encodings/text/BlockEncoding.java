@@ -27,13 +27,11 @@ public abstract class BlockEncoding
 {
     private final Type type;
     protected final Slice nullSequence;
-    private final Byte escapeByte;
 
-    public BlockEncoding(Type type, Slice nullSequence, Byte escapeByte)
+    public BlockEncoding(Type type, Slice nullSequence)
     {
         this.type = type;
         this.nullSequence = nullSequence;
-        this.escapeByte = escapeByte;
     }
 
     @Override
@@ -76,10 +74,5 @@ public abstract class BlockEncoding
     protected final boolean isNullSequence(Slice slice, int offset, int length)
     {
         return nullSequence.equals(0, nullSequence.length(), slice, offset, length);
-    }
-
-    protected final boolean isEscapeByte(byte currentByte)
-    {
-        return escapeByte != null && currentByte == escapeByte;
     }
 }

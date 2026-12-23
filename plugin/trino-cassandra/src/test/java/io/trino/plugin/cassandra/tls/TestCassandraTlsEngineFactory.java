@@ -20,6 +20,7 @@ import com.datastax.oss.driver.internal.core.metadata.DefaultEndPoint;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -49,6 +50,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assumptions.assumeThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ResourceAccessMode.READ;
+import static org.junit.jupiter.api.parallel.Resources.SYSTEM_PROPERTIES;
 
 @TestInstance(PER_CLASS)
 final class TestCassandraTlsEngineFactory
@@ -121,6 +124,7 @@ final class TestCassandraTlsEngineFactory
     }
 
     @Test
+    @ResourceLock(value = SYSTEM_PROPERTIES, mode = READ)
     void testDefaultTrustAnchors()
             throws Exception
     {

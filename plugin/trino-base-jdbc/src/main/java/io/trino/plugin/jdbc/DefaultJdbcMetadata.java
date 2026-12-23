@@ -255,7 +255,7 @@ public class DefaultJdbcMetadata
                 unsupported.put(column, pushdownResult.getRemainingFilter());
             }
 
-            newDomain = TupleDomain.withColumnDomains(supported);
+            newDomain = TupleDomain.withColumnDomains(supported).intersect(oldDomain);
             remainingFilter = TupleDomain.withColumnDomains(unsupported);
 
             if (isComplexExpressionPushdown(session)) {
@@ -1083,10 +1083,15 @@ public class DefaultJdbcMetadata
         JdbcTableHandle handle = (JdbcTableHandle) table;
         SchemaTableName schemaTableName = handle.getRequiredNamedRelation().getSchemaTableName();
         RemoteTableName remoteTableName = handle.getRequiredNamedRelation().getRemoteTableName();
+        List<JdbcColumnHandle> columns = jdbcClient.getColumns(session, schemaTableName, remoteTableName);
+        Map<String, Map<String, Object>> columnProperties = jdbcClient.getColumnProperties(session, handle, columns);
         return new ConnectorTableMetadata(
                 schemaTableName,
-                jdbcClient.getColumns(session, schemaTableName, remoteTableName).stream()
+                columns.stream()
                         .map(JdbcColumnHandle::getColumnMetadata)
+                        .map(column -> ColumnMetadata.builderFrom(column)
+                                .setProperties(columnProperties.getOrDefault(column.getName(), ImmutableMap.of()))
+                                .build())
                         .collect(toImmutableList()),
                 jdbcClient.getTableProperties(session, handle),
                 getTableComment(handle));

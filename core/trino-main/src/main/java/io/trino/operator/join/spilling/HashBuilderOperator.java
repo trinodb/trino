@@ -293,6 +293,12 @@ public class HashBuilderOperator
     }
 
     @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return lookupSourceFactoryDestroyed;
+    }
+
+    @Override
     public ListenableFuture<Void> isBlocked()
     {
         return switch (state) {

@@ -17,58 +17,81 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.Objects.requireNonNull;
 
 /**
  * Methods setWithDelay and reset should be used in pairs;
  * usually follow the following idiom:
  * <pre> {@code
  * DriverYieldSignal signal = ...;
- * signal.setWithDelay(duration, executor);
+ * signal.setWithDelay(maxRunNanos, startNanos);
  * try {
  *     // block
  * } finally {
  *     signal.reset();
  * }
  * }</pre>
+ * <p>
+ * Active signals register with a shared {@link DriverYieldScanner} that checks
+ * deadlines every 20 ms, so a running quantum can overrun its limit by up to ~20 ms.
  */
 @ThreadSafe
 public class DriverYieldSignal
 {
-    @GuardedBy("this")
-    private long runningSequence;
+    private final DriverYieldScanner yieldScanner;
 
     @GuardedBy("this")
     private boolean terminationStarted;
 
-    @GuardedBy("this")
-    private ScheduledFuture<?> yieldFuture;
+    private volatile boolean running;
+    private volatile long startNanos;
+    private volatile long maxRunNanos;
 
     private final AtomicBoolean yield = new AtomicBoolean();
 
-    public synchronized void setWithDelay(long maxRunNanos, ScheduledExecutorService executor)
+    public DriverYieldSignal()
     {
-        checkState(yieldFuture == null, "there is an ongoing yield");
+        this(DriverYieldScanner.NOOP);
+    }
+
+    public DriverYieldSignal(DriverYieldScanner yieldScanner)
+    {
+        this.yieldScanner = requireNonNull(yieldScanner, "yieldScanner is null");
+    }
+
+    public synchronized void setWithDelay(long maxRunNanos, long startNanos)
+    {
+        checkArgument(maxRunNanos >= 0, "maxRunNanos is negative: %s", maxRunNanos);
+        checkState(!running, "there is an ongoing yield");
         checkState(!isSet(), "yield while driver was not running");
         if (terminationStarted) {
             return;
         }
 
-        this.runningSequence++;
-        long expectedRunningSequence = this.runningSequence;
-        yieldFuture = executor.schedule(() -> {
-            synchronized (this) {
-                if (expectedRunningSequence == runningSequence && yieldFuture != null) {
-                    yield.set(true);
-                }
+        this.startNanos = startNanos;
+        this.maxRunNanos = maxRunNanos;
+        this.running = true;
+        yieldScanner.register(this);
+    }
+
+    void checkYield(long nowNanos)
+    {
+        if (!running || yield.get()) {
+            return;
+        }
+        if (nowNanos - startNanos < maxRunNanos) {
+            return;
+        }
+        synchronized (this) {
+            if (running && nowNanos - startNanos >= maxRunNanos) {
+                yield.set(true);
             }
-        }, maxRunNanos, NANOSECONDS);
+        }
     }
 
     public synchronized void reset()
@@ -76,10 +99,10 @@ public class DriverYieldSignal
         if (terminationStarted) {
             return;
         }
-        checkState(yieldFuture != null, "there is no ongoing yield");
+        checkState(running, "there is no ongoing yield");
+        running = false;
+        yieldScanner.unregister(this);
         yield.set(false);
-        yieldFuture.cancel(true);
-        yieldFuture = null;
     }
 
     public boolean isSet()
@@ -90,23 +113,21 @@ public class DriverYieldSignal
     /**
      * Signals an immediate yield to the driver to improve responsiveness to termination commands that may arrive while drivers are
      * still running. After calling this method, the driver should not attempt to start another interval of running and attempting
-     * to call {@link DriverYieldSignal#setWithDelay(long, ScheduledExecutorService)} will fail.
+     * to call {@link DriverYieldSignal#setWithDelay(long, long)} will fail.
      */
     public synchronized void yieldImmediatelyForTermination()
     {
         terminationStarted = true;
+        running = false;
+        yieldScanner.unregister(this);
         yield.set(true);
-        if (yieldFuture != null) {
-            yieldFuture.cancel(true);
-            yieldFuture = null;
-        }
     }
 
     @Override
     public synchronized String toString()
     {
         return toStringHelper(this)
-                .add("yieldScheduled", yieldFuture != null)
+                .add("running", running)
                 .add("yield", yield.get())
                 .toString();
     }

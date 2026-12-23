@@ -18,6 +18,7 @@ import com.google.common.collect.LinkedListMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.execution.StateMachine;
 import io.trino.execution.buffer.BufferResult;
@@ -38,22 +39,25 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.OutputFactory;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.PipelineContext;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Decimals;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingTaskContext;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -67,16 +71,21 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createLongDictionaryBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -107,10 +116,9 @@ import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestPagePartitioner
 {
     private static final DataSize MAX_MEMORY = DataSize.of(50, MEGABYTE);
@@ -605,6 +613,88 @@ public class TestPagePartitioner
     }
 
     @Test
+    public void testDictionaryNotContinuedByNextPageIsReserved()
+    {
+        int[] ids = new int[] {0, 1, 0, 1};
+        testDictionaryNotContinuedByNextPageIsReserved(VARCHAR, dictionary -> DictionaryBlock.create(4, dictionary, ids));
+        RowType rowType = RowType.anonymous(List.of(VARCHAR));
+        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}));
+        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> DictionaryBlock.create(4, RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}), ids));
+    }
+
+    private void testDictionaryNotContinuedByNextPageIsReserved(Type type, Function<Block, Block> blockFactory)
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        OperatorContext operatorContext = operatorContext();
+        long serializerBytes = PAGES_SERDE_FACTORY.createSerializer(Optional.empty()).getRetainedSizeInBytes();
+        // 4 rows of 10 kB entries flatten to far less than a page
+        Block firstBlock = blockFactory.apply(createStringsBlock("a".repeat(10_000), "b".repeat(10_000)));
+        Block secondBlock = blockFactory.apply(createStringsBlock("c".repeat(10_000), "d".repeat(10_000)));
+        Page firstPage = new Page(createLongsBlock(0, 2, 4, 6), firstBlock);
+        Page secondPage = new Page(createLongsBlock(1, 3, 5, 7), secondBlock);
+        Page thirdPage = new Page(createLongsBlock(0, 2, 4, 6), secondBlock);
+
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT, type).withMemoryContext(memoryContext).build()) {
+            // the first page goes entirely to partition 0 and the second entirely to partition 1
+            partitioner.partitionPage(firstPage, operatorContext);
+            partitioner.partitionPage(secondPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued()).isEmpty();
+            // partition 0 no longer shares the dictionary of the page being partitioned, so its rows are reserved at their flattened size
+            assertThat(memoryContext.getBytes() - serializerBytes)
+                    .as("%s rows of %s", type, firstBlock.getClass().getSimpleName())
+                    .isGreaterThanOrEqualTo(4 * 10_000);
+            // the third page goes entirely to partition 0, and partition 1 still shares its dictionary
+            partitioner.partitionPage(thirdPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued()).isEmpty();
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(readChannel(outputBuffer.getEnqueuedDeserialized(0), 1, type)).containsExactlyElementsOf(readChannel(Stream.of(firstPage, thirdPage), 1, type));
+        assertThat(readChannel(outputBuffer.getEnqueuedDeserialized(1), 1, type)).containsExactlyElementsOf(readChannel(Stream.of(secondPage), 1, type));
+        List<Slice> enqueued = outputBuffer.getEnqueued(1);
+        assertThat(enqueued).hasSize(1);
+        assertThat(enqueued.getFirst().length())
+                .as("partition 1 keeps the dictionary encoding")
+                .isLessThan(4 * 10_000);
+    }
+
+    @Test
+    public void testPartitionFilledByFlatteningIsEnqueued()
+    {
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        OperatorContext operatorContext = operatorContext();
+        int positionCount = 8192;
+        // with flat BIGINT rows of 73,728 bytes and VARCHAR rows flattening to 950,272 bytes, partition 0 fills a 1 MiB page
+        // when its BOOLEAN rows stay 32,768 bytes of ids, but not when they would flatten to 16,384 bytes
+        Block firstDictionary = createStringsBlock("a".repeat(111), "b".repeat(111));
+        Block secondDictionary = createStringsBlock("c".repeat(111), "d".repeat(111));
+        Block booleanDictionary = createBooleansBlock(true, false);
+        int[] ids = IntStream.range(0, positionCount).map(position -> position % 2).toArray();
+        Page firstPage = new Page(
+                createLongsBlock(nCopies(positionCount, 0L)),
+                DictionaryBlock.create(positionCount, firstDictionary, ids),
+                DictionaryBlock.create(positionCount, booleanDictionary, ids));
+        Page secondPage = new Page(
+                createLongsBlock(nCopies(positionCount, 1L)),
+                DictionaryBlock.create(positionCount, secondDictionary, ids),
+                DictionaryBlock.create(positionCount, booleanDictionary, ids));
+
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT, VARCHAR, BOOLEAN).build()) {
+            // the first page goes entirely to partition 0 and the second entirely to partition 1
+            partitioner.partitionPage(firstPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued()).isEmpty();
+            // flattening the VARCHAR rows while keeping the BOOLEAN ids would fill partition 0, so it is flushed with both dictionaries
+            partitioner.partitionPage(secondPage, operatorContext);
+            List<Slice> enqueued = outputBuffer.getEnqueued(0);
+            assertThat(enqueued).hasSize(1);
+            assertThat(enqueued.getFirst().length())
+                    .as("partition 0 keeps the dictionary encoding")
+                    .isLessThan(positionCount * 111);
+            assertThat(outputBuffer.getEnqueued(1)).isEmpty();
+        }
+    }
+
+    @Test
     public void testOutputForSimplePageWithType()
     {
         testOutputForSimplePageWithType(BIGINT, PartitioningMode.ROW_WISE);
@@ -809,6 +899,334 @@ public class TestPagePartitioner
         assertThat(memoryContext.getBytes()).isEqualTo(0);
     }
 
+    @Test
+    public void testSingleTargetDirectPassthroughRoutes()
+    {
+        DataSize singlePartitionMaxMemory = DataSize.ofBytes(256);
+        assertDirectPassthroughRoute(
+                outputBuffer -> pagePartitioner(outputBuffer, BIGINT)
+                        .withPartitionFunction(new SinglePartitionFailIfCalled())
+                        .withMaxMemory(singlePartitionMaxMemory),
+                0,
+                0,
+                new Page(createLongSequenceBlock(0, 64)),
+                new Page(createLongsBlock(100, 101)),
+                new Page(createLongSequenceBlock(200, 264)),
+                new Page(createLongsBlock(300, 301)),
+                new Page(createLongSequenceBlock(400, 464)),
+                Optional.empty());
+
+        // With 2 partitions, maxPageSizeInBytes is 256 bytes
+        DataSize multiPartitionMaxMemory = DataSize.ofBytes(256 * PARTITION_COUNT);
+
+        // Non-RLE page where all rows hash to partition 1
+        assertDirectPassthroughRoute(
+                outputBuffer -> pagePartitioner(outputBuffer, BIGINT)
+                        .withMaxMemory(multiPartitionMaxMemory),
+                1,
+                0,
+                new Page(createLongsBlock(oddLongs(0, 64))),
+                new Page(createLongsBlock(oddLongs(64, 68))),
+                new Page(createLongsBlock(oddLongs(100, 164))),
+                new Page(createLongsBlock(oddLongs(164, 168))),
+                new Page(createLongsBlock(oddLongs(200, 264))),
+                Optional.of(new Page(createLongsBlock(2, 4, 6, 8))));
+
+        // Single-RLE partition key
+        assertDirectPassthroughRoute(
+                outputBuffer -> pagePartitioner(outputBuffer, BIGINT, BIGINT)
+                        .withMaxMemory(multiPartitionMaxMemory),
+                1,
+                1,
+                new Page(createRepeatedValuesBlock(1, 64), createLongSequenceBlock(0, 64)),
+                new Page(createRepeatedValuesBlock(1, 4), createLongSequenceBlock(100, 104)),
+                new Page(createRepeatedValuesBlock(1, 64), createLongSequenceBlock(200, 264)),
+                new Page(createRepeatedValuesBlock(1, 4), createLongSequenceBlock(300, 304)),
+                new Page(createRepeatedValuesBlock(1, 64), createLongSequenceBlock(400, 464)),
+                Optional.empty());
+
+        // Nullable block with mayHaveNull() == true but no actual nulls where all rows go to partition 1
+        assertDirectPassthroughRoute(
+                outputBuffer -> pagePartitioner(outputBuffer, BIGINT)
+                        .withNullChannel(0)
+                        .withMaxMemory(multiPartitionMaxMemory),
+                1,
+                0,
+                new Page(nullableOddLongsWithoutNulls(0, 64)),
+                new Page(nullableOddLongsWithoutNulls(64, 68)),
+                new Page(nullableOddLongsWithoutNulls(100, 164)),
+                new Page(nullableOddLongsWithoutNulls(164, 168)),
+                new Page(nullableOddLongsWithoutNulls(200, 264)),
+                Optional.empty());
+    }
+
+    private void assertDirectPassthroughRoute(
+            Function<TestOutputBuffer, PagePartitionerBuilder> builderFactory,
+            int targetPartition,
+            int valueChannel,
+            Page largePage1,
+            Page smallPage,
+            Page largePage2,
+            Page bufferedBeforeRelease,
+            Page largePage3,
+            Optional<Page> otherPartitionPage)
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        long serializerBytes = serializerRetainedSize(largePage1);
+
+        try (PagePartitioner partitioner = builderFactory.apply(outputBuffer).withMemoryContext(memoryContext).build()) {
+            OperatorContext operatorContext = operatorContext();
+
+            // Full page skips page builder allocation and is enqueued directly
+            partitioner.partitionPage(largePage1, operatorContext);
+
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerBytes);
+            if (targetPartition == 1) {
+                assertThat(outputBuffer.getEnqueued(0)).isEmpty();
+            }
+            assertThat(outputBuffer.getEnqueued(targetPartition)).hasSize(1);
+            assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(targetPartition), valueChannel)).containsExactlyElementsOf(readLongs(Stream.of(largePage1), valueChannel));
+            assertThat(operatorContext.getOutputDataSize()).isEqualTo(largePage1.getSizeInBytes());
+            assertThat(operatorContext.getOutputPositions()).isEqualTo(largePage1.getPositionCount());
+
+            // Small page is buffered; following full page flushes it first to preserve row order
+            partitioner.partitionPage(smallPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued(targetPartition)).hasSize(1);
+            assertThat(memoryContext.getBytes()).isGreaterThan(serializerBytes);
+
+            partitioner.partitionPage(largePage2, operatorContext);
+            assertThat(outputBuffer.getEnqueued(targetPartition)).hasSize(3);
+            assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(targetPartition), valueChannel)).containsExactlyElementsOf(readLongs(Stream.of(largePage1, smallPage, largePage2), valueChannel));
+            assertThat(operatorContext.getOutputDataSize()).isEqualTo(largePage1.getSizeInBytes() + smallPage.getSizeInBytes() + largePage2.getSizeInBytes());
+
+            // Reuse after prepareForRelease must not double-count buffered bytes when flushed before direct pass-through
+            long reportedBeforeRelease = operatorContext.getOutputDataSize();
+            partitioner.partitionPage(bufferedBeforeRelease, operatorContext);
+            long expectedTotalOutputBytes = reportedBeforeRelease + bufferedBeforeRelease.getSizeInBytes() + largePage3.getSizeInBytes();
+            if (otherPartitionPage.isPresent()) {
+                partitioner.partitionPage(otherPartitionPage.get(), operatorContext);
+                expectedTotalOutputBytes += otherPartitionPage.get().getSizeInBytes();
+            }
+            partitioner.prepareForRelease(operatorContext);
+            assertThat(operatorContext.getOutputDataSize()).isGreaterThan(reportedBeforeRelease);
+
+            OperatorContext reusedContext = operatorContext();
+            partitioner.partitionPage(largePage3, reusedContext);
+            if (targetPartition == 1) {
+                assertThat(outputBuffer.getEnqueued(0)).isEmpty();
+            }
+            assertThat(outputBuffer.getEnqueued(targetPartition)).hasSize(5);
+            assertThat(operatorContext.getOutputDataSize() + reusedContext.getOutputDataSize()).isEqualTo(expectedTotalOutputBytes);
+            long reusedOutputBeforeRelease = reusedContext.getOutputDataSize();
+            partitioner.prepareForRelease(reusedContext);
+            assertThat(reusedContext.getOutputDataSize()).isEqualTo(reusedOutputBeforeRelease);
+            assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(targetPartition), valueChannel)).containsExactlyElementsOf(readLongs(Stream.of(largePage1, smallPage, largePage2, bufferedBeforeRelease, largePage3), valueChannel));
+        }
+
+        if (otherPartitionPage.isPresent()) {
+            assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), valueChannel)).containsExactlyElementsOf(readLongs(Stream.of(otherPartitionPage.get()), valueChannel));
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testSplitPagesAreEnqueuedSeparately()
+    {
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        Page page = new Page(createLongSequenceBlock(0, 1_000_000));
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT)
+                .withPartitionFunction(new SinglePartitionFailIfCalled())
+                .build()) {
+            partitioner.partitionPage(page, operatorContext());
+        }
+
+        assertThat(outputBuffer.getEnqueuedPageCounts()).hasSizeGreaterThan(1).containsOnly(1);
+        assertThat(outputBuffer.getEnqueuedDeserialized(0).mapToInt(Page::getPositionCount).sum()).isEqualTo(page.getPositionCount());
+    }
+
+    @Test
+    public void testMultiPartitionDirectPassthroughRespectsReplicationAndNullChannel()
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        DataSize maxMemory = DataSize.ofBytes(256 * PARTITION_COUNT);
+
+        // replicatesAnyRow must still replicate row 0 of the first large page to all partitions, and both pages reach partition 1 in order
+        Page firstLargePage = new Page(createLongsBlock(oddLongs(0, 64)));
+        Page secondLargePage = new Page(createLongsBlock(oddLongs(100, 164)));
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT)
+                .replicate()
+                .withMaxMemory(maxMemory)
+                .withMemoryContext(memoryContext)
+                .build()) {
+            OperatorContext operatorContext = operatorContext();
+            partitioner.partitionPage(firstLargePage, operatorContext);
+            assertThat(outputBuffer.getEnqueued(1)).hasSize(1);
+
+            partitioner.partitionPage(secondLargePage, operatorContext);
+            assertThat(outputBuffer.getEnqueued(1)).hasSize(2);
+        }
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 0)).containsExactly(1L);
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(1), 0)).containsExactlyElementsOf(readLongs(Stream.of(firstLargePage, secondLargePage), 0));
+        assertThat(memoryContext.getBytes()).isZero();
+        outputBuffer.clear();
+
+        // nullChannel with a null row must replicate that null to all partitions even when non-nulls all go to partition 1
+        List<Long> valuesWithLeadingNull = oddLongsWithLeadingNull(0, 64);
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT)
+                .withNullChannel(0)
+                .withMaxMemory(maxMemory)
+                .withMemoryContext(memoryContext)
+                .build()) {
+            OperatorContext operatorContext = operatorContext();
+            Page pageWithNull = new Page(createLongsBlock(valuesWithLeadingNull));
+            partitioner.partitionPage(pageWithNull, operatorContext);
+        }
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 0)).containsExactly((Long) null);
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(1), 0)).containsExactlyElementsOf(valuesWithLeadingNull);
+        assertThat(memoryContext.getBytes()).isZero();
+        outputBuffer.clear();
+
+        // All-null RLE nullChannel page sends directly to every partition without allocating page builders
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, BIGINT, BIGINT)
+                .withNullChannel(0)
+                .withMaxMemory(maxMemory)
+                .withMemoryContext(memoryContext)
+                .build()) {
+            OperatorContext operatorContext = operatorContext();
+            Page allNullRlePage = new Page(
+                    RunLengthEncodedBlock.create(createLongsBlock((Long) null), 64),
+                    createLongSequenceBlock(0, 64));
+            partitioner.partitionPage(allNullRlePage, operatorContext);
+
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(allNullRlePage));
+            assertThat(outputBuffer.getEnqueued(0)).hasSize(1);
+            assertThat(outputBuffer.getEnqueued(1)).hasSize(1);
+            assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 1)).containsExactlyElementsOf(readLongs(Stream.of(allNullRlePage), 1));
+            assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(1), 1)).containsExactlyElementsOf(readLongs(Stream.of(allNullRlePage), 1));
+            assertThat(operatorContext.getOutputDataSize()).isEqualTo(allNullRlePage.getSizeInBytes() * PARTITION_COUNT);
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testSinglePartitionDictionaryCoalescing()
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        DataSize maxMemory = DataSize.ofBytes(1000);
+
+        // Dictionary page below maxDirectPageSizeInBytes (8 * maxPageSizeInBytes) buffers so consecutive pages sharing a dictionary coalesce
+        Block dictionary = createStringsBlock("a".repeat(200), "b".repeat(200));
+        Page dictionaryPage = new Page(DictionaryBlock.create(10, dictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1}));
+        assertThat(dictionaryPage.getSizeInBytes()).isGreaterThanOrEqualTo(maxMemory.toBytes());
+
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, VARCHAR)
+                .withPartitionFunction(new SinglePartitionFailIfCalled())
+                .withMaxMemory(maxMemory)
+                .withMemoryContext(memoryContext)
+                .build()) {
+            OperatorContext operatorContext = operatorContext();
+            partitioner.partitionPage(dictionaryPage, operatorContext);
+            partitioner.partitionPage(dictionaryPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued(0)).isEmpty();
+        }
+
+        assertThat(memoryContext.getBytes()).isZero();
+        List<Slice> enqueued = outputBuffer.getEnqueued(0);
+        assertThat(enqueued).hasSize(1);
+        assertThat(readChannel(outputBuffer.getEnqueuedDeserialized(0), 0, VARCHAR)).containsExactlyElementsOf(readChannel(Stream.of(dictionaryPage, dictionaryPage), 0, VARCHAR));
+    }
+
+    @Test
+    public void testSinglePartitionUncompactedDictionaryDirectPassthrough()
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        DataSize maxMemory = DataSize.ofBytes(1000);
+
+        // DictionaryBlock estimates size from the average entry, so unused large entries inflate it past the full threshold
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, VARCHAR)
+                .withPartitionFunction(new SinglePartitionFailIfCalled())
+                .withMaxMemory(maxMemory)
+                .withMemoryContext(memoryContext)
+                .build()) {
+            OperatorContext operatorContext = operatorContext();
+            ImmutableList.Builder<String> dictionaryValues = ImmutableList.builder();
+            dictionaryValues.add("a", "b");
+            for (int i = 0; i < 98; i++) {
+                dictionaryValues.add("x".repeat(1000));
+            }
+            Block uncompactedDictionary = createStringsBlock(dictionaryValues.build());
+            Page uncompactedDictionaryPage = new Page(DictionaryBlock.create(10, uncompactedDictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1}));
+
+            partitioner.partitionPage(uncompactedDictionaryPage, operatorContext);
+            assertThat(memoryContext.getBytes()).isEqualTo(serializerRetainedSize(uncompactedDictionaryPage));
+            List<Slice> enqueued = outputBuffer.getEnqueued(0);
+            assertThat(enqueued).hasSize(1);
+            assertThat(enqueued.getFirst().length()).isLessThan(1000);
+            assertThat(readChannel(outputBuffer.getEnqueuedDeserialized(0), 0, VARCHAR)).containsExactly("a", "b", "a", "b", "a", "b", "a", "b", "a", "b");
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testSinglePartitionRowBlockWithNestedRleBuffers()
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        DataSize maxMemory = DataSize.ofBytes(1000);
+        RowType rowType = RowType.anonymous(List.of(VARCHAR));
+
+        Block rleField = RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("a".repeat(200)), 10);
+        try (PagePartitioner partitioner = pagePartitioner(outputBuffer, rowType)
+                .withPartitionFunction(new SinglePartitionFailIfCalled())
+                .withMaxMemory(maxMemory)
+                .withMemoryContext(memoryContext)
+                .build()) {
+            OperatorContext operatorContext = operatorContext();
+            Page rowPage = new Page(RowBlock.fromFieldBlocks(10, new Block[] {rleField}));
+            assertThat(rowPage.getSizeInBytes()).isGreaterThanOrEqualTo(maxMemory.toBytes());
+
+            // RowPositionsAppender keeps the nested RLE field compact, so consecutive pages coalesce instead of bypassing the builder
+            partitioner.partitionPage(rowPage, operatorContext);
+            partitioner.partitionPage(rowPage, operatorContext);
+            assertThat(outputBuffer.getEnqueued(0)).isEmpty();
+        }
+
+        assertThat(memoryContext.getBytes()).isZero();
+        List<Slice> enqueued = outputBuffer.getEnqueued(0);
+        assertThat(enqueued).hasSize(1);
+        Page coalescedPage = PAGE_DESERIALIZER.deserialize(enqueued.getFirst());
+        assertThat(coalescedPage.getPositionCount()).isEqualTo(20);
+        RowBlock coalescedRowBlock = (RowBlock) coalescedPage.getBlock(0);
+        assertThat(coalescedRowBlock.getFieldBlock(0)).isInstanceOf(RunLengthEncodedBlock.class);
+        assertBlockEquals(VARCHAR, ((RunLengthEncodedBlock) coalescedRowBlock.getFieldBlock(0)).getValue(), ((RunLengthEncodedBlock) rleField).getValue());
+    }
+
+    private static List<Long> oddLongs(int from, int to)
+    {
+        return IntStream.range(from, to)
+                .mapToObj(i -> 2L * i + 1)
+                .collect(toImmutableList());
+    }
+
+    private static List<Long> oddLongsWithLeadingNull(int from, int to)
+    {
+        List<Long> values = new ArrayList<>(to - from + 1);
+        values.add(null);
+        values.addAll(oddLongs(from, to));
+        return values;
+    }
+
+    private static Block nullableOddLongsWithoutNulls(int from, int to)
+    {
+        Block block = createLongsBlock(oddLongsWithLeadingNull(from, to)).getRegion(1, to - from);
+        assertThat(block.mayHaveNull()).isTrue();
+        return block;
+    }
+
     private void testOutputEqualsInput(Type type, PartitioningMode mode1, PartitioningMode mode2)
     {
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
@@ -845,6 +1263,14 @@ public class TestPagePartitioner
     private static Block createBlockForType(Type type, int positionsPerPage)
     {
         return createRandomBlockForType(type, positionsPerPage, 0.2f);
+    }
+
+    // a serializer keeps its page output buffer for reuse
+    private static long serializerRetainedSize(Page page)
+    {
+        PageSerializer serializer = PAGES_SERDE_FACTORY.createSerializer(Optional.empty());
+        splitAndSerializePage(page, serializer, _ -> {});
+        return serializer.getRetainedSizeInBytes();
     }
 
     private static void processPages(PagePartitioner pagePartitioner, PartitioningMode partitioningMode, Page... pages)
@@ -925,6 +1351,7 @@ public class TestPagePartitioner
         private boolean shouldReplicate;
         private OptionalInt nullChannel = OptionalInt.empty();
         private List<Type> types;
+        private DataSize maxMemory = PARTITION_MAX_MEMORY;
         private AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
 
         PagePartitionerBuilder(ExecutorService executor, ScheduledExecutorService scheduledExecutor, OutputBuffer outputBuffer)
@@ -1000,9 +1427,23 @@ public class TestPagePartitioner
             return this;
         }
 
+        public PagePartitionerBuilder withMaxMemory(DataSize maxMemory)
+        {
+            this.maxMemory = maxMemory;
+            return this;
+        }
+
         public PartitionedOutputOperator buildPartitionedOutputOperator()
         {
-            DriverContext driverContext = driverContextBuilder.buildDriverContext();
+            return getOnlyElement(buildPartitionedOutputOperators(1));
+        }
+
+        /**
+         * Builds operators from one factory for drivers of one pipeline, so they share the page partitioner pool.
+         */
+        public List<PartitionedOutputOperator> buildPartitionedOutputOperators(int count)
+        {
+            PipelineContext pipelineContext = driverContextBuilder.buildPipelineContext();
 
             OutputFactory operatorFactory = new PartitionedOutputOperator.PartitionedOutputFactory(
                     partitionFunction,
@@ -1011,17 +1452,19 @@ public class TestPagePartitioner
                     shouldReplicate,
                     nullChannel,
                     outputBuffer,
-                    PARTITION_MAX_MEMORY,
+                    maxMemory,
                     POSITIONS_APPENDER_FACTORY,
                     Optional.empty(),
                     memoryContext,
                     1,
                     Optional.empty());
             OperatorFactory factory = operatorFactory.createOutputOperator(0, new PlanNodeId("plan-node-0"), types, Function.identity(), PAGES_SERDE_FACTORY);
-            PartitionedOutputOperator operator = (PartitionedOutputOperator) factory
-                    .createOperator(driverContext);
+            ImmutableList.Builder<PartitionedOutputOperator> operators = ImmutableList.builder();
+            for (int i = 0; i < count; i++) {
+                operators.add((PartitionedOutputOperator) factory.createOperator(pipelineContext.addDriverContext()));
+            }
             factory.noMoreOperators();
-            return operator;
+            return operators.build();
         }
 
         public PagePartitioner build()
@@ -1035,7 +1478,7 @@ public class TestPagePartitioner
                     outputBuffer,
                     PAGES_SERDE_FACTORY,
                     types,
-                    PARTITION_MAX_MEMORY,
+                    maxMemory,
                     POSITIONS_APPENDER_FACTORY,
                     Optional.empty(),
                     memoryContext,
@@ -1056,11 +1499,15 @@ public class TestPagePartitioner
 
         public DriverContext buildDriverContext()
         {
+            return buildPipelineContext().addDriverContext();
+        }
+
+        public PipelineContext buildPipelineContext()
+        {
             return TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION)
                     .setMemoryPoolSize(MAX_MEMORY)
                     .build()
-                    .addPipelineContext(0, true, true, false)
-                    .addDriverContext();
+                    .addPipelineContext(0, true, true, false);
         }
     }
 
@@ -1100,6 +1547,7 @@ public class TestPagePartitioner
             implements OutputBuffer
     {
         private final Multimap<Integer, Slice> enqueued = LinkedListMultimap.create();
+        private final List<Integer> enqueuedPageCounts = new ArrayList<>();
         private RuntimeException throwOnEnqueue;
 
         @Override
@@ -1118,9 +1566,15 @@ public class TestPagePartitioner
             return ImmutableList.copyOf(enqueued.values());
         }
 
+        public List<Integer> getEnqueuedPageCounts()
+        {
+            return ImmutableList.copyOf(enqueuedPageCounts);
+        }
+
         public void clear()
         {
             enqueued.clear();
+            enqueuedPageCounts.clear();
         }
 
         public Stream<Page> getEnqueuedDeserialized(int partition)
@@ -1146,6 +1600,7 @@ public class TestPagePartitioner
                 throw throwOnEnqueue;
             }
             enqueued.putAll(partition, pages);
+            enqueuedPageCounts.add(pages.size());
         }
 
         @Override
@@ -1197,7 +1652,11 @@ public class TestPagePartitioner
         }
 
         @Override
-        public void enqueue(List<Slice> pages) {}
+        public void enqueue(List<Slice> pages)
+        {
+            enqueued.putAll(0, pages);
+            enqueuedPageCounts.add(pages.size());
+        }
 
         @Override
         public void setNoMorePages() {}

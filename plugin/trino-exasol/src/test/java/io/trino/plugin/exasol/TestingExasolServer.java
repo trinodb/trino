@@ -41,13 +41,13 @@ public class TestingExasolServer
     public static final String TEST_SCHEMA = "tpch";
     public static final String TEST_PASSWORD = "trino_test_password";
 
-    private final ExasolContainer<?> container;
+    private final ExasolContainer container;
 
     private final Closeable cleanup;
 
     public TestingExasolServer()
     {
-        container = new ExasolContainer<>("exadockerci4/docker-db:2025.1.8_dev_java_slc_only") // Test container tailored to reduce used disk space and solve CI disk space pressure issue.
+        container = new ExasolContainer("exasol/docker-db:2025.1.8")
                 .withExposedPorts(8563)
                 .withRequiredServices(ExasolService.JDBC)
                 .withEnv("COSLWD_ENABLED", "1"); // Disables rsyslogd, cleans up log clutter and speeds up database startup

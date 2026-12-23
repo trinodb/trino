@@ -17,6 +17,10 @@ import com.google.common.annotations.VisibleForTesting;
 import io.trino.operator.project.PageProcessor;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 
@@ -37,16 +41,16 @@ public final class PositionsAppenderPageBuilder
 
     private final UnnestingPositionsAppender[] channelAppenders;
     private final int maxPageSizeInBytes;
-    private final int maxDirectPageSizeInBytes;
+    private final long maxDirectPageSizeInBytes;
     private int declaredPositions;
 
     public static PositionsAppenderPageBuilder withMaxPageSize(int maxPageBytes, List<Type> sourceTypes, PositionsAppenderFactory positionsAppenderFactory)
     {
-        return withMaxPageSize(maxPageBytes, maxPageBytes * MAXIMUM_DIRECT_SIZE_MULTIPLIER, sourceTypes, positionsAppenderFactory);
+        return withMaxPageSize(maxPageBytes, maxDirectPageSizeInBytes(maxPageBytes), sourceTypes, positionsAppenderFactory);
     }
 
     @VisibleForTesting
-    static PositionsAppenderPageBuilder withMaxPageSize(int maxPageBytes, int maxDirectSizeInBytes, List<Type> sourceTypes, PositionsAppenderFactory positionsAppenderFactory)
+    static PositionsAppenderPageBuilder withMaxPageSize(int maxPageBytes, long maxDirectSizeInBytes, List<Type> sourceTypes, PositionsAppenderFactory positionsAppenderFactory)
     {
         return new PositionsAppenderPageBuilder(DEFAULT_INITIAL_EXPECTED_ENTRIES, maxPageBytes, maxDirectSizeInBytes, sourceTypes, positionsAppenderFactory);
     }
@@ -54,7 +58,7 @@ public final class PositionsAppenderPageBuilder
     private PositionsAppenderPageBuilder(
             int initialExpectedEntries,
             int maxPageSizeInBytes,
-            int maxDirectPageSizeInBytes,
+            long maxDirectPageSizeInBytes,
             List<? extends Type> types,
             PositionsAppenderFactory positionsAppenderFactory)
     {
@@ -137,7 +141,73 @@ public final class PositionsAppenderPageBuilder
             return true;
         }
         PositionsAppenderSizeAccumulator accumulator = computeAppenderSizes();
-        return accumulator.getSizeInBytes() >= maxPageSizeInBytes || accumulator.getDirectSizeInBytes() >= maxDirectPageSizeInBytes;
+        return exceedsSizeLimit(accumulator.getSizeInBytes(), accumulator.getDirectSizeInBytes(), maxPageSizeInBytes, maxDirectPageSizeInBytes);
+    }
+
+    /**
+     * Estimates whether an empty builder with {@code maxPageSizeInBytes} would be full after appending {@code page}.
+     */
+    static boolean isFullPage(Page page, int maxPageSizeInBytes)
+    {
+        if (page.getPositionCount() >= MAX_POSITION_COUNT) {
+            return true;
+        }
+
+        long maxDirectPageSizeInBytes = maxDirectPageSizeInBytes(maxPageSizeInBytes);
+        long sizeInBytes = 0;
+        long directSizeInBytes = 0;
+        for (int channel = 0; channel < page.getChannelCount(); channel++) {
+            Block block = page.getBlock(channel);
+            switch (block) {
+                case RunLengthEncodedBlock rleBlock -> {
+                    sizeInBytes += rleBlock.getValue().getSizeInBytes();
+                    directSizeInBytes += rleBlock.getSizeInBytes();
+                }
+                case DictionaryBlock dictionaryBlock -> {
+                    sizeInBytes += Integer.BYTES * (long) dictionaryBlock.getPositionCount();
+                    directSizeInBytes += dictionaryBlock.getSizeInBytes();
+                }
+                case RowBlock rowBlock -> {
+                    long blockSizeInBytes = getRowBlockSizeInBytes(rowBlock, 0, rowBlock.getPositionCount());
+                    sizeInBytes += blockSizeInBytes;
+                    directSizeInBytes += blockSizeInBytes;
+                }
+                case ValueBlock valueBlock -> {
+                    long blockSizeInBytes = valueBlock.getSizeInBytes();
+                    sizeInBytes += blockSizeInBytes;
+                    directSizeInBytes += blockSizeInBytes;
+                }
+            }
+            if (exceedsSizeLimit(sizeInBytes, directSizeInBytes, maxPageSizeInBytes, maxDirectPageSizeInBytes)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long maxDirectPageSizeInBytes(int maxPageSizeInBytes)
+    {
+        return (long) maxPageSizeInBytes * MAXIMUM_DIRECT_SIZE_MULTIPLIER;
+    }
+
+    private static boolean exceedsSizeLimit(long sizeInBytes, long directSizeInBytes, int maxPageSizeInBytes, long maxDirectPageSizeInBytes)
+    {
+        return sizeInBytes >= maxPageSizeInBytes || directSizeInBytes >= maxDirectPageSizeInBytes;
+    }
+
+    private static long getRowBlockSizeInBytes(RowBlock rowBlock, int offset, int length)
+    {
+        long sizeInBytes = (Integer.BYTES + Byte.BYTES) * (long) length;
+        int fieldOffset = rowBlock.getOffsetBase() + offset;
+        for (Block fieldBlock : rowBlock.getRawFieldBlocks()) {
+            sizeInBytes += switch (fieldBlock) {
+                case RunLengthEncodedBlock rleBlock -> rleBlock.getValue().getSizeInBytes();
+                case DictionaryBlock _ -> Integer.BYTES * (long) length;
+                case RowBlock nestedRowBlock -> getRowBlockSizeInBytes(nestedRowBlock, fieldOffset, length);
+                case ValueBlock valueBlock -> valueBlock.getRegionSizeInBytes(fieldOffset, length);
+            };
+        }
+        return sizeInBytes;
     }
 
     @VisibleForTesting
@@ -156,24 +226,40 @@ public final class PositionsAppenderPageBuilder
     }
 
     /**
-     * True when appending {@code page} flattens a buffered dictionary whose flattened size already fills a page.
+     * Flattens the buffered dictionaries that {@code page} does not continue, including those of row fields, or flushes the
+     * builder dictionary-encoded and returns the flushed page when flattening them would fill a page. Other channels count
+     * at their current size.
      */
-    public boolean requiresFlushBeforeFlattening(Page page)
+    public Optional<Page> flushOrFlattenStaleDictionaries(Page page)
     {
-        if (declaredPositions == 0 || !appendFlattensDictionary(page)) {
-            return false;
+        if (declaredPositions == 0) {
+            return Optional.empty();
         }
-        return computeAppenderSizes().getDirectSizeInBytes() >= maxPageSizeInBytes;
-    }
 
-    private boolean appendFlattensDictionary(Page page)
-    {
-        for (int channel = 0; channel < channelAppenders.length; channel++) {
-            if (channelAppenders[channel].appendFlattensDictionary(page.getBlock(channel))) {
-                return true;
-            }
+        int firstStaleChannel = 0;
+        while (firstStaleChannel < channelAppenders.length && !channelAppenders[firstStaleChannel].appendFlattensDictionary(page.getBlock(firstStaleChannel))) {
+            firstStaleChannel++;
         }
-        return false;
+        if (firstStaleChannel == channelAppenders.length) {
+            return Optional.empty();
+        }
+
+        long sizeInBytes = 0;
+        for (int channel = 0; channel < firstStaleChannel; channel++) {
+            sizeInBytes += channelAppenders[channel].getSizeInBytes();
+        }
+        for (int channel = firstStaleChannel; channel < channelAppenders.length && sizeInBytes < maxPageSizeInBytes; channel++) {
+            sizeInBytes += channelAppenders[channel].computeFlattenedSizeInBytes(page.getBlock(channel), maxPageSizeInBytes - sizeInBytes);
+        }
+        if (sizeInBytes >= maxPageSizeInBytes) {
+            // flattening would fill the page, so flush it with the dictionary encoding preserved
+            return Optional.of(build());
+        }
+
+        for (int channel = firstStaleChannel; channel < channelAppenders.length; channel++) {
+            channelAppenders[channel].flattenStaleDictionaries(page.getBlock(channel));
+        }
+        return Optional.empty();
     }
 
     public Optional<Page> flushOrFlattenBeforeRelease()

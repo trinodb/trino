@@ -30,5 +30,10 @@ public abstract non-sealed class CustomPattern<T>
 
     public abstract <C> MatchCursor accept(Object object, Captures captures, C context);
 
+    /**
+     * Returns literal text for diagnostics. The text may span multiple lines
+     * and include percent signs. The printer adds the enclosing indentation
+     * to each line; implementations can indent lines relative to one another.
+     */
     public abstract String print();
 }

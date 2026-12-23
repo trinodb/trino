@@ -20,12 +20,18 @@ import jdk.incubator.vector.LongVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorSpecies;
 
+import static io.trino.spi.block.Bitmap.firstUnsetBit;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
+import static io.trino.spi.block.EncoderUtil.checkNonNullPositionCount;
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
+import static io.trino.spi.block.ValidityMasks.LongLanes.LONG_LANE_BITS;
+import static io.trino.spi.block.ValidityMasks.USE_FROM_LONG;
 import static java.lang.Long.bitCount;
+import static java.lang.Math.max;
 import static java.util.Objects.checkFromIndexSize;
+import static jdk.incubator.vector.VectorOperators.NE;
 
 public class LongArrayBlockEncoding
         implements BlockEncoding
@@ -66,7 +72,7 @@ public class LongArrayBlockEncoding
         long[] valueIsValid = longArrayBlock.getRawValueIsValid();
         long[] rawValues = longArrayBlock.getRawValues();
 
-        encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
 
         if (valueIsValid == null) {
             sliceOutput.writeLongs(rawValues, rawOffset, positionCount);
@@ -105,7 +111,9 @@ public class LongArrayBlockEncoding
         int compactedIndex = 0;
         for (; valuesIndex < LONG_SPECIES.loopBound(length); valuesIndex += LONG_SPECIES.length()) {
             long validBits = getBits(valueIsValid, offset, valuesIndex, LONG_SPECIES.length());
-            VectorMask<Long> mask = VectorMask.fromLong(LONG_SPECIES, validBits);
+            VectorMask<Long> mask = USE_FROM_LONG
+                    ? VectorMask.fromLong(LONG_SPECIES, validBits)
+                    : LongVector.broadcast(LONG_SPECIES, validBits).and(LONG_LANE_BITS).compare(NE, 0);
             LongVector.fromArray(LONG_SPECIES, values, valuesIndex + offset)
                     .compress(mask)
                     .intoArray(compacted, compactedIndex);
@@ -137,15 +145,19 @@ public class LongArrayBlockEncoding
     {
         long[] values = new long[positionCount];
         int nonNullPositionCount = sliceInput.readInt();
-        long[] compacted = new long[nonNullPositionCount];
-        sliceInput.readLongs(compacted);
+        sliceInput.readLongs(values, 0, nonNullPositionCount);
 
-        int compactedIndex = 0;
-        for (int position = 0; position < positionCount; position++) {
-            if (isSet(valueIsValid, 0, position)) {
-                values[position] = compacted[compactedIndex++];
-            }
+        // move the values up to their positions from the end, stopping at the first null because every position before
+        // it already holds its value; null positions keep whatever value passes through them, and the branch-free body
+        // keeps the loop counted. Once every value is placed, compactedIndex drops to -1 and only null positions remain;
+        // clamping it to 0 keeps their read in bounds without a branch, and the value they receive is unspecified
+        int firstNull = firstUnsetBit(valueIsValid, positionCount);
+        int compactedIndex = nonNullPositionCount - 1;
+        for (int position = positionCount - 1; position >= firstNull; position--) {
+            values[position] = values[max(compactedIndex, 0)];
+            compactedIndex -= (int) ((valueIsValid[position >>> 6] >>> position) & 1);
         }
+        checkNonNullPositionCount(compactedIndex, firstNull, nonNullPositionCount);
         return new LongArrayBlock(0, positionCount, valueIsValid, values);
     }
 
@@ -162,7 +174,9 @@ public class LongArrayBlockEncoding
                 long validBits = getBits(valueIsValid, 0, position, LONG_SPECIES.length());
                 if (validBits != 0) {
                     LongVector nonNullValues = LongVector.fromArray(LONG_SPECIES, values, nonNullIndex);
-                    VectorMask<Long> nonNullMask = VectorMask.fromLong(LONG_SPECIES, validBits);
+                    VectorMask<Long> nonNullMask = USE_FROM_LONG
+                            ? VectorMask.fromLong(LONG_SPECIES, validBits)
+                            : LongVector.broadcast(LONG_SPECIES, validBits).and(LONG_LANE_BITS).compare(NE, 0);
                     nonNullIndex += bitCount(validBits);
                     nonNullValues
                             .expand(nonNullMask)
@@ -174,7 +188,9 @@ public class LongArrayBlockEncoding
             for (; position < nonNullIndex && nonNullIndex + LONG_SPECIES.length() < values.length; position += LONG_SPECIES.length()) {
                 long validBits = getBits(valueIsValid, 0, position, LONG_SPECIES.length());
                 LongVector nonNullValues = LongVector.fromArray(LONG_SPECIES, values, nonNullIndex);
-                VectorMask<Long> nonNullMask = VectorMask.fromLong(LONG_SPECIES, validBits);
+                VectorMask<Long> nonNullMask = USE_FROM_LONG
+                        ? VectorMask.fromLong(LONG_SPECIES, validBits)
+                        : LongVector.broadcast(LONG_SPECIES, validBits).and(LONG_LANE_BITS).compare(NE, 0);
                 nonNullIndex += bitCount(validBits);
                 nonNullValues
                         .expand(nonNullMask)

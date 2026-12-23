@@ -13,6 +13,7 @@
  */
 package io.trino.operator.scalar.preimage;
 
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.InvalidUtf8Exception;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -29,14 +30,19 @@ import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Verify.verify;
+import static io.airlift.slice.SliceUtf8.countCodePoints;
+import static io.airlift.slice.SliceUtf8.offsetOfCodePoint;
 import static io.trino.operator.scalar.CharacterStringCasts.codePointsToSliceUtf8;
 import static io.trino.operator.scalar.CharacterStringCasts.toCodePoints;
 import static io.trino.operator.scalar.CharacterStringCasts.trimTrailing;
 import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
+import static io.trino.spi.type.Chars.trimTrailingSpaces;
 
-/// Domain boundaries for the legacy space-padding CHAR-to-VARCHAR policy.
+/// Domain boundaries for casts between CHAR and VARCHAR.
 final class CharacterPreimages
 {
+    private static final ByteSet BYTES_BELOW_SPACE = ByteSet.range(0, ' ' - 1);
+
     private CharacterPreimages() {}
 
     public static Optional<PreimageResult> legacyChar(Context context, Domain result, CharType source)
@@ -44,8 +50,26 @@ final class CharacterPreimages
         try {
             List<Range> ranges = new ArrayList<>();
             for (Range range : result.getValues().getRanges().getOrderedRanges()) {
-                ValueSet low = range.isLowUnbounded() ? ValueSet.all(source) : bound(context, source, (Slice) range.getLowBoundedValue(), true, range.isLowInclusive());
-                ValueSet high = range.isHighUnbounded() ? ValueSet.all(source) : bound(context, source, (Slice) range.getHighBoundedValue(), false, range.isHighInclusive());
+                if (range.isSingleValue() && countCodePoints((Slice) range.getSingleValue()) > source.getLength()) {
+                    // Every cast output has at most the char length in code points
+                    continue;
+                }
+                ValueSet low = ValueSet.all(source);
+                if (!range.isLowUnbounded()) {
+                    Slice value = (Slice) range.getLowBoundedValue();
+                    if (truncatesBeforeByteAboveAscii(source.getLength(), value)) {
+                        return Optional.empty();
+                    }
+                    low = bound(context, source, value, true, range.isLowInclusive());
+                }
+                ValueSet high = ValueSet.all(source);
+                if (!range.isHighUnbounded()) {
+                    Slice value = (Slice) range.getHighBoundedValue();
+                    if (truncatesBeforeByteAboveAscii(source.getLength(), value)) {
+                        return Optional.empty();
+                    }
+                    high = bound(context, source, value, false, range.isHighInclusive());
+                }
                 ranges.addAll(low.intersect(high).getRanges().getOrderedRanges());
             }
             return Optional.of(new PreimageResult(Domain.create(ValueSet.copyOfRanges(source, ranges), result.isNullAllowed()), EXACT));
@@ -70,6 +94,27 @@ final class CharacterPreimages
                 : (include ? Range.lessThanOrEqual(source, input) : Range.lessThan(source, input)));
     }
 
+    /// Invalid UTF-8 can extend the truncated value with a byte below the one cut off, so the
+    /// truncation does not bound the value exactly.
+    private static boolean truncatesBeforeByteAboveAscii(int length, Slice value)
+    {
+        int truncatedLength = offsetOfCodePoint(value, length);
+        return truncatedLength >= 0 && value.getUnsignedByte(truncatedLength) >= 0x80;
+    }
+
+    /// Returns the value up to its first character below the space, without trailing spaces. Char
+    /// comparison pads with spaces, so such a character makes a value sort before its own prefix as
+    /// a char and after it as a varchar.
+    static Slice prefixBeforeCharacterBelowSpace(Slice value)
+    {
+        int position = value.indexOfAnyByte(BYTES_BELOW_SPACE);
+        if (position >= 0) {
+            return trimTrailingSpaces(value.slice(0, position));
+        }
+        return value;
+    }
+
+    // TODO (https://github.com/trinodb/trino/issues/32765) Bounds assume valid UTF-8 in the column and the constant
     private static Slice floor(int length, Slice slice)
     {
         IntList codePoints = toCodePoints(slice);

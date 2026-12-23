@@ -28,6 +28,7 @@ import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorS
 import static io.airlift.bootstrap.ClosingBinder.closingBinder;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.concurrent.Threads.virtualThreadsNamed;
+import static io.opentelemetry.context.Context.taskWrapping;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newFixedThreadPool;
 import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
@@ -43,6 +44,7 @@ public class IcebergExecutorModule
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergSplitManager.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergPlanning.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergDeleteLoading.class));
+        closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergWriterClose.class));
     }
 
     @Singleton
@@ -63,7 +65,7 @@ public class IcebergExecutorModule
     @ForIcebergSplitSource
     public ListeningExecutorService createSplitSourceExecutor(CatalogName catalogName)
     {
-        return listeningDecorator(newCachedThreadPool(daemonThreadsNamed("iceberg-split-source-" + catalogName + "-%s")));
+        return listeningDecorator(taskWrapping(newCachedThreadPool(daemonThreadsNamed("iceberg-split-source-" + catalogName + "-%s"))));
     }
 
     @Provides
@@ -72,11 +74,12 @@ public class IcebergExecutorModule
     public ExecutorService createSplitManagerExecutor(CatalogName catalogName, IcebergConfig config)
     {
         if (config.getSplitManagerThreads() == 0) {
+            // runs on the caller's thread, so trace context is preserved
             return newDirectExecutorService();
         }
-        return newFixedThreadPool(
+        return taskWrapping(newFixedThreadPool(
                 config.getSplitManagerThreads(),
-                daemonThreadsNamed("iceberg-split-manager-" + catalogName + "-%s"));
+                daemonThreadsNamed("iceberg-split-manager-" + catalogName + "-%s")));
     }
 
     @Provides
@@ -115,5 +118,14 @@ public class IcebergExecutorModule
         }
         // Delete loading only opens delete files and is primarily I/O bound; parallelism is bounded by BoundedExecutor
         return newThreadPerTaskExecutor(virtualThreadsNamed("iceberg-delete-loading-" + catalogName + "#v%s"));
+    }
+
+    @Provides
+    @Singleton
+    @ForIcebergWriterClose
+    public ExecutorService createWriterCloseExecutor(CatalogName catalogName)
+    {
+        // Writer closing flushes final parts and commits objects to storage; parallelism is bounded by BoundedExecutor
+        return newThreadPerTaskExecutor(virtualThreadsNamed("iceberg-writer-close-" + catalogName + "#v%s"));
     }
 }

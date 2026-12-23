@@ -13,7 +13,14 @@
  */
 package io.trino.operator.scalar;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.io.BaseEncoding;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.block.Block;
+import io.trino.sql.gen.ColumnarProjectionAssertions;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -22,15 +29,21 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Base64;
+import java.util.function.IntPredicate;
 
 import static com.google.common.io.BaseEncoding.base16;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.sliceBlock;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinary;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinaryFromHex;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -43,6 +56,9 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 @Execution(CONCURRENT)
 public class TestVarbinaryFunctions
 {
+    private static final int POSITION_COUNT = 25;
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(new TestingFunctionResolution());
+
     private static final byte[] ALL_BYTES;
 
     static {
@@ -996,6 +1012,108 @@ public class TestVarbinaryFunctions
 
         assertThat(assertions.function("reverse", "CAST('racecar' AS VARBINARY)"))
                 .isEqualTo(sqlVarbinary("racecar"));
+    }
+
+    @Test
+    public void testColumnarLength()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("value-" + position + "-".repeat(position % 4)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, input)));
+    }
+
+    @Test
+    public void testColumnarPad()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("v" + position));
+        for (String function : ImmutableList.of("lpad", "rpad")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARBINARY, "input"), new Constant(BIGINT, 6L), new Constant(VARBINARY, utf8Slice("0"))),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARBINARY, "input"), new Constant(BIGINT, 6L), new Constant(VARBINARY, utf8Slice("ab"))),
+                    new Input("input", VARBINARY, region(VARBINARY, input)));
+        }
+    }
+
+    @Test
+    public void testColumnarReverse()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice(position % 3 == 0 ? "" : "bytes-" + position));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, input)));
+    }
+
+    @Test
+    public void testColumnarSubstr()
+    {
+        Block input = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("abcdefgh-" + position));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARBINARY, "input"), new Constant(BIGINT, 3L)),
+                new Input("input", VARBINARY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARBINARY, "input"), new Constant(BIGINT, -4L), new Constant(BIGINT, 3L)),
+                new Input("input", VARBINARY, region(VARBINARY, input)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARBINARY, "input"), new Reference(BIGINT, "start"), new Reference(BIGINT, "length")),
+                new Input("input", VARBINARY, input),
+                new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> (position % 7) - 3)),
+                new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> (position % 5) - 1)));
+    }
+
+    @Test
+    public void testColumnarHex()
+    {
+        Block binary = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("bin-" + position));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_hex", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, binary));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_hex", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, binary)));
+
+        Block hex = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice(encodeHex("bin-" + position)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("from_hex", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, hex));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("from_hex", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, hex)));
+
+        // Interior symmetric invalid positions (none null under position % 7 == 3) exercise both bad digits and odd lengths inside regions
+        IntPredicate invalid = position -> position == 4 || position == 8 || position == 16 || position == 20;
+        Block invalidHex = sliceBlock(
+                POSITION_COUNT,
+                position -> position % 7 == 3,
+                position -> utf8Slice(invalid.test(position) ? (position == 4 || position == 20 ? "ZZ" : "ABC") : "4142"));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_hex", new Reference(VARCHAR, "input")),
+                invalid,
+                new Input("input", VARCHAR, invalidHex));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_hex", new Reference(VARBINARY, "input")),
+                invalid,
+                new Input("input", VARBINARY, invalidHex));
+    }
+
+    @Test
+    public void testColumnarBase64()
+    {
+        Block binary = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice(position % 4 == 0 ? "" : "b64-" + position + "~?!"));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_base64", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, binary));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_base64url", new Reference(VARBINARY, "input")),
+                new Input("input", VARBINARY, region(VARBINARY, binary)));
     }
 
     private static String encodeBase64(byte[] value)

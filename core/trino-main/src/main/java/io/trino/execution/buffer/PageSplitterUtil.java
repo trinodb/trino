@@ -22,6 +22,7 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 
 import java.util.List;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.Math.min;
@@ -32,32 +33,26 @@ public final class PageSplitterUtil
 
     private PageSplitterUtil() {}
 
-    public static List<Slice> splitAndSerializePage(Page page, PageSerializer serializer)
+    /**
+     * Splits the page and passes each serialized page to the consumer before the next one is serialized.
+     */
+    public static void splitAndSerializePage(Page page, PageSerializer serializer, Consumer<Slice> consumer)
     {
-        List<Page> inputPages = splitPage(page, PAGE_SPLIT_THRESHOLD_IN_BYTES);
-        ImmutableList.Builder<Slice> serializedPages = ImmutableList.builderWithExpectedSize(inputPages.size());
-        for (Page inputPage : inputPages) {
-            serializedPages.add(serializer.serialize(inputPage));
+        for (Page inputPage : splitPage(page, PAGE_SPLIT_THRESHOLD_IN_BYTES)) {
+            consumer.accept(serializer.serialize(inputPage));
         }
-        return serializedPages.build();
     }
 
+    /**
+     * Splits the page in halves until each page is within the limit or has a single position.
+     * RLE values do not count towards the limit, as every split page serializes its own copy of them.
+     */
     public static List<Page> splitPage(Page page, long maxPageSizeInBytes)
-    {
-        return splitPage(page, maxPageSizeInBytes, Long.MAX_VALUE);
-    }
-
-    private static List<Page> splitPage(Page page, long maxPageSizeInBytes, long previousPageSize)
     {
         checkArgument(page.getPositionCount() > 0, "page is empty");
         checkArgument(maxPageSizeInBytes > 0, "maxPageSizeInBytes must be > 0");
 
-        // In case the size in bytes remains constant through the recursive calls,
-        // the recursion would only terminate when page.getPositionCount() == 1
-        // and create potentially a large number of Page's of size 1. So we check here that
-        // if the size of the page doesn't improve from the previous call we terminate the recursion.
-        long currentPageSize = getPageSizeForSplit(page);
-        if (currentPageSize == previousPageSize || currentPageSize <= maxPageSizeInBytes || page.getPositionCount() == 1) {
+        if (getSplittableSizeInBytes(page) <= maxPageSizeInBytes || page.getPositionCount() == 1) {
             return ImmutableList.of(page);
         }
 
@@ -66,33 +61,49 @@ public final class PageSplitterUtil
         int half = positionCount / 2;
 
         Page leftHalf = page.getRegion(0, half);
-        outputPages.addAll(splitPage(leftHalf, maxPageSizeInBytes, currentPageSize));
+        outputPages.addAll(splitPage(leftHalf, maxPageSizeInBytes));
 
         Page rightHalf = page.getRegion(half, positionCount - half);
-        outputPages.addAll(splitPage(rightHalf, maxPageSizeInBytes, currentPageSize));
+        outputPages.addAll(splitPage(rightHalf, maxPageSizeInBytes));
 
         return outputPages.build();
     }
 
     /**
-     * Returns the size of the page in bytes, used to decide whether to split it.
+     * Returns the estimated serialized size of the page in bytes.
      * Unlike {@link Page#getSizeInBytes()}, an RLE block counts only its underlying value block,
      * so an RLE-only page with many positions is not split into many small pages.
      * A dictionary block counts at most its dictionary plus its ids, which bounds its serialized size.
      * The ids count only the block's own positions, so each region is smaller than its parent.
      */
-    private static long getPageSizeForSplit(Page page)
+    static long estimateSerializedSizeInBytes(Page page)
+    {
+        long size = 0;
+        for (int channel = 0; channel < page.getChannelCount(); channel++) {
+            size += estimateSerializedSizeInBytes(page.getBlock(channel));
+        }
+        return size;
+    }
+
+    private static long getSplittableSizeInBytes(Page page)
     {
         long size = 0;
         for (int channel = 0; channel < page.getChannelCount(); channel++) {
             Block block = page.getBlock(channel);
-            switch (block) {
-                case RunLengthEncodedBlock rleBlock -> size += rleBlock.getUnderlyingValueBlock().getSizeInBytes();
-                case DictionaryBlock dictionaryBlock -> size += getDictionaryBlockSizeForSplit(dictionaryBlock);
-                case ValueBlock _ -> size += block.getSizeInBytes();
+            if (!(block instanceof RunLengthEncodedBlock)) {
+                size += estimateSerializedSizeInBytes(block);
             }
         }
         return size;
+    }
+
+    private static long estimateSerializedSizeInBytes(Block block)
+    {
+        return switch (block) {
+            case RunLengthEncodedBlock rleBlock -> rleBlock.getUnderlyingValueBlock().getSizeInBytes();
+            case DictionaryBlock dictionaryBlock -> getDictionaryBlockSizeForSplit(dictionaryBlock);
+            case ValueBlock _ -> block.getSizeInBytes();
+        };
     }
 
     private static long getDictionaryBlockSizeForSplit(DictionaryBlock dictionaryBlock)

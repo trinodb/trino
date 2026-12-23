@@ -64,9 +64,11 @@ import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.ExplainAnalyzeNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.IndexJoinNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SemiJoinNode.DistributionType;
@@ -1963,11 +1965,25 @@ public class TestLogicalPlanner
                                                         tableScan("orders", ImmutableMap.of(
                                                                 "ORDERKEY", "orderkey"))))))));
 
-        // task-level retries may run stages independently, which distributed sort does not support
+        // task-level retries may run stages independently, which the remote distributed sort does not support,
+        // but the sort within the single task of the final stage still runs in parallel
         assertDistributedPlan(
                 "SELECT orderkey FROM orders ORDER BY orderkey DESC",
                 Session.builder(this.getPlanTester().getDefaultSession())
                         .setSystemProperty(RETRY_POLICY, "TASK")
+                        .build(),
+                output(
+                        exchange(LOCAL, GATHER, orderBy,
+                                sort(orderBy,
+                                        exchange(REMOTE, GATHER,
+                                                tableScan("orders", ImmutableMap.of(
+                                                        "ORDERKEY", "orderkey")))))));
+
+        assertDistributedPlan(
+                "SELECT orderkey FROM orders ORDER BY orderkey DESC",
+                Session.builder(this.getPlanTester().getDefaultSession())
+                        .setSystemProperty(RETRY_POLICY, "TASK")
+                        .setSystemProperty(DISTRIBUTED_SORT, Boolean.toString(false))
                         .build(),
                 output(
                         sort(orderBy,
@@ -2023,6 +2039,71 @@ public class TestLogicalPlanner
                 "SELECT 1 FROM UNNEST(sequence(1, 10)) GROUP BY GROUPING SETS (())",
                 output(
                         values(List.of("c"), List.of(List.of(new Constant(INTEGER, 1L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantArray()
+    {
+        assertPlan(
+                "SELECT x FROM UNNEST(sequence(0, 1)) t(x) WHERE x > 0",
+                output(
+                        values(ImmutableList.of("x"), ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverCoercedValues()
+    {
+        assertPlan(
+                "SELECT id, x FROM (VALUES (1, ARRAY[1, 2]), (2, NULL)) t(id, a) CROSS JOIN UNNEST(a) u(x)",
+                output(
+                        values(
+                                ImmutableList.of("id", "x"),
+                                ImmutableList.of(
+                                        ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 1L)),
+                                        ImmutableList.of(new Constant(INTEGER, 1L), new Constant(INTEGER, 2L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantMap()
+    {
+        assertPlan(
+                "SELECT k, v FROM UNNEST(MAP(ARRAY[1, 2], ARRAY[10, 20])) t(k, v) WHERE k > 1",
+                output(
+                        values(
+                                ImmutableList.of("k", "v"),
+                                ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 20L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantArrayOfRows()
+    {
+        assertPlan(
+                "SELECT a, b FROM UNNEST(ARRAY[ROW(1, 10), ROW(2, 20)]) t(a, b) WHERE a > 1",
+                output(
+                        values(
+                                ImmutableList.of("a", "b"),
+                                ImmutableList.of(ImmutableList.of(new Constant(INTEGER, 2L), new Constant(INTEGER, 20L))))));
+    }
+
+    @Test
+    public void testEvaluateUnnestOverConstantArrayInfersPredicateOnJoinedTable()
+    {
+        assertPlan(
+                "SELECT name FROM nation JOIN (SELECT x FROM UNNEST(ARRAY[BIGINT '1', 2, 3]) t(x)) ON nationkey = x",
+                output(
+                        join(INNER, builder -> builder
+                                .equiCriteria("nationkey", "x")
+                                .left(
+                                        filter(
+                                                between(new Reference(BIGINT, "nationkey"), new Constant(BIGINT, 1L), new Constant(BIGINT, 3L)),
+                                                tableScan("nation", ImmutableMap.of("nationkey", "nationkey"))))
+                                .right(
+                                        values(
+                                                ImmutableList.of("x"),
+                                                ImmutableList.of(
+                                                        ImmutableList.of(new Constant(BIGINT, 1L)),
+                                                        ImmutableList.of(new Constant(BIGINT, 2L)),
+                                                        ImmutableList.of(new Constant(BIGINT, 3L))))))));
     }
 
     @Test
@@ -2598,6 +2679,29 @@ public class TestLogicalPlanner
     }
 
     @Test
+    public void testRollupWithDistinctAndNonDistinctAggregationsUsesMarkDistinct()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, orderstatus, count(DISTINCT orderdate), sum(totalprice) FROM orders GROUP BY ROLLUP (custkey, orderstatus)",
+                anyTree(
+                        node(MarkDistinctNode.class,
+                                anyTree(
+                                        node(GroupIdNode.class,
+                                                tableScan("orders"))))));
+    }
+
+    @Test
+    public void testGroupingSetsWithMultipleDistinctAggregationsUsesPreAggregate()
+    {
+        // custkey has many distinct values, but the () grouping set has a single group, so single-step distinct aggregation would not be parallelized
+        assertDistributedPlan("SELECT custkey, count(DISTINCT orderdate), count(DISTINCT clerk) FROM orders GROUP BY GROUPING SETS ((custkey), ())",
+                anyTree(
+                        node(GroupIdNode.class,
+                                node(GroupIdNode.class,
+                                        tableScan("orders")))));
+    }
+
+    @Test
     public void testSizeBasedJoin()
     {
         // both local.sf100000.nation and local.sf100000.orders don't provide stats, therefore no reordering happens
@@ -3029,7 +3133,7 @@ public class TestLogicalPlanner
                 """
                 WITH RECURSIVE recursive_call (level) AS (
                     SELECT 1 AS level
-                    FROM (SELECT ARRAY[] AS array) AS t1 CROSS JOIN UNNEST(array) AS t2 (x)
+                    FROM (SELECT ARRAY[nationkey] AS array FROM nation) AS t1 CROSS JOIN UNNEST(array) AS t2 (x)
                     UNION ALL
                     SELECT recursive_call.level + 1 AS level
                     FROM recursive_call INNER JOIN nation AS c ON recursive_call.level <= 1
@@ -3038,11 +3142,11 @@ public class TestLogicalPlanner
                 """,
                 output(exchange(
                         LOCAL,
-                        any(unnest(values("array"))),
+                        any(unnest(anyTree(tableScan("nation")))),
                         any(join(
                                 INNER,
                                 builder -> builder
-                                        .left(any(unnest(values("array"))))
+                                        .left(any(unnest(anyTree(tableScan("nation")))))
                                         .right(exchange(tableScan("nation"))))))));
     }
 

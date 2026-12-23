@@ -210,6 +210,28 @@ public class TestTopNOperator
         }
     }
 
+    @Test
+    public void testSignedZeroTieBreaker()
+    {
+        // ORDER BY x, y LIMIT 1 over (0.0, 1), (-0.0, 2) must treat -0.0 and 0.0 as equal and keep (0.0, 1)
+        List<Page> input = rowPagesBuilder(DOUBLE, BIGINT)
+                .row(0.0, 1L)
+                .row(-0.0, 2L)
+                .build();
+
+        OperatorFactory operatorFactory = topNOperatorFactory(
+                ImmutableList.of(DOUBLE, BIGINT),
+                1,
+                ImmutableList.of(0, 1),
+                ImmutableList.of(ASC_NULLS_LAST, ASC_NULLS_LAST));
+
+        MaterializedResult expected = resultBuilder(DOUBLE, BIGINT)
+                .row(0.0, 1L)
+                .build();
+
+        assertOperatorEquals(operatorFactory, driverContext, input, expected);
+    }
+
     private OperatorFactory topNOperatorFactory(
             List<Type> types,
             int n,
@@ -224,6 +246,6 @@ public class TestTopNOperator
                 new PlanNodeId("test"),
                 types,
                 n,
-                orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders));
+                orderingCompiler.compilePageOrdering(sortTypes, sortChannels, sortOrders));
     }
 }

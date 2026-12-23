@@ -21,14 +21,15 @@ import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
 import io.airlift.units.MinDataSize;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.filesystem.Location;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.plugin.hive.HiveCompressionOption;
 import jakarta.validation.constraints.AssertFalse;
 import jakarta.validation.constraints.AssertTrue;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
@@ -90,7 +91,7 @@ public class IcebergConfig
     // putting schemas in locations with extraneous files), so default to false
     // to avoid deleting those files if Trino is unable to check.
     private boolean deleteSchemaLocationsFallback;
-    private double minimumAssignedSplitWeight = 0.05;
+    private Ratio minimumAssignedSplitWeight = Ratio.of(0.05);
     private boolean hideMaterializedViewStorageTable = true;
     private Optional<String> materializedViewsStorageSchema = Optional.empty();
     private boolean sortedWritingEnabled = true;
@@ -437,15 +438,16 @@ public class IcebergConfig
 
     @Config("iceberg.minimum-assigned-split-weight")
     @ConfigDescription("Minimum weight that a split can be assigned")
-    public IcebergConfig setMinimumAssignedSplitWeight(double minimumAssignedSplitWeight)
+    public IcebergConfig setMinimumAssignedSplitWeight(Ratio minimumAssignedSplitWeight)
     {
         this.minimumAssignedSplitWeight = minimumAssignedSplitWeight;
         return this;
     }
 
-    @DecimalMax("1")
-    @DecimalMin(value = "0", inclusive = false)
-    public double getMinimumAssignedSplitWeight()
+    @NotNull
+    @MinRatio(value = "0", inclusive = false)
+    @MaxRatio("1")
+    public Ratio getMinimumAssignedSplitWeight()
     {
         return minimumAssignedSplitWeight;
     }

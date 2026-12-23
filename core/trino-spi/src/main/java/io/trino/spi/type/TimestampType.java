@@ -80,12 +80,6 @@ public abstract sealed class TimestampType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME + "(" + precision + ")";
-    }
-
-    @Override
     public boolean isComparable()
     {
         return true;

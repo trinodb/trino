@@ -95,18 +95,24 @@ public abstract class AbstractTestGcsFileSystem
     void tearDown()
     {
         try {
-            Bucket bucket = storage.get(new GcsLocation(rootLocation).bucket());
-            for (Blob blob : bucket.list().iterateAll()) {
-                storage.delete(blob.getBlobId());
+            if (storage != null && rootLocation != null) {
+                Bucket bucket = storage.get(new GcsLocation(rootLocation).bucket());
+                if (bucket != null) {
+                    for (Blob blob : bucket.list().iterateAll()) {
+                        storage.delete(blob.getBlobId());
+                    }
+                    bucket.delete();
+                }
             }
-            bucket.delete();
         }
         finally {
             fileSystem = null;
             storage = null;
             rootLocation = null;
             try {
-                gcsFileSystemFactory.stop();
+                if (gcsFileSystemFactory != null) {
+                    gcsFileSystemFactory.stop();
+                }
             }
             finally {
                 gcsFileSystemFactory = null;

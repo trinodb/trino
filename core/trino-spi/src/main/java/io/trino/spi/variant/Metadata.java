@@ -41,13 +41,16 @@ import static java.util.Objects.requireNonNull;
 
 public final class Metadata
 {
-    public static final Slice EMPTY_METADATA_SLICE = Slices.wrappedBuffer(metadataHeader(false, 1), (byte) 0, (byte) 0);
+    private static final byte EMPTY_METADATA_HEADER = metadataHeader(false, 1);
+
+    public static final Slice EMPTY_METADATA_SLICE = Slices.wrappedBuffer(EMPTY_METADATA_HEADER, (byte) 0, (byte) 0);
     public static final Metadata EMPTY_METADATA = new Metadata(EMPTY_METADATA_SLICE, false, 0, 1);
 
     private final Slice metadata;
     private final boolean sorted;
     private final int dictionarySize;
     private final int offsetSize;
+    private final int dictionaryStart;
 
     private Metadata(Slice metadata, boolean sorted, int dictionarySize, int offsetSize)
     {
@@ -57,11 +60,26 @@ public final class Metadata
         checkArgument(offsetSize >= 1 && offsetSize <= 4, () -> "offsetSize is out of range: " + offsetSize);
         this.dictionarySize = dictionarySize;
         this.offsetSize = offsetSize;
+        this.dictionaryStart = 1 + offsetSize + (dictionarySize + 1) * offsetSize;
+    }
+
+    /**
+     * Returns {@code true} if the bytes at {@code [offset, offset + length)} start with the canonical
+     * empty metadata encoding ({@code version = 1}, unsorted, 1-byte offsets, 0 dictionary entries).
+     * Assumes valid metadata and checks only the header and dictionary-size bytes (not the terminal
+     * offset byte). Unlike {@link #isEmpty()}, non-canonical empty encodings (such as sorted or
+     * wider-offset empty dictionaries) return {@code false}.
+     */
+    public static boolean isEmptyMetadata(Slice metadata, int offset, int length)
+    {
+        return length >= 3 &&
+                metadata.getByte(offset) == EMPTY_METADATA_HEADER &&
+                metadata.getByte(offset + 1) == 0;
     }
 
     public static Metadata from(Slice metadata)
     {
-        if (metadata == EMPTY_METADATA_SLICE) {
+        if (metadata == EMPTY_METADATA_SLICE || isEmptyMetadata(metadata, 0, metadata.length())) {
             return EMPTY_METADATA;
         }
 
@@ -269,16 +287,30 @@ public final class Metadata
     {
         checkIndex(id, dictionarySize);
 
-        int offsetsBase = 1 + offsetSize;
-
-        int offsetPosition = offsetsBase + (id * offsetSize);
+        int offsetPosition = 1 + offsetSize + (id * offsetSize);
         int start = readOffset(metadata, offsetPosition, offsetSize);
         int end = readOffset(metadata, offsetPosition + offsetSize, offsetSize);
-        int length = end - start;
+        return metadata.slice(dictionaryStart + start, end - start);
+    }
 
-        // Offsets are relative to the start of the dictionary region
-        int dictionaryStart = offsetsBase + (dictionarySize + 1) * offsetSize;
-        return metadata.slice(dictionaryStart + start, length);
+    /// Returns the starting byte offset in [#toSlice()] of the field name for an ID in metadata.
+    ///
+    /// @throws IndexOutOfBoundsException if the id is out of range
+    public int getFieldNameOffset(int id)
+    {
+        checkIndex(id, dictionarySize);
+        int offsetPosition = 1 + offsetSize + (id * offsetSize);
+        return dictionaryStart + readOffset(metadata, offsetPosition, offsetSize);
+    }
+
+    /// Returns the exclusive ending byte offset in [#toSlice()] of the field name for an ID in metadata.
+    ///
+    /// @throws IndexOutOfBoundsException if the id is out of range
+    public int getFieldNameEndOffset(int id)
+    {
+        checkIndex(id, dictionarySize);
+        int offsetPosition = 1 + offsetSize + ((id + 1) * offsetSize);
+        return dictionaryStart + readOffset(metadata, offsetPosition, offsetSize);
     }
 
     /// Returns the size of the metadata dictionary.

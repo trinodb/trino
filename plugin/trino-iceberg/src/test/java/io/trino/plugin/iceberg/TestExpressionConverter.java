@@ -15,6 +15,8 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
@@ -37,6 +39,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 
 import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
@@ -45,6 +48,7 @@ import static io.trino.plugin.iceberg.util.Timestamps.timestampToNanos;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzFromMicros;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzFromNanos;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampTzToNanos;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
@@ -53,6 +57,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
@@ -120,6 +125,28 @@ public class TestExpressionConverter
     }
 
     @Test
+    void testNullMembership()
+    {
+        IcebergColumnHandle column = IcebergColumnHandle.optional(primitiveColumnIdentity(1, "x")).columnType(BIGINT).build();
+        Schema schema = new Schema(Types.NestedField.optional(1, "x", Types.LongType.get()));
+        for (ValueSet values : List.of(
+                ValueSet.ofRanges(Range.lessThan(BIGINT, 5L)),
+                ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, 5L)),
+                ValueSet.of(BIGINT, 5L).complement(),
+                ValueSet.of(BIGINT, 1L, 5L).complement())) {
+            for (boolean nullAllowed : List.of(false, true)) {
+                Domain domain = Domain.create(values, nullAllowed);
+                Evaluator evaluator = new Evaluator(schema.asStruct(), toIcebergExpression(column, domain), true);
+                for (Long value : Arrays.asList(null, 0L, 1L, 5L, 6L)) {
+                    GenericRecord row = GenericRecord.create(schema);
+                    row.setField("x", value);
+                    assertThat(evaluator.eval(row)).as("%s contains %s", domain, value).isEqualTo(domain.includesNullableValue(value));
+                }
+            }
+        }
+    }
+
+    @Test
     public void testFloatingPointZeroBoundaries()
     {
         for (Type type : List.of(DOUBLE, REAL)) {
@@ -180,6 +207,35 @@ public class TestExpressionConverter
     }
 
     @Test
+    public void testFixedMembership()
+    {
+        IcebergColumnHandle column = IcebergColumnHandle.optional(primitiveColumnIdentity(1, "x")).columnType(VARBINARY).build();
+        Schema schema = new Schema(Types.NestedField.optional(1, "x", Types.FixedType.ofLength(2)));
+        // Trino reads a fixed column as varbinary, so a domain can have values with a different length than the column
+        for (String hex : List.of("", "00", "01", "FF", "0000", "0001", "0100", "01FF", "FFFF", "000100", "010000", "0100FF", "FFFFFF")) {
+            Slice bound = binary(hex);
+            for (ValueSet values : List.of(
+                    ValueSet.of(VARBINARY, bound),
+                    ValueSet.of(VARBINARY, bound, binary("0101")),
+                    ValueSet.ofRanges(Range.lessThan(VARBINARY, bound)),
+                    ValueSet.ofRanges(Range.lessThanOrEqual(VARBINARY, bound)),
+                    ValueSet.ofRanges(Range.greaterThan(VARBINARY, bound)),
+                    ValueSet.ofRanges(Range.greaterThanOrEqual(VARBINARY, bound)))) {
+                for (ValueSet membership : List.of(values, values.complement())) {
+                    Domain domain = Domain.create(membership, false);
+                    Evaluator evaluator = new Evaluator(schema.asStruct(), toIcebergExpression(column, domain, schema), true);
+                    for (String columnHex : List.of("0000", "0001", "00FF", "0100", "0101", "01FF", "FF00", "FF01", "FFFF")) {
+                        Slice value = binary(columnHex);
+                        GenericRecord row = GenericRecord.create(schema);
+                        row.setField("x", value.toByteBuffer());
+                        assertThat(evaluator.eval(row)).as("%s contains %s", domain, columnHex).isEqualTo(domain.includesNullableValue(value));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testTimestampNanosOutOfRangeSingleValuesAreAlwaysFalse()
     {
         assertThat(toIcebergExpression(TIMESTAMP_NANOS_COLUMN, Domain.singleValue(TIMESTAMP_NANOS, new LongTimestamp(MIN_NANO_EPOCH_MICROS - 1, 0))))
@@ -211,13 +267,13 @@ public class TestExpressionConverter
         assertThat(toIcebergExpression(
                 TIMESTAMP_NANOS_COLUMN,
                 Domain.create(ValueSet.ofRanges(Range.range(TIMESTAMP_NANOS, new LongTimestamp(MIN_NANO_EPOCH_MICROS - 1, 0), true, upperBound, true)), false)))
-                .hasToString(predicate(LT_EQ, "ts_nano", upperBound));
+                .hasToString(nonNullPredicate(LT_EQ, "ts_nano", upperBound));
 
         LongTimestamp lowerBound = new LongTimestamp(123_456_789L, 654_000);
         assertThat(toIcebergExpression(
                 TIMESTAMP_NANOS_COLUMN,
                 Domain.create(ValueSet.ofRanges(Range.range(TIMESTAMP_NANOS, lowerBound, true, new LongTimestamp(MAX_NANO_EPOCH_MICROS + 1, 0), true)), false)))
-                .hasToString(predicate(GT_EQ, "ts_nano", lowerBound));
+                .hasToString(nonNullPredicate(GT_EQ, "ts_nano", lowerBound));
     }
 
     @Test
@@ -252,18 +308,28 @@ public class TestExpressionConverter
         assertThat(toIcebergExpression(
                 TIMESTAMP_TZ_NANOS_COLUMN,
                 Domain.create(ValueSet.ofRanges(Range.range(TIMESTAMP_TZ_NANOS, timestampTzFromEpochMicros(MIN_NANO_EPOCH_MICROS - 1), true, upperBound, true)), false)))
-                .hasToString(predicate(LT_EQ, "ts_tz_nano", upperBound));
+                .hasToString(nonNullPredicate(LT_EQ, "ts_tz_nano", upperBound));
 
         LongTimestampWithTimeZone lowerBound = LongTimestampWithTimeZone.fromEpochMillisAndFraction(123_456L, 654_000, UTC_KEY);
         assertThat(toIcebergExpression(
                 TIMESTAMP_TZ_NANOS_COLUMN,
                 Domain.create(ValueSet.ofRanges(Range.range(TIMESTAMP_TZ_NANOS, lowerBound, true, timestampTzFromEpochMicros(MAX_NANO_EPOCH_MICROS + 1), true)), false)))
-                .hasToString(predicate(GT_EQ, "ts_tz_nano", lowerBound));
+                .hasToString(nonNullPredicate(GT_EQ, "ts_tz_nano", lowerBound));
     }
 
     private static Expression toIcebergExpression(IcebergColumnHandle columnHandle, Domain domain)
     {
-        return ExpressionConverter.toIcebergExpression(TupleDomain.withColumnDomains(ImmutableMap.of(columnHandle, domain)));
+        return toIcebergExpression(columnHandle, domain, new Schema());
+    }
+
+    private static Expression toIcebergExpression(IcebergColumnHandle columnHandle, Domain domain, Schema schema)
+    {
+        return ExpressionConverter.toIcebergExpression(TupleDomain.withColumnDomains(ImmutableMap.of(columnHandle, domain)), schema);
+    }
+
+    private static Slice binary(String hex)
+    {
+        return Slices.wrappedBuffer(HexFormat.of().parseHex(hex));
     }
 
     private static LongTimestampWithTimeZone timestampTzFromEpochMicros(long epochMicros)
@@ -271,14 +337,14 @@ public class TestExpressionConverter
         return timestampTzFromMicros(epochMicros);
     }
 
-    private static String predicate(Expression.Operation operation, String columnName, LongTimestamp timestamp)
+    private static String nonNullPredicate(Expression.Operation operation, String columnName, LongTimestamp timestamp)
     {
-        return Expressions.predicate(operation, columnName, Expressions.nanos(timestampToNanos(timestamp))).toString();
+        return Expressions.and(Expressions.not(Expressions.isNull(columnName)), Expressions.predicate(operation, columnName, Expressions.nanos(timestampToNanos(timestamp)))).toString();
     }
 
-    private static String predicate(Expression.Operation operation, String columnName, LongTimestampWithTimeZone timestamp)
+    private static String nonNullPredicate(Expression.Operation operation, String columnName, LongTimestampWithTimeZone timestamp)
     {
-        return Expressions.predicate(operation, columnName, Expressions.nanos(timestampTzToNanos(timestamp))).toString();
+        return Expressions.and(Expressions.not(Expressions.isNull(columnName)), Expressions.predicate(operation, columnName, Expressions.nanos(timestampTzToNanos(timestamp)))).toString();
     }
 
     private static String singleValueExpression(String columnName, LongTimestamp timestamp)

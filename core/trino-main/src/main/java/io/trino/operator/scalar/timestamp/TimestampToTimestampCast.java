@@ -22,7 +22,7 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestamp;
 
-import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.TimestampType.MAX_PRECISION;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
@@ -54,7 +54,7 @@ public final class TimestampToTimestampCast
             return round(epochMicros, (int) (MAX_SHORT_PRECISION - targetPrecision));
         }
         catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
         }
     }
 
@@ -84,7 +84,7 @@ public final class TimestampToTimestampCast
             return epochMicros;
         }
         catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
         }
     }
 
@@ -101,7 +101,7 @@ public final class TimestampToTimestampCast
                 epochMicros = incrementExact(epochMicros);
             }
             catch (ArithmeticException e) {
-                throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+                throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
             }
             picosOfMicro = 0;
         }

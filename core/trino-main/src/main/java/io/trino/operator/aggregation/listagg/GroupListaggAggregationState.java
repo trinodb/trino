@@ -17,7 +17,6 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.SliceOutput;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
-import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.GroupedAccumulatorState;
 
 import java.lang.invoke.MethodHandles;
@@ -54,27 +53,14 @@ public class GroupListaggAggregationState
         recordNextIndexOffset = POINTER_SIZE;
     }
 
-    private GroupListaggAggregationState(GroupListaggAggregationState state)
-    {
-        super(state);
-        this.recordNextIndexOffset = state.recordNextIndexOffset;
-
-        this.groupHeadPositions = Arrays.copyOf(state.groupHeadPositions, state.groupHeadPositions.length);
-        this.groupTailPositions = Arrays.copyOf(state.groupTailPositions, state.groupTailPositions.length);
-        this.groupSize = Arrays.copyOf(state.groupSize, state.groupSize.length);
-
-        checkArgument(state.groupId == -1, "state.groupId is not -1");
-        //noinspection DataFlowIssue
-        this.groupId = -1;
-    }
-
     @Override
     public long getEstimatedSize()
     {
         return super.getEstimatedSize() +
                 sizeOf(groupHeadPositions) +
                 sizeOf(groupTailPositions) +
-                sizeOf(groupSize);
+                sizeOf(groupSize) +
+                out.getRetainedSize();
     }
 
     @Override
@@ -125,9 +111,27 @@ public class GroupListaggAggregationState
     }
 
     @Override
+    protected boolean isEmpty()
+    {
+        return groupId >= groupSize.length || groupSize[groupId] == 0;
+    }
+
+    @Override
+    protected void writeAll(VariableWidthBlockBuilder valueBuilder)
+    {
+        long index = groupHeadPositions[groupId];
+        while (index != -1) {
+            byte[] records = getRecords(index);
+            int recordOffset = getRecordOffset(index);
+            writeValue(records, recordOffset, valueBuilder);
+            index = (long) LONG_HANDLE.get(records, recordOffset + recordNextIndexOffset);
+        }
+    }
+
+    @Override
     public void write(VariableWidthBlockBuilder blockBuilder)
     {
-        if (groupSize[groupId] == 0) {
+        if (isEmpty()) {
             blockBuilder.appendNull();
             return;
         }
@@ -150,11 +154,5 @@ public class GroupListaggAggregationState
             index = (long) LONG_HANDLE.get(records, recordOffset + recordNextIndexOffset);
             emittedCount++;
         }
-    }
-
-    @Override
-    public AccumulatorState copy()
-    {
-        return new GroupListaggAggregationState(this);
     }
 }

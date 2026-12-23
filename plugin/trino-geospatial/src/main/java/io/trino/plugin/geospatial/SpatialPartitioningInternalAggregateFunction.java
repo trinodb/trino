@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
+import static io.trino.geospatial.GeometryUtils.hasNaNBound;
 import static io.trino.geospatial.KdbTree.buildKdbTree;
 import static io.trino.plugin.geospatial.SpatialPartitioningAggregateFunction.NAME;
 import static io.trino.spi.type.StandardTypes.INTEGER;
@@ -46,7 +47,8 @@ public final class SpatialPartitioningInternalAggregateFunction
     public static void input(SpatialPartitioningState state, @SqlType(StandardTypes.GEOMETRY) Geometry geometry, @SqlType(INTEGER) long partitionCount)
     {
         Envelope envelope = geometry.getEnvelopeInternal();
-        if (envelope.isNull()) {
+        // spatial_partitions treats a NaN bound as covering the whole axis, so the tree needs no sample for it
+        if (envelope.isNull() || hasNaNBound(envelope)) {
             return;
         }
 
@@ -65,6 +67,7 @@ public final class SpatialPartitioningInternalAggregateFunction
         List<Rectangle> samples = state.getSamples();
         if (samples.size() <= MAX_SAMPLE_COUNT) {
             samples.add(extent);
+            state.addMemoryUsage(extent.estimateMemorySize());
         }
         else {
             long sampleIndex = ThreadLocalRandom.current().nextLong(state.getCount());
@@ -92,8 +95,17 @@ public final class SpatialPartitioningInternalAggregateFunction
         Rectangle envelope = state.getExtent();
 
         // Add a small buffer on the right and upper sides
-        Rectangle paddedExtent = new Rectangle(envelope.getXMin(), envelope.getYMin(), Math.nextUp(envelope.getXMax()), Math.nextUp(envelope.getYMax()));
+        Rectangle paddedExtent = new Rectangle(lowerBound(envelope.getXMin()), lowerBound(envelope.getYMin()), Math.nextUp(envelope.getXMax()), Math.nextUp(envelope.getYMax()));
 
         VARCHAR.writeSlice(out, KdbTreeUtils.toJson(buildKdbTree(maxItemsPerNode, paddedExtent, samples)));
+    }
+
+    private static double lowerBound(double minimum)
+    {
+        // The upper side cannot be padded above +Infinity, so the lower side moves down instead
+        if (minimum == Double.POSITIVE_INFINITY) {
+            return Double.MAX_VALUE;
+        }
+        return minimum;
     }
 }

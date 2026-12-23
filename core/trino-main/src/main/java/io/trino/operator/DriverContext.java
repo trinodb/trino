@@ -24,8 +24,10 @@ import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.OperationTimer.OperationTiming;
 import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
 import java.time.Instant;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -36,7 +38,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getFirst;
 import static com.google.common.collect.Iterables.getLast;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -54,7 +55,6 @@ public class DriverContext
 {
     private final PipelineContext pipelineContext;
     private final Executor notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
     private final ScheduledExecutorService timeoutExecutor;
 
     private final AtomicBoolean finished = new AtomicBoolean();
@@ -80,23 +80,30 @@ public class DriverContext
 
     private final List<OperatorContext> operatorContexts = new CopyOnWriteArrayList<>();
     private final long splitWeight;
+    private final long driverId;
 
-    public DriverContext(
+    DriverContext(
             PipelineContext pipelineContext,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             MemoryTrackingContext driverMemoryContext,
-            long splitWeight)
+            long splitWeight,
+            long driverId)
     {
         this.pipelineContext = requireNonNull(pipelineContext, "pipelineContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
-        this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.driverMemoryContext = requireNonNull(driverMemoryContext, "driverMemoryContext is null");
-        this.yieldSignal = new DriverYieldSignal();
+        this.yieldSignal = new DriverYieldSignal(yieldScanner);
         this.splitWeight = splitWeight;
+        this.driverId = driverId;
         checkArgument(splitWeight >= 0, "splitWeight must be >= 0, found: %s", splitWeight);
+    }
+
+    long getDriverId()
+    {
+        return driverId;
     }
 
     public TaskId getTaskId()
@@ -309,29 +316,77 @@ public class DriverContext
 
     public List<OperatorStats> getOperatorStats()
     {
-        return operatorContexts.stream()
-                .map(OperatorContext::getOperatorStats)
-                .collect(toImmutableList());
+        ImmutableList.Builder<OperatorStats> builder = ImmutableList.builderWithExpectedSize(operatorContexts.size());
+        for (OperatorContext operatorContext : operatorContexts) {
+            builder.add(operatorContext.getOperatorStats());
+        }
+        return builder.build();
+    }
+
+    List<OperatorContext> getOperatorContextsView()
+    {
+        return Collections.unmodifiableList(operatorContexts);
+    }
+
+    long getTotalScheduledTimeNanos()
+    {
+        return overallTiming.getWallNanos();
+    }
+
+    long getTotalCpuTimeNanos()
+    {
+        return overallTiming.getCpuNanos();
+    }
+
+    long getTotalBlockedTimeNanos()
+    {
+        return getTotalBlockedTimeNanos(blockedMonitor.get());
+    }
+
+    private long getTotalBlockedTimeNanos(@Nullable BlockedMonitor blockedMonitor)
+    {
+        long totalBlockedTime = blockedWallNanos.get();
+        if (blockedMonitor != null) {
+            totalBlockedTime += blockedMonitor.getBlockedTime();
+        }
+        return totalBlockedTime;
+    }
+
+    long getQueuedTimeNanos()
+    {
+        return getQueuedTimeNanos(executionStartTime.get());
+    }
+
+    private long getQueuedTimeNanos(@Nullable Instant executionStartTime)
+    {
+        // startNanos is always valid once executionStartTime is not null
+        return nanosBetween(createNanos, executionStartTime == null ? System.nanoTime() : startNanos.get());
+    }
+
+    long getElapsedTimeNanos()
+    {
+        return getElapsedTimeNanos(executionEndTime.get());
+    }
+
+    private long getElapsedTimeNanos(@Nullable Instant executionEndTime)
+    {
+        // endNanos is always valid once executionEndTime is not null
+        return nanosBetween(createNanos, executionEndTime == null ? System.nanoTime() : endNanos.get());
     }
 
     public DriverStats getDriverStats()
     {
-        long totalScheduledTime = overallTiming.getWallNanos();
-        long totalCpuTime = overallTiming.getCpuNanos();
+        long totalScheduledTime = getTotalScheduledTimeNanos();
+        long totalCpuTime = getTotalCpuTimeNanos();
 
-        long totalBlockedTime = blockedWallNanos.get();
         BlockedMonitor blockedMonitor = this.blockedMonitor.get();
-        if (blockedMonitor != null) {
-            totalBlockedTime += blockedMonitor.getBlockedTime();
-        }
+        long totalBlockedTime = getTotalBlockedTimeNanos(blockedMonitor);
 
-        // startNanos is always valid once executionStartTime is not null
         Instant executionStartTime = this.executionStartTime.get();
-        Duration queuedTime = new Duration(nanosBetween(createNanos, executionStartTime == null ? System.nanoTime() : startNanos.get()), NANOSECONDS);
+        Duration queuedTime = new Duration(getQueuedTimeNanos(executionStartTime), NANOSECONDS);
 
-        // endNanos is always valid once executionStartTime is not null
         Instant executionEndTime = this.executionEndTime.get();
-        Duration elapsedTime = new Duration(nanosBetween(createNanos, executionEndTime == null ? System.nanoTime() : endNanos.get()), NANOSECONDS);
+        Duration elapsedTime = new Duration(getElapsedTimeNanos(executionEndTime), NANOSECONDS);
 
         List<OperatorStats> operators = getOperatorStats();
         OperatorStats inputOperator = getFirst(operators, null);
@@ -444,11 +499,6 @@ public class DriverContext
         return operatorContexts.stream()
                 .map(operatorContext -> operatorContext.accept(visitor, context))
                 .collect(toList());
-    }
-
-    public ScheduledExecutorService getYieldExecutor()
-    {
-        return yieldExecutor;
     }
 
     public ScheduledExecutorService getTimeoutExecutor()

@@ -14,22 +14,31 @@
 package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Bytes;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.FunctionPreimages;
+import io.trino.metadata.FunctionPreimages.BoundPreimage;
 import io.trino.metadata.GlobalFunctionCatalog;
 import io.trino.metadata.LanguageFunctionProvider;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.function.DomainProjection;
 import io.trino.spi.function.InvocationConvention;
+import io.trino.spi.function.PreimageResult;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.FloatingPointValueSet;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.tracing.TracingMetadata;
 import io.trino.type.CharVarcharCoercion;
@@ -41,12 +50,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.concat;
+import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.operator.scalar.CharToVarcharCast.charToVarcharCast;
+import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
+import static io.trino.spi.function.PreimageResult.Exactness.EXACT;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Range.greaterThan;
 import static io.trino.spi.predicate.Range.greaterThanOrEqual;
@@ -55,16 +71,20 @@ import static io.trino.spi.predicate.Range.lessThanOrEqual;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.Chars.trimTrailingSpaces;
+import static io.trino.spi.type.Chars.truncateToLengthAndTrimSpaces;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.type.Reals.toReal;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 public class TestDomainPreimages
 {
@@ -282,6 +302,189 @@ public class TestDomainPreimages
     }
 
     @Test
+    public void testDoubleToRealRoundingFibers()
+    {
+        double floatOverflowThreshold = (double) Float.MAX_VALUE + (double) Math.ulp(Float.MAX_VALUE) / 2.0;
+        List<Float> boundaries = List.of(
+                Float.NEGATIVE_INFINITY,
+                -Float.MAX_VALUE,
+                Math.nextUp(-Float.MAX_VALUE),
+                -1.0f,
+                Math.nextDown(-1.0f),
+                -Float.MIN_VALUE,
+                -0.0f,
+                0.0f,
+                Float.MIN_VALUE,
+                Math.nextUp(Float.MIN_VALUE),
+                1.0f,
+                Math.nextUp(1.0f),
+                Math.nextDown(Float.MAX_VALUE),
+                Float.MAX_VALUE,
+                Float.POSITIVE_INFINITY);
+
+        List<Double> inputs = new ArrayList<>(List.of(
+                Double.NEGATIVE_INFINITY,
+                -Double.MAX_VALUE,
+                Math.nextDown(-floatOverflowThreshold),
+                -floatOverflowThreshold,
+                Math.nextUp(-floatOverflowThreshold),
+                -Double.MIN_VALUE,
+                -0.0,
+                0.0,
+                Double.MIN_VALUE,
+                Math.nextDown(floatOverflowThreshold),
+                floatOverflowThreshold,
+                Math.nextUp(floatOverflowThreshold),
+                Double.MAX_VALUE,
+                Double.POSITIVE_INFINITY,
+                Double.NaN));
+        for (float boundary : boundaries) {
+            if (!Float.isFinite(boundary)) {
+                continue;
+            }
+            inputs.add((double) boundary);
+            float prev = Math.nextDown(boundary);
+            if (Float.isFinite(prev)) {
+                double mid = ((double) prev + (double) boundary) / 2.0;
+                inputs.add(Math.nextDown(mid));
+                inputs.add(mid);
+                inputs.add(Math.nextUp(mid));
+            }
+            float next = Math.nextUp(boundary);
+            if (Float.isFinite(next)) {
+                double mid = ((double) boundary + (double) next) / 2.0;
+                inputs.add(Math.nextDown(mid));
+                inputs.add(mid);
+                inputs.add(Math.nextUp(mid));
+            }
+        }
+
+        List<Domain> domains = new ArrayList<>();
+        domains.add(Domain.all(REAL));
+        domains.add(Domain.none(REAL));
+        domains.add(Domain.onlyNull(REAL));
+        domains.add(Domain.singleValue(REAL, toReal(Float.NaN)));
+        domains.add(Domain.singleValue(REAL, toReal(Float.NaN), true));
+        for (float boundary : boundaries) {
+            domains.addAll(boundaryDomains(REAL, toReal(boundary)));
+        }
+
+        for (Domain domain : domains) {
+            for (Domain result : List.of(domain, domain.complement())) {
+                Domain projected = castPreimage(result, DOUBLE);
+                assertThat(projected.isNullAllowed()).isEqualTo(result.isNullAllowed());
+                for (double candidate : inputs) {
+                    assertThat(projected.includesNullableValue(candidate))
+                            .describedAs("%s through DOUBLE -> REAL for %s", result, candidate)
+                            .isEqualTo(result.includesNullableValue(toReal((float) candidate)));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testDecimalToFloatingPointRoundingFibers()
+    {
+        var invoker = new InterpretedFunctionInvoker(PLANNER_CONTEXT.getFunctionManager());
+
+        // Single-value and empty fibers on precision > 15 (DOUBLE) and precision > 7 (REAL)
+        assertThat(castPreimage(Domain.singleValue(DOUBLE, 19.99), createDecimalType(18, 2)))
+                .isEqualTo(Domain.singleValue(createDecimalType(18, 2), 1999L));
+        assertThat(castPreimage(Domain.singleValue(DOUBLE, 1.001), createDecimalType(18, 2)))
+                .isEqualTo(Domain.none(createDecimalType(18, 2)));
+        assertThat(castPreimage(Domain.singleValue(REAL, toReal(19.5f)), createDecimalType(10, 2)))
+                .isEqualTo(Domain.singleValue(createDecimalType(10, 2), 1950L));
+        assertThat(castPreimage(Domain.singleValue(REAL, toReal(1.001f)), createDecimalType(10, 2)))
+                .isEqualTo(Domain.none(createDecimalType(10, 2)));
+        // Exact multi-value rounding fiber at 2^53 (even significand) and 2^53 + 2 (odd significand)
+        assertThat(castPreimage(Domain.singleValue(DOUBLE, (double) (1L << 53)), createDecimalType(20, 0)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createDecimalType(20, 0), Int128.valueOf(1L << 53), true, Int128.valueOf((1L << 53) + 1), true)), false));
+        assertThat(castPreimage(Domain.singleValue(DOUBLE, (double) ((1L << 53) + 2)), createDecimalType(20, 0)))
+                .isEqualTo(Domain.singleValue(createDecimalType(20, 0), Int128.valueOf((1L << 53) + 2)));
+
+        for (DecimalType source : List.of(
+                createDecimalType(8, 0),
+                createDecimalType(10, 2),
+                createDecimalType(16, 0),
+                createDecimalType(18, 2),
+                createDecimalType(20, 0),
+                createDecimalType(20, 4),
+                createDecimalType(38, 10),
+                createDecimalType(38, 0),
+                createDecimalType(38, 38))) {
+            Type.Range bounds = source.getRange().orElseThrow();
+            BigInteger maxUnscaled = source.isShort() ? BigInteger.valueOf((long) bounds.getMax()) : ((Int128) bounds.getMax()).toBigInteger();
+            BigInteger minUnscaled = maxUnscaled.negate();
+            List<Object> candidates = new ArrayList<>();
+            for (BigInteger base : List.of(
+                    minUnscaled,
+                    BigInteger.valueOf(-(1L << 53)),
+                    BigInteger.valueOf(-(1L << 24)),
+                    BigInteger.ZERO,
+                    BigInteger.valueOf(1L << 24),
+                    BigInteger.valueOf(1L << 53),
+                    maxUnscaled)) {
+                for (long offset = -3; offset <= 3; offset++) {
+                    BigInteger candidate = base.add(BigInteger.valueOf(offset));
+                    if (candidate.compareTo(minUnscaled) >= 0 && candidate.compareTo(maxUnscaled) <= 0) {
+                        candidates.add(source.isShort() ? candidate.longValueExact() : Int128.valueOf(candidate));
+                    }
+                }
+            }
+            for (Type target : List.of(DOUBLE, REAL)) {
+                ResolvedFunction cast = PLANNER_CONTEXT.getMetadata().getCoercion(getCharVarcharCoercion(TEST_SESSION), source, target);
+                List<Object> targetBoundaries = new ArrayList<>();
+                if (target.equals(DOUBLE)) {
+                    targetBoundaries.addAll(List.of(
+                            Double.NEGATIVE_INFINITY,
+                            -Double.MAX_VALUE,
+                            -Double.MIN_VALUE,
+                            -0.0,
+                            0.0,
+                            Double.MIN_VALUE,
+                            Double.MAX_VALUE,
+                            Double.POSITIVE_INFINITY));
+                }
+                else {
+                    targetBoundaries.addAll(List.of(
+                            toReal(Float.NEGATIVE_INFINITY),
+                            toReal(-Float.MAX_VALUE),
+                            toReal(-Float.MIN_VALUE),
+                            toReal(-0.0f),
+                            toReal(0.0f),
+                            toReal(Float.MIN_VALUE),
+                            toReal(Float.MAX_VALUE),
+                            toReal(Float.POSITIVE_INFINITY)));
+                }
+                for (Object candidate : candidates) {
+                    Object castValue = invoker.invoke(cast, TEST_SESSION.toConnectorSession(), candidate);
+                    targetBoundaries.add(castValue);
+                    target.getPreviousValue(castValue).ifPresent(targetBoundaries::add);
+                    target.getNextValue(castValue).ifPresent(targetBoundaries::add);
+                }
+
+                List<Domain> domains = new ArrayList<>();
+                domains.add(Domain.singleValue(target, FloatingPointValueSet.nanValue(target)));
+                for (Object boundary : targetBoundaries) {
+                    domains.addAll(boundaryDomains(target, boundary));
+                }
+                for (Domain domain : domains) {
+                    for (Domain result : List.of(domain, domain.complement())) {
+                        Domain projected = castPreimage(result, source);
+                        assertThat(projected.isNullAllowed()).isEqualTo(result.isNullAllowed());
+                        for (Object candidate : candidates) {
+                            Object castValue = invoker.invoke(cast, TEST_SESSION.toConnectorSession(), candidate);
+                            assertThat(projected.includesNullableValue(candidate))
+                                    .describedAs("%s through %s -> %s for %s", result, source, target, candidate)
+                                    .isEqualTo(result.includesNullableValue(castValue));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testFloatingPointInfinities()
     {
         for (double value : List.of(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY)) {
@@ -412,12 +615,27 @@ public class TestDomainPreimages
         Type source = createCharType(5);
         Domain result = multipleValues(createVarcharType(5), values, true);
         Domain expected = multipleValues(source, values, true);
+        Type varcharSource = createVarcharType(5);
+        // A longer varchar maps to a value when it starts with it
+        Type longVarcharSource = createVarcharType(10);
+        List<Range> prefixRanges = values.stream()
+                .map(Slice.class::cast)
+                .map(value -> {
+                    Slice next = value.copy();
+                    next.setByte(next.length() - 1, next.getByte(next.length() - 1) + 1);
+                    return range(longVarcharSource, value, true, next, false);
+                })
+                .collect(toImmutableList());
+        Domain longVarcharExpected = Domain.create(ValueSet.ofRanges(prefixRanges), true);
         Session legacySession = Session.builder(TEST_SESSION)
                 .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
                 .build();
         for (Session session : List.of(TEST_SESSION, legacySession)) {
             assertThat(castPreimage(session, result, source)).isEqualTo(expected);
             assertThat(castPreimage(session, result.complement(), source)).isEqualTo(expected.complement());
+            assertThat(castPreimage(session, expected, varcharSource)).isEqualTo(result);
+            assertThat(castPreimage(session, expected.complement(), varcharSource)).isEqualTo(result.complement());
+            assertThat(castPreimage(session, expected, longVarcharSource)).isEqualTo(longVarcharExpected);
         }
     }
 
@@ -428,7 +646,7 @@ public class TestDomainPreimages
     }
 
     @Test
-    public void testVarcharToChar()
+    public void testCharToVarchar()
     {
         Domain values = multipleValues(createVarcharType(10), ImmutableList.of(utf8Slice("I"), utf8Slice("P")));
         assertThat(castPreimage(values, createCharType(10))).isEqualTo(multipleValues(createCharType(10), ImmutableList.of(utf8Slice("I"), utf8Slice("P"))));
@@ -438,17 +656,355 @@ public class TestDomainPreimages
         // A value extending the bound with a character below the space sorts below it as a char
         assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), utf8Slice("abc"))), false), createCharType(5)))
                 .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(5), utf8Slice("abb"))), false));
+        // A two-sided range intersects the bounds of each side
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("abc"), true, utf8Slice("abd"), true)), true), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(5), utf8Slice("abb"), false, utf8Slice("abd"), true)), true));
+        // A bound stops before a character below the space, without trailing spaces
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("a\u0001b"), true, utf8Slice("c"), true)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(5), utf8Slice("`"), false, utf8Slice("c"), true)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(10), utf8Slice("b \u0001"))), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice("b"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(10), utf8Slice("\u0001"))), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice(""))), false));
+        // A side without a usable bound leaves that side unbounded
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("!"), false, utf8Slice("b\u0001"), false)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice("b"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), utf8Slice("\u0001a"))), false), createCharType(5)))
+                .isEqualTo(Domain.all(createCharType(5)));
+        // A lower bound ending in a character other than a single ASCII byte above '!' drops that character
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("ab!"), false, utf8Slice("b\u0001"), false)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(5), utf8Slice("ab"), false, utf8Slice("b"), true)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createVarcharType(10), utf8Slice("a é"))), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(5), utf8Slice("a"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), utf8Slice("é"))), false), createCharType(5)))
+                .isEqualTo(Domain.all(createCharType(5)));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(10), Slices.wrappedBuffer((byte) 'a', (byte) ' ', (byte) 0x80))), false), createCharType(5)))
+                .isEqualTo(Domain.all(createCharType(5)));
+        // A full-length lower bound is included when its varchar form satisfies the comparison
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createVarcharType(10), utf8Slice("abc"))), false), createCharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createCharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createVarcharType(10), utf8Slice("abcd"))), false), createCharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(3), utf8Slice("abc"))), false));
+        // Single values within ranges map exactly, and a value with a trailing space has no input
+        assertThat(castPreimage(
+                Domain.create(ValueSet.ofRanges(
+                        Range.equal(createVarcharType(10), utf8Slice("P")),
+                        Range.equal(createVarcharType(10), utf8Slice("Q ")),
+                        greaterThan(createVarcharType(10), utf8Slice("x"))), false),
+                createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        Range.equal(createCharType(5), utf8Slice("P")),
+                        greaterThan(createCharType(5), utf8Slice("w"))), false));
+        // Invalid UTF-8 is compared by its bytes
+        Slice continuationAfterAscii = Slices.wrappedBuffer((byte) 'a', (byte) 0x80);
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(10), continuationAfterAscii)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createCharType(5), continuationAfterAscii)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), continuationAfterAscii, true, utf8Slice("b"), false)), false), createCharType(5)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createCharType(5), utf8Slice("b"))), false));
+        // An upper bound cut before a byte above ASCII ends below its last byte under 0x7F incremented, or is unbounded without one
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("a"), true, Slices.wrappedBuffer((byte) 0xC3, (byte) 0xC3, (byte) 0xA9), true)), false), createCharType(1)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createCharType(1), utf8Slice("a"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("a"), true, utf8Slice("aaé"), true)), false), createCharType(2)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createCharType(2), utf8Slice("`"), false, utf8Slice("ab"), false)), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createVarcharType(10), utf8Slice("aéé"))), false), createCharType(2)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createCharType(2), utf8Slice("b"))), false));
+        assertThat(castPreimage(Domain.onlyNull(createVarcharType(10)), createCharType(5))).isEqualTo(Domain.onlyNull(createCharType(5)));
+        assertThat(castPreimage(Domain.none(createVarcharType(10)), createCharType(5))).isEqualTo(Domain.none(createCharType(5)));
     }
 
     @Test
-    public void testTruncatingVarcharToChar()
+    public void testCharToVarcharContainsEveryCastInput()
     {
-        // CAST(varchar(10) AS char(3)) truncates, so every string mapped to a value starts with it
+        CharType source = createCharType(3);
+        VarcharType target = createVarcharType(5);
+        List<Slice> inputs = strings(4).stream()
+                .filter(input -> countCodePoints(input) <= source.getLength())
+                .collect(toImmutableList());
+        // The legacy preimage is exact, so it gives nothing for a constant the char length cuts before a byte above ASCII
+        List<Domain> withoutLegacyPreimage = ImmutableList.of(
+                rangesDomain(range(target, utf8Slice("a"), true, utf8Slice("aabé"), true)),
+                rangesDomain(range(target, utf8Slice("aabé"), false, utf8Slice("b"), true)),
+                rangesDomain(lessThanOrEqual(target, utf8Slice("aabé"))),
+                rangesDomain(lessThan(target, utf8Slice("aééé"))),
+                rangesDomain(lessThanOrEqual(target, utf8Slice("a\u007f\u007fé"))),
+                rangesDomain(lessThanOrEqual(target, utf8Slice("a\0bé"))));
+        List<Domain> results = ImmutableList.of(
+                rangesDomain(lessThan(target, utf8Slice("b"))),
+                rangesDomain(greaterThan(target, utf8Slice("a"))),
+                rangesDomain(range(target, utf8Slice("a"), true, utf8Slice("b"), false)),
+                rangesDomain(range(target, utf8Slice("a "), false, utf8Slice("b\0"), true)),
+                rangesDomain(range(target, utf8Slice("a\0"), true, utf8Slice("a!"), true)),
+                rangesDomain(range(target, utf8Slice("\0"), true, utf8Slice(" "), true)),
+                rangesDomain(range(target, utf8Slice("aba"), true, utf8Slice("b!a"), true)),
+                rangesDomain(range(target, utf8Slice("abab"), false, utf8Slice("baba"), false)),
+                rangesDomain(range(target, utf8Slice("a  "), true, utf8Slice("b  "), true)),
+                rangesDomain(range(target, utf8Slice("a!"), true, utf8Slice("b"), true)),
+                rangesDomain(greaterThan(target, utf8Slice("a !"))),
+                rangesDomain(greaterThanOrEqual(target, utf8Slice("aé"))),
+                rangesDomain(greaterThan(target, utf8Slice(" é"))),
+                rangesDomain(Range.equal(target, utf8Slice("a ")), Range.equal(target, utf8Slice("b")), greaterThanOrEqual(target, utf8Slice("c"))));
+        Session legacySession = Session.builder(TEST_SESSION)
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        for (Session session : ImmutableList.of(TEST_SESSION, legacySession)) {
+            for (Domain result : concat(results, withoutLegacyPreimage)) {
+                Domain preimage = castPreimage(session, result, source);
+                assertThat(preimage.getValues().isAll())
+                        .describedAs("%s %s", getCharVarcharCoercion(session), result)
+                        .isEqualTo(session == legacySession && withoutLegacyPreimage.contains(result));
+                for (Slice input : inputs) {
+                    Slice value = trimTrailingSpaces(input);
+                    if (result.includesNullableValue(charToVarcharCast(session.toConnectorSession(), source.getLength(), target.getBoundedLength(), value))) {
+                        assertThat(preimage.includesNullableValue(value))
+                                .describedAs("%s: %s casts into %s", getCharVarcharCoercion(session), escaped(value), result)
+                                .isTrue();
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testLegacyCharToVarcharInvalidUtf8()
+    {
+        Session legacySession = Session.builder(TEST_SESSION)
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        CharType source = createCharType(2);
+        VarcharType target = createVarcharType(10);
+        BoundPreimage preimage = new FunctionPreimages(PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getFunctionManager(), PLANNER_CONTEXT.getTypeManager())
+                .bindCast(legacySession, source, target, EXACT)
+                .orElseThrow();
+        List<Slice> inputs = ImmutableList.of(utf8Slice("a"), utf8Slice("aa"), utf8Slice("ab"), Slices.wrappedBuffer((byte) 'a', (byte) 'a', (byte) 0x80));
+        // A constant cut before a byte above ASCII has no exact preimage
+        for (Domain result : comparisons(target, utf8Slice("aaé"))) {
+            assertThat(preimage.project(result)).describedAs("preimage of %s", result).isEmpty();
+        }
+        // A value longer than the char length never matches
+        assertThat(preimage.project(multipleValues(target, ImmutableList.of(utf8Slice("aaé"), utf8Slice("ab")))))
+                .contains(new PreimageResult(Domain.singleValue(source, utf8Slice("ab")), EXACT));
+        // A constant cut before an ASCII byte keeps an exact preimage
+        for (Domain result : comparisons(target, utf8Slice("aab"))) {
+            PreimageResult projected = preimage.project(result).orElseThrow();
+            assertThat(projected.exactness()).isEqualTo(EXACT);
+            for (Slice input : inputs) {
+                boolean castIncluded = result.includesNullableValue(charToVarcharCast(legacySession.toConnectorSession(), source.getLength(), target.getBoundedLength(), input));
+                assertThat(projected.inputDomain().includesNullableValue(input))
+                        .describedAs("%s in exact preimage of %s", escaped(input), result)
+                        .isEqualTo(castIncluded);
+            }
+        }
+    }
+
+    private static List<Domain> comparisons(Type type, Slice constant)
+    {
+        return ImmutableList.of(
+                rangesDomain(lessThanOrEqual(type, constant)),
+                rangesDomain(lessThan(type, constant)),
+                rangesDomain(greaterThanOrEqual(type, constant)),
+                rangesDomain(greaterThan(type, constant)));
+    }
+
+    @Test
+    public void testVarcharToChar()
+    {
+        // A value shorter than the char length is followed by spaces up to the char length, then anything
         assertThat(castPreimage(Domain.singleValue(createCharType(3), utf8Slice("ab")), createVarcharType(10)))
-                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ac"), false)), false));
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ab!"), false)), false));
         // A value longer than the source cannot be produced
         assertThat(castPreimage(Domain.singleValue(createCharType(5), utf8Slice("abcde")), createVarcharType(3)))
                 .isEqualTo(Domain.none(createVarcharType(3)));
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("abcd"), utf8Slice("abcde"))), createVarcharType(3)))
+                .isEqualTo(Domain.none(createVarcharType(3)));
+        // A value as long as the source is only produced by itself
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("abc"), utf8Slice("x"), utf8Slice("abcde"))), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(3), utf8Slice("ab"), true, utf8Slice("ab "), true),
+                        Range.equal(createVarcharType(3), utf8Slice("abc")),
+                        range(createVarcharType(3), utf8Slice("x"), true, utf8Slice("x  "), true)), false));
+        // Non-ASCII and empty values
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("é"))), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(3), utf8Slice("ab"), true, utf8Slice("ab "), true),
+                        range(createVarcharType(3), utf8Slice("é"), true, utf8Slice("é  "), true)), false));
+        assertThat(castPreimage(multipleValues(createCharType(3), ImmutableList.of(utf8Slice(""), utf8Slice("ab"))), createVarcharType(10)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(10), utf8Slice(""), true, utf8Slice("  !"), false),
+                        range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ab!"), false)), false));
+        // Null is kept
+        assertThat(castPreimage(multipleValues(createCharType(3), ImmutableList.of(utf8Slice("ab"), utf8Slice("x")), true), createVarcharType(10)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(createVarcharType(10), utf8Slice("ab"), true, utf8Slice("ab!"), false),
+                        range(createVarcharType(10), utf8Slice("x"), true, utf8Slice("x !"), false)), true));
+        assertThat(castPreimage(Domain.onlyNull(createCharType(3)), createVarcharType(10)))
+                .isEqualTo(Domain.onlyNull(createVarcharType(10)));
+        assertThat(castPreimage(Domain.none(createCharType(3)), createVarcharType(10)))
+                .isEqualTo(Domain.none(createVarcharType(10)));
+        // A value as long as the char is a prefix of every string truncated to it
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("ab"), utf8Slice("abcde"))), VARCHAR))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(VARCHAR, utf8Slice("ab"), true, utf8Slice("ab  !"), false),
+                        range(VARCHAR, utf8Slice("abcde"), true, utf8Slice("abcdf"), false)), false));
+        // The source length counts code points
+        assertThat(castPreimage(multipleValues(createCharType(5), ImmutableList.of(utf8Slice("aé"), utf8Slice("aéé"), utf8Slice("x"))), createVarcharType(2)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        Range.equal(createVarcharType(2), utf8Slice("aé")),
+                        range(createVarcharType(2), utf8Slice("x"), true, utf8Slice("x "), true)), false));
+        // The prefix bound increments the last character below DEL
+        assertThat(castPreimage(multipleValues(createCharType(2), ImmutableList.of(utf8Slice("c\u007f"), utf8Slice("~\u007f"))), VARCHAR))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(VARCHAR, utf8Slice("c\u007f"), true, utf8Slice("d"), false),
+                        range(VARCHAR, utf8Slice("~\u007f"), true, utf8Slice("\u007f"), false)), false));
+        assertThat(castPreimage(Domain.singleValue(createCharType(1), utf8Slice("é")), VARCHAR))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(VARCHAR, utf8Slice("é"))), false));
+        // Invalid UTF-8 is bounded by its bytes
+        Slice continuationAfterAscii = Slices.wrappedBuffer((byte) 'a', (byte) 0x80);
+        Slice continuationFirst = Slices.wrappedBuffer((byte) 0x80, (byte) 'a');
+        assertThat(castPreimage(multipleValues(createCharType(1), ImmutableList.of(continuationAfterAscii, continuationFirst)), VARCHAR))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(VARCHAR, continuationAfterAscii, true, utf8Slice("b"), false),
+                        range(VARCHAR, continuationFirst, true, Slices.wrappedBuffer((byte) 0x80, (byte) 'b'), false)), false));
+    }
+
+    @Test
+    public void testVarcharToCharRanges()
+    {
+        Type varchar = createVarcharType(10);
+        CharType charType = createCharType(3);
+        // A two-sided range keeps both bounds, and the upper bound allows trailing spaces
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(range(charType, utf8Slice("ab"), true, utf8Slice("b"), true)), true), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(range(varchar, utf8Slice("ab"), true, utf8Slice("b !"), false)), true));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(charType, utf8Slice("ab"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(varchar, utf8Slice("ab"))), false));
+        // A value as long as the char bounds every string truncated to it
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(charType, utf8Slice("abc"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(varchar, utf8Slice("abd"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThan(charType, utf8Slice("abc"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(1), utf8Slice("é"))), false), VARCHAR))
+                .isEqualTo(Domain.all(VARCHAR));
+        // An upper bound longer than the source is cut to the source length
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createCharType(5), utf8Slice("abcde"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThanOrEqual(createVarcharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(lessThanOrEqual(charType, utf8Slice("abé"))), false), createVarcharType(2)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(lessThan(createVarcharType(2), utf8Slice("ac"))), false));
+        // A lower bound stops before a character below the space, without trailing spaces
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(charType, utf8Slice("a \u0001"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(varchar, utf8Slice("a"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(charType, utf8Slice(" \u0001"))), false), varchar))
+                .isEqualTo(Domain.all(varchar));
+        // A lower bound longer than the source is truncated and excludes its truncation
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThan(createCharType(5), utf8Slice("abcde"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(3), utf8Slice("abc"))), false));
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(greaterThanOrEqual(createCharType(5), utf8Slice("abcd\u0001"))), false), createVarcharType(3)))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(greaterThan(createVarcharType(3), utf8Slice("abc"))), false));
+        // Points and ranges combine
+        assertThat(castPreimage(Domain.create(ValueSet.ofRanges(Range.equal(charType, utf8Slice("ab")), greaterThan(charType, utf8Slice("x"))), false), varchar))
+                .isEqualTo(Domain.create(ValueSet.ofRanges(
+                        range(varchar, utf8Slice("ab"), true, utf8Slice("ab!"), false),
+                        greaterThan(varchar, utf8Slice("x"))), false));
+        // A complement leaves every string
+        assertThat(castPreimage(Domain.create(ValueSet.of(charType, utf8Slice("ab")).complement(), false), varchar))
+                .isEqualTo(Domain.all(varchar));
+    }
+
+    @Test
+    public void testVarcharToCharContainsEveryCastInput()
+    {
+        List<Slice> inputs = strings(5);
+        List<Function<CharType, Domain>> resultDomains = ImmutableList.of(
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("a"))),
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("a"), utf8Slice("b\0"))),
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("a b"), utf8Slice("\0"), utf8Slice("~\u007f"))),
+                charType -> multipleValues(charType, ImmutableList.of(utf8Slice("aé"), utf8Slice("b\u007f"), utf8Slice("ab"), utf8Slice(""))),
+                charType -> multipleValues(charType, ImmutableList.of(truncateToLengthAndTrimSpaces(utf8Slice("ab!ba"), charType), truncateToLengthAndTrimSpaces(utf8Slice("b\u007fa\u007f\u007f"), charType))),
+                charType -> rangesDomain(range(charType, utf8Slice("a"), false, utf8Slice("b\0"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("a\0"), true, utf8Slice("a!"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("\0"), true, utf8Slice("a b"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("ab"), false, utf8Slice("b"), false)),
+                charType -> rangesDomain(range(charType, utf8Slice("aba"), true, utf8Slice("b!a"), true)),
+                charType -> rangesDomain(range(charType, utf8Slice("a !"), false, utf8Slice("b\u007f\u007f"), true)),
+                charType -> rangesDomain(greaterThanOrEqual(charType, utf8Slice("abé"))),
+                charType -> rangesDomain(lessThan(charType, utf8Slice("éé"))),
+                charType -> rangesDomain(lessThanOrEqual(charType, utf8Slice("a\u0001"))),
+                charType -> rangesDomain(lessThanOrEqual(charType, utf8Slice("abé"))),
+                charType -> rangesDomain(Range.equal(charType, utf8Slice("ab")), Range.equal(charType, utf8Slice("b")), greaterThanOrEqual(charType, utf8Slice("b!"))));
+        List<VarcharType> sources = ImmutableList.of(createVarcharType(5), createVarcharType(3), createVarcharType(2), VARCHAR);
+        for (int charLength : ImmutableList.of(3, 5)) {
+            CharType charType = createCharType(charLength);
+            List<Slice> casts = inputs.stream()
+                    .map(input -> varcharToCharCast(charLength, input))
+                    .collect(toImmutableList());
+            for (VarcharType source : sources) {
+                for (Function<CharType, Domain> resultDomain : resultDomains) {
+                    Domain result = resultDomain.apply(charType);
+                    Domain preimage = castPreimage(result, source);
+                    assertThat(preimage.getValues().isAll()).describedAs("%s %s", source, result).isFalse();
+                    // Printing the domain, as EXPLAIN does, requires every bound to fit the source type
+                    assertThatCode(preimage::toString).describedAs("%s %s", source, result).doesNotThrowAnyException();
+                    for (int index = 0; index < inputs.size(); index++) {
+                        Slice input = inputs.get(index);
+                        if (!source.isUnbounded() && countCodePoints(input) > source.getBoundedLength()) {
+                            continue;
+                        }
+                        if (result.includesNullableValue(casts.get(index))) {
+                            assertThat(preimage.includesNullableValue(input))
+                                    .describedAs("%s casts into %s from %s", escaped(input), result, source)
+                                    .isTrue();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every string of up to the given number of symbols from a small alphabet, which includes a stray continuation byte
+    private static List<Slice> strings(int maxSymbols)
+    {
+        List<Slice> symbols = ImmutableList.of(
+                utf8Slice("a"),
+                utf8Slice("b"),
+                utf8Slice(" "),
+                utf8Slice("!"),
+                utf8Slice("\0"),
+                utf8Slice("\u007f"),
+                utf8Slice("é"),
+                Slices.wrappedBuffer((byte) 0x80));
+        List<Slice> inputs = new ArrayList<>();
+        List<Slice> previous = ImmutableList.of(utf8Slice(""));
+        inputs.addAll(previous);
+        for (int count = 1; count <= maxSymbols; count++) {
+            List<Slice> longer = new ArrayList<>();
+            for (Slice input : previous) {
+                for (Slice symbol : symbols) {
+                    longer.add(Slices.wrappedBuffer(Bytes.concat(input.getBytes(), symbol.getBytes())));
+                }
+            }
+            inputs.addAll(longer);
+            previous = longer;
+        }
+        return inputs;
+    }
+
+    private static Domain rangesDomain(Range first, Range... rest)
+    {
+        return Domain.create(ValueSet.ofRanges(first, rest), false);
+    }
+
+    /// Prints bytes outside printable ASCII as hex escapes
+    private static String escaped(Slice value)
+    {
+        StringBuilder builder = new StringBuilder();
+        for (int position = 0; position < value.length(); position++) {
+            int current = value.getUnsignedByte(position);
+            if (current >= ' ' && current < 0x7F) {
+                builder.append((char) current);
+            }
+            else {
+                builder.append("\\x%02X".formatted(current));
+            }
+        }
+        return builder.toString();
     }
 
     @Test

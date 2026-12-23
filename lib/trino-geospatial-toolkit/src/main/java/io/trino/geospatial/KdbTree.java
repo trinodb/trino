@@ -133,6 +133,49 @@ public class KdbTree
     public KdbTree(@JsonProperty("root") Node root)
     {
         this.root = requireNonNull(root, "root is null");
+        checkNode(root);
+    }
+
+    // Every point of the root extent belongs to exactly one leaf
+    private static void checkNode(Node node)
+    {
+        Rectangle extent = node.getExtent();
+        checkArgument(
+                extent.getXMin() < extent.getXMax() && extent.getYMin() < extent.getYMax(),
+                "Node extent must have positive width and height: %s",
+                extent);
+        if (node.getLeafId().isPresent()) {
+            return;
+        }
+        Node left = node.getLeft().orElseThrow();
+        Node right = node.getRight().orElseThrow();
+        checkArgument(
+                isSplit(extent, left.getExtent(), right.getExtent()) || isSplit(extent, right.getExtent(), left.getExtent()),
+                "Child extents %s and %s must split the node extent %s",
+                left.getExtent(),
+                right.getExtent(),
+                extent);
+        checkNode(left);
+        checkNode(right);
+    }
+
+    private static boolean isSplit(Rectangle extent, Rectangle lower, Rectangle upper)
+    {
+        boolean splitByX = lower.getXMin() == extent.getXMin()
+                && lower.getXMax() == upper.getXMin()
+                && upper.getXMax() == extent.getXMax()
+                && lower.getYMin() == extent.getYMin()
+                && lower.getYMax() == extent.getYMax()
+                && upper.getYMin() == extent.getYMin()
+                && upper.getYMax() == extent.getYMax();
+        boolean splitByY = lower.getYMin() == extent.getYMin()
+                && lower.getYMax() == upper.getYMin()
+                && upper.getYMax() == extent.getYMax()
+                && lower.getXMin() == extent.getXMin()
+                && lower.getXMax() == extent.getXMax()
+                && upper.getXMin() == extent.getXMin()
+                && upper.getXMax() == extent.getXMax();
+        return splitByX || splitByY;
     }
 
     @JsonProperty
@@ -196,6 +239,8 @@ public class KdbTree
 
         double getValue(Rectangle rectangle);
 
+        boolean isStrictlyInside(Rectangle rectangle, double value);
+
         SplitResult<Rectangle> split(Rectangle rectangle, double value);
     }
 
@@ -219,9 +264,15 @@ public class KdbTree
         }
 
         @Override
+        public boolean isStrictlyInside(Rectangle rectangle, double x)
+        {
+            return rectangle.getXMin() < x && x < rectangle.getXMax();
+        }
+
+        @Override
         public SplitResult<Rectangle> split(Rectangle rectangle, double x)
         {
-            checkArgument(rectangle.getXMin() < x && x < rectangle.getXMax());
+            checkArgument(isStrictlyInside(rectangle, x));
             return new SplitResult<>(
                     new Rectangle(rectangle.getXMin(), rectangle.getYMin(), x, rectangle.getYMax()),
                     new Rectangle(x, rectangle.getYMin(), rectangle.getXMax(), rectangle.getYMax()));
@@ -248,9 +299,15 @@ public class KdbTree
         }
 
         @Override
+        public boolean isStrictlyInside(Rectangle rectangle, double y)
+        {
+            return rectangle.getYMin() < y && y < rectangle.getYMax();
+        }
+
+        @Override
         public SplitResult<Rectangle> split(Rectangle rectangle, double y)
         {
-            checkArgument(rectangle.getYMin() < y && y < rectangle.getYMax());
+            checkArgument(isStrictlyInside(rectangle, y));
             return new SplitResult<>(
                     new Rectangle(rectangle.getXMin(), rectangle.getYMin(), rectangle.getXMax(), y),
                     new Rectangle(rectangle.getXMin(), y, rectangle.getXMax(), rectangle.getYMax()));
@@ -352,9 +409,32 @@ public class KdbTree
         // let's split in the middle; this way objects from the larger set with values
         // between splitValue and next value will get split somewhat evenly into left
         // and right partitions
-        splitValue = (splitValue + splitDimension.getValue(sortedItems.get(splitIndex))) / 2;
+        double nextValue = splitDimension.getValue(sortedItems.get(splitIndex));
+        // spatial_partitions moves infinite coordinates to the largest finite values
+        double finiteSplitValue = Math.max(splitValue, -Double.MAX_VALUE);
+        if (finiteSplitValue >= Math.min(nextValue, Double.MAX_VALUE)) {
+            return Optional.empty();
+        }
+        double splitCoordinate = (splitValue + nextValue) / 2;
+        if (Double.isInfinite(splitCoordinate)) {
+            // Halving first avoids overflow for large values of the same sign
+            splitCoordinate = splitValue / 2 + nextValue / 2;
+        }
+        // The midpoint can round onto splitValue or the extent edge, or be infinite or NaN
+        if (splitCoordinate <= splitValue || !splitDimension.isStrictlyInside(extent, splitCoordinate)) {
+            // Samples at splitValue go to the left child, and a point on the split goes right
+            if (splitDimension.isStrictlyInside(extent, nextValue)) {
+                splitCoordinate = nextValue;
+            }
+            else if (splitDimension.isStrictlyInside(extent, Math.nextUp(finiteSplitValue))) {
+                splitCoordinate = Math.nextUp(finiteSplitValue);
+            }
+            else {
+                return Optional.empty();
+            }
+        }
 
-        SplitResult<Rectangle> childExtents = splitDimension.split(extent, splitValue);
+        SplitResult<Rectangle> childExtents = splitDimension.split(extent, splitCoordinate);
 
         return Optional.of(new SplitResult<>(
                 buildKdbTreeNode(maxItemsPerNode, level + 1, childExtents.getLeft(), sortedItems.subList(0, splitIndex), leafIdAllocator),

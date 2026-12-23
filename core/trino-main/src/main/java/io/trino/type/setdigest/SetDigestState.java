@@ -24,4 +24,19 @@ public interface SetDigestState
     SetDigest getDigest();
 
     void setDigest(SetDigest value);
+
+    void addMemoryUsage(int value);
+
+    default void merge(SetDigest other)
+    {
+        SetDigest digest = getDigest();
+        if (digest == null) {
+            setDigest(other);
+        }
+        else {
+            addMemoryUsage(-digest.estimatedInMemorySize());
+            digest.mergeWith(other);
+            addMemoryUsage(digest.estimatedInMemorySize());
+        }
+    }
 }

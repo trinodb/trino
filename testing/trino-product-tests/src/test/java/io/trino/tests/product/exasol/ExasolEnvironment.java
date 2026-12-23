@@ -52,7 +52,7 @@ public class ExasolEnvironment
 
         network = Network.newNetwork();
 
-        exasol = new GenericContainer<>(DockerImageName.parse("exadockerci4/docker-db:2025.1.8_dev_java_slc_only"))
+        exasol = new GenericContainer<>(DockerImageName.parse("exasol/docker-db:2025.1.8"))
                 .withNetwork(network)
                 .withNetworkAliases("exasol")
                 .withExposedPorts(EXASOL_PORT)

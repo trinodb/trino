@@ -20,7 +20,7 @@ import org.junit.jupiter.api.Test;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 
-import static io.trino.cli.Trino.createCommandLine;
+import static io.trino.cli.Trino.createCommandLineWithoutConfig;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestAgentErrors
@@ -93,8 +93,7 @@ public class TestAgentErrors
     {
         // the error is written to the writer of the command line, and not to the process wide System.err
         StringWriter err = new StringWriter();
-        int exitCode = createCommandLine(new Console())
-                .setDefaultValueProvider(null)
+        int exitCode = createCommandLineWithoutConfig(new Console())
                 .setErr(new PrintWriter(err))
                 .execute(agentOption, "--execute=select 1", "--file=query.sql");
         assertThat(exitCode).isEqualTo(1);

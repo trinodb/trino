@@ -14,6 +14,17 @@
 package io.trino.server.security.oauth2;
 
 import com.nimbusds.jose.util.Resource;
+import com.nimbusds.oauth2.sdk.AuthorizationCode;
+import com.nimbusds.oauth2.sdk.AuthorizationCodeGrant;
+import com.nimbusds.oauth2.sdk.TokenRequest;
+import com.nimbusds.oauth2.sdk.auth.ClientSecretBasic;
+import com.nimbusds.oauth2.sdk.auth.Secret;
+import com.nimbusds.oauth2.sdk.http.HTTPResponse;
+import com.nimbusds.oauth2.sdk.id.ClientID;
+import com.nimbusds.oauth2.sdk.id.Issuer;
+import com.nimbusds.oauth2.sdk.token.BearerAccessToken;
+import com.nimbusds.openid.connect.sdk.UserInfoRequest;
+import com.nimbusds.openid.connect.sdk.op.OIDCProviderConfigurationRequest;
 import io.airlift.http.client.HttpStatus;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.trino.spi.NodeVersion;
@@ -44,5 +55,29 @@ public class TestNimbusAirliftHttpClient
         Resource resource = client.retrieveResource(URI.create("http://example.com/jwks").toURL());
 
         assertThat(resource.getContent()).isEqualTo("{}");
+    }
+
+    @Test
+    public void testExecuteUserAgentHeader()
+    {
+        NimbusAirliftHttpClient client = new NimbusAirliftHttpClient(
+                new TestingHttpClient(request -> {
+                    assertThat(request.getHeader(USER_AGENT)).isEqualTo("Trino/" + TEST_VERSION.version());
+                    return mockResponse(HttpStatus.OK, JSON_UTF_8, "{}");
+                }),
+                TEST_VERSION);
+
+        OIDCProviderConfigurationRequest discoveryRequest = new OIDCProviderConfigurationRequest(new Issuer("http://example.com"));
+        assertThat(client.execute(discoveryRequest, HTTPResponse::getStatusCode)).isEqualTo(HttpStatus.OK.code());
+
+        TokenRequest tokenRequest = new TokenRequest.Builder(
+                URI.create("http://example.com/token"),
+                new ClientSecretBasic(new ClientID("client"), new Secret("secret")),
+                new AuthorizationCodeGrant(new AuthorizationCode("code"), URI.create("http://example.com/callback")))
+                .build();
+        assertThat(client.execute(tokenRequest, HTTPResponse::getStatusCode)).isEqualTo(HttpStatus.OK.code());
+
+        UserInfoRequest userInfoRequest = new UserInfoRequest(URI.create("http://example.com/userinfo"), new BearerAccessToken("token"));
+        assertThat(client.execute(userInfoRequest, HTTPResponse::getStatusCode)).isEqualTo(HttpStatus.OK.code());
     }
 }

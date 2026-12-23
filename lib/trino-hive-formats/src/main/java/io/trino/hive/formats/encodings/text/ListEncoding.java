@@ -13,6 +13,7 @@
  */
 package io.trino.hive.formats.encodings.text;
 
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.trino.hive.formats.FileCorruptionException;
@@ -26,13 +27,15 @@ public class ListEncoding
 {
     private final ArrayType arrayType;
     private final byte separator;
+    private final ByteSet delimiters;
     private final TextColumnEncoding elementEncoding;
 
     public ListEncoding(ArrayType arrayType, Slice nullSequence, byte separator, Byte escapeByte, TextColumnEncoding elementEncoding)
     {
-        super(arrayType, nullSequence, escapeByte);
+        super(arrayType, nullSequence);
         this.arrayType = arrayType;
         this.separator = separator;
+        this.delimiters = escapeByte == null ? ByteSet.of(separator) : ByteSet.of(separator, escapeByte);
         this.elementEncoding = elementEncoding;
     }
 
@@ -71,18 +74,21 @@ public class ListEncoding
         int end = offset + length;
         int elementOffset = offset;
         while (offset < end) {
-            byte currentByte = slice.getByte(offset);
-            if (currentByte == separator) {
-                decodeElementValueInto(elementBuilder, slice, elementOffset, offset - elementOffset);
-                elementOffset = offset + 1;
+            int match = slice.indexOfAnyByte(delimiters, offset, end - offset);
+            if (match < 0) {
+                break;
             }
-            else if (isEscapeByte(currentByte) && offset + 1 < length) {
+            if (slice.getByte(match) == separator) {
+                decodeElementValueInto(elementBuilder, slice, elementOffset, match - elementOffset);
+                elementOffset = match + 1;
+                offset = match + 1;
+            }
+            else {
                 // ignore the char after escape_char
-                offset++;
+                offset = match + 2;
             }
-            offset++;
         }
-        decodeElementValueInto(elementBuilder, slice, elementOffset, offset - elementOffset);
+        decodeElementValueInto(elementBuilder, slice, elementOffset, end - elementOffset);
     }
 
     private void decodeElementValueInto(BlockBuilder blockBuilder, Slice slice, int offset, int length)

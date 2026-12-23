@@ -18,9 +18,11 @@ import io.airlift.slice.Slices;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Random;
 
 import static io.trino.spi.block.Bitmap.compactBitmap;
+import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.ShortArrayBlockEncoding.compactShortsWithNulls;
 import static io.trino.spi.block.ShortArrayBlockEncoding.compactShortsWithNullsVectorized;
@@ -28,6 +30,8 @@ import static io.trino.spi.block.ShortArrayBlockEncoding.expandShortsWithNulls;
 import static io.trino.spi.block.ShortArrayBlockEncoding.expandShortsWithNullsVectorized;
 import static io.trino.spi.block.TestEncoderUtil.assertBlockEquals;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestShortArrayBlockEncoding
         extends BaseBlockEncodingTest<Short>
@@ -67,9 +71,30 @@ final class TestShortArrayBlockEncoding
                     assertBlockEquals(SMALLINT, actualBlock, expectedBlock);
 
                     byte[] vectorizedCompactedValues = compactShortsVectorized(values, validity, offset, length);
+                    assertThat(vectorizedCompactedValues).isEqualTo(compactedValues);
                     ShortArrayBlock vectorizedActualBlock = expandShortsWithNullsVectorized(Slices.wrappedBuffer(vectorizedCompactedValues).getInput(), length, compactedValidity);
                     assertBlockEquals(SMALLINT, vectorizedActualBlock, expectedBlock);
                 }
+            }
+        }
+    }
+
+    @Test
+    void testExpandShortsWithNullsRejectsMismatchedNonNullCount()
+    {
+        int length = 530;
+        for (long[] validity : TestEncoderUtil.getValidityArrays(length)) {
+            if (!hasSetBit(validity, 0, length) || !hasUnsetBit(validity, 0, length)) {
+                continue;
+            }
+            int nonNullCount = Arrays.stream(validity).mapToInt(Long::bitCount).sum();
+            for (int count : new int[] {nonNullCount - 1, nonNullCount + 1}) {
+                DynamicSliceOutput out = new DynamicSliceOutput(Integer.BYTES + count * Short.BYTES);
+                out.writeInt(count);
+                out.writeShorts(randomShorts(count));
+                assertThatThrownBy(() -> expandShortsWithNulls(out.slice().getInput(), length, validity))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("nonNullPositionCount must match the number of non-null positions, found: " + count);
             }
         }
     }

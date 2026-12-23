@@ -29,6 +29,7 @@ import java.util.UUID;
 import java.util.function.IntFunction;
 import java.util.function.IntUnaryOperator;
 
+import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.spi.variant.Header.PrimitiveType.BINARY;
 import static io.trino.spi.variant.Header.PrimitiveType.BOOLEAN_FALSE;
 import static io.trino.spi.variant.Header.PrimitiveType.BOOLEAN_TRUE;
@@ -59,8 +60,11 @@ import static io.trino.spi.variant.VariantUtils.getOffsetSize;
 import static io.trino.spi.variant.VariantUtils.verify;
 import static io.trino.spi.variant.VariantUtils.writeOffset;
 import static java.lang.Math.addExact;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.Math.max;
 import static java.lang.Math.multiplyExact;
+import static java.lang.Math.toIntExact;
 
 public final class VariantEncoder
 {
@@ -80,6 +84,11 @@ public final class VariantEncoder
     public static final int ENCODED_TIMESTAMP_SIZE = 9;
     public static final int ENCODED_UUID_SIZE = 17;
     public static final int ENCODED_EMPTY_OBJECT_SIZE = 3;
+
+    private static final long MIN_NANOS_EPOCH_SECOND = floorDiv(Long.MIN_VALUE, 1_000_000_000L);
+    private static final int MIN_NANOS_OF_SECOND = toIntExact(floorMod(Long.MIN_VALUE, 1_000_000_000L));
+    private static final long MAX_NANOS_EPOCH_SECOND = floorDiv(Long.MAX_VALUE, 1_000_000_000L);
+    private static final int MAX_NANOS_OF_SECOND = toIntExact(floorMod(Long.MAX_VALUE, 1_000_000_000L));
 
     private VariantEncoder() {}
 
@@ -267,10 +276,7 @@ public final class VariantEncoder
 
     public static int encodeTimestampMicrosUtc(Instant value, Slice variant, int offset)
     {
-        long epochSecond = value.getEpochSecond();
-        int nanoOfSecond = value.getNano();
-        long epochMicros = epochSecond * 1_000_000 + (nanoOfSecond / 1_000);
-        return encodeTimestampMicrosUtc(epochMicros, variant, offset);
+        return encodeTimestampMicrosUtc(toEpochMicros(value.getEpochSecond(), value.getNano() / 1_000), variant, offset);
     }
 
     public static int encodeTimestampNanosUtc(long value, Slice variant, int offset)
@@ -282,18 +288,20 @@ public final class VariantEncoder
 
     public static int encodeTimestampNanosUtc(Instant value, Slice variant, int offset)
     {
+        return encodeTimestampNanosUtc(toEpochNanos(value.getEpochSecond(), value.getNano()), variant, offset);
+    }
+
+    static int encodeTimestampUtc(Instant value, Slice variant, int offset)
+    {
         long epochSecond = value.getEpochSecond();
         int nanoOfSecond = value.getNano();
-
-        // For negative timestamps with a positive nano adjustment, shift one second into nanos first
-        // so multiplyExact can still represent the full long nanoseconds domain (including Long.MIN_VALUE).
-        if (epochSecond < 0 && nanoOfSecond > 0) {
-            epochSecond = addExact(epochSecond, 1);
-            nanoOfSecond -= 1_000_000_000;
+        if (fitsInEpochNanos(epochSecond, nanoOfSecond)) {
+            // The product can wrap at the Long.MIN_VALUE boundary, but the two's complement sum is exact because fitsInEpochNanos passed.
+            return encodeTimestampNanosUtc(epochSecond * 1_000_000_000L + nanoOfSecond, variant, offset);
         }
-
-        long epochNanos = addExact(multiplyExact(epochSecond, 1_000_000_000L), nanoOfSecond);
-        return encodeTimestampNanosUtc(epochNanos, variant, offset);
+        // Signed 64-bit epoch nanoseconds only span 1677-09-21 to 2262-04-11; fall back to
+        // microsecond precision rounded half-up for values outside that range.
+        return encodeTimestampMicrosUtc(roundToEpochMicros(epochSecond, nanoOfSecond), variant, offset);
     }
 
     public static int encodeTimestampMicrosNtz(long value, Slice variant, int offset)
@@ -305,10 +313,7 @@ public final class VariantEncoder
 
     public static int encodeTimestampMicrosNtz(LocalDateTime value, Slice variant, int offset)
     {
-        long seconds = value.toEpochSecond(ZoneOffset.UTC);
-        int nanoOfSecond = value.getNano();
-        long micros = seconds * 1_000_000 + (nanoOfSecond / 1_000);
-        return encodeTimestampMicrosNtz(micros, variant, offset);
+        return encodeTimestampMicrosNtz(toEpochMicros(value.toEpochSecond(ZoneOffset.UTC), value.getNano() / 1_000), variant, offset);
     }
 
     public static int encodeTimestampNanosNtz(long value, Slice variant, int offset)
@@ -320,10 +325,68 @@ public final class VariantEncoder
 
     public static int encodeTimestampNanosNtz(LocalDateTime value, Slice variant, int offset)
     {
-        long seconds = value.toEpochSecond(ZoneOffset.UTC);
+        return encodeTimestampNanosNtz(toEpochNanos(value.toEpochSecond(ZoneOffset.UTC), value.getNano()), variant, offset);
+    }
+
+    static int encodeTimestampNtz(LocalDateTime value, Slice variant, int offset)
+    {
+        long epochSecond = value.toEpochSecond(ZoneOffset.UTC);
         int nanoOfSecond = value.getNano();
-        long nanos = seconds * 1_000_000_000 + nanoOfSecond;
-        return encodeTimestampNanosNtz(nanos, variant, offset);
+        if (fitsInEpochNanos(epochSecond, nanoOfSecond)) {
+            // The product can wrap at the Long.MIN_VALUE boundary, but the two's complement sum is exact because fitsInEpochNanos passed.
+            return encodeTimestampNanosNtz(epochSecond * 1_000_000_000L + nanoOfSecond, variant, offset);
+        }
+        // Signed 64-bit epoch nanoseconds only span 1677-09-21 to 2262-04-11; fall back to
+        // microsecond precision rounded half-up for values outside that range.
+        return encodeTimestampMicrosNtz(roundToEpochMicros(epochSecond, nanoOfSecond), variant, offset);
+    }
+
+    private static boolean fitsInEpochNanos(long epochSecond, int nanoOfSecond)
+    {
+        if (epochSecond < MIN_NANOS_EPOCH_SECOND || epochSecond > MAX_NANOS_EPOCH_SECOND) {
+            return false;
+        }
+        if (epochSecond == MIN_NANOS_EPOCH_SECOND) {
+            return nanoOfSecond >= MIN_NANOS_OF_SECOND;
+        }
+        if (epochSecond == MAX_NANOS_EPOCH_SECOND) {
+            return nanoOfSecond <= MAX_NANOS_OF_SECOND;
+        }
+        return true;
+    }
+
+    private static long roundToEpochMicros(long epochSecond, int nanoOfSecond)
+    {
+        int microsOfSecond = roundDiv(nanoOfSecond, 1_000);
+        if (microsOfSecond == 1_000_000) {
+            epochSecond = addExact(epochSecond, 1);
+            microsOfSecond = 0;
+        }
+        return toEpochMicros(epochSecond, microsOfSecond);
+    }
+
+    private static long toEpochMicros(long epochSecond, int microsOfSecond)
+    {
+        // For negative timestamps with a positive micro adjustment, shift one second into micros first
+        // so multiplyExact can still represent the full long microseconds domain (including Long.MIN_VALUE).
+        if (epochSecond < 0 && microsOfSecond > 0) {
+            epochSecond = addExact(epochSecond, 1);
+            microsOfSecond -= 1_000_000;
+        }
+
+        return addExact(multiplyExact(epochSecond, 1_000_000L), microsOfSecond);
+    }
+
+    private static long toEpochNanos(long epochSecond, int nanoOfSecond)
+    {
+        // For negative timestamps with a positive nano adjustment, shift one second into nanos first
+        // so multiplyExact can still represent the full long nanoseconds domain (including Long.MIN_VALUE).
+        if (epochSecond < 0 && nanoOfSecond > 0) {
+            epochSecond = addExact(epochSecond, 1);
+            nanoOfSecond -= 1_000_000_000;
+        }
+
+        return addExact(multiplyExact(epochSecond, 1_000_000_000L), nanoOfSecond);
     }
 
     public static int encodedBinarySize(int length)

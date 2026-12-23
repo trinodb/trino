@@ -78,7 +78,9 @@ public final class Statistics
 
     public static PartitionStatistics createEmptyPartitionStatistics(Map<String, Type> columnTypes, Map<String, Set<HiveColumnStatisticType>> columnStatisticsMetadataTypes)
     {
+        // As for non-empty partitions, omit columns with no supported statistics
         Map<String, HiveColumnStatistics> columnStatistics = columnStatisticsMetadataTypes.entrySet().stream()
+                .filter(entry -> !entry.getValue().isEmpty())
                 .collect(toImmutableMap(Entry::getKey, entry -> createColumnStatisticsForEmptyPartition(columnTypes.get(entry.getKey()), entry.getValue())));
         return new PartitionStatistics(createZeroStatistics(), columnStatistics);
     }

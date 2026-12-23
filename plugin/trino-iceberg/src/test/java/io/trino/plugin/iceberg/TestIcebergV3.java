@@ -77,6 +77,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
@@ -92,6 +93,7 @@ import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.Locale.ENGLISH;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.geometryType;
@@ -215,6 +217,56 @@ public class TestIcebergV3
             assertThatThrownBy(() -> getQueryRunner().execute("ALTER TABLE " + table.getName() + " SET PROPERTIES format_version = 1"))
                     .rootCause()
                     .hasMessageContaining("Cannot downgrade v3 table");
+        }
+    }
+
+    @Test
+    void testRowLineageColumnNamesReserved()
+    {
+        String reservedMessage = "Column name %s is reserved for Iceberg row lineage in format version 3";
+        for (String columnName : List.of("_row_id", "_last_updated_sequence_number", "$row_id", "$last_updated_sequence_number")) {
+            assertThat(query("CREATE TABLE test_reserved_column_name_" + randomNameSuffix() + " (id integer, \"" + columnName + "\" bigint) WITH (format_version = 3)"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted(columnName));
+        }
+
+        String tableName = "test_reserved_column_name_" + randomNameSuffix();
+        assertThat(query("CREATE TABLE " + tableName + " WITH (format_version = 3) AS SELECT 1 id, BIGINT '1' _last_updated_sequence_number"))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage(reservedMessage.formatted("_last_updated_sequence_number"));
+        assertThat(query("CREATE MATERIALIZED VIEW " + tableName + " WITH (format_version = 3) AS SELECT 1 id, BIGINT '1' \"_RoW_iD\""))
+                .failure()
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage(reservedMessage.formatted("_RoW_iD"));
+
+        try (TestTable table = newTrinoTable("test_reserved_column_name", "(id integer) WITH (format_version = 3)")) {
+            assertThat(query("ALTER TABLE " + table.getName() + " ADD COLUMN _row_id bigint"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("_row_id"));
+            assertThat(query("ALTER TABLE " + table.getName() + " RENAME COLUMN id TO _row_id"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("_row_id"));
+        }
+
+        try (TestTable table = newTrinoTable("test_reserved_column_name", "(id integer) WITH (format_version = 2)")) {
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN \"$row_id\" bigint");
+            assertThat(query("ALTER TABLE " + table.getName() + " SET PROPERTIES format_version = 3"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("$row_id"));
+        }
+
+        // The catalog's default format version is 3, so migrate creates v3 tables
+        try (TestTable table = newTrinoTable("hive.tpch.test_reserved_column_name_migrate", "AS SELECT 1 id, BIGINT '1' _row_id")) {
+            assertThat(query("CALL iceberg.system.migrate('tpch', '" + table.getName().substring("hive.tpch.".length()) + "')"))
+                    .failure()
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessage(reservedMessage.formatted("_row_id"));
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 1)");
         }
     }
 
@@ -1327,6 +1379,35 @@ public class TestIcebergV3
         assertThat(query("SELECT * FROM " + tableName))
                 .matches("VALUES (1), (2), (4)");
 
+        // Also verify Iceberg-written Puffin deletion vectors against ORC and AVRO data files
+        Session singleWriterSession = Session.builder(getSession())
+                .setSystemProperty("task_min_writer_count", "1")
+                .build();
+        for (String format : List.of("ORC", "AVRO")) {
+            String formatTable = "deletion_vector_" + format.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            assertUpdate("CREATE TABLE " + formatTable + " (id INTEGER) WITH (format = '" + format + "', format_version = 3)");
+            try {
+                assertUpdate(singleWriterSession, "INSERT INTO " + formatTable + " VALUES 0, 1, 2, 3, 4", 5);
+                String formatDataPath = (String) computeScalar("SELECT file_path FROM \"" + formatTable + "$files\"");
+                Table formatIcebergTable = loadTable(formatTable);
+                try (DVFileWriter dvWriter = new BaseDVFileWriter(
+                        OutputFileFactory.builderFor(formatIcebergTable, 1, 1).format(FileFormat.PUFFIN).build(),
+                        _ -> PositionDeleteIndex.empty())) {
+                    dvWriter.delete(formatDataPath, 0L, formatIcebergTable.spec(), null);
+                    dvWriter.delete(formatDataPath, 3L, formatIcebergTable.spec(), null);
+                    dvWriter.close();
+
+                    formatIcebergTable.newRowDelta()
+                            .addDeletes(getOnlyElement(dvWriter.result().deleteFiles()))
+                            .commit();
+                }
+                assertThat(query("SELECT * FROM " + formatTable)).matches("VALUES (1), (2), (4)");
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS " + formatTable);
+            }
+        }
+
         // Verify new columns for data files: delete-specific columns are NULL
         assertThat(query(
                 "SELECT referenced_data_file, content_offset, content_size_in_bytes, " +
@@ -1799,6 +1880,48 @@ public class TestIcebergV3
         }
         finally {
             assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
+    void testParquetDictionaryDisabledVariantColumn()
+            throws IOException
+    {
+        try (TestTable table = newTrinoTable(
+                "test_parquet_dict_disabled_variant_",
+                "(dictionary variant, plain variant) WITH (format = 'PARQUET', format_version = 3)")) {
+            loadTable(table.getName()).updateProperties()
+                    .set(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "false")
+                    .commit();
+
+            assertUpdate(
+                    """
+                    INSERT INTO %s
+                    SELECT v, v
+                    FROM (
+                        SELECT CAST(CAST(ROW(x %% 5, 'k') AS ROW(id integer, label varchar)) AS VARIANT) AS v
+                        FROM UNNEST(sequence(1, 1000)) AS t(x)
+                    )
+                    """.formatted(table.getName()),
+                    1000);
+
+            List<String> columnsWithDictionary = getOnlyParquetDataFileMetadata(table.getName()).getBlocks().stream()
+                    .flatMap(block -> block.columns().stream())
+                    .filter(column -> column.getEncodingStats().hasDictionaryPages())
+                    .map(column -> column.getPath().toDotString())
+                    .collect(toImmutableList());
+            assertThat(columnsWithDictionary).containsExactlyInAnyOrder("dictionary.metadata", "dictionary.value");
+
+            assertThat(query("SELECT plain, count(*) FROM " + table.getName() + " GROUP BY plain"))
+                    .matches(
+                            """
+                            VALUES
+                                (CAST(CAST(ROW(0, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(1, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(2, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(3, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
+                                (CAST(CAST(ROW(4, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200')
+                            """);
         }
     }
 

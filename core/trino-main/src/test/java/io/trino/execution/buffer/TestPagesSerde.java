@@ -14,11 +14,14 @@
 package io.trino.execution.buffer;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.compress.v3.Compressor;
+import io.airlift.compress.v3.lz4.Lz4JavaCompressor;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
+import io.airlift.units.DataSize;
 import io.trino.metadata.InternalBlockEncodingSerde;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
@@ -26,6 +29,8 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.Type;
 import io.trino.tpch.LineItem;
@@ -35,6 +40,9 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import javax.crypto.SecretKey;
 
@@ -42,10 +50,18 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createLongRepeatBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
+import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PagesSerdeUtil.readPages;
 import static io.trino.execution.buffer.PagesSerdeUtil.writePages;
 import static io.trino.operator.PageAssertions.assertPageEquals;
@@ -59,6 +75,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 @TestInstance(PER_CLASS)
 @Execution(CONCURRENT)
@@ -78,43 +95,9 @@ public class TestPagesSerde
         blockEncodingSerde = null;
     }
 
-    @Test
-    public void testRoundTrip()
-    {
-        // empty pages
-        testRoundTrip(ImmutableList.of(), 0);
-        testRoundTrip(ImmutableList.of(BIGINT), 0);
-        // tiny pages
-        testRoundTrip(ImmutableList.of(BIGINT), 1);
-        testRoundTrip(ImmutableList.of(VARCHAR), 1);
-        testRoundTrip(ImmutableList.of(VARCHAR, DOUBLE), 1);
-        testRoundTrip(ImmutableList.of(BIGINT), 30);
-        testRoundTrip(ImmutableList.of(VARCHAR), 20);
-        testRoundTrip(ImmutableList.of(VARCHAR, DOUBLE), 15);
-        // small pages
-        testRoundTrip(ImmutableList.of(BIGINT), 300);
-        testRoundTrip(ImmutableList.of(VARCHAR), 200);
-        testRoundTrip(ImmutableList.of(VARCHAR, DOUBLE), 150);
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 300);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 200);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 150);
-        // medium pages
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 3000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 2000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 1500);
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 12000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 9000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 8000);
-        // jumbo pages
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 30000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 20000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 15000);
-        testRoundTrip(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 120000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 90000);
-        testRoundTrip(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 80000);
-    }
-
-    private void testRoundTrip(List<Type> types, int rowCount)
+    @ParameterizedTest
+    @MethodSource("roundTripCases")
+    public void testRoundTrip(List<Type> types, int rowCount)
     {
         LineItemGenerator lineItemGenerator = new LineItemGenerator(1, 1, 1);
         Iterator<LineItem> iterator = lineItemGenerator.iterator();
@@ -122,7 +105,50 @@ public class TestPagesSerde
         List<Page> pages = IntStream.range(0, pageCount)
                 .mapToObj(_ -> generatePage(types, rowCount, iterator))
                 .collect(toImmutableList());
-        testRoundTrip(types, pages);
+        // Tiny 107-byte blocks are covered on empty through medium pages (up to 12,000 rows);
+        // skip them on jumbo pages where they split a single page into >100k encrypted/compressed blocks.
+        if (rowCount < 15_000) {
+            testRoundTrip(types, pages, 107);
+        }
+        testRoundTrip(types, pages, 1009);
+        testRoundTrip(types, pages, 64 * 1024);
+        testRoundTrip(types, pages, 128 * 1024);
+    }
+
+    private static Stream<Arguments> roundTripCases()
+    {
+        return Stream.of(
+                // empty pages
+                arguments(ImmutableList.of(), 0),
+                arguments(ImmutableList.of(BIGINT), 0),
+                // tiny pages
+                arguments(ImmutableList.of(BIGINT), 1),
+                arguments(ImmutableList.of(VARCHAR), 1),
+                arguments(ImmutableList.of(VARCHAR, DOUBLE), 1),
+                arguments(ImmutableList.of(BIGINT), 30),
+                arguments(ImmutableList.of(VARCHAR), 20),
+                arguments(ImmutableList.of(VARCHAR, DOUBLE), 15),
+                // small pages
+                arguments(ImmutableList.of(BIGINT), 300),
+                arguments(ImmutableList.of(VARCHAR), 200),
+                arguments(ImmutableList.of(VARCHAR, DOUBLE), 150),
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 300),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 200),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 150),
+                // medium pages
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 3000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 2000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 1500),
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 12000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 9000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 8000),
+                // jumbo pages
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 30000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 20000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR), 15000),
+                arguments(ImmutableList.of(BIGINT, VARCHAR, DOUBLE), 120000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, DOUBLE), 90000),
+                arguments(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, BIGINT), 80000));
     }
 
     private void testRoundTrip(List<Type> types, List<Page> pages)
@@ -222,6 +248,16 @@ public class TestPagesSerde
     }
 
     @Test
+    public void testRetainedSizeIncludesCompressor()
+    {
+        int blockSizeInBytes = 64 * 1024;
+        Compressor compressor = new Lz4JavaCompressor();
+        PageSerializer serializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(compressor), Optional.empty(), blockSizeInBytes);
+        // with no page in progress, the compressor is counted at the size it needs for a full block
+        assertThat(serializer.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(compressor.getRetainedSizeInBytes(blockSizeInBytes));
+    }
+
+    @Test
     public void testSmallPageBuffersIndependentOfBlockSize()
     {
         List<Type> types = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
@@ -235,25 +271,79 @@ public class TestPagesSerde
     }
 
     @Test
-    public void testBuffersBoundedByBlockSize()
+    public void testRetainedMemoryBounded()
     {
         List<Type> types = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
         Iterator<LineItem> iterator = new LineItemGenerator(1, 1, 1).iterator();
         Page smallPage = generatePage(types, 10, iterator);
-        Page largePage = generatePage(types, 3000, iterator);
+        Page largePage = generatePage(types, 39_000, iterator);
+        // a large page, close to the size at which PageSplitterUtil splits pages, gets a buffer over 2 MB
+        assertThat(estimateSerializedSizeInBytes(largePage)).isBetween(DataSize.of(1750, KILOBYTE).toBytes(), DataSize.of(2, MEGABYTE).toBytes());
+        // a huge page gets a buffer over the 4 MB the serializer keeps
+        Page hugePage = generatePage(types, 100_000, iterator);
+        assertThat(estimateSerializedSizeInBytes(hugePage)).isGreaterThan(DataSize.of(4, MEGABYTE).toBytes());
+        Page hugeCompressiblePage = new Page(createLongRepeatBlock(0, 600_000));
+        assertThat(estimateSerializedSizeInBytes(hugeCompressiblePage)).isGreaterThan(DataSize.of(4, MEGABYTE).toBytes());
         int blockSizeInBytes = 1009;
         for (Optional<SecretKey> encryptionKey : ImmutableList.of(Optional.<SecretKey>empty(), Optional.of(createRandomAesEncryptionKey()))) {
             for (CompressionCodec compressionCodec : CompressionCodec.values()) {
                 PagesSerdeFactory serdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, blockSizeInBytes);
                 PageSerializer serializer = serdeFactory.createSerializer(encryptionKey);
                 PageDeserializer deserializer = serdeFactory.createDeserializer(encryptionKey);
-                long serializerInitialSize = serializer.getRetainedSizeInBytes();
-                long deserializerInitialSize = deserializer.getRetainedSizeInBytes();
-                for (Page page : ImmutableList.of(smallPage, largePage, smallPage)) {
-                    assertPageEquals(types, deserializer.deserialize(serializer.serialize(page)), page);
-                    assertThat(serializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(serializerInitialSize + 3L * blockSizeInBytes);
-                    assertThat(deserializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(deserializerInitialSize + 3L * blockSizeInBytes);
+                long serializerBlockBuffersBound = serializer.getRetainedSizeInBytes() + 3L * blockSizeInBytes;
+                long deserializerBlockBuffersBound = deserializer.getRetainedSizeInBytes() + 3L * blockSizeInBytes;
+
+                // the serializer keeps the page buffer of a large page, and reuses it for the next page
+                assertCompactRoundTrip(types, serializer, deserializer, largePage);
+                long serializerRetainedSize = serializer.getRetainedSizeInBytes();
+                assertThat(serializerRetainedSize).isGreaterThan(DataSize.of(2, MEGABYTE).toBytes());
+                assertCompactRoundTrip(types, serializer, deserializer, smallPage);
+                assertThat(serializer.getRetainedSizeInBytes()).isEqualTo(serializerRetainedSize);
+
+                // the serializer does not keep the page buffer of a huge page, and hands the buffer out as the page when
+                // the page fills at least half of it, as an uncompressed page does; a compressed page may be copied out instead
+                Slice serializedHugePage = serializer.serialize(hugePage);
+                if (compressionCodec == NONE) {
+                    assertThat(serializedHugePage.isCompact()).isFalse();
                 }
+                assertThat(serializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(serializerBlockBuffersBound);
+                // the next page does not overwrite the buffer handed out with the huge page
+                assertCompactRoundTrip(types, serializer, deserializer, smallPage);
+                assertPageEquals(types, deserializer.deserialize(serializedHugePage), hugePage);
+                // a compressed huge page that fills less than half of its buffer is copied out
+                if (compressionCodec != NONE) {
+                    assertCompactRoundTrip(ImmutableList.of(BIGINT), serializer, deserializer, hugeCompressiblePage);
+                }
+
+                assertThat(deserializer.getRetainedSizeInBytes()).isLessThanOrEqualTo(deserializerBlockBuffersBound);
+            }
+        }
+    }
+
+    private static void assertCompactRoundTrip(List<Type> types, PageSerializer serializer, PageDeserializer deserializer, Page page)
+    {
+        Slice serialized = serializer.serialize(page);
+        // the serialized page holds no unused buffer space
+        assertThat(serialized.isCompact()).isTrue();
+        assertPageEquals(types, deserializer.deserialize(serialized), page);
+    }
+
+    @Test
+    public void testSerializeAfterFailedPage()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
+        // the failure comes after the first column is written, which spans several compression blocks
+        Page page = generatePage(types, 3000, new LineItemGenerator(1, 1, 1).iterator());
+        int blockSizeInBytes = 1009;
+        for (Optional<SecretKey> encryptionKey : ImmutableList.of(Optional.<SecretKey>empty(), Optional.of(createRandomAesEncryptionKey()))) {
+            for (CompressionCodec compressionCodec : CompressionCodec.values()) {
+                PageSerializer serializer = new PagesSerdeFactory(new FailOnceBlockEncodingSerde(blockEncodingSerde), compressionCodec, blockSizeInBytes).createSerializer(encryptionKey);
+                PageDeserializer deserializer = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, blockSizeInBytes).createDeserializer(encryptionKey);
+
+                assertThatThrownBy(() -> serializer.serialize(page))
+                        .hasMessage("Injected failure");
+                // the next page does not see the partially written page
+                assertPageEquals(types, deserializer.deserialize(serializer.serialize(page)), page);
             }
         }
     }
@@ -271,6 +361,40 @@ public class TestPagesSerde
         assertThatThrownBy(() -> deserializer.deserialize(serialized))
                 .isInstanceOf(TrinoException.class)
                 .hasMessageContaining("Invalid encrypted block size 1073741824");
+    }
+
+    @Test
+    public void testLargeLogicalSizeEncodedPages()
+    {
+        int positionCount = 25_000;
+        String valueA = "a".repeat(100_000);
+        String valueB = "b".repeat(100_000);
+
+        Page rlePage = new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(valueA), positionCount));
+        assertThat(rlePage.getSizeInBytes()).isGreaterThan(Integer.MAX_VALUE);
+
+        Block dictionary = createStringsBlock(valueA, valueB);
+        int[] ids = new int[positionCount];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = i % 2;
+        }
+        Page dictionaryPage = new Page(DictionaryBlock.create(positionCount, dictionary, ids));
+        assertThat(dictionaryPage.getSizeInBytes()).isGreaterThan(Integer.MAX_VALUE);
+
+        for (CompressionCodec compressionCodec : CompressionCodec.values()) {
+            PagesSerdeFactory serdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec);
+            PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
+            PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
+
+            Page deserializedRle = deserializer.deserialize(serializer.serialize(rlePage));
+            assertThat(deserializedRle.getPositionCount()).isEqualTo(positionCount);
+            assertThat(deserializedRle.getBlock(0)).isInstanceOf(RunLengthEncodedBlock.class);
+            assertBlockEquals(VARCHAR, ((RunLengthEncodedBlock) deserializedRle.getBlock(0)).getValue(), ((RunLengthEncodedBlock) rlePage.getBlock(0)).getValue());
+
+            Slice serializedDictionary = serializer.serialize(dictionaryPage);
+            assertThat(getSerializedPagePositionCount(serializedDictionary)).isEqualTo(positionCount);
+            assertThat(serializedDictionary.length()).isLessThan(400_000);
+        }
     }
 
     private List<Long> retainedSizesAfterRoundTrip(List<Type> types, Page page, CompressionCodec compressionCodec, Optional<SecretKey> encryptionKey, int blockSizeInBytes)
@@ -398,6 +522,46 @@ public class TestPagesSerde
             out.writeLong(i);
         }
         return new Page(new VariableWidthBlock(1, slice, new int[] {0, slice.length()}, Optional.empty()));
+    }
+
+    private static class FailOnceBlockEncodingSerde
+            implements BlockEncodingSerde
+    {
+        private final BlockEncodingSerde delegate;
+        private boolean failed;
+
+        private FailOnceBlockEncodingSerde(BlockEncodingSerde delegate)
+        {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public Block readBlock(SliceInput input)
+        {
+            return delegate.readBlock(input);
+        }
+
+        @Override
+        public void writeBlock(SliceOutput output, Block block)
+        {
+            delegate.writeBlock(output, block);
+            if (!failed) {
+                failed = true;
+                throw new RuntimeException("Injected failure");
+            }
+        }
+
+        @Override
+        public Type readType(SliceInput sliceInput)
+        {
+            return delegate.readType(sliceInput);
+        }
+
+        @Override
+        public void writeType(SliceOutput sliceOutput, Type type)
+        {
+            delegate.writeType(sliceOutput, type);
+        }
     }
 
     private static class RolloverBlockSerde

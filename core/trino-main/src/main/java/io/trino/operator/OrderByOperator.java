@@ -28,6 +28,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -230,7 +231,7 @@ public class OrderByOperator
                 }
             }
 
-            pageIndex.sort(pagesIndexOrdering);
+            pageIndex.sort(pagesIndexOrdering, localUserMemoryContext);
             Iterator<Page> sortedPagesIndex = pageIndex.getSortedPages();
 
             List<WorkProcessor<Page>> spilledPages = getSpilledPages();
@@ -317,7 +318,7 @@ public class OrderByOperator
                     operatorContext.newAggregateUserMemoryContext()));
         }
 
-        pageIndex.sort(pagesIndexOrdering);
+        pageIndex.sort(pagesIndexOrdering, localUserMemoryContext);
         spillInProgress = asVoid(spiller.get().spill(pageIndex.getSortedPages()));
         finishMemoryRevoke = Optional.of(() -> {
             pageIndex.clear();
@@ -360,6 +361,7 @@ public class OrderByOperator
                 sortedStreams,
                 orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrder),
                 sourceTypes,
+                OptionalLong.empty(),
                 operatorContext.aggregateUserMemoryContext(),
                 operatorContext.getDriverContext().getYieldSignal());
     }

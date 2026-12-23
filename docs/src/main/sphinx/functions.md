@@ -49,7 +49,6 @@ IP Address          <functions/ipaddress>
 JSON                <functions/json>
 Lambda              <functions/lambda>
 Logical             <functions/logical>
-Machine learning    <functions/ml>
 Map                 <functions/map>
 Math                <functions/math>
 Quantile digest     <functions/qdigest>

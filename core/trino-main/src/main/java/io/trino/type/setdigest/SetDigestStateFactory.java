@@ -74,6 +74,12 @@ public class SetDigestStateFactory
         }
 
         @Override
+        public void addMemoryUsage(int value)
+        {
+            size += value;
+        }
+
+        @Override
         public long getEstimatedSize()
         {
             return SIZE_OF_GROUPED + size + digests.sizeOf();
@@ -95,6 +101,12 @@ public class SetDigestStateFactory
         public void setDigest(SetDigest value)
         {
             this.digest = value;
+        }
+
+        @Override
+        public void addMemoryUsage(int value)
+        {
+            // noop
         }
 
         @Override

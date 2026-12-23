@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static java.lang.Math.max;
 import static java.lang.String.format;
@@ -56,38 +57,12 @@ public class TestUnwrapCastInComparison
     @Test
     public void testTinyint()
     {
+        List<Number> toValues = asList(null, Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1);
         for (Number from : asList(null, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE)) {
             String fromType = "TINYINT";
-            for (String operator : COMPARISON_OPERATORS) {
-                for (Number to : asList(null, Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "SMALLINT", to);
-                }
-
-                for (Number to : asList(null, Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "INTEGER", to);
-                }
-
-                for (Number to : asList(null, Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "BIGINT", to);
-                }
-
-                for (Number to : asList(null, Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "REAL", to);
-                }
-
-                for (Number to : asList(null, Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "DOUBLE", to);
-                }
-            }
-
-            for (Number to : asList(null, Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1)) {
-                validateBetween(fromType, from, "SMALLINT", to, to);
-                validateBetween(fromType, from, "INTEGER", to, to);
-                validateBetween(fromType, from, "BIGINT", to, to);
-                validateBetween(fromType, from, "REAL", to, to);
-                validateBetween(fromType, from, "DOUBLE", to, to);
-            }
             for (String toType : asList("SMALLINT", "INTEGER", "BIGINT", "REAL", "DOUBLE")) {
+                validateComparisons(fromType, from, toType, toValues);
+                validateBetweenPoints(fromType, from, toType, toValues);
                 validateBetweenBounds(fromType, from, toType);
                 validateInLists(fromType, from, toType, asList(Byte.MIN_VALUE - 1, Byte.MIN_VALUE, 0, 1, Byte.MAX_VALUE, Byte.MAX_VALUE + 1));
             }
@@ -97,33 +72,12 @@ public class TestUnwrapCastInComparison
     @Test
     public void testSmallint()
     {
+        List<Number> toValues = asList(null, Short.MIN_VALUE - 1, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE, Short.MAX_VALUE + 1);
         for (Number from : asList(null, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE)) {
             String fromType = "SMALLINT";
-            for (String operator : COMPARISON_OPERATORS) {
-                for (Number to : asList(null, Short.MIN_VALUE - 1, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE, Short.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "INTEGER", to);
-                }
-
-                for (Number to : asList(null, Short.MIN_VALUE - 1, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE, Short.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "BIGINT", to);
-                }
-
-                for (Number to : asList(null, Short.MIN_VALUE - 1, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE, Short.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "REAL", to);
-                }
-
-                for (Number to : asList(null, Short.MIN_VALUE - 1, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE, Short.MAX_VALUE + 1)) {
-                    validate(operator, fromType, from, "DOUBLE", to);
-                }
-            }
-
-            for (Number to : asList(null, Short.MIN_VALUE - 1, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE, Short.MAX_VALUE + 1)) {
-                validateBetween(fromType, from, "INTEGER", to, to);
-                validateBetween(fromType, from, "BIGINT", to, to);
-                validateBetween(fromType, from, "REAL", to, to);
-                validateBetween(fromType, from, "DOUBLE", to, to);
-            }
             for (String toType : asList("INTEGER", "BIGINT", "REAL", "DOUBLE")) {
+                validateComparisons(fromType, from, toType, toValues);
+                validateBetweenPoints(fromType, from, toType, toValues);
                 validateBetweenBounds(fromType, from, toType);
                 validateInLists(fromType, from, toType, asList(Short.MIN_VALUE - 1, Short.MIN_VALUE, 0, 1, Short.MAX_VALUE, Short.MAX_VALUE + 1));
             }
@@ -133,31 +87,18 @@ public class TestUnwrapCastInComparison
     @Test
     public void testInteger()
     {
+        List<Number> bigintToValues = asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, 0, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L);
+        List<Number> doubleToValues = asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, 0, 0.1, 0.9, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L);
+        List<Number> realToValues = asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, (-1L << 23) + 1, 0, 0.1, 0.9, 1, (1L << 23) - 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L);
         for (Number from : asList(null, Integer.MIN_VALUE, 0, 1, Integer.MAX_VALUE)) {
             String fromType = "INTEGER";
-            for (String operator : COMPARISON_OPERATORS) {
-                for (Number to : asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, 0, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L)) {
-                    validate(operator, fromType, from, "BIGINT", to);
-                }
+            validateComparisons(fromType, from, "BIGINT", bigintToValues);
+            validateComparisons(fromType, from, "DOUBLE", doubleToValues);
+            validateComparisons(fromType, from, "REAL", realToValues);
 
-                for (Number to : asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, 0, 0.1, 0.9, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L)) {
-                    validate(operator, fromType, from, "DOUBLE", to);
-                }
-
-                for (Number to : asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, (-1L << 23) + 1, 0, 0.1, 0.9, 1, (1L << 23) - 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L)) {
-                    validate(operator, fromType, from, "REAL", to);
-                }
-            }
-
-            for (Number to : asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, 0, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L)) {
-                validateBetween(fromType, from, "BIGINT", to, to);
-            }
-            for (Number to : asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, 0, 0.1, 0.9, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L)) {
-                validateBetween(fromType, from, "DOUBLE", to, to);
-            }
-            for (Number to : asList(null, Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, (-1L << 23) + 1, 0, 0.1, 0.9, 1, (1L << 23) - 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L)) {
-                validateBetween(fromType, from, "REAL", to, to);
-            }
+            validateBetweenPoints(fromType, from, "BIGINT", bigintToValues);
+            validateBetweenPoints(fromType, from, "DOUBLE", doubleToValues);
+            validateBetweenPoints(fromType, from, "REAL", realToValues);
             for (String toType : asList("BIGINT", "DOUBLE", "REAL")) {
                 validateBetweenBounds(fromType, from, toType);
                 validateInLists(fromType, from, toType, asList(Integer.MIN_VALUE - 1L, Integer.MIN_VALUE, 0, 0.1, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L));
@@ -168,24 +109,15 @@ public class TestUnwrapCastInComparison
     @Test
     public void testBigint()
     {
+        List<Number> doubleToValues = asList(null, Long.MIN_VALUE, Long.MIN_VALUE + 1, (-1L << 53) + 1, 0, 0.1, 0.9, 1, (1L << 53) - 1, Long.MAX_VALUE - 1, Long.MAX_VALUE);
+        List<Number> realToValues = asList(null, Long.MIN_VALUE, Long.MIN_VALUE + 1, (-1L << 23) + 1, 0, 0.1, 0.9, 1, (1L << 23) - 1, Long.MAX_VALUE - 1, Long.MAX_VALUE);
         for (Number from : asList(null, Long.MIN_VALUE, 0, 1, Long.MAX_VALUE)) {
             String fromType = "BIGINT";
-            for (String operator : COMPARISON_OPERATORS) {
-                for (Number to : asList(null, Long.MIN_VALUE, Long.MIN_VALUE + 1, (-1L << 53) + 1, 0, 0.1, 0.9, 1, (1L << 53) - 1, Long.MAX_VALUE - 1, Long.MAX_VALUE)) {
-                    validate(operator, fromType, from, "DOUBLE", to);
-                }
+            validateComparisons(fromType, from, "DOUBLE", doubleToValues);
+            validateComparisons(fromType, from, "REAL", realToValues);
 
-                for (Number to : asList(null, Long.MIN_VALUE, Long.MIN_VALUE + 1, (-1L << 23) + 1, 0, 0.1, 0.9, 1, (1L << 23) - 1, Long.MAX_VALUE - 1, Long.MAX_VALUE)) {
-                    validate(operator, fromType, from, "REAL", to);
-                }
-            }
-
-            for (Number to : asList(null, Long.MIN_VALUE, Long.MIN_VALUE + 1, (-1L << 53) + 1, 0, 0.1, 0.9, 1, (1L << 53) - 1, Long.MAX_VALUE - 1, Long.MAX_VALUE)) {
-                validateBetween(fromType, from, "DOUBLE", to, to);
-            }
-            for (Number to : asList(null, Long.MIN_VALUE, Long.MIN_VALUE + 1, (-1L << 23) + 1, 0, 0.1, 0.9, 1, (1L << 23) - 1, Long.MAX_VALUE - 1, Long.MAX_VALUE)) {
-                validateBetween(fromType, from, "REAL", to, to);
-            }
+            validateBetweenPoints(fromType, from, "DOUBLE", doubleToValues);
+            validateBetweenPoints(fromType, from, "REAL", realToValues);
             for (String toType : asList("DOUBLE", "REAL")) {
                 validateBetweenBounds(fromType, from, toType);
                 validateInLists(fromType, from, toType, asList(Long.MIN_VALUE, (-1L << 23) + 1, 0, 0.1, 1, (1L << 23) - 1, Long.MAX_VALUE));
@@ -198,16 +130,11 @@ public class TestUnwrapCastInComparison
     {
         String fromType = "REAL";
         String toType = "DOUBLE";
+        List<String> toValues = toLiteral(toType, asList(null, Double.NEGATIVE_INFINITY, Math.nextDown((double) -Float.MIN_VALUE), (double) -Float.MIN_VALUE, 0, 0.1, 0.9, 1, (double) Float.MAX_VALUE, Math.nextUp((double) Float.MAX_VALUE), Double.POSITIVE_INFINITY, Double.NaN));
 
         for (String from : toLiteral(fromType, asList(null, Float.NEGATIVE_INFINITY, -Float.MAX_VALUE, 0, 0.1, 0.9, 1, Float.MAX_VALUE, Float.POSITIVE_INFINITY, Float.NaN))) {
-            for (String operator : COMPARISON_OPERATORS) {
-                for (String to : toLiteral(toType, asList(null, Double.NEGATIVE_INFINITY, Math.nextDown((double) -Float.MIN_VALUE), (double) -Float.MIN_VALUE, 0, 0.1, 0.9, 1, (double) Float.MAX_VALUE, Math.nextUp((double) Float.MAX_VALUE), Double.POSITIVE_INFINITY, Double.NaN))) {
-                    validate(operator, fromType, from, toType, to);
-                }
-            }
-            for (String to : toLiteral(toType, asList(null, Double.NEGATIVE_INFINITY, Math.nextDown((double) -Float.MIN_VALUE), (double) -Float.MIN_VALUE, 0, 0.1, 0.9, 1, (double) Float.MAX_VALUE, Math.nextUp((double) Float.MAX_VALUE), Double.POSITIVE_INFINITY, Double.NaN))) {
-                validateBetween(fromType, from, toType, to, to);
-            }
+            validateComparisons(fromType, from, toType, toValues);
+            validateBetweenPoints(fromType, from, toType, toValues);
             validateBetweenBounds(fromType, from, toType);
             validateInLists(fromType, from, toType, toLiteral(toType, asList(Double.NEGATIVE_INFINITY, 0, 0.1, (double) Float.MAX_VALUE, Double.POSITIVE_INFINITY, Double.NaN)));
         }
@@ -218,57 +145,37 @@ public class TestUnwrapCastInComparison
     {
         // decimal(15) -> double
         List<String> values = ImmutableList.of("-999999999999999", "999999999999999");
+        List<Double> doubleValues = values.stream().map(Double::valueOf).collect(toImmutableList());
         for (String from : values) {
-            for (String operator : COMPARISON_OPERATORS) {
-                for (String to : values) {
-                    validate(operator, "DECIMAL(15, 0)", from, "DOUBLE", Double.valueOf(to));
-                }
-            }
-            for (String to : values) {
-                validateBetween("DECIMAL(15, 0)", from, "DOUBLE", Double.valueOf(to), Double.valueOf(to));
-            }
+            validateComparisons("DECIMAL(15, 0)", from, "DOUBLE", doubleValues);
+            validateBetweenPoints("DECIMAL(15, 0)", from, "DOUBLE", doubleValues);
             validateBetweenBounds("DECIMAL(15, 0)", from, "DOUBLE");
         }
 
         // decimal(16) -> double
         values = ImmutableList.of("-9999999999999999", "9999999999999999");
+        doubleValues = values.stream().map(Double::valueOf).collect(toImmutableList());
         for (String from : values) {
-            for (String operator : COMPARISON_OPERATORS) {
-                for (String to : values) {
-                    validate(operator, "DECIMAL(16, 0)", from, "DOUBLE", Double.valueOf(to));
-                }
-            }
-            for (String to : values) {
-                validateBetween("DECIMAL(16, 0)", from, "DOUBLE", Double.valueOf(to), Double.valueOf(to));
-            }
+            validateComparisons("DECIMAL(16, 0)", from, "DOUBLE", doubleValues);
+            validateBetweenPoints("DECIMAL(16, 0)", from, "DOUBLE", doubleValues);
             validateBetweenBounds("DECIMAL(16, 0)", from, "DOUBLE");
         }
 
         // decimal(7) -> real
         values = ImmutableList.of("-999999", "999999");
+        doubleValues = values.stream().map(Double::valueOf).collect(toImmutableList());
         for (String from : values) {
-            for (String operator : COMPARISON_OPERATORS) {
-                for (String to : values) {
-                    validate(operator, "DECIMAL(7, 0)", from, "REAL", Double.valueOf(to));
-                }
-            }
-            for (String to : values) {
-                validateBetween("DECIMAL(7, 0)", from, "REAL", Double.valueOf(to), Double.valueOf(to));
-            }
+            validateComparisons("DECIMAL(7, 0)", from, "REAL", doubleValues);
+            validateBetweenPoints("DECIMAL(7, 0)", from, "REAL", doubleValues);
             validateBetweenBounds("DECIMAL(7, 0)", from, "REAL");
         }
 
         // decimal(8) -> real
         values = ImmutableList.of("-9999999", "9999999");
+        doubleValues = values.stream().map(Double::valueOf).collect(toImmutableList());
         for (String from : values) {
-            for (String operator : COMPARISON_OPERATORS) {
-                for (String to : values) {
-                    validate(operator, "DECIMAL(8, 0)", from, "REAL", Double.valueOf(to));
-                }
-            }
-            for (String to : values) {
-                validateBetween("DECIMAL(8, 0)", from, "REAL", Double.valueOf(to), Double.valueOf(to));
-            }
+            validateComparisons("DECIMAL(8, 0)", from, "REAL", doubleValues);
+            validateBetweenPoints("DECIMAL(8, 0)", from, "REAL", doubleValues);
             validateBetweenBounds("DECIMAL(8, 0)", from, "REAL");
         }
     }
@@ -276,26 +183,16 @@ public class TestUnwrapCastInComparison
     @Test
     public void testVarchar()
     {
+        List<String> toValues = asList(null, "''", "'a'", "'aa'", "'b'", "'bb'");
         for (String from : asList(null, "''", "'a'", "'b'")) {
-            for (String operator : COMPARISON_OPERATORS) {
-                for (String to : asList(null, "''", "'a'", "'aa'", "'b'", "'bb'")) {
-                    validate(operator, "VARCHAR(1)", from, "VARCHAR(2)", to);
-                }
-            }
-            for (String to : asList(null, "''", "'a'", "'aa'", "'b'", "'bb'")) {
-                validateBetween("VARCHAR(1)", from, "VARCHAR(2)", to, to);
-            }
+            validateComparisons("VARCHAR(1)", from, "VARCHAR(2)", toValues);
+            validateBetweenPoints("VARCHAR(1)", from, "VARCHAR(2)", toValues);
         }
 
         // type with no range
-        for (String operator : COMPARISON_OPERATORS) {
-            for (String to : asList("'" + "a".repeat(200) + "'", "'" + "b".repeat(200) + "'")) {
-                validate(operator, "VARCHAR(200)", "'" + "a".repeat(200) + "'", "VARCHAR(300)", to);
-            }
-        }
-        for (String to : asList("'" + "a".repeat(200) + "'", "'" + "b".repeat(200) + "'")) {
-            validateBetween("VARCHAR(200)", "'" + "a".repeat(200) + "'", "VARCHAR(300)", to, to);
-        }
+        List<String> longToValues = asList("'" + "a".repeat(200) + "'", "'" + "b".repeat(200) + "'");
+        validateComparisons("VARCHAR(200)", "'" + "a".repeat(200) + "'", "VARCHAR(300)", longToValues);
+        validateBetweenPoints("VARCHAR(200)", "'" + "a".repeat(200) + "'", "VARCHAR(300)", longToValues);
     }
 
     @Test
@@ -314,16 +211,10 @@ public class TestUnwrapCastInComparison
                     ? asList(null, "''", "'a'", "'ab'", "'a '", "'a' || chr(0)")
                     : values;
             for (String from : sourceValues) {
-                for (String operator : COMPARISON_OPERATORS) {
-                    for (String to : values) {
-                        validate(operator, fromType, from, "CHAR(3)", to);
-                        validate(legacyCoercion, operator, fromType, from, "CHAR(3)", to);
-                    }
-                }
-                for (String to : values) {
-                    validateBetween(fromType, from, "CHAR(3)", to, to);
-                    validateBetween(legacyCoercion, fromType, from, "CHAR(3)", to, to);
-                }
+                validateComparisons(fromType, from, "CHAR(3)", values);
+                validateComparisons(legacyCoercion, fromType, from, "CHAR(3)", values);
+                validateBetweenPoints(fromType, from, "CHAR(3)", values);
+                validateBetweenPoints(legacyCoercion, fromType, from, "CHAR(3)", values);
             }
         }
     }
@@ -336,16 +227,10 @@ public class TestUnwrapCastInComparison
                 .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("Pacific/Apia"))
                 .build();
 
-        for (String operator : COMPARISON_OPERATORS) {
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(3) with time zone", "TIMESTAMP '2020-07-03 00:00:00 Europe/Warsaw'");
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(3) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(9) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(9) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(12) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-            validate(session, operator, "date", "DATE '2020-07-03'", "timestamp(12) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-        }
+        validateComparisons(session, "date", "DATE '2020-07-03'", "timestamp(3) with time zone", asList("TIMESTAMP '2020-07-03 00:00:00 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateComparisons(session, "date", "DATE '2020-07-03'", "timestamp(6) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateComparisons(session, "date", "DATE '2020-07-03'", "timestamp(9) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateComparisons(session, "date", "DATE '2020-07-03'", "timestamp(12) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
 
         List<LocalDateTime> toLocalDateTimes = asList(
                 // julian->gregorian switch
@@ -365,18 +250,16 @@ public class TestUnwrapCastInComparison
                 LocalDateTime.parse("2017-04-01T15:00:00.000000001"),
                 LocalDateTime.parse("2017-04-01T15:00:00.000000002"));
 
-        for (LocalDateTime toLocalDateTime : toLocalDateTimes) {
-            for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
-                for (String operator : COMPARISON_OPERATORS) {
-                    validate(
-                            session,
-                            operator,
-                            "date",
-                            "DATE '2017-09-24'",
-                            format("timestamp(%s) with time zone", timestampPrecision),
-                            format("TIMESTAMP '%s'", DATE_TIME_FORMAT.format(toLocalDateTime)));
-                }
-            }
+        List<String> toLiterals = toLocalDateTimes.stream()
+                .map(toLocalDateTime -> format("TIMESTAMP '%s'", DATE_TIME_FORMAT.format(toLocalDateTime)))
+                .collect(toImmutableList());
+        for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
+            validateComparisons(
+                    session,
+                    "date",
+                    "DATE '2017-09-24'",
+                    format("timestamp(%s) with time zone", timestampPrecision),
+                    toLiterals);
         }
 
         toLocalDateTimes = asList(
@@ -402,18 +285,16 @@ public class TestUnwrapCastInComparison
                 LocalDateTime.parse("2017-04-01T15:00:00.000000001"),
                 LocalDateTime.parse("2017-04-01T15:00:00.000000002"));
 
-        for (LocalDateTime toLocalDateTime : toLocalDateTimes) {
-            for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
-                for (String operator : COMPARISON_OPERATORS) {
-                    validate(
-                            session,
-                            operator,
-                            "date",
-                            "DATE '2017-09-24'",
-                            format("timestamp(%s) with time zone", timestampPrecision),
-                            format("TIMESTAMP '%s'", DATE_TIME_FORMAT.format(toLocalDateTime)));
-                }
-            }
+        toLiterals = toLocalDateTimes.stream()
+                .map(toLocalDateTime -> format("TIMESTAMP '%s'", DATE_TIME_FORMAT.format(toLocalDateTime)))
+                .collect(toImmutableList());
+        for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
+            validateComparisons(
+                    session,
+                    "date",
+                    "DATE '2017-09-24'",
+                    format("timestamp(%s) with time zone", timestampPrecision),
+                    toLiterals);
         }
     }
 
@@ -425,25 +306,15 @@ public class TestUnwrapCastInComparison
                 .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("Pacific/Apia"))
                 .build();
 
-        for (String operator : COMPARISON_OPERATORS) {
-            validate(session, operator, "timestamp(3)", "TIMESTAMP '2020-07-03 01:23:45.123'", "timestamp(3) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-            validate(session, operator, "timestamp(3)", "TIMESTAMP '2020-07-03 01:23:45.123'", "timestamp(3) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-            validate(session, operator, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.123456'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-            validate(session, operator, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.123456'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-            validate(session, operator, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456789'", "timestamp(9) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-            validate(session, operator, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456789'", "timestamp(9) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-            validate(session, operator, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.123456789123'", "timestamp(12) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-            validate(session, operator, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.123456789123'", "timestamp(12) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-        }
+        validateComparisons(session, "timestamp(3)", "TIMESTAMP '2020-07-03 01:23:45.123'", "timestamp(3) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateComparisons(session, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.123456'", "timestamp(6) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateComparisons(session, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456789'", "timestamp(9) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateComparisons(session, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.123456789123'", "timestamp(12) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
 
-        validateBetween(session, "timestamp(3)", "TIMESTAMP '2020-07-03 01:23:45.123'", "timestamp(3) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-        validateBetween(session, "timestamp(3)", "TIMESTAMP '2020-07-03 01:23:45.123'", "timestamp(3) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-        validateBetween(session, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.123456'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-        validateBetween(session, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.123456'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-        validateBetween(session, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456789'", "timestamp(9) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-        validateBetween(session, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456789'", "timestamp(9) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
-        validateBetween(session, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.123456789123'", "timestamp(12) with time zone", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'");
-        validateBetween(session, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.123456789123'", "timestamp(12) with time zone", "TIMESTAMP '2020-07-03 01:23:45 UTC'", "TIMESTAMP '2020-07-03 01:23:45 UTC'");
+        validateBetweenPoints(session, "timestamp(3)", "TIMESTAMP '2020-07-03 01:23:45.123'", "timestamp(3) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateBetweenPoints(session, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.123456'", "timestamp(6) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateBetweenPoints(session, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456789'", "timestamp(9) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
+        validateBetweenPoints(session, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.123456789123'", "timestamp(12) with time zone", asList("TIMESTAMP '2020-07-03 01:23:45 Europe/Warsaw'", "TIMESTAMP '2020-07-03 01:23:45 UTC'"));
 
         // DST forward change (2017-09-24 03:00 -> 2017-09-24 04:00)
         List<LocalTime> fromLocalTimes = asList(
@@ -469,19 +340,17 @@ public class TestUnwrapCastInComparison
                 LocalTime.parse("15:00:00.000000001"),
                 LocalTime.parse("15:00:00.000000002"));
 
+        List<String> toLiterals = toLocalTimes.stream()
+                .map(toLocalTime -> format("TIMESTAMP '2017-04-01 %s Z'", toLocalTime))
+                .collect(toImmutableList());
         for (LocalTime fromLocalTime : fromLocalTimes) {
-            for (LocalTime toLocalTime : toLocalTimes) {
-                for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
-                    for (String operator : COMPARISON_OPERATORS) {
-                        validate(
-                                session,
-                                operator,
-                                format("timestamp(%s)", timestampPrecision),
-                                format("TIMESTAMP '2017-09-24 %s'", fromLocalTime),
-                                format("timestamp(%s) with time zone", max(9, timestampPrecision)),
-                                format("TIMESTAMP '2017-04-01 %s Z'", toLocalTime));
-                    }
-                }
+            for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
+                validateComparisons(
+                        session,
+                        format("timestamp(%s)", timestampPrecision),
+                        format("TIMESTAMP '2017-09-24 %s'", fromLocalTime),
+                        format("timestamp(%s) with time zone", max(9, timestampPrecision)),
+                        toLiterals);
             }
         }
 
@@ -514,19 +383,17 @@ public class TestUnwrapCastInComparison
                 LocalTime.parse("15:00:00.000000001"),
                 LocalTime.parse("15:00:00.000000002"));
 
+        toLiterals = toLocalTimes.stream()
+                .map(toLocalTime -> format("TIMESTAMP '2017-04-01 %s Z'", toLocalTime))
+                .collect(toImmutableList());
         for (LocalTime fromLocalTime : fromLocalTimes) {
-            for (LocalTime toLocalTime : toLocalTimes) {
-                for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
-                    for (String operator : COMPARISON_OPERATORS) {
-                        validate(
-                                session,
-                                operator,
-                                format("timestamp(%s)", timestampPrecision),
-                                format("TIMESTAMP '2017-09-24 %s'", fromLocalTime),
-                                format("timestamp(%s) with time zone", max(9, timestampPrecision)),
-                                format("TIMESTAMP '2017-04-01 %s Z'", toLocalTime));
-                    }
-                }
+            for (int timestampPrecision : asList(0, 3, 6, 9, 12)) {
+                validateComparisons(
+                        session,
+                        format("timestamp(%s)", timestampPrecision),
+                        format("TIMESTAMP '2017-09-24 %s'", fromLocalTime),
+                        format("timestamp(%s) with time zone", max(9, timestampPrecision)),
+                        toLiterals);
             }
         }
     }
@@ -545,14 +412,12 @@ public class TestUnwrapCastInComparison
                         "WHERE CAST(v AS timestamp(6) with time zone) = TIMESTAMP '2020-07-03 01:23:45.123457 UTC'"))
                 .matches("VALUES BIGINT '1'");
 
-        for (String operator : COMPARISON_OPERATORS) {
-            // rounds up to the compared value
-            validate(session, operator, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456500'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45.123457 UTC'");
-            // rounds down to the compared value
-            validate(session, operator, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456499'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45.123456 UTC'");
-            validate(session, operator, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.999999999999'", "timestamp(3) with time zone", "TIMESTAMP '2020-07-03 01:23:46.000 UTC'");
-            validate(session, operator, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.500000'", "timestamp(0) with time zone", "TIMESTAMP '2020-07-03 01:23:46 UTC'");
-        }
+        // rounds up to the compared value
+        validateComparisons(session, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456500'", "timestamp(6) with time zone", List.of("TIMESTAMP '2020-07-03 01:23:45.123457 UTC'"));
+        // rounds down to the compared value
+        validateComparisons(session, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456499'", "timestamp(6) with time zone", List.of("TIMESTAMP '2020-07-03 01:23:45.123456 UTC'"));
+        validateComparisons(session, "timestamp(12)", "TIMESTAMP '2020-07-03 01:23:45.999999999999'", "timestamp(3) with time zone", List.of("TIMESTAMP '2020-07-03 01:23:46.000 UTC'"));
+        validateComparisons(session, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.500000'", "timestamp(0) with time zone", List.of("TIMESTAMP '2020-07-03 01:23:46 UTC'"));
 
         validateBetween(session, "timestamp(9)", "TIMESTAMP '2020-07-03 01:23:45.123456500'", "timestamp(6) with time zone", "TIMESTAMP '2020-07-03 01:23:45.123457 UTC'", "TIMESTAMP '2020-07-03 01:23:45.123457 UTC'");
         validateBetween(session, "timestamp(6)", "TIMESTAMP '2020-07-03 01:23:45.500000'", "timestamp(0) with time zone", "TIMESTAMP '2020-07-03 01:23:46 UTC'", "TIMESTAMP '2020-07-03 01:23:47 UTC'");
@@ -563,9 +428,7 @@ public class TestUnwrapCastInComparison
     {
         String from = "MAP(ARRAY['foo', 'bar'], ARRAY[1, 2])";
         String to = "MAP(ARRAY['foo', 'bar'], ARRAY[bigint '1', bigint '3'])";
-        for (String operator : asList("=", "!=", "<>", "IS DISTINCT FROM", "IS NOT DISTINCT FROM")) {
-            validate(operator, "MAP(VARCHAR(3),INTEGER)", from, "MAP(VARCHAR(3),BIGINT)", to);
-        }
+        validateComparisons(assertions.getDefaultSession(), asList("=", "!=", "<>", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"), "MAP(VARCHAR(3),INTEGER)", from, "MAP(VARCHAR(3),BIGINT)", List.of(to));
     }
 
     @Test
@@ -573,79 +436,135 @@ public class TestUnwrapCastInComparison
     {
         String from = "ROW(MAP(ARRAY['foo', 'bar'], ARRAY[1, 2]))";
         String to = "ROW(MAP(ARRAY['foo', 'bar'], ARRAY[bigint '1', bigint '3']))";
-        for (String operator : asList("=", "!=", "<>", "IS DISTINCT FROM", "IS NOT DISTINCT FROM")) {
-            validate(operator, "ROW(MAP(VARCHAR(3),INTEGER))", from, "ROW(MAP(VARCHAR(3),BIGINT))", to);
+        validateComparisons(assertions.getDefaultSession(), asList("=", "!=", "<>", "IS DISTINCT FROM", "IS NOT DISTINCT FROM"), "ROW(MAP(VARCHAR(3),INTEGER))", from, "ROW(MAP(VARCHAR(3),BIGINT))", List.of(to));
+    }
+
+    @Test
+    public void testCastTimestampToTimestampWithTimeZoneInOverlapWithoutPreimages()
+    {
+        Session warsaw = Session.builder(assertions.getDefaultSession())
+                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("Europe/Warsaw"))
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        Session newYork = Session.builder(warsaw)
+                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("America/New_York"))
+                .build();
+
+        validateComparisons(warsaw, "timestamp(3)", "TIMESTAMP '2021-10-31 02:45:00'", "timestamp(3) with time zone", List.of("TIMESTAMP '2021-10-31 02:30:00 +01:00'"));
+        validateComparisons(newYork, "timestamp(3)", "TIMESTAMP '2021-11-07 01:45:00'", "timestamp(3) with time zone", List.of("TIMESTAMP '2021-11-07 01:30:00 -05:00'"));
+    }
+
+    private void validateComparisons(String fromType, Object fromValue, String toType, List<?> toValues)
+    {
+        validateComparisons(assertions.getDefaultSession(), COMPARISON_OPERATORS, fromType, fromValue, toType, toValues);
+    }
+
+    private void validateComparisons(Session session, String fromType, Object fromValue, String toType, List<?> toValues)
+    {
+        validateComparisons(session, COMPARISON_OPERATORS, fromType, fromValue, toType, toValues);
+    }
+
+    private void validateComparisons(Session session, List<String> operators, String fromType, Object fromValue, String toType, List<?> toValues)
+    {
+        List<String> projections = new ArrayList<>(operators.size() * toValues.size());
+        List<String> descriptions = new ArrayList<>(operators.size() * toValues.size());
+        for (String operator : operators) {
+            for (Object toValue : toValues) {
+                projections.add(format(
+                        "(CAST(v AS %s) %s CAST(%s AS %s)) " +
+                                "IS NOT DISTINCT FROM " +
+                                "(CAST(%s AS %s) %s CAST(%s AS %s))",
+                        toType,
+                        operator,
+                        toValue,
+                        toType,
+                        fromValue,
+                        toType,
+                        operator,
+                        toValue,
+                        toType));
+                descriptions.add(format("%s %s %s", fromValue, operator, toValue));
+            }
         }
-    }
 
-    private void validate(String operator, String fromType, Object fromValue, String toType, Object toValue)
-    {
-        validate(assertions.getDefaultSession(), operator, fromType, fromValue, toType, toValue);
-    }
-
-    private void validate(Session session, String operator, String fromType, Object fromValue, String toType, Object toValue)
-    {
         String query = format(
-                "SELECT (CAST(v AS %s) %s CAST(%s AS %s)) " +
-                        "IS NOT DISTINCT FROM " +
-                        "(CAST(%s AS %s) %s CAST(%s AS %s)) " +
-                        "FROM (VALUES CAST(ROW(%s) AS ROW(%s))) t(v)",
-                toType,
-                operator,
-                toValue,
-                toType,
-                fromValue,
-                toType,
-                operator,
-                toValue,
-                toType,
+                "SELECT %s FROM (VALUES CAST(ROW(%s) AS ROW(%s))) t(v)",
+                String.join(", ", projections),
                 fromValue,
                 fromType);
 
-        boolean result = (boolean) assertions.execute(session, query)
+        List<Object> fields = assertions.execute(session, query)
                 .getMaterializedRows()
                 .get(0)
-                .getField(0);
+                .getFields();
 
-        assertThat(result)
-                .as("Query evaluated to false: " + query)
-                .isTrue();
+        assertThat(fields).hasSize(projections.size());
+        for (int i = 0; i < fields.size(); i++) {
+            assertThat((boolean) fields.get(i))
+                    .as("Comparison %s (%s -> %s) disagreed between optimized and unoptimized in query: %s", descriptions.get(i), fromType, toType, query)
+                    .isTrue();
+        }
     }
 
-    private void validateBetween(String fromType, Object fromValue, String toType, Object minValue, Object maxValue)
+    private void validateBetweenPoints(String fromType, Object fromValue, String toType, List<?> toValues)
     {
-        validateBetween(assertions.getDefaultSession(), fromType, fromValue, toType, minValue, maxValue);
+        validateBetweenPoints(assertions.getDefaultSession(), fromType, fromValue, toType, toValues);
+    }
+
+    private void validateBetweenPoints(Session session, String fromType, Object fromValue, String toType, List<?> toValues)
+    {
+        validateBetweenBatch(
+                session,
+                fromType,
+                fromValue,
+                toType,
+                toValues.stream()
+                        .map(value -> asList(value, value))
+                        .collect(toImmutableList()));
     }
 
     private void validateBetween(Session session, String fromType, Object fromValue, String toType, Object minValue, Object maxValue)
     {
+        validateBetweenBatch(session, fromType, fromValue, toType, List.of(asList(minValue, maxValue)));
+    }
+
+    private void validateBetweenBatch(Session session, String fromType, Object fromValue, String toType, List<List<?>> bounds)
+    {
+        String projections = bounds.stream()
+                .map(bound -> format(
+                        "(CAST(v AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s)) " +
+                                "IS NOT DISTINCT FROM " +
+                                "(CAST(%s AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s))",
+                        toType,
+                        bound.get(0),
+                        toType,
+                        bound.get(1),
+                        toType,
+                        fromValue,
+                        toType,
+                        bound.get(0),
+                        toType,
+                        bound.get(1),
+                        toType))
+                .collect(joining(", "));
+
         String query = format(
-                "SELECT (CAST(v AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s)) " +
-                        "IS NOT DISTINCT FROM " +
-                        "(CAST(%s AS %s) BETWEEN CAST(%s AS %s) AND CAST(%s AS %s)) " +
-                        "FROM (VALUES CAST(%s AS %s)) t(v)",
-                toType,
-                minValue,
-                toType,
-                maxValue,
-                toType,
-                fromValue,
-                toType,
-                minValue,
-                toType,
-                maxValue,
-                toType,
+                "SELECT %s FROM (VALUES CAST(%s AS %s)) t(v)",
+                projections,
                 fromValue,
                 fromType);
 
-        boolean result = (boolean) assertions.execute(session, query)
+        List<Object> fields = assertions.execute(session, query)
                 .getMaterializedRows()
                 .get(0)
-                .getField(0);
+                .getFields();
 
-        assertThat(result)
-                .as("Query evaluated to false: " + query)
-                .isTrue();
+        assertThat(fields).hasSize(bounds.size());
+        for (int i = 0; i < fields.size(); i++) {
+            assertThat((boolean) fields.get(i))
+                    .as("BETWEEN %s disagreed between optimized and unoptimized for %s (%s) -> %s in query: %s", bounds.get(i), fromValue, fromType, toType, query)
+                    .isTrue();
+        }
     }
 
     /// Exercises the pool on its own and with a null appended, so that lists both with and without a null
@@ -657,63 +576,85 @@ public class TestUnwrapCastInComparison
         List<Object> withNull = new ArrayList<>(toValues);
         withNull.add(null);
 
-        validateIn(fromType, fromValue, toType, toValues);
-        validateIn(fromType, fromValue, toType, withNull);
+        List<List<?>> inLists = new ArrayList<>();
+        inLists.add(toValues);
+        inLists.add(withNull);
         for (Object first : withNull) {
             for (Object second : withNull) {
-                validateIn(fromType, fromValue, toType, asList(first, second));
+                inLists.add(asList(first, second));
             }
         }
+        validateInBatch(fromType, fromValue, toType, inLists);
     }
 
     private void validateIn(String fromType, Object fromValue, String toType, List<?> toValues)
     {
-        validateIn(assertions.getDefaultSession(), fromType, fromValue, toType, toValues);
+        validateInBatch(fromType, fromValue, toType, List.of(toValues));
     }
 
-    private void validateIn(Session session, String fromType, Object fromValue, String toType, List<?> toValues)
+    private void validateInBatch(String fromType, Object fromValue, String toType, List<List<?>> toValueLists)
     {
         // A list whose items cover a continuous range is collapsed into a BETWEEN before the cast in an IN is
         // unwrapped, so the pools above are kept sparse.
-        String list = toValues.stream()
-                .map(toValue -> format("CAST(%s AS %s)", toValue, toType))
+        String projections = toValueLists.stream()
+                .map(toValues -> {
+                    String list = toValues.stream()
+                            .map(toValue -> format("CAST(%s AS %s)", toValue, toType))
+                            .collect(joining(", "));
+                    return format(
+                            "(CAST(v AS %s) IN (%s)) IS NOT DISTINCT FROM (CAST(%s AS %s) IN (%s))",
+                            toType,
+                            list,
+                            fromValue,
+                            toType,
+                            list);
+                })
                 .collect(joining(", "));
 
         String query = format(
-                "SELECT (CAST(v AS %s) IN (%s)) " +
-                        "IS NOT DISTINCT FROM " +
-                        "(CAST(%s AS %s) IN (%s)) " +
-                        "FROM (VALUES CAST(ROW(%s) AS ROW(%s))) t(v)",
-                toType,
-                list,
-                fromValue,
-                toType,
-                list,
+                "SELECT %s FROM (VALUES CAST(ROW(%s) AS ROW(%s))) t(v)",
+                projections,
                 fromValue,
                 fromType);
 
-        boolean result = (boolean) assertions.execute(session, query)
+        List<Object> fields = assertions.execute(assertions.getDefaultSession(), query)
                 .getMaterializedRows()
                 .get(0)
-                .getField(0);
+                .getFields();
 
-        assertThat(result)
-                .as("Query evaluated to false: " + query)
-                .isTrue();
+        assertThat(fields).hasSize(toValueLists.size());
+        for (int i = 0; i < fields.size(); i++) {
+            assertThat((boolean) fields.get(i))
+                    .as("IN list %s disagreed between optimized and unoptimized for %s (%s) -> %s in query: %s", toValueLists.get(i), fromValue, fromType, toType, query)
+                    .isTrue();
+        }
     }
 
     private void validateBetweenBounds(String fromType, Object fromValue, String toType)
     {
         // distinct, reversed, and single-null endpoints exercise independent endpoint rewriting and BETWEEN three-valued logic
-        validateBetween(fromType, fromValue, toType, 0, 1);
-        validateBetween(fromType, fromValue, toType, 1, 0);
-        validateBetween(fromType, fromValue, toType, null, 1);
-        validateBetween(fromType, fromValue, toType, 0, null);
+        validateBetweenBatch(
+                assertions.getDefaultSession(),
+                fromType,
+                fromValue,
+                toType,
+                List.of(
+                        asList(0, 1),
+                        asList(1, 0),
+                        asList(null, 1),
+                        asList(0, null)));
     }
 
     @Test
     public void testUnwrapTimestampToDate()
     {
+        List<String> toLiterals = asList(
+                null,
+                "1981-06-21",
+                "1981-06-22",
+                "1981-06-23").stream()
+                .map(to -> to == null ? "NULL" : format("DATE '%s'", to))
+                .collect(toImmutableList());
         for (String from : asList(
                 null,
                 "1981-06-21 23:59:59.999",
@@ -723,17 +664,8 @@ public class TestUnwrapCastInComparison
                 "1981-06-23 00:00:00.000",
                 "1981-06-23 00:00:00.001")) {
             String fromLiteral = from == null ? "NULL" : format("TIMESTAMP '%s'", from);
-            for (String operator : COMPARISON_OPERATORS) {
-                for (String to : asList(
-                        null,
-                        "1981-06-21",
-                        "1981-06-22",
-                        "1981-06-23")) {
-                    String toLiteral = to == null ? "NULL" : format("DATE '%s'", to);
-                    validate(operator, "timestamp(3)", fromLiteral, "date", toLiteral);
-                    validateWithDateFunction(operator, "timestamp(3)", fromLiteral, toLiteral);
-                }
-            }
+            validateComparisons("timestamp(3)", fromLiteral, "date", toLiterals);
+            validateWithDateFunction("timestamp(3)", fromLiteral, toLiterals);
 
             // Each item unwraps to a range rather than an equality, so the IN becomes a disjunction.
             validateInLists("timestamp(3)", fromLiteral, "date", asList("DATE '1981-06-20'", "DATE '1981-06-22'", "DATE '1981-06-24'"));
@@ -745,34 +677,42 @@ public class TestUnwrapCastInComparison
         }
     }
 
-    private void validateWithDateFunction(String operator, String fromType, Object fromValue, Object toValue)
+    private void validateWithDateFunction(String fromType, Object fromValue, List<?> toValues)
     {
-        validateWithDateFunction(assertions.getDefaultSession(), operator, fromType, fromValue, toValue);
-    }
+        List<String> projections = new ArrayList<>(COMPARISON_OPERATORS.size() * toValues.size());
+        List<String> descriptions = new ArrayList<>(COMPARISON_OPERATORS.size() * toValues.size());
+        for (String operator : COMPARISON_OPERATORS) {
+            for (Object toValue : toValues) {
+                projections.add(format(
+                        "(date(v) %s CAST(%s AS date)) " +
+                                "IS NOT DISTINCT FROM " +
+                                "(CAST(%s AS date) %s CAST(%s AS date))",
+                        operator,
+                        toValue,
+                        fromValue,
+                        operator,
+                        toValue));
+                descriptions.add(format("%s %s %s", fromValue, operator, toValue));
+            }
+        }
 
-    private void validateWithDateFunction(Session session, String operator, String fromType, Object fromValue, Object toValue)
-    {
         String query = format(
-                "SELECT (date(v) %s CAST(%s AS date)) " +
-                        "IS NOT DISTINCT FROM " +
-                        "(CAST(%s AS date) %s CAST(%s AS date)) " +
-                        "FROM (VALUES CAST(%s AS %s)) t(v)",
-                operator,
-                toValue,
-                fromValue,
-                operator,
-                toValue,
+                "SELECT %s FROM (VALUES CAST(%s AS %s)) t(v)",
+                String.join(", ", projections),
                 fromValue,
                 fromType);
 
-        boolean result = (boolean) assertions.execute(session, query)
+        List<Object> fields = assertions.execute(assertions.getDefaultSession(), query)
                 .getMaterializedRows()
                 .get(0)
-                .getField(0);
+                .getFields();
 
-        assertThat(result)
-                .as("Query evaluated to false: " + query)
-                .isTrue();
+        assertThat(fields).hasSize(projections.size());
+        for (int i = 0; i < fields.size(); i++) {
+            assertThat((boolean) fields.get(i))
+                    .as("Date function comparison %s (%s -> date) disagreed in query: %s", descriptions.get(i), fromType, query)
+                    .isTrue();
+        }
     }
 
     private static List<String> toLiteral(String type, List<Number> values)

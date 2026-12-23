@@ -107,6 +107,46 @@ public class TestLocalDynamicFilterConsumer
     }
 
     @Test
+    public void testAbandonCollection()
+    {
+        TestingDynamicFilterCollector collector = new TestingDynamicFilterCollector();
+        LocalDynamicFilterConsumer filter = new LocalDynamicFilterConsumer(
+                ImmutableMap.of(new DynamicFilterId("123"), 0),
+                ImmutableMap.of(new DynamicFilterId("123"), INTEGER),
+                ImmutableList.of(collector),
+                DataSize.of(100, KILOBYTE));
+        filter.setPartitionCount(2);
+        filter.addPartition(TupleDomain.withColumnDomains(ImmutableMap.of(
+                new DynamicFilterId("123"), Domain.singleValue(INTEGER, 10L))));
+        assertThat(collector.isCollectionComplete()).isFalse();
+
+        filter.abandonCollection();
+        assertThat(collector.getCollectedDomains()).isEqualTo(ImmutableMap.of(new DynamicFilterId("123"), Domain.none(INTEGER)));
+
+        filter.addPartition(TupleDomain.withColumnDomains(ImmutableMap.of(
+                new DynamicFilterId("123"), Domain.singleValue(INTEGER, 20L))));
+        filter.abandonCollection();
+        assertThat(collector.getCollectedDomains()).isEqualTo(ImmutableMap.of(new DynamicFilterId("123"), Domain.none(INTEGER)));
+    }
+
+    @Test
+    public void testAbandonCollectionAfterCollected()
+    {
+        TestingDynamicFilterCollector collector = new TestingDynamicFilterCollector();
+        LocalDynamicFilterConsumer filter = new LocalDynamicFilterConsumer(
+                ImmutableMap.of(new DynamicFilterId("123"), 0),
+                ImmutableMap.of(new DynamicFilterId("123"), INTEGER),
+                ImmutableList.of(collector),
+                DataSize.of(100, KILOBYTE));
+        filter.setPartitionCount(1);
+        filter.addPartition(TupleDomain.withColumnDomains(ImmutableMap.of(
+                new DynamicFilterId("123"), Domain.singleValue(INTEGER, 7L))));
+
+        filter.abandonCollection();
+        assertThat(collector.getCollectedDomains()).isEqualTo(ImmutableMap.of(new DynamicFilterId("123"), Domain.singleValue(INTEGER, 7L)));
+    }
+
+    @Test
     public void testMultiplePartitions()
     {
         TestingDynamicFilterCollector collector = new TestingDynamicFilterCollector();
@@ -220,6 +260,51 @@ public class TestLocalDynamicFilterConsumer
 
         assertThat(collector.getCollectedDomains()).isEqualTo(ImmutableMap.of(
                 new DynamicFilterId("123"), Domain.none(INTEGER)));
+    }
+
+    @Test
+    public void testEmptyAndNonEmptyPartitions()
+    {
+        DynamicFilterId filterId = new DynamicFilterId("123");
+        TestingDynamicFilterCollector collector = new TestingDynamicFilterCollector();
+        LocalDynamicFilterConsumer filter = new LocalDynamicFilterConsumer(
+                ImmutableMap.of(filterId, 0),
+                ImmutableMap.of(filterId, INTEGER),
+                ImmutableList.of(collector),
+                DataSize.of(100, KILOBYTE));
+
+        filter.addPartition(TupleDomain.none());
+        filter.addPartition(TupleDomain.withColumnDomains(ImmutableMap.of(
+                filterId, Domain.singleValue(INTEGER, 42L))));
+        filter.addPartition(TupleDomain.none());
+        assertThat(collector.isCollectionComplete()).isFalse();
+
+        filter.setPartitionCount(4);
+        assertThat(collector.isCollectionComplete()).isFalse();
+
+        filter.addPartition(TupleDomain.none());
+        assertThat(collector.getCollectedDomains()).isEqualTo(ImmutableMap.of(
+                filterId, Domain.singleValue(INTEGER, 42L)));
+    }
+
+    @Test
+    public void testAllEmptyPartitionsBeforeSetPartitionCount()
+    {
+        DynamicFilterId filterId = new DynamicFilterId("123");
+        TestingDynamicFilterCollector collector = new TestingDynamicFilterCollector();
+        LocalDynamicFilterConsumer filter = new LocalDynamicFilterConsumer(
+                ImmutableMap.of(filterId, 0),
+                ImmutableMap.of(filterId, INTEGER),
+                ImmutableList.of(collector),
+                DataSize.of(100, KILOBYTE));
+
+        filter.addPartition(TupleDomain.none());
+        filter.addPartition(TupleDomain.none());
+        assertThat(collector.isCollectionComplete()).isFalse();
+
+        filter.setPartitionCount(2);
+        assertThat(collector.getCollectedDomains()).isEqualTo(ImmutableMap.of(
+                filterId, Domain.none(INTEGER)));
     }
 
     @Test

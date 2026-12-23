@@ -136,6 +136,31 @@ public class TestCopyAggregationStateInRowPatternMatching
     }
 
     @Test
+    public void testMultimapAggWithClosedRecordGroup()
+    {
+        // test SingleMultimapAggregationState.copy() once a record group is closed.
+        // rows 1 to 1024 fill the first record group with values for key 1, and row 1025 adds a value for key 2.
+        // the threads fork at row 1026, which adds a value for key 1 when labeled C, and for key 2 when labeled D.
+        // only the thread that labels it D matches, if its key 1 still holds 1024 values at row 1027
+        assertThat(assertions.query(
+                """
+                SELECT d_rows, match_length
+                FROM UNNEST(sequence(1, 1027)) t(id)
+                   MATCH_RECOGNIZE (
+                     ORDER BY id
+                     MEASURES count(D.id) AS d_rows, count(*) AS match_length
+                     ONE ROW PER MATCH
+                     PATTERN (^A+ (C | D) A)
+                     DEFINE
+                       A AS id <> 1026 AND cardinality(element_at(multimap_agg(IF(id <= 1024 OR CLASSIFIER() = 'C', 1, 2), id), 1)) <= 1024,
+                       C AS id = 1026,
+                       D AS id = 1026
+                  ) AS m
+                """))
+                .matches("VALUES (BIGINT '1', BIGINT '1027')");
+    }
+
+    @Test
     public void testMapAgg()
     {
         // test KeyValuePairsStateFactory.SingleState.copy()

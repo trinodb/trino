@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -30,18 +31,23 @@ import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.spi.metrics.Metrics;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
+import java.util.Map.Entry;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -54,7 +60,7 @@ public class PipelineContext
 {
     private final TaskContext taskContext;
     private final Executor notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
+    private final DriverYieldScanner yieldScanner;
     private final ScheduledExecutorService timeoutExecutor;
     private final int pipelineId;
 
@@ -62,7 +68,8 @@ public class PipelineContext
     private final boolean outputPipeline;
     private final boolean partitioned;
 
-    private final List<DriverContext> drivers = new CopyOnWriteArrayList<>();
+    private final AtomicLong nextDriverId = new AtomicLong();
+    private final ConcurrentNavigableMap<Long, DriverContext> drivers = new ConcurrentSkipListMap<>();
 
     private final AtomicInteger totalSplits = new AtomicInteger();
     private final AtomicLong totalSplitsWeight = new AtomicLong();
@@ -104,13 +111,17 @@ public class PipelineContext
     private final AtomicLong inlinedPositions = new AtomicLong();
     private final AtomicLong inlinedSize = new AtomicLong();
 
-    private final ConcurrentMap<Integer, OperatorStats> operatorSummaries = new ConcurrentHashMap<>();
-    // pre-merged metrics which are shared among instances of given operator within pipeline
-    private final ConcurrentMap<Integer, Metrics> pipelineOperatorMetrics = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Integer, OperatorStatsSummary> operatorSummaries = new ConcurrentHashMap<>();
+    // metrics of the state shared by all instances of an operator in the pipeline
+    private final ConcurrentMap<Integer, Supplier<Metrics>> pipelineOperatorMetricsSuppliers = new ConcurrentHashMap<>();
+    // info of the state shared by all instances of an operator in the pipeline, reported once rather than per driver
+    private final ConcurrentMap<Integer, Supplier<? extends OperatorInfo>> pipelineOperatorInfoSuppliers = new ConcurrentHashMap<>();
+    // once the task is done the suppliers are replaced with their final values, so they no longer keep the state they read reachable
+    private volatile boolean pipelineOperatorSuppliersFrozen;
 
     private final MemoryTrackingContext pipelineMemoryContext;
 
-    public PipelineContext(int pipelineId, TaskContext taskContext, Executor notificationExecutor, ScheduledExecutorService yieldExecutor, ScheduledExecutorService timeoutExecutor, MemoryTrackingContext pipelineMemoryContext, boolean inputPipeline, boolean outputPipeline, boolean partitioned)
+    public PipelineContext(int pipelineId, TaskContext taskContext, Executor notificationExecutor, DriverYieldScanner yieldScanner, ScheduledExecutorService timeoutExecutor, MemoryTrackingContext pipelineMemoryContext, boolean inputPipeline, boolean outputPipeline, boolean partitioned)
     {
         this.pipelineId = pipelineId;
         this.inputPipeline = inputPipeline;
@@ -118,7 +129,7 @@ public class PipelineContext
         this.partitioned = partitioned;
         this.taskContext = requireNonNull(taskContext, "taskContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
-        this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
+        this.yieldScanner = requireNonNull(yieldScanner, "yieldScanner is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.pipelineMemoryContext = requireNonNull(pipelineMemoryContext, "pipelineMemoryContext is null");
     }
@@ -156,14 +167,16 @@ public class PipelineContext
     public DriverContext addDriverContext(long splitWeight)
     {
         checkArgument(partitioned || splitWeight == 0, "Only partitioned splits should have weights");
+        long driverId = nextDriverId.getAndIncrement();
         DriverContext driverContext = new DriverContext(
                 this,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 pipelineMemoryContext.newMemoryTrackingContext(),
-                splitWeight);
-        drivers.add(driverContext);
+                splitWeight,
+                driverId);
+        drivers.put(driverId, driverContext);
         return driverContext;
     }
 
@@ -181,64 +194,110 @@ public class PipelineContext
         }
     }
 
-    public void setPipelineOperatorMetrics(int operatorId, Metrics metrics)
+    public void setPipelineOperatorMetricsSupplier(int operatorId, Supplier<Metrics> metricsSupplier)
     {
-        pipelineOperatorMetrics.put(operatorId, metrics);
+        pipelineOperatorMetricsSuppliers.putIfAbsent(operatorId, metricsSupplier);
+    }
+
+    public void setPipelineOperatorInfoSupplier(int operatorId, Supplier<? extends OperatorInfo> infoSupplier)
+    {
+        pipelineOperatorInfoSuppliers.putIfAbsent(operatorId, infoSupplier);
+    }
+
+    /**
+     * Replaces the pipeline-level suppliers with their current values. Called when the task is done, so the
+     * stats reported after that keep the final values without keeping the state they read reachable. If a
+     * supplier fails, the suppliers are not marked frozen, so the next call tries again.
+     */
+    public void freezePipelineOperatorSuppliers()
+    {
+        if (pipelineOperatorSuppliersFrozen) {
+            return;
+        }
+        pipelineOperatorMetricsSuppliers.replaceAll((_, supplier) -> Suppliers.ofInstance(supplier.get()));
+        pipelineOperatorInfoSuppliers.replaceAll((_, supplier) -> Suppliers.ofInstance(supplier.get()));
+        pipelineOperatorSuppliersFrozen = true;
     }
 
     public void driverFinished(DriverContext driverContext)
     {
         requireNonNull(driverContext, "driverContext is null");
 
-        if (!drivers.remove(driverContext)) {
+        if (!drivers.remove(driverContext.getDriverId(), driverContext)) {
             throw new IllegalArgumentException("Unknown driver " + driverContext);
         }
 
         // always update last execution end time
         lastExecutionEndTime.set(Instant.now());
 
-        DriverStats driverStats = driverContext.getDriverStats();
-
         completedDrivers.getAndIncrement();
         if (partitioned) {
-            completedSplitsWeight.addAndGet(driverContext.getSplitWeight());
+            addIfNonZero(completedSplitsWeight, driverContext.getSplitWeight());
         }
 
-        spilledDataSize.getAndAdd(driverStats.getSpilledDataSize().toBytes());
+        queuedTime.add(driverContext.getQueuedTimeNanos());
+        elapsedTime.add(driverContext.getElapsedTimeNanos());
 
-        queuedTime.add(driverStats.getQueuedTime().roundTo(NANOSECONDS));
-        elapsedTime.add(driverStats.getElapsedTime().roundTo(NANOSECONDS));
+        addIfNonZero(totalScheduledTime, driverContext.getTotalScheduledTimeNanos());
+        addIfNonZero(totalCpuTime, driverContext.getTotalCpuTimeNanos());
+        addIfNonZero(totalBlockedTime, driverContext.getTotalBlockedTimeNanos());
 
-        totalScheduledTime.getAndAdd(driverStats.getTotalScheduledTime().roundTo(NANOSECONDS));
-        totalCpuTime.getAndAdd(driverStats.getTotalCpuTime().roundTo(NANOSECONDS));
+        List<OperatorContext> operators = driverContext.getOperatorContextsView();
+        if (!operators.isEmpty()) {
+            int lastIndex = operators.size() - 1;
+            OperatorContext inputOperator = operators.getFirst();
+            long inputBlockedWallNanos = inputOperator.getBlockedWallNanos();
+            addIfNonZero(physicalInputDataSize, inputOperator.getPhysicalInputDataSize());
+            addIfNonZero(physicalInputPositions, inputOperator.getPhysicalInputPositions());
+            addIfNonZero(physicalInputReadTime, inputOperator.getPhysicalInputReadTimeNanos());
 
-        totalBlockedTime.getAndAdd(driverStats.getTotalBlockedTime().roundTo(NANOSECONDS));
+            addIfNonZero(internalNetworkInputDataSize, inputOperator.getInternalNetworkInputDataSize());
+            addIfNonZero(internalNetworkInputPositions, inputOperator.getInternalNetworkPositions());
 
-        // merge the operator stats into the operator summary
-        List<OperatorStats> operators = driverStats.getOperatorStats();
-        for (OperatorStats operator : operators) {
-            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operator.getOperatorId(), Metrics.EMPTY);
-            operatorSummaries.merge(operator.getOperatorId(), operator, (first, second) -> first.addFillingPipelineMetrics(second, pipelineLevelMetrics));
+            addIfNonZero(processedInputDataSize, inputOperator.getInputDataSize());
+            addIfNonZero(processedInputPositions, inputOperator.getInputPositions());
+            addIfNonZero(inputBlockedTime, inputBlockedWallNanos);
+
+            OperatorContext outputOperator = operators.getLast();
+            long outputBlockedWallNanos = lastIndex == 0 ? inputBlockedWallNanos : outputOperator.getBlockedWallNanos();
+            addIfNonZero(outputDataSize, outputOperator.getOutputDataSize());
+            addIfNonZero(outputPositions, outputOperator.getOutputPositions());
+            addIfNonZero(outputBlockedTime, outputBlockedWallNanos);
+
+            int stageId = taskContext.getTaskId().stageId().id();
+            long spilledBytes = 0;
+            long writtenBytes = 0;
+            for (int i = 0; i < operators.size(); i++) {
+                OperatorContext operator = operators.get(i);
+                spilledBytes += operator.getSpilledBytes();
+                writtenBytes += operator.getPhysicalWrittenDataSize();
+                long blockedWallNanos;
+                if (i == 0) {
+                    blockedWallNanos = inputBlockedWallNanos;
+                }
+                else if (i == lastIndex) {
+                    blockedWallNanos = outputBlockedWallNanos;
+                }
+                else {
+                    blockedWallNanos = operator.getBlockedWallNanos();
+                }
+                int operatorId = operator.getOperatorId();
+                OperatorStatsSummary summary = operatorSummaries.get(operatorId);
+                if (summary == null) {
+                    summary = operatorSummaries.computeIfAbsent(operatorId, _ -> operator.createStatsSummary(stageId, pipelineId));
+                }
+                operator.addStatsTo(summary, blockedWallNanos);
+            }
+            addIfNonZero(spilledDataSize, spilledBytes);
+            addIfNonZero(physicalWrittenDataSize, writtenBytes);
         }
+    }
 
-        physicalInputDataSize.getAndAdd(driverStats.getPhysicalInputDataSize().toBytes());
-        physicalInputPositions.getAndAdd(driverStats.getPhysicalInputPositions());
-        physicalInputReadTime.getAndAdd(driverStats.getPhysicalInputReadTime().roundTo(NANOSECONDS));
-
-        internalNetworkInputDataSize.getAndAdd(driverStats.getInternalNetworkInputDataSize().toBytes());
-        internalNetworkInputPositions.getAndAdd(driverStats.getInternalNetworkInputPositions());
-
-        processedInputDataSize.getAndAdd(driverStats.getProcessedInputDataSize().toBytes());
-        processedInputPositions.getAndAdd(driverStats.getProcessedInputPositions());
-
-        inputBlockedTime.getAndAdd(driverStats.getInputBlockedTime().roundTo(NANOSECONDS));
-
-        outputDataSize.getAndAdd(driverStats.getOutputDataSize().toBytes());
-        outputPositions.getAndAdd(driverStats.getOutputPositions());
-
-        outputBlockedTime.getAndAdd(driverStats.getOutputBlockedTime().roundTo(NANOSECONDS));
-
-        physicalWrittenDataSize.getAndAdd(driverStats.getPhysicalWrittenDataSize().toBytes());
+    private static void addIfNonZero(AtomicLong counter, long value)
+    {
+        if (value != 0) {
+            counter.getAndAdd(value);
+        }
     }
 
     public void start()
@@ -300,7 +359,7 @@ public class PipelineContext
     public long getProcessedInputDataSize()
     {
         long total = processedInputDataSize.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getInputDataSize();
         }
         return total;
@@ -309,7 +368,7 @@ public class PipelineContext
     public long getInputPositions()
     {
         long total = processedInputPositions.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getInputPositions();
         }
         return total;
@@ -318,7 +377,7 @@ public class PipelineContext
     public long getOutputDataSize()
     {
         long total = outputDataSize.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getOutputDataSize();
         }
         return total;
@@ -327,7 +386,7 @@ public class PipelineContext
     public long getOutputPositions()
     {
         long total = outputPositions.get();
-        for (DriverContext driver : drivers) {
+        for (DriverContext driver : drivers.values()) {
             total += driver.getOutputPositions();
         }
         return total;
@@ -337,7 +396,7 @@ public class PipelineContext
     {
         // Avoid using stream api due to performance reasons
         long writerInputDataSize = 0;
-        for (DriverContext context : drivers) {
+        for (DriverContext context : drivers.values()) {
             writerInputDataSize += context.getWriterInputDataSize();
         }
         return writerInputDataSize;
@@ -347,7 +406,7 @@ public class PipelineContext
     {
         // Avoid using stream api due to performance reasons
         long physicalWrittenBytes = 0;
-        for (DriverContext context : drivers) {
+        for (DriverContext context : drivers.values()) {
             physicalWrittenBytes += context.getPhysicalWrittenDataSize();
         }
         return physicalWrittenBytes;
@@ -355,7 +414,7 @@ public class PipelineContext
 
     public PipelineStatus getPipelineStatus()
     {
-        return getPipelineStatus(drivers.iterator(), totalSplits.get(), completedDrivers.get(), getActivePartitionedSplitsWeight(), partitioned);
+        return getPipelineStatus(drivers.values().iterator(), totalSplits.get(), completedDrivers.get(), getActivePartitionedSplitsWeight(), partitioned);
     }
 
     private long getActivePartitionedSplitsWeight()
@@ -377,7 +436,7 @@ public class PipelineContext
         }
 
         int completedDrivers = this.completedDrivers.get();
-        List<DriverContext> driverContexts = ImmutableList.copyOf(this.drivers);
+        List<DriverContext> driverContexts = ImmutableList.copyOf(this.drivers.values());
         int totalSplits = this.totalSplits.get();
         PipelineStatusBuilder pipelineStatusBuilder = new PipelineStatusBuilder(totalSplits, completedDrivers, getActivePartitionedSplitsWeight(), partitioned);
 
@@ -415,7 +474,19 @@ public class PipelineContext
         boolean hasUnfinishedDrivers = false;
         boolean unfinishedDriversFullyBlocked = true;
 
-        TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>(this.operatorSummaries);
+        Map<Integer, Metrics> pipelineOperatorMetrics = new HashMap<>();
+        for (Entry<Integer, Supplier<Metrics>> entry : pipelineOperatorMetricsSuppliers.entrySet()) {
+            pipelineOperatorMetrics.put(entry.getKey(), entry.getValue().get());
+        }
+        TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>();
+        for (Entry<Integer, OperatorStatsSummary> entry : this.operatorSummaries.entrySet()) {
+            int operatorId = entry.getKey();
+            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operatorId, Metrics.EMPTY);
+            OperatorStats summary = entry.getValue().build(pipelineLevelMetrics);
+            if (summary != null) {
+                operatorSummaries.put(operatorId, summary);
+            }
+        }
         // Expect the same number of operators as existing summaries, with one operator per driver context in the resulting multimap
         ListMultimap<Integer, OperatorStats> runningOperators = ArrayListMultimap.create(operatorSummaries.size(), driverContexts.size());
         ImmutableList.Builder<DriverStats> drivers = ImmutableList.builderWithExpectedSize(driverContexts.size());
@@ -487,6 +558,9 @@ public class PipelineContext
         for (Integer operatorId : runningOperators.keySet()) {
             operatorSummaries.compute(operatorId, combineOperatorStats);
         }
+        for (Entry<Integer, Supplier<? extends OperatorInfo>> entry : pipelineOperatorInfoSuppliers.entrySet()) {
+            operatorSummaries.computeIfPresent(entry.getKey(), (_, summary) -> summary.withInfo(entry.getValue().get()));
+        }
 
         PipelineStatus pipelineStatus = pipelineStatusBuilder.build();
         boolean fullyBlocked = hasUnfinishedDrivers && unfinishedDriversFullyBlocked;
@@ -555,7 +629,7 @@ public class PipelineContext
 
     public <C, R> List<R> acceptChildren(QueryContextVisitor<C, R> visitor, C context)
     {
-        return drivers.stream()
+        return drivers.values().stream()
                 .map(driver -> driver.accept(visitor, context))
                 .collect(toList());
     }

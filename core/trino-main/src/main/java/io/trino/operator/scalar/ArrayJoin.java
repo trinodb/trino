@@ -18,15 +18,22 @@ import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CastDependency;
+import io.trino.spi.function.ColumnarScalarFunction;
+import io.trino.spi.function.ColumnarScalarSpecializer;
 import io.trino.spi.function.Convention;
 import io.trino.spi.function.Description;
+import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.VarcharType;
 
 import java.lang.invoke.MethodHandle;
+import java.util.Optional;
 
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
@@ -38,6 +45,22 @@ public final class ArrayJoin
     private static final String DESCRIPTION = "Concatenates the elements of the given array using a delimiter and an optional string to replace nulls";
 
     private ArrayJoin() {}
+
+    @ColumnarScalarSpecializer
+    @ScalarFunction(NAME)
+    public static Optional<ColumnarScalarFunction> specializeColumnar(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+    {
+        ArrayType arrayType = (ArrayType) boundSignature.getArgumentType(0);
+        if (!(arrayType.getElementType() instanceof VarcharType)) {
+            return Optional.empty();
+        }
+        if (boundSignature.getArity() == 2) {
+            return Optional.of((_, arguments, selectedPositions) ->
+                    ConcatWsBlockProjection.joinVarcharArray(selectedPositions, arguments.getBlock(0), arguments.getBlock(1), null));
+        }
+        return Optional.of((_, arguments, selectedPositions) ->
+                ConcatWsBlockProjection.joinVarcharArray(selectedPositions, arguments.getBlock(0), arguments.getBlock(1), arguments.getBlock(2)));
+    }
 
     @ScalarFunction(NAME)
     @Description(DESCRIPTION)

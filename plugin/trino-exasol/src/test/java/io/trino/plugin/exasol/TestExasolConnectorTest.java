@@ -39,6 +39,7 @@ import static java.util.stream.Collectors.joining;
 import static java.util.stream.IntStream.range;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 @Isolated
 final class TestExasolConnectorTest
@@ -304,19 +305,6 @@ final class TestExasolConnectorTest
 
     @Test
     @Override
-    public void testInformationSchemaFiltering()
-    {
-        // Exasol reports bigint columns as decimal(19,0)
-        assertQuery(
-                "SELECT table_name FROM information_schema.tables WHERE table_name = 'orders' LIMIT 1",
-                "SELECT 'orders' table_name");
-        assertQuery(
-                "SELECT table_name FROM information_schema.columns WHERE data_type = 'decimal(19,0)' AND table_name = 'customer' AND column_name = 'custkey' LIMIT 1",
-                "SELECT 'customer' table_name");
-    }
-
-    @Test
-    @Override
     public void testCharTrailingSpace()
     {
         // Exasol pads CHAR(n) with spaces
@@ -416,5 +404,11 @@ final class TestExasolConnectorTest
     protected SqlExecutor onRemoteDatabase()
     {
         return exasolServer::execute;
+    }
+
+    @Override
+    protected TestTable createCollatedVarcharTable(String namePrefix)
+    {
+        return abort("Exasol has no column collations");
     }
 }

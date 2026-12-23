@@ -53,7 +53,6 @@ ARTIFACTS = {
     'loki':  ('trino-loki', 'zip'),
     'mariadb':  ('trino-mariadb', 'zip'),
     'memory':  ('trino-memory', 'zip'),
-    'ml':  ('trino-ml', 'zip'),
     'mongodb':  ('trino-mongodb', 'zip'),
     'mysql':  ('trino-mysql', 'zip'),
     'mysql-event-listener':  ('trino-mysql-event-listener', 'zip'),

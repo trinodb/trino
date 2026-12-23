@@ -149,6 +149,15 @@ public class TestJoin
     }
 
     @Test
+    public void testJoinOnComparisonWithNan()
+    {
+        for (String operator : ImmutableList.of("<", "<=", ">", ">=")) {
+            assertThat(assertions.query("SELECT * FROM (VALUES 1e0, 2e0) t(x) JOIN (VALUES 1e0, 3e0) u(y) ON x + y %s nan()".formatted(operator)))
+                    .returnsEmptyResult();
+        }
+    }
+
+    @Test
     public void testJoinWithComplexCriteria()
     {
         // Test for https://github.com/trinodb/trino/issues/13145

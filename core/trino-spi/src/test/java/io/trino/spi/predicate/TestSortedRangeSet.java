@@ -655,6 +655,78 @@ public class TestSortedRangeSet
         assertThat(result.isDiscreteSet()).isFalse();
     }
 
+    @Test
+    public void testIntersectReturnsOperand()
+    {
+        SortedRangeSet set = SortedRangeSet.of(BIGINT, 1L, 2L, 3L);
+        SortedRangeSet all = SortedRangeSet.all(BIGINT);
+        assertThat(set.intersect(set)).isSameAs(set);
+        assertThat(set.intersect(all)).isSameAs(set);
+        assertThat(all.intersect(set)).isSameAs(set);
+    }
+
+    @Test
+    public void testIntersectionRetainedSize()
+    {
+        for (Type type : List.of(BIGINT, VARCHAR)) {
+            SortedRangeSet large = SortedRangeSet.of(type, LongStream.range(0, 10_000)
+                    .mapToObj(value -> intersectionValue(type, value * 4))
+                    .toList());
+            SortedRangeSet singleton = SortedRangeSet.of(type, intersectionValue(type, 20_000));
+            SortedRangeSet overlapping = SortedRangeSet.of(type, LongStream.range(5_000, 15_000)
+                    .mapToObj(value -> intersectionValue(type, value * 4 + (value == 5_000 ? 0 : 1)))
+                    .toList());
+
+            assertCompactResult(large.intersect(singleton), singleton);
+            assertCompactResult(singleton.intersect(large), singleton);
+            assertCompactResult(large.binarySearchIntersect(singleton), singleton);
+            assertCompactResult(large.linearDiscreteSetIntersect(overlapping), singleton);
+            assertCompactResult(large.linearSearchIntersect(overlapping), singleton);
+        }
+    }
+
+    @Test
+    public void testBinaryIntersectionGrowingResult()
+    {
+        SortedRangeSet points = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000).map(value -> value * 4).boxed().toList());
+        SortedRangeSet ranges = SortedRangeSet.of(
+                Range.lessThan(BIGINT, -1L),
+                Range.equal(BIGINT, 4L),
+                Range.range(BIGINT, 100L, false, 20_000L, true),
+                Range.greaterThan(BIGINT, 30_000L));
+        SortedRangeSet expected = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000)
+                .map(value -> value * 4)
+                .filter(value -> value == 4 || (value > 100 && value <= 20_000) || value > 30_000)
+                .boxed()
+                .toList());
+        assertIntersect(points, ranges, expected);
+    }
+
+    @Test
+    public void testUnionRetainedSize()
+    {
+        SortedRangeSet large = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000).map(value -> value * 4).boxed().toList());
+        SortedRangeSet covering = SortedRangeSet.of(Range.range(BIGINT, -1L, true, 100_000L, true));
+
+        assertCompactResult(large.union(covering), covering);
+        assertCompactResult(covering.union(large), covering);
+    }
+
+    private static Object intersectionValue(Type type, long value)
+    {
+        if (type.equals(BIGINT)) {
+            return value;
+        }
+        return utf8Slice("%08d".formatted(value));
+    }
+
+    private static void assertCompactResult(SortedRangeSet actual, SortedRangeSet expected)
+    {
+        assertThat(actual).isEqualTo(expected);
+        // Allow representation overhead, but not backing arrays sized for the input sets.
+        assertThat(actual.getRetainedSizeInBytes()).isLessThan(1024);
+    }
+
     private void assertIntersect(SortedRangeSet first, SortedRangeSet second, SortedRangeSet result)
     {
         assertThat(first.intersect(second)).isEqualTo(result);
@@ -869,11 +941,19 @@ public class TestSortedRangeSet
     }
 
     @Test
-    public void testUnionManyDictionaryBackedDiscreteSets()
+    public void testUnionManyVarcharDiscreteSets()
+            throws Exception
     {
-        SortedRangeSet first = SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("c"));
-        assertThat(first.getSortedRanges()).isInstanceOf(DictionaryBlock.class);
-        ValueSet result = first.union(List.of(SortedRangeSet.of(VARCHAR, utf8Slice("b")), SortedRangeSet.of(VARCHAR, utf8Slice("c"), utf8Slice("d"))));
+        SortedRangeSet compact = SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("c"));
+        assertThat(compact.getSortedRanges()).isInstanceOf(DictionaryBlock.class);
+
+        JsonMapper mapper = createJsonMapper();
+        ObjectNode json = mapper.valueToTree(compact);
+        json.put("discreteSetMarker", "UNKNOWN");
+        SortedRangeSet pairForm = mapper.treeToValue(json, SortedRangeSet.class);
+        assertThat(pairForm.isDiscreteSet()).isTrue();
+
+        ValueSet result = pairForm.union(List.of(SortedRangeSet.of(VARCHAR, utf8Slice("b")), SortedRangeSet.of(VARCHAR, utf8Slice("c"), utf8Slice("d"))));
         assertThat(result).isEqualTo(SortedRangeSet.of(VARCHAR, utf8Slice("a"), utf8Slice("b"), utf8Slice("c"), utf8Slice("d")));
         assertThat(result.isDiscreteSet()).isTrue();
     }
@@ -885,8 +965,10 @@ public class TestSortedRangeSet
         JsonMapper mapper = createJsonMapper();
         ObjectNode json = mapper.valueToTree(SortedRangeSet.of(BIGINT, 7L));
         json.set("sortedRanges", mapper.valueToTree(RunLengthEncodedBlock.create(BIGINT, 7L, 2)));
+        json.put("discreteSetMarker", "UNKNOWN");
         SortedRangeSet runLengthEncoded = mapper.treeToValue(json, SortedRangeSet.class);
         assertThat(runLengthEncoded.getSortedRanges()).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(runLengthEncoded.isDiscreteSet()).isTrue();
 
         ValueSet result = runLengthEncoded.union(List.of(SortedRangeSet.of(BIGINT, 5L, 9L), runLengthEncoded));
         assertThat(result).isEqualTo(SortedRangeSet.of(BIGINT, 5L, 7L, 9L));

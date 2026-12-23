@@ -29,6 +29,7 @@ import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static java.lang.Math.min;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestNullsDecoder
 {
@@ -55,18 +56,11 @@ public class TestNullsDecoder
     public void testDecoding()
             throws IOException
     {
-        testDecoding(true);
-        testDecoding(false);
-    }
-
-    private void testDecoding(boolean vectorizedDecodingEnabled)
-            throws IOException
-    {
         for (NullValuesProvider nullValuesProvider : NullValuesProvider.values()) {
             for (int batchSize : Arrays.asList(1, 3, 16, 100, 1000)) {
                 boolean[] values = nullValuesProvider.getPositions();
                 byte[] encoded = encode(values);
-                FlatDefinitionLevelDecoder decoder = createNullsDecoder(vectorizedDecodingEnabled);
+                FlatDefinitionLevelDecoder decoder = createNullsDecoder();
                 decoder.init(Slices.wrappedBuffer(encoded));
                 long[] result = new long[wordsForBits(N)];
                 int nonNullCount = 0;
@@ -89,18 +83,11 @@ public class TestNullsDecoder
     public void testSkippedDecoding()
             throws IOException
     {
-        testSkippedDecoding(true);
-        testSkippedDecoding(false);
-    }
-
-    private void testSkippedDecoding(boolean vectorizedDecodingEnabled)
-            throws IOException
-    {
         for (NullValuesProvider nullValuesProvider : NullValuesProvider.values()) {
             for (int batchSize : Arrays.asList(1, 3, 16, 100, 1000)) {
                 boolean[] values = nullValuesProvider.getPositions();
                 byte[] encoded = encode(values);
-                FlatDefinitionLevelDecoder decoder = createNullsDecoder(vectorizedDecodingEnabled);
+                FlatDefinitionLevelDecoder decoder = createNullsDecoder();
                 decoder.init(Slices.wrappedBuffer(encoded));
                 int nonNullCount = 0;
                 int numberOfBatches = (N + batchSize - 1) / batchSize;
@@ -138,39 +125,50 @@ public class TestNullsDecoder
     public void testDeferredValidity()
             throws IOException
     {
-        for (boolean vectorizedDecodingEnabled : new boolean[] {false, true}) {
-            for (NullValuesProvider nullValuesProvider : NullValuesProvider.values()) {
-                for (int batchSize : Arrays.asList(1, 3, 16, 100, 1000)) {
-                    boolean[] values = nullValuesProvider.getPositions();
-                    FlatDefinitionLevelDecoder decoder = createNullsDecoder(vectorizedDecodingEnabled);
-                    decoder.init(Slices.wrappedBuffer(encode(values)));
-                    long[] result = new long[wordsForBits(N)];
-                    int nonNullCount = 0;
-                    boolean validityMaterialized = false;
-                    for (int offset = 0; offset < N; offset += batchSize) {
-                        int chunkSize = min(batchSize, N - offset);
-                        int chunkNonNullCount = decoder.readNext(result, offset, chunkSize);
-                        if (chunkNonNullCount == chunkSize && validityMaterialized) {
-                            setBits(result, 0, offset, chunkSize);
-                        }
-                        else if (chunkNonNullCount < chunkSize && !validityMaterialized) {
-                            setBits(result, 0, 0, offset);
-                            validityMaterialized = true;
-                        }
-                        nonNullCount += chunkNonNullCount;
+        for (NullValuesProvider nullValuesProvider : NullValuesProvider.values()) {
+            for (int batchSize : Arrays.asList(1, 3, 16, 100, 1000)) {
+                boolean[] values = nullValuesProvider.getPositions();
+                FlatDefinitionLevelDecoder decoder = createNullsDecoder();
+                decoder.init(Slices.wrappedBuffer(encode(values)));
+                long[] result = new long[wordsForBits(N)];
+                int nonNullCount = 0;
+                boolean validityMaterialized = false;
+                for (int offset = 0; offset < N; offset += batchSize) {
+                    int chunkSize = min(batchSize, N - offset);
+                    int chunkNonNullCount = decoder.readNext(result, offset, chunkSize);
+                    if (chunkNonNullCount == chunkSize && validityMaterialized) {
+                        setBits(result, 0, offset, chunkSize);
                     }
+                    else if (chunkNonNullCount < chunkSize && !validityMaterialized) {
+                        setBits(result, 0, 0, offset);
+                        validityMaterialized = true;
+                    }
+                    nonNullCount += chunkNonNullCount;
+                }
 
-                    assertThat(nonNullCount).isEqualTo(nonNullCount(values));
-                    assertThat(validityMaterialized).isEqualTo(nonNullCount < N);
-                    if (validityMaterialized) {
-                        assertThat(toBooleanArray(result, N)).containsExactly(values);
-                    }
-                    else {
-                        assertThat(result).containsOnly(0);
-                    }
+                assertThat(nonNullCount).isEqualTo(nonNullCount(values));
+                assertThat(validityMaterialized).isEqualTo(nonNullCount < N);
+                if (validityMaterialized) {
+                    assertThat(toBooleanArray(result, N)).containsExactly(values);
+                }
+                else {
+                    assertThat(result).containsOnly(0);
                 }
             }
         }
+    }
+
+    @Test
+    public void testTruncatedDefinitionLevels()
+            throws IOException
+    {
+        // Definition levels are a slice of the page, so the bytes after a truncated level slice are the page's values
+        byte[] encoded = encode(RANDOM_ARRAY);
+        FlatDefinitionLevelDecoder decoder = createNullsDecoder();
+        decoder.init(Slices.wrappedBuffer(encoded, 0, encoded.length - 1));
+        assertThatThrownBy(() -> decoder.readNext(new long[wordsForBits(N)], 0, N))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Corrupted Parquet file");
     }
 
     private enum NullValuesProvider

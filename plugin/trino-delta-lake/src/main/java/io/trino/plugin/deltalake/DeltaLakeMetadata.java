@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.deltalake;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.Comparators;
@@ -58,8 +59,8 @@ import io.trino.plugin.deltalake.procedure.DeltaLakeTableExecuteHandle;
 import io.trino.plugin.deltalake.procedure.DeltaLakeTableProcedureId;
 import io.trino.plugin.deltalake.procedure.DeltaTableOptimizeHandle;
 import io.trino.plugin.deltalake.statistics.CachingExtendedStatisticsAccess;
+import io.trino.plugin.deltalake.statistics.CachingTableStatisticsProvider;
 import io.trino.plugin.deltalake.statistics.DeltaLakeColumnStatistics;
-import io.trino.plugin.deltalake.statistics.DeltaLakeTableStatisticsProvider;
 import io.trino.plugin.deltalake.statistics.ExtendedStatistics;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
 import io.trino.plugin.deltalake.transactionlog.CdcEntry;
@@ -280,6 +281,7 @@ import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMe
 import static io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore.verifyDeltaLakeTable;
 import static io.trino.plugin.deltalake.procedure.DeltaLakeTableProcedureId.OPTIMIZE;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.APPEND_ONLY_CONFIGURATION_KEY;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.CHECK_CONSTRAINT_KEY_PREFIX;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.COLUMN_MAPPING_PHYSICAL_NAME_CONFIGURATION_KEY;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode.ID;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode.NAME;
@@ -291,6 +293,7 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.en
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractPartitionColumns;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.generateColumnMetadata;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getCheckConstraints;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnIdentities;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnMappingMode;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getExactColumnNames;
@@ -377,6 +380,7 @@ import static io.trino.spi.type.TypeUtils.blockToNativeValue;
 import static io.trino.spi.type.TypeUtils.containsTimestampWithTimeZone;
 import static io.trino.spi.type.TypeUtils.containsType;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.floorDiv;
@@ -468,7 +472,7 @@ public class DeltaLakeMetadata
 
     private final DeltaLakeMetastore metastore;
     private final TransactionLogAccess transactionLogAccess;
-    private final DeltaLakeTableStatisticsProvider tableStatisticsProvider;
+    private final CachingTableStatisticsProvider tableStatisticsProvider;
     private final DeltaLakeFileSystemFactory fileSystemFactory;
     private final TypeManager typeManager;
     private final TrinoViewHiveMetastore trinoViewHiveMetastore;
@@ -488,6 +492,7 @@ public class DeltaLakeMetadata
     private final boolean allowManagedTableRename;
     private final DeltaLakeTableMetadataScheduler metadataScheduler;
     private final Map<SchemaTableName, TableUpdateInfo> tableUpdateInfos = new ConcurrentHashMap<>();
+    // Pinned by the first read without a requested version; time travel reads must not update it.
     private final Map<SchemaTableName, Long> latestTableVersions = new ConcurrentHashMap<>();
     // Per-transaction memoization of _last_checkpoint contents (Optional.empty() records the negative case).
     // Populated when loadDescriptorFromChecksum or getSnapshot resolves the checkpoint, and consulted by
@@ -511,7 +516,7 @@ public class DeltaLakeMetadata
     public DeltaLakeMetadata(
             DeltaLakeMetastore metastore,
             TransactionLogAccess transactionLogAccess,
-            DeltaLakeTableStatisticsProvider tableStatisticsProvider,
+            CachingTableStatisticsProvider tableStatisticsProvider,
             DeltaLakeFileSystemFactory fileSystemFactory,
             TypeManager typeManager,
             TrinoViewHiveMetastore trinoViewHiveMetastore,
@@ -570,7 +575,8 @@ public class DeltaLakeMetadata
                         session,
                         metastoreTable,
                         tableCredentials,
-                        atVersion,
+                        // Load the pinned version (e.g. set from the checksum file), not whatever is latest now
+                        atVersion.or(() -> Optional.ofNullable(latestTableVersions.get(tableName))),
                         resolveLastCheckpoint(tableName, fileSystemFactory.create(session, tableCredentials), metastoreTable.location())));
     }
 
@@ -623,10 +629,12 @@ public class DeltaLakeMetadata
 
         try {
             TableSnapshot snapshot = snapshotSupplier.get();
-            Long currentVersion = latestTableVersions.put(table, snapshot.getVersion());
-            // in case of concurrent call to get snapshot, we could be in the situation,
-            // when latestTableVersions contains version but queriedSnapshots doesn't contain snapshot yet
-            checkState(currentVersion == null || currentVersion == snapshot.getVersion() || atVersion.isPresent(), "latestTableVersions changed concurrently for %s", table);
+            if (atVersion.isEmpty()) {
+                Long currentVersion = latestTableVersions.put(table, snapshot.getVersion());
+                // in case of concurrent call to get snapshot, we could be in the situation,
+                // when latestTableVersions contains version but queriedSnapshots doesn't contain snapshot yet
+                checkState(currentVersion == null || currentVersion == snapshot.getVersion(), "latestTableVersions changed concurrently for %s", table);
+            }
             queriedSnapshots.put(new QueriedTable(table, snapshot.getVersion()), snapshot);
             return snapshot;
         }
@@ -891,7 +899,9 @@ public class DeltaLakeMetadata
         if (isLoadMetadataFromChecksumFile(session)) {
             Optional<DeltaLakeTableDescriptor> descriptor = loadDescriptorFromChecksum(table.schemaTableName(), fileSystem, tableLocation, endTableVersion);
             if (descriptor.isPresent()) {
-                latestTableVersions.put(table.schemaTableName(), descriptor.get().version());
+                if (endTableVersion.isEmpty()) {
+                    latestTableVersions.put(table.schemaTableName(), descriptor.get().version());
+                }
                 return requireNonEmptyColumns(table.schemaTableName(), descriptor.get());
             }
         }
@@ -1612,6 +1622,7 @@ public class DeltaLakeMetadata
         PrincipalPrivileges principalPrivileges = buildInitialPrivilegeSet(table.getOwner().orElseThrow());
         // As a precaution, clear the caches
         statisticsAccess.invalidateCache(schemaTableName, Optional.of(location));
+        tableStatisticsProvider.invalidateCache(schemaTableName, Optional.of(location));
         transactionLogAccess.invalidateCache(schemaTableName, Optional.of(location));
         if (replaceExistingTable) {
             metastore.replaceTable(table, principalPrivileges);
@@ -1863,7 +1874,7 @@ public class DeltaLakeMetadata
 
         columns.stream()
                 .filter(column -> partitionColumnNames.contains(column.getName()))
-                .filter(column -> column.getType() instanceof ArrayType || column.getType() instanceof MapType || column.getType() instanceof RowType || column.getType().equals(VARBINARY))
+                .filter(column -> isStructural(column.getType()) || column.getType().equals(VARBINARY))
                 .findFirst()
                 .ifPresent(column -> {
                     throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Unsupported partition column type: " + column.getType().getDisplayName());
@@ -2009,6 +2020,7 @@ public class DeltaLakeMetadata
 
             // As a precaution, clear the caches
             statisticsAccess.invalidateCache(schemaTableName, Optional.of(location));
+            tableStatisticsProvider.invalidateCache(schemaTableName, Optional.of(location));
             transactionLogAccess.invalidateCache(schemaTableName, Optional.of(location));
             if (handle.readVersion().isPresent()) {
                 metastore.replaceTable(table, principalPrivileges);
@@ -2240,6 +2252,7 @@ public class DeltaLakeMetadata
         if (!getGeneratedColumnExpressions(metadataEntry).isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot drop column from table with generated columns");
         }
+        checkColumnNotReferencedByCheckConstraints(metadataEntry, protocolEntry, dropColumnName, "drop");
         ColumnMappingMode columnMappingMode = getColumnMappingMode(metadataEntry, protocolEntry);
         if (columnMappingMode != ColumnMappingMode.NAME && columnMappingMode != ColumnMappingMode.ID) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot drop column from table using column mapping mode " + columnMappingMode);
@@ -2329,6 +2342,7 @@ public class DeltaLakeMetadata
         if (!getGeneratedColumnExpressions(table.getMetadataEntry()).isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "Cannot rename column in table with generated columns");
         }
+        checkColumnNotReferencedByCheckConstraints(table.getMetadataEntry(), protocolEntry, sourceColumnName, "rename");
 
         MetadataEntry metadataEntry = table.getMetadataEntry();
         ColumnMappingMode columnMappingMode = getColumnMappingMode(metadataEntry, protocolEntry);
@@ -2622,18 +2636,8 @@ public class DeltaLakeMetadata
     {
         long readVersionValue = readVersion.get();
         if (currentVersion > readVersionValue) {
-            String transactionLogDirectory = getTransactionLogDir(tableLocation);
             for (long version = readVersionValue + 1; version <= currentVersion; version++) {
-                TransactionLogEntries transactionLogEntries;
-                try {
-                    long finalVersion = version;
-                    transactionLogEntries = getEntriesFromJson(version, fileSystem.newInputFile(getTransactionLogJsonEntryPath(transactionLogDirectory, version)), DataSize.of(0, BYTE))
-                            .orElseThrow(() -> new TrinoException(DELTA_LAKE_BAD_DATA, "Delta Lake log entries are missing for version " + finalVersion));
-                }
-                catch (IOException e) {
-                    throw new TrinoException(DELTA_LAKE_FILESYSTEM_ERROR, "Failed to access table metadata", e);
-                }
-                DeltaLakeCommitSummary commitSummary = new DeltaLakeCommitSummary(version, transactionLogEntries, fileSystem);
+                DeltaLakeCommitSummary commitSummary = readCommitSummary(fileSystem, tableLocation, version);
                 checkNoMetadataUpdates(commitSummary);
                 checkNoProtocolUpdates(commitSummary);
 
@@ -2655,6 +2659,66 @@ public class DeltaLakeMetadata
             // Avoid re-reading already processed transaction log entries in case of retries
             readVersion.set(currentVersion);
         }
+    }
+
+    /**
+     * Fails when a concurrent commit changes the metadata or protocol, or removes a file this OPTIMIZE rewrote.
+     */
+    private void checkForConcurrentOptimizeConflicts(
+            ConnectorSession session,
+            TrinoFileSystem fileSystem,
+            Set<DeltaLakeScannedDataFile> scannedDataFiles,
+            long currentVersion,
+            AtomicReference<Long> readVersion,
+            String tableLocation,
+            int attemptCount)
+    {
+        long readVersionValue = readVersion.get();
+        if (currentVersion <= readVersionValue) {
+            return;
+        }
+        checkForConcurrentOptimizeConflicts(fileSystem, tableLocation, scannedDataFiles, readVersionValue, currentVersion);
+        LOG.debug("Completed checking for OPTIMIZE conflicts in the query %s for table versions %s to %s. Attempt: %s", session.getQueryId(), readVersionValue + 1, currentVersion, attemptCount);
+        // Avoid re-reading already processed transaction log entries in case of retries
+        readVersion.set(currentVersion);
+    }
+
+    @VisibleForTesting
+    static void checkForConcurrentOptimizeConflicts(
+            TrinoFileSystem fileSystem,
+            String tableLocation,
+            Set<DeltaLakeScannedDataFile> scannedDataFiles,
+            long readVersion,
+            long currentVersion)
+    {
+        Location tableLocationPath = Location.of(tableLocation);
+        Set<String> scannedFilePaths = scannedDataFiles.stream()
+                .map(DeltaLakeScannedDataFile::path)
+                .collect(toImmutableSet());
+        for (long version = readVersion + 1; version <= currentVersion; version++) {
+            DeltaLakeCommitSummary commitSummary = readCommitSummary(fileSystem, tableLocation, version);
+            checkNoMetadataUpdates(commitSummary);
+            checkNoProtocolUpdates(commitSummary);
+
+            for (String removedFilePath : commitSummary.getRemovedFilesPaths()) {
+                if (scannedFilePaths.contains(buildSplitPath(tableLocationPath, removedFilePath).toString())) {
+                    throw new TransactionFailedException("Conflicting concurrent writes found. Data files rewritten by OPTIMIZE were removed by another concurrent write operation.");
+                }
+            }
+        }
+    }
+
+    private static DeltaLakeCommitSummary readCommitSummary(TrinoFileSystem fileSystem, String tableLocation, long version)
+    {
+        TransactionLogEntries transactionLogEntries;
+        try {
+            transactionLogEntries = getEntriesFromJson(version, fileSystem.newInputFile(getTransactionLogJsonEntryPath(getTransactionLogDir(tableLocation), version)), DataSize.of(0, BYTE))
+                    .orElseThrow(() -> new TrinoException(DELTA_LAKE_BAD_DATA, "Delta Lake log entries are missing for version " + version));
+        }
+        catch (IOException e) {
+            throw new TrinoException(DELTA_LAKE_FILESYSTEM_ERROR, "Failed to access table metadata", e);
+        }
+        return new DeltaLakeCommitSummary(version, transactionLogEntries, fileSystem);
     }
 
     private static void checkNoProtocolUpdates(DeltaLakeCommitSummary commitSummary)
@@ -3090,7 +3154,6 @@ public class DeltaLakeMetadata
                         tableHandle.getMetadataEntry().getOriginalPartitionColumns(),
                         maxScannedFileSize,
                         Optional.empty(),
-                        tableHandle.getEnforcedPartitionConstraint(),
                         tableHandle.toCredentialsHandle()),
                 tableHandle.getLocation()));
     }
@@ -3146,9 +3209,7 @@ public class DeltaLakeMetadata
 
         return new BeginTableExecuteResult<>(
                 executeHandle.withProcedureHandle(
-                        optimizeHandle
-                                .withCurrentVersion(table.getReadVersion())
-                                .withEnforcedPartitionConstraint(table.getEnforcedPartitionConstraint())),
+                        optimizeHandle.withCurrentVersion(table.getReadVersion())),
                 table.forOptimize(true, optimizeHandle.getMaxScannedFileSize()));
     }
 
@@ -3241,7 +3302,7 @@ public class DeltaLakeMetadata
         long createdTime = Instant.now().toEpochMilli();
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         long currentVersion = getMandatoryCurrentVersion(fileSystem, tableLocation, readVersion.get());
-        checkForConcurrentTransactionConflicts(session, fileSystem, ImmutableList.of(optimizeHandle.getEnforcedPartitionConstraint()), isolationLevel, currentVersion, readVersion, tableLocation, attemptCount);
+        checkForConcurrentOptimizeConflicts(session, fileSystem, scannedDataFiles, currentVersion, readVersion, tableLocation, attemptCount);
         long commitVersion = currentVersion + 1;
         transactionLogWriter.appendCommitInfoEntry(getCommitInfoEntry(
                 session,
@@ -3331,6 +3392,26 @@ public class DeltaLakeMetadata
         Set<String> unsupportedWriterFeatures = unsupportedWriterFeatures(protocolEntry.writerFeatures().orElse(ImmutableSet.of()));
         if (!unsupportedWriterFeatures.isEmpty()) {
             throw new TrinoException(NOT_SUPPORTED, "Unsupported writer features: " + unsupportedWriterFeatures);
+        }
+    }
+
+    private static void checkColumnNotReferencedByCheckConstraints(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, String columnName, String operation)
+    {
+        for (Entry<String, String> constraint : getCheckConstraints(metadataEntry, protocolEntry).entrySet()) {
+            String constraintName = constraint.getKey().substring(CHECK_CONSTRAINT_KEY_PREFIX.length());
+            Set<String> referencedColumns;
+            try {
+                referencedColumns = SparkExpressionParser.getReferencedColumnNames(constraint.getValue());
+            }
+            catch (ParsingException e) {
+                throw new TrinoException(
+                        NOT_SUPPORTED,
+                        "Cannot %s column '%s' because the columns referenced by CHECK constraint '%s' cannot be determined".formatted(operation, columnName, constraintName),
+                        e);
+            }
+            if (referencedColumns.stream().anyMatch(columnName::equalsIgnoreCase)) {
+                throw new TrinoException(NOT_SUPPORTED, "Cannot %s column '%s' referenced by CHECK constraint '%s'".formatted(operation, columnName, constraintName));
+            }
         }
     }
 
@@ -3538,6 +3619,7 @@ public class DeltaLakeMetadata
         }
         // As a precaution, clear the caches
         statisticsAccess.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
+        tableStatisticsProvider.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
         transactionLogAccess.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
     }
 
@@ -3817,7 +3899,8 @@ public class DeltaLakeMetadata
                         .intersect(newEnforcedConstraint),
                 tableHandle.getNonPartitionConstraint()
                         .intersect(newUnenforcedConstraint)
-                        .simplify(domainCompactionThreshold),
+                        .simplify(domainCompactionThreshold)
+                        .intersect(tableHandle.getNonPartitionConstraint()),
                 Sets.union(tableHandle.getConstraintColumns(), newConstraintColumns),
                 tableHandle.isMerge(),
                 tableHandle.getProjectedColumns(),
@@ -4210,7 +4293,7 @@ public class DeltaLakeMetadata
             return false;
         }
         Type type = columnMetadata.getType();
-        if (type instanceof MapType || type instanceof RowType || type instanceof ArrayType) {
+        if (isStructural(type)) {
             return false;
         }
         return true;
@@ -4298,6 +4381,11 @@ public class DeltaLakeMetadata
         if (updatedAddFileEntries.isEmpty()) {
             return;
         }
+
+        // Backfilling statistics commits to the transaction log, so the table must be writable by Trino
+        checkWriteAllowed(session, tableHandle);
+        checkWriteSupported(tableHandle);
+
         try {
             long createdTime = Instant.now().toEpochMilli();
             long readVersion = tableHandle.getReadVersion();

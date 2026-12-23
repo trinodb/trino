@@ -38,12 +38,9 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.predicate.NullableValue;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarbinaryType;
@@ -361,11 +358,6 @@ public final class HiveUtil
         }
 
         throw new VerifyException(format("Unhandled type [%s] for partition: %s", type, partitionName));
-    }
-
-    public static boolean isStructuralType(Type type)
-    {
-        return (type instanceof ArrayType) || (type instanceof MapType) || (type instanceof RowType);
     }
 
     private static boolean booleanPartitionKey(String value, String name)

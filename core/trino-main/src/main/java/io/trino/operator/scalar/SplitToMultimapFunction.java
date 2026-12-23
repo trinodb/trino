@@ -92,7 +92,7 @@ public class SplitToMultimapFunction
             entryStart = entryEnd + entryDelimiter.length();
         }
 
-        return mapValueBuilder.build(multimap.size(), (keyBuilder, valueBuilder) -> {
+        return mapValueBuilder.build(multimap.keySet().size(), (keyBuilder, valueBuilder) -> {
             multimap.asMap().forEach((key, values) -> {
                 VARCHAR.writeSlice(keyBuilder, key);
                 ((ArrayBlockBuilder) valueBuilder).buildEntry(elementBuilder -> {

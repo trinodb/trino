@@ -18,7 +18,10 @@ import io.airlift.slice.BasicSliceInput;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.OutputStreamSliceOutput;
 import io.airlift.slice.Slice;
+import io.trino.metadata.BlockEncodingManager;
+import io.trino.metadata.InternalBlockEncodingSerde;
 import io.trino.plugin.tpch.DecimalTypeMapping;
+import io.trino.simd.BlockEncodingSimdSupport;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.BlockBuilder;
@@ -54,6 +57,7 @@ import java.util.function.Function;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.execution.buffer.BenchmarkDataGenerator.createValues;
+import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeUtil.readPages;
 import static io.trino.execution.buffer.PagesSerdeUtil.writePages;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
@@ -67,6 +71,7 @@ import static io.trino.spi.type.TimestampType.TIMESTAMP_PICOS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.Varchars.truncateToLength;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.openjdk.jmh.annotations.Scope.Thread;
 
@@ -207,10 +212,13 @@ public class BenchmarkBlockSerde
         private double nullChance;
         @Param({"true", "false"})
         private boolean offset;
+        @Param({"true", "false"})
+        private boolean vectorized;
 
         public void setup(Type type, Function<Random, ?> valueGenerator)
         {
-            PagesSerdeFactory serdeFactory = createTestingPagesSerdeFactory();
+            BlockEncodingManager blockEncodingManager = new BlockEncodingManager(new BlockEncodingSimdSupport(vectorized));
+            PagesSerdeFactory serdeFactory = new PagesSerdeFactory(new InternalBlockEncodingSerde(blockEncodingManager, TESTING_TYPE_MANAGER), NONE);
             PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
             PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
             PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));

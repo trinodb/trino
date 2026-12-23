@@ -15,6 +15,8 @@ package io.trino.memory;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import io.trino.memory.MemoryManagerConfig.LowMemoryQueryKillerPolicy;
 import io.trino.memory.MemoryManagerConfig.LowMemoryTaskKillerPolicy;
 import org.junit.jupiter.api.Test;
@@ -24,6 +26,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 
@@ -38,7 +42,7 @@ public class TestMemoryManagerConfig
                 .setFaultTolerantExecutionCoordinatorTaskMemory(DataSize.of(2, GIGABYTE))
                 .setFaultTolerantExecutionTaskMemory(DataSize.of(5, GIGABYTE))
                 .setFaultTolerantExecutionTaskMemoryGrowthFactor(3.0)
-                .setFaultTolerantExecutionTaskMemoryEstimationQuantile(0.9)
+                .setFaultTolerantExecutionTaskMemoryEstimationQuantile(Ratio.of(0.9))
                 .setFaultTolerantExecutionTaskRuntimeMemoryEstimationOverhead(DataSize.of(1, GIGABYTE))
                 .setFaultTolerantExecutionMemoryRequirementIncreaseOnWorkerCrashEnabled(true)
                 .setFaultTolerantExecutionEagerSpeculativeTasksNodeMemoryOvercommit(DataSize.of(20, GIGABYTE))
@@ -69,7 +73,7 @@ public class TestMemoryManagerConfig
                 .setFaultTolerantExecutionCoordinatorTaskMemory(DataSize.of(123, GIGABYTE))
                 .setFaultTolerantExecutionTaskMemory(DataSize.of(2, GIGABYTE))
                 .setFaultTolerantExecutionTaskMemoryGrowthFactor(17.3)
-                .setFaultTolerantExecutionTaskMemoryEstimationQuantile(0.7)
+                .setFaultTolerantExecutionTaskMemoryEstimationQuantile(Ratio.of(0.7))
                 .setFaultTolerantExecutionTaskRuntimeMemoryEstimationOverhead(DataSize.of(300, MEGABYTE))
                 .setFaultTolerantExecutionMemoryRequirementIncreaseOnWorkerCrashEnabled(false)
                 .setFaultTolerantExecutionEagerSpeculativeTasksNodeMemoryOvercommit(DataSize.of(21, GIGABYTE))
@@ -77,5 +81,17 @@ public class TestMemoryManagerConfig
                 .setLowMemoryTaskKillerPolicy(LowMemoryTaskKillerPolicy.NONE);
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testEstimationQuantileValidation()
+    {
+        assertValidates(new MemoryManagerConfig().setFaultTolerantExecutionTaskMemoryEstimationQuantile(Ratio.ZERO));
+        assertValidates(new MemoryManagerConfig().setFaultTolerantExecutionTaskMemoryEstimationQuantile(Ratio.ONE));
+        assertFailsValidation(
+                new MemoryManagerConfig().setFaultTolerantExecutionTaskMemoryEstimationQuantile(Ratio.of(1.1)),
+                "faultTolerantExecutionTaskMemoryEstimationQuantile",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }

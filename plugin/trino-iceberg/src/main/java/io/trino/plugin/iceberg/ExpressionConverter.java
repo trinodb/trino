@@ -20,32 +20,33 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.types.Types.FixedType;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.OptionalInt;
 import java.util.Queue;
 import java.util.function.BiFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
-import static io.trino.plugin.hive.util.HiveUtil.isStructuralType;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
 import static io.trino.plugin.iceberg.util.Timestamps.compareTimestampNanosToRange;
 import static io.trino.plugin.iceberg.util.Timestamps.compareTimestampTzNanosToRange;
@@ -65,6 +66,7 @@ import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.UuidType.trinoUuidToJavaUuid;
 import static io.trino.spi.type.VariantType.VARIANT;
@@ -75,7 +77,6 @@ import static java.math.RoundingMode.UNNECESSARY;
 import static java.util.Objects.requireNonNull;
 import static org.apache.iceberg.expressions.Expressions.alwaysFalse;
 import static org.apache.iceberg.expressions.Expressions.alwaysTrue;
-import static org.apache.iceberg.expressions.Expressions.equal;
 import static org.apache.iceberg.expressions.Expressions.greaterThan;
 import static org.apache.iceberg.expressions.Expressions.greaterThanOrEqual;
 import static org.apache.iceberg.expressions.Expressions.in;
@@ -91,7 +92,7 @@ public final class ExpressionConverter
 
     public static boolean isConvertibleToIcebergExpression(Domain domain)
     {
-        if (isStructuralType(domain.getType())) {
+        if (isStructural(domain.getType())) {
             // structural types cannot be used to filter a table scan in Iceberg library.
             return false;
         }
@@ -114,7 +115,7 @@ public final class ExpressionConverter
         return true;
     }
 
-    public static Expression toIcebergExpression(TupleDomain<IcebergColumnHandle> tupleDomain)
+    public static Expression toIcebergExpression(TupleDomain<IcebergColumnHandle> tupleDomain, Schema schema)
     {
         if (tupleDomain.isAll()) {
             return alwaysTrue();
@@ -129,12 +130,13 @@ public final class ExpressionConverter
             checkArgument(!columnHandle.isMetadataColumn(), "Constraint on an unexpected column %s", columnHandle);
             Domain domain = entry.getValue();
             checkArgument(isConvertibleToIcebergExpression(domain), "Unexpected not convertible domain on column %s: %s", columnHandle, domain);
-            conjuncts.add(toIcebergExpression(columnHandle.getQualifiedName(), columnHandle.getType(), domain));
+            OptionalInt fixedLength = schema.findType(columnHandle.getId()) instanceof FixedType fixedType ? OptionalInt.of(fixedType.length()) : OptionalInt.empty();
+            conjuncts.add(toIcebergExpression(columnHandle.getQualifiedName(), columnHandle.getType(), domain, fixedLength));
         }
         return and(conjuncts);
     }
 
-    private static Expression toIcebergExpression(String columnName, Type type, Domain domain)
+    private static Expression toIcebergExpression(String columnName, Type type, Domain domain, OptionalInt fixedLength)
     {
         if (domain.isAll()) {
             return alwaysTrue();
@@ -147,7 +149,7 @@ public final class ExpressionConverter
             return domain.isNullAllowed() ? alwaysTrue() : not(isNull(columnName));
         }
 
-        if (type instanceof ArrayType || type instanceof MapType || type instanceof RowType) {
+        if (isStructural(type)) {
             // Fail fast. Ignoring expression could lead to data loss in case of deletions.
             throw new UnsupportedOperationException("Unsupported type for expression: " + type);
         }
@@ -157,8 +159,8 @@ public final class ExpressionConverter
             List<Expression> rangeExpressions = new ArrayList<>();
             for (Range range : orderedRanges(domain.getValues())) {
                 if (range.isSingleValue()) {
-                    // skip out-of-range values (they are implicitly false)
-                    if (range(type, range.getSingleValue()) == ValueInRange.IN_RANGE) {
+                    // skip out-of-range values and values of a different length than a fixed column (they are implicitly false)
+                    if (range(type, range.getSingleValue()) == ValueInRange.IN_RANGE && hasLength(range.getSingleValue(), fixedLength)) {
                         Object value = convertTrinoValueToIceberg(type, range.getSingleValue());
                         icebergValues.add(normalizeFloatingPointZero(value, false));
                         Object negativeZero = normalizeFloatingPointZero(value, true);
@@ -168,7 +170,7 @@ public final class ExpressionConverter
                     }
                 }
                 else {
-                    rangeExpressions.add(toIcebergExpression(columnName, range));
+                    rangeExpressions.add(toIcebergExpression(columnName, range, fixedLength));
                 }
             }
             Expression ranges = or(rangeExpressions);
@@ -182,7 +184,9 @@ public final class ExpressionConverter
                 nonNull = floatingPoint.isNaNAllowed()
                         ? or(isNaN(columnName), nonNull)
                         : and(List.of(not(isNaN(columnName)), nonNull));
-                // Iceberg negated predicates may match null; null membership is handled separately.
+            }
+            if (domain.getValues() instanceof FloatingPointValueSet || !rangeExpressions.isEmpty()) {
+                // Iceberg orders null first, so range and negated predicates may match null; null membership is handled separately.
                 nonNull = and(List.of(not(isNull(columnName)), nonNull));
             }
             return or(nullExpression, nonNull);
@@ -191,16 +195,9 @@ public final class ExpressionConverter
         throw new VerifyException(format("Unsupported type %s with domain values %s", type, domain));
     }
 
-    private static Expression toIcebergExpression(String columnName, Range range)
+    private static Expression toIcebergExpression(String columnName, Range range, OptionalInt fixedLength)
     {
         Type type = range.getType();
-
-        if (range.isSingleValue()) {
-            return switch (range(type, range.getSingleValue())) {
-                case BELOW_RANGE, ABOVE_RANGE -> alwaysFalse();
-                case IN_RANGE -> equal(columnName, convertTrinoValueToIceberg(type, range.getSingleValue()));
-            };
-        }
 
         List<Expression> conjuncts = new ArrayList<>(2);
         if (!range.isLowUnbounded()) {
@@ -208,8 +205,9 @@ public final class ExpressionConverter
                 case ABOVE_RANGE -> alwaysFalse();
                 case BELOW_RANGE -> alwaysTrue();
                 case IN_RANGE -> {
-                    Object icebergLow = normalizeFloatingPointZero(convertTrinoValueToIceberg(type, range.getLowBoundedValue()), range.isLowInclusive());
-                    if (range.isLowInclusive()) {
+                    Bound low = fixedBound(range.getLowBoundedValue(), range.isLowInclusive(), true, fixedLength);
+                    Object icebergLow = normalizeFloatingPointZero(convertTrinoValueToIceberg(type, low.value()), low.inclusive());
+                    if (low.inclusive()) {
                         yield greaterThanOrEqual(columnName, icebergLow);
                     }
                     else {
@@ -224,8 +222,9 @@ public final class ExpressionConverter
                 case ABOVE_RANGE -> alwaysTrue();
                 case BELOW_RANGE -> alwaysFalse();
                 case IN_RANGE -> {
-                    Object icebergHigh = normalizeFloatingPointZero(convertTrinoValueToIceberg(type, range.getHighBoundedValue()), !range.isHighInclusive());
-                    if (range.isHighInclusive()) {
+                    Bound high = fixedBound(range.getHighBoundedValue(), range.isHighInclusive(), false, fixedLength);
+                    Object icebergHigh = normalizeFloatingPointZero(convertTrinoValueToIceberg(type, high.value()), !high.inclusive());
+                    if (high.inclusive()) {
                         yield lessThanOrEqual(columnName, icebergHigh);
                     }
                     else {
@@ -236,6 +235,27 @@ public final class ExpressionConverter
         }
 
         return and(conjuncts);
+    }
+
+    private record Bound(Object value, boolean inclusive) {}
+
+    // Trino reads a fixed column as varbinary, so a bound can have a different length than the column, and Iceberg rejects such a bound.
+    // The replacement is the first column value after a shorter bound, or the last column value before a longer bound.
+    private static Bound fixedBound(Object value, boolean inclusive, boolean low, OptionalInt fixedLength)
+    {
+        if (hasLength(value, fixedLength)) {
+            return new Bound(value, inclusive);
+        }
+        Slice bound = (Slice) value;
+        int length = fixedLength.orElseThrow();
+        // a padded shorter bound is inclusive as a low bound, a truncated longer bound is inclusive as a high bound
+        boolean shorter = bound.length() < length;
+        return new Bound(wrappedBuffer(Arrays.copyOf(bound.getBytes(), length)), low == shorter);
+    }
+
+    private static boolean hasLength(Object value, OptionalInt fixedLength)
+    {
+        return fixedLength.isEmpty() || ((Slice) value).length() == fixedLength.orElseThrow();
     }
 
     // Trino equates signed zeros, while Iceberg orders -0.0 before +0.0.

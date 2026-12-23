@@ -13,6 +13,7 @@
  */
 package io.trino.hive.formats.encodings.text;
 
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.trino.hive.formats.FileCorruptionException;
@@ -29,6 +30,7 @@ public class StructEncoding
 {
     private final RowType rowType;
     private final byte separator;
+    private final ByteSet delimiters;
     private final boolean lastColumnTakesRest;
     private final List<TextColumnEncoding> structFields;
 
@@ -40,9 +42,10 @@ public class StructEncoding
             boolean lastColumnTakesRest,
             List<TextColumnEncoding> structFields)
     {
-        super(rowType, nullSequence, escapeByte);
+        super(rowType, nullSequence);
         this.rowType = rowType;
         this.separator = separator;
+        this.delimiters = escapeByte == null ? ByteSet.of(separator) : ByteSet.of(separator, escapeByte);
         this.lastColumnTakesRest = lastColumnTakesRest;
         this.structFields = structFields;
     }
@@ -78,10 +81,13 @@ public class StructEncoding
             int elementOffset = currentOffset;
             int fieldIndex = 0;
             while (currentOffset < end) {
-                byte currentByte = slice.getByte(currentOffset);
-                if (currentByte == separator) {
-                    decodeElementValueInto(fieldIndex, fieldBuilders.get(fieldIndex), slice, elementOffset, currentOffset - elementOffset);
-                    elementOffset = currentOffset + 1;
+                int match = slice.indexOfAnyByte(delimiters, currentOffset, end - currentOffset);
+                if (match < 0) {
+                    break;
+                }
+                if (slice.getByte(match) == separator) {
+                    decodeElementValueInto(fieldIndex, fieldBuilders.get(fieldIndex), slice, elementOffset, match - elementOffset);
+                    elementOffset = match + 1;
                     fieldIndex++;
                     if (lastColumnTakesRest && fieldIndex == structFields.size() - 1) {
                         // no need to process the remaining bytes as they are all assigned to the last column
@@ -91,12 +97,12 @@ public class StructEncoding
                         // this was the last field, so there is no more data to process
                         return;
                     }
+                    currentOffset = match + 1;
                 }
-                else if (isEscapeByte(currentByte)) {
+                else {
                     // ignore the char after escape_char
-                    currentOffset++;
+                    currentOffset = match + 2;
                 }
-                currentOffset++;
             }
             decodeElementValueInto(fieldIndex, fieldBuilders.get(fieldIndex), slice, elementOffset, end - elementOffset);
             fieldIndex++;

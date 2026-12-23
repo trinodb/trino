@@ -21,13 +21,19 @@ import io.trino.plugin.iceberg.TestingIcebergPlugin;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 
@@ -41,9 +47,8 @@ import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD) // Uses file metastore sharing location between catalogs
+@SequentialMethods // Uses file metastore sharing location between catalogs
 public class TestIcebergMigrateProcedure
         extends AbstractTestQueryFramework
 {
@@ -74,6 +79,7 @@ public class TestIcebergMigrateProcedure
         queryRunner.createCatalog("hive", "hive", Map.of(
                 "hive.security", "allow-all",
                 "hive.metastore", "file",
+                "hive.non-managed-table-writes-enabled", "true",
                 // Intentionally sharing the file metastore directory with Iceberg
                 "hive.metastore.catalog.dir", "local:///iceberg_data"));
 
@@ -111,6 +117,92 @@ public class TestIcebergMigrateProcedure
         assertQuery("SELECT count(*) FROM " + icebergTableName, "VALUES 4");
 
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testMigrateExternalTable()
+            throws Exception
+    {
+        String tableName = "test_migrate_external_" + randomNameSuffix();
+        String hiveTableName = "hive.tpch." + tableName;
+        String icebergTableName = "iceberg.tpch." + tableName;
+        Path externalDir = dataDirectory.resolve("external_" + tableName);
+        boolean migrated = false;
+
+        assertUpdate("CREATE TABLE " + hiveTableName + " WITH (format = 'PARQUET', external_location = 'local:///iceberg_data/external_" + tableName + "') AS SELECT * FROM (VALUES 1, 2) t(x)", 2);
+        try {
+            try (var files = Files.list(externalDir)) {
+                assertThat(files).isNotEmpty();
+            }
+
+            assertThat(query("CALL iceberg.system.migrate('tpch', '" + tableName + "')"))
+                    .matches("VALUES (VARCHAR 'added_data_files_count', BIGINT '1')");
+            migrated = true;
+            assertQuery("SELECT * FROM " + icebergTableName, "VALUES 1, 2");
+
+            // After migration, Iceberg owns the table and DROP TABLE deletes the underlying data files
+            assertUpdate("DROP TABLE " + icebergTableName);
+            assertThat(Files.exists(externalDir)).isFalse();
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + (migrated ? icebergTableName : hiveTableName));
+        }
+    }
+
+    @Test
+    public void testMigrateTimestampHiveTable()
+    {
+        for (IcebergFileFormat fileFormat : List.of(ORC, PARQUET)) {
+            for (String precision : List.of("MILLISECONDS", "MICROSECONDS", "NANOSECONDS")) {
+                String tableName = "test_migrate_ts_" + fileFormat.name().toLowerCase(Locale.ENGLISH) + "_" + precision.toLowerCase(Locale.ENGLISH) + "_" + randomNameSuffix();
+                String hiveTableName = "hive.tpch." + tableName;
+                String icebergTableName = "iceberg.tpch." + tableName;
+                Session hiveSession = Session.builder(getSession())
+                        .setCatalogSessionProperty("hive", "timestamp_precision", precision)
+                        .build();
+
+                String timestampLiteral = switch (precision) {
+                    case "MILLISECONDS" -> "TIMESTAMP '2021-02-03 04:05:06.123'";
+                    case "MICROSECONDS" -> "TIMESTAMP '2021-02-03 04:05:06.123456'";
+                    default -> "TIMESTAMP '2021-02-03 04:05:06.123456789'";
+                };
+                boolean migrated = false;
+                assertUpdate(
+                        hiveSession,
+                        "CREATE TABLE " + hiveTableName + " WITH (format = '" + fileFormat + "') AS SELECT " + timestampLiteral + " ts",
+                        1);
+                try {
+                    assertThat(query("CALL iceberg.system.migrate('tpch', '" + tableName + "')"))
+                            .matches("VALUES (VARCHAR 'added_data_files_count', BIGINT '1')");
+                    migrated = true;
+                    String expectedType = fileFormat == PARQUET ? "timestamp(6) with time zone" : "timestamp(6)";
+                    assertQuery(
+                            "SELECT data_type FROM iceberg.information_schema.columns WHERE table_schema = 'tpch' AND table_name = '" + tableName + "' AND column_name = 'ts'",
+                            "VALUES '" + expectedType + "'");
+                    String expectedFractional = switch (precision) {
+                        case "MILLISECONDS" -> ".123000";
+                        case "MICROSECONDS" -> ".123456";
+                        default -> ".123457";
+                    };
+                    String expectedValue;
+                    if (fileFormat == PARQUET) {
+                        String expectedUtcDateTime = LocalDateTime.of(2021, 2, 3, 4, 5, 6)
+                                .atZone(ZoneId.systemDefault())
+                                .withZoneSameInstant(ZoneOffset.UTC)
+                                .format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+                        expectedValue = expectedUtcDateTime + expectedFractional + " UTC";
+                    }
+                    else {
+                        expectedValue = "2021-02-03 04:05:06" + expectedFractional;
+                    }
+                    assertThat(query("SELECT CAST(ts AS varchar) FROM " + icebergTableName))
+                            .matches("VALUES VARCHAR '" + expectedValue + "'");
+                }
+                finally {
+                    assertUpdate("DROP TABLE IF EXISTS " + (migrated ? icebergTableName : hiveTableName));
+                }
+            }
+        }
     }
 
     @ParameterizedTest

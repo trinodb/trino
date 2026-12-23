@@ -25,11 +25,14 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.block.Bitmap.checkBitRange;
 import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBitmapAndAppendUnset;
+import static io.trino.spi.block.Bitmap.lowBitsMask;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.BlockUtil.arraySame;
 import static io.trino.spi.block.BlockUtil.checkArrayRange;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.checkValidRegion;
+import static java.lang.Long.numberOfTrailingZeros;
+import static java.lang.Math.min;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -68,11 +71,18 @@ public final class RowBlock
             long[] valueIsValid = valueIsValidOptional.get();
             checkBitRange(valueIsValid, 0, positionCount);
 
-            for (int fieldIndex = 0; fieldIndex < fieldBlocks.length; fieldIndex++) {
-                Block field = fieldBlocks[fieldIndex];
-                for (int position = 0; position < positionCount; position++) {
-                    if (!Bitmap.isSet(valueIsValid, 0, position) && !field.isNull(position)) {
-                        throw new IllegalArgumentException(format("Field value for null row must be null: field %s, position %s", fieldIndex, position));
+            if (Bitmap.hasUnsetBit(valueIsValid, 0, positionCount)) {
+                for (int fieldIndex = 0; fieldIndex < fieldBlocks.length; fieldIndex++) {
+                    Block field = fieldBlocks[fieldIndex];
+                    for (int wordPosition = 0; wordPosition < positionCount; wordPosition += Long.SIZE) {
+                        long nullRows = ~valueIsValid[wordPosition / Long.SIZE] & lowBitsMask(min(Long.SIZE, positionCount - wordPosition));
+                        while (nullRows != 0) {
+                            int position = wordPosition + numberOfTrailingZeros(nullRows);
+                            if (!field.isNull(position)) {
+                                throw new IllegalArgumentException(format("Field value for null row must be null: field %s, position %s", fieldIndex, position));
+                            }
+                            nullRows &= nullRows - 1;
+                        }
                     }
                 }
             }
@@ -227,10 +237,7 @@ public final class RowBlock
             return sizeInBytes;
         }
 
-        long sizeInBytes = Byte.BYTES * (long) positionCount;
-        for (Block fieldBlock : fieldBlocks) {
-            sizeInBytes += fieldBlock.getRegionSizeInBytes(startOffset, positionCount);
-        }
+        long sizeInBytes = getRegionSizeInBytes(0, positionCount);
         this.sizeInBytes = sizeInBytes;
         return sizeInBytes;
     }
@@ -274,7 +281,12 @@ public final class RowBlock
         long[] newValueIsValid = copyBitmapAndAppendUnset(valueIsValid, startOffset, positionCount);
         Block[] newBlocks = new Block[fieldBlocks.length];
         for (int i = 0; i < fieldBlocks.length; i++) {
-            newBlocks[i] = fieldBlocks[i].copyWithAppendedNull();
+            Block fieldBlock = fieldBlocks[i];
+            // The appended null must follow the last visible position, so drop raw field positions after it
+            if (fieldBlock.getPositionCount() != startOffset + positionCount) {
+                fieldBlock = fieldBlock.getRegion(0, startOffset + positionCount);
+            }
+            newBlocks[i] = fieldBlock.copyWithAppendedNull();
         }
         return new RowBlock(startOffset, positionCount + 1, newValueIsValid, newBlocks);
     }

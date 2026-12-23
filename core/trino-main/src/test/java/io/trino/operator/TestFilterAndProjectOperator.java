@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.project.InputPageProjection;
 import io.trino.operator.project.PageProcessor;
 import io.trino.spi.Page;
 import io.trino.sql.gen.ExpressionCompiler;
@@ -34,6 +35,7 @@ import org.junit.jupiter.api.TestInstance;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Supplier;
@@ -43,6 +45,7 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
+import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
@@ -52,6 +55,7 @@ import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 
 @TestInstance(PER_METHOD)
@@ -114,7 +118,8 @@ public class TestFilterAndProjectOperator
                 processor,
                 ImmutableList.of(VARCHAR, BIGINT),
                 DataSize.ofBytes(0),
-                0);
+                0,
+                OptionalLong.empty());
 
         MaterializedResult expected = MaterializedResult.resultBuilder(VARCHAR, BIGINT)
                 .row("0", 5L)
@@ -131,6 +136,30 @@ public class TestFilterAndProjectOperator
                 .build();
 
         assertOperatorEquals(operatorFactory, driverContext, input, expected);
+    }
+
+    @Test
+    public void testFlushAtDownstreamLimit()
+            throws Exception
+    {
+        OperatorFactory factory = FilterAndProjectOperator.createOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                () -> new PageProcessor(Optional.empty(), ImmutableList.of(new InputPageProjection(0))),
+                ImmutableList.of(BIGINT),
+                DataSize.of(64, KILOBYTE),
+                256,
+                OptionalLong.of(2));
+
+        try (Operator operator = factory.duplicate().createOperator(driverContext)) {
+            operator.addInput(rowPagesBuilder(BIGINT).row(1L).buildPage());
+            assertThat(operator.getOutput()).isNull();
+
+            // Flush before finish, leaving truncation to the limit operator.
+            operator.addInput(rowPagesBuilder(BIGINT).row(2L).row(3L).buildPage());
+            Page expected = rowPagesBuilder(BIGINT).row(1L).row(2L).row(3L).buildPage();
+            assertPageEquals(ImmutableList.of(BIGINT), operator.getOutput(), expected);
+        }
     }
 
     @Test
@@ -163,7 +192,8 @@ public class TestFilterAndProjectOperator
                 processor,
                 ImmutableList.of(BIGINT),
                 DataSize.of(64, KILOBYTE),
-                2);
+                2,
+                OptionalLong.empty());
 
         List<Page> expected = rowPagesBuilder(BIGINT)
                 .row(10L)

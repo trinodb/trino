@@ -18,6 +18,7 @@ import io.airlift.slice.SliceOutput;
 
 import static io.trino.spi.block.ArrayBlock.createArrayBlockInternal;
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
+import static io.trino.spi.block.EncoderUtil.encodeOffsets;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
 
 public class ArrayBlockEncoding
@@ -53,9 +54,7 @@ public class ArrayBlockEncoding
         blockEncodingSerde.writeBlock(sliceOutput, values);
 
         sliceOutput.appendInt(positionCount);
-        for (int position = 0; position < positionCount + 1; position++) {
-            sliceOutput.writeInt(offsets[offsetBase + position] - valuesStartOffset);
-        }
+        encodeOffsets(sliceOutput, offsets, offsetBase, positionCount);
 
         encodeValidityAsLongs(sliceOutput, arrayBlock.getRawValueIsValid(), offsetBase, positionCount);
     }

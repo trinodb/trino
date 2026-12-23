@@ -31,6 +31,7 @@ import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.BlockUtil.checkArrayRange;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.checkValidRegion;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static java.util.Objects.requireNonNull;
 
 public final class VariantBlock
@@ -47,6 +48,8 @@ public final class VariantBlock
      */
     private final Block metadata;
     private final Block values;
+
+    private final VariantMetadataCache metadataCache;
 
     private volatile long sizeInBytes = -1;
     private volatile long retainedSizeInBytes = -1;
@@ -78,14 +81,16 @@ public final class VariantBlock
 
     static VariantBlock createInternal(int startOffset, int positionCount, @Nullable long[] valueIsValid, Block metadata, Block values)
     {
-        return new VariantBlock(startOffset, positionCount, valueIsValid, metadata, values);
+        return new VariantBlock(startOffset, positionCount, valueIsValid, metadata, values, null);
     }
 
-    /**
-     * Use createInternal or fromMetadataValuesBlocks instead of this method. The caller of this method is assumed to have
-     * validated the arguments with validateConstructorArguments.
-     */
-    private VariantBlock(int startOffset, int positionCount, @Nullable long[] valueIsValid, Block metadata, Block values)
+    private VariantBlock(
+            int startOffset,
+            int positionCount,
+            @Nullable long[] valueIsValid,
+            Block metadata,
+            Block values,
+            @Nullable VariantMetadataCache metadataCache)
     {
         if (startOffset < 0) {
             throw new IllegalArgumentException("startOffset is negative");
@@ -111,6 +116,7 @@ public final class VariantBlock
         this.valueIsValid = positionCount == 0 ? null : valueIsValid;
         this.metadata = metadata;
         this.values = values;
+        this.metadataCache = metadataCache != null ? metadataCache : new VariantMetadataCache(metadata);
     }
 
     public Block getMetadata()
@@ -141,6 +147,74 @@ public final class VariantBlock
         Slice rawSlice = variableWidthBlock.getRawSlice();
         int rawSliceOffset = variableWidthBlock.getRawSliceOffset(valuePosition);
         return Header.getBasicType(rawSlice.getByte(rawSliceOffset));
+    }
+
+    /// Returns the raw backing [Slice] for variant value bytes.
+    ///
+    /// Use [#getValueOffset(int)] and [#getValueLength(int)] to locate a specific block position within this slice.
+    public Slice getRawValueSlice()
+    {
+        return ((VariableWidthBlock) values.getUnderlyingValueBlock()).getRawSlice();
+    }
+
+    /// Returns the byte offset in [#getRawValueSlice()] of the variant value at {@code position}.
+    public int getValueOffset(int position)
+    {
+        checkValidPosition(position, positionCount);
+        VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
+        return valueBlock.getRawSliceOffset(values.getUnderlyingValuePosition(startOffset + position));
+    }
+
+    /// Returns the byte length in [#getRawValueSlice()] of the variant value at {@code position}.
+    public int getValueLength(int position)
+    {
+        checkValidPosition(position, positionCount);
+        VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
+        return valueBlock.getSliceLength(values.getUnderlyingValuePosition(startOffset + position));
+    }
+
+    /// Returns the raw backing [Slice] for variant metadata bytes.
+    ///
+    /// Use [#getMetadataOffset(int)] and [#getMetadataLength(int)] to locate a specific block position within this slice.
+    public Slice getRawMetadataSlice()
+    {
+        return ((VariableWidthBlock) metadata.getUnderlyingValueBlock()).getRawSlice();
+    }
+
+    /// Returns the byte offset in [#getRawMetadataSlice()] of the variant metadata at {@code position}.
+    public int getMetadataOffset(int position)
+    {
+        checkValidPosition(position, positionCount);
+        VariableWidthBlock metadataBlock = (VariableWidthBlock) metadata.getUnderlyingValueBlock();
+        return metadataBlock.getRawSliceOffset(metadata.getUnderlyingValuePosition(startOffset + position));
+    }
+
+    /// Returns the byte length in [#getRawMetadataSlice()] of the variant metadata at {@code position}.
+    public int getMetadataLength(int position)
+    {
+        checkValidPosition(position, positionCount);
+        VariableWidthBlock metadataBlock = (VariableWidthBlock) metadata.getUnderlyingValueBlock();
+        return metadataBlock.getSliceLength(metadata.getUnderlyingValuePosition(startOffset + position));
+    }
+
+    /// Returns the parsed [Metadata] for the non-null variant at {@code position}, using a cached instance when available.
+    ///
+    /// Returns [Metadata#EMPTY_METADATA] for non-container values without parsing the metadata column.
+    public Metadata getMetadata(int position)
+    {
+        checkValidPosition(position, positionCount);
+        int rawPosition = startOffset + position;
+        VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
+        int valuePosition = values.getUnderlyingValuePosition(rawPosition);
+        return getCachedMetadata(rawPosition, valueBlock.getRawSlice(), valueBlock.getRawSliceOffset(valuePosition), valueBlock.getSliceLength(valuePosition));
+    }
+
+    private Metadata getCachedMetadata(int rawPosition, Slice valueRawSlice, int valueOffset, int valueLength)
+    {
+        if (valueLength == 0 || !Header.getBasicType(valueRawSlice.getByte(valueOffset)).isContainer()) {
+            return EMPTY_METADATA;
+        }
+        return metadataCache.getMetadata(rawPosition);
     }
 
     public int getRawOffset()
@@ -198,9 +272,7 @@ public final class VariantBlock
             return sizeInBytes;
         }
 
-        long sizeInBytes = Byte.BYTES * (long) positionCount;
-        sizeInBytes += metadata.getRegionSizeInBytes(startOffset, positionCount);
-        sizeInBytes += values.getRegionSizeInBytes(startOffset, positionCount);
+        long sizeInBytes = getRegionSizeInBytes(0, positionCount);
         this.sizeInBytes = sizeInBytes;
         return sizeInBytes;
     }
@@ -215,7 +287,7 @@ public final class VariantBlock
             retainedSizeInBytes += values.getRetainedSizeInBytes();
             this.retainedSizeInBytes = retainedSizeInBytes;
         }
-        return retainedSizeInBytes;
+        return retainedSizeInBytes + metadataCache.getRetainedSizeInBytes();
     }
 
     @Override
@@ -226,6 +298,7 @@ public final class VariantBlock
         if (valueIsValid != null) {
             consumer.accept(valueIsValid, sizeOf(valueIsValid));
         }
+        consumer.accept(metadataCache, metadataCache.getRetainedSizeInBytes());
         consumer.accept(this, INSTANCE_SIZE);
     }
 
@@ -241,7 +314,7 @@ public final class VariantBlock
         long[] newValueIsValid = compactBitmap(copyBitmapAndAppendUnset(valueIsValid, startOffset, positionCount), startOffset, positionCount + 1);
         Block newMetadata = getMetadata().copyWithAppendedNull();
         Block newValues = getValues().copyWithAppendedNull();
-        return new VariantBlock(0, positionCount + 1, newValueIsValid, newMetadata, newValues);
+        return new VariantBlock(0, positionCount + 1, newValueIsValid, newMetadata, newValues, null);
     }
 
     @Override
@@ -265,7 +338,7 @@ public final class VariantBlock
             }
         }
 
-        return new VariantBlock(0, length, newValueIsValid, newMetadata, newValues);
+        return new VariantBlock(0, length, newValueIsValid, newMetadata, newValues, null);
     }
 
     private static Block copyBlockPositions(int[] positions, int offset, int length, Block block, int blockOffset, int blockLength)
@@ -283,7 +356,7 @@ public final class VariantBlock
     {
         checkValidRegion(positionCount, positionOffset, length);
 
-        return new VariantBlock(startOffset + positionOffset, length, valueIsValid, metadata, values);
+        return new VariantBlock(startOffset + positionOffset, length, valueIsValid, metadata, values, metadataCache);
     }
 
     @Override
@@ -309,7 +382,7 @@ public final class VariantBlock
         if (startOffset == 0 && newValueIsValid == valueIsValid && metadata == newMetadata && values == newValues) {
             return this;
         }
-        return new VariantBlock(0, length, newValueIsValid, newMetadata, newValues);
+        return new VariantBlock(0, length, newValueIsValid, newMetadata, newValues, null);
     }
 
     public Variant getVariant(int position)
@@ -318,14 +391,15 @@ public final class VariantBlock
         if (isNull(position)) {
             throw new IllegalStateException("Position is null");
         }
-        return Variant.from(Metadata.from(getSlice(metadata, startOffset + position)), getSlice(values, startOffset + position));
-    }
+        int rawPosition = startOffset + position;
+        VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
+        int valuePosition = values.getUnderlyingValuePosition(rawPosition);
+        Slice valueRawSlice = valueBlock.getRawSlice();
+        int valueOffset = valueBlock.getRawSliceOffset(valuePosition);
+        int valueLength = valueBlock.getSliceLength(valuePosition);
 
-    private static Slice getSlice(Block block, int position)
-    {
-        VariableWidthBlock valueBlock = (VariableWidthBlock) block.getUnderlyingValueBlock();
-        int valuePosition = block.getUnderlyingValuePosition(position);
-        return valueBlock.getSlice(valuePosition);
+        Metadata parsedMetadata = getCachedMetadata(rawPosition, valueRawSlice, valueOffset, valueLength);
+        return Variant.from(parsedMetadata, valueRawSlice.slice(valueOffset, valueLength));
     }
 
     @Override
@@ -336,7 +410,7 @@ public final class VariantBlock
         Block newMetadata = metadata.getSingleValueBlock(startOffset + position);
         Block newValues = values.getSingleValueBlock(startOffset + position);
         long[] newValueIsValid = isNull(position) ? new long[] {0} : null;
-        return new VariantBlock(0, 1, newValueIsValid, newMetadata, newValues);
+        return new VariantBlock(0, 1, newValueIsValid, newMetadata, newValues, null);
     }
 
     @Override

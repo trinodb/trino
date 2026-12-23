@@ -22,6 +22,7 @@ import io.trino.json.Json;
 import io.trino.json.JsonItemEncoding;
 import io.trino.json.JsonItems;
 import io.trino.json.TypedValue;
+import io.trino.jsonpath.JsonPathEvaluator.Invoker;
 import io.trino.jsonpath.ir.IrDatetimeMethod;
 import io.trino.jsonpath.ir.IrJsonPath;
 import io.trino.jsonpath.ir.IrPathNode;
@@ -166,6 +167,9 @@ public class TestJsonPathEvaluator
             .buildOrThrow();
 
     private static final List<String> PARAMETERS_ORDER = ImmutableList.copyOf(PARAMETERS.keySet());
+    private static final Session SESSION = testSessionBuilder().build();
+    private static final Invoker INVOKER = new Invoker(SESSION.toConnectorSession(), createTestingFunctionManager());
+    private static final CachingResolver RESOLVER = new CachingResolver(createTestingMetadataManager(), getCharVarcharCoercion(SESSION));
 
     @Test
     public void testLiterals()
@@ -1911,23 +1915,12 @@ public class TestJsonPathEvaluator
 
     private static PathEvaluationVisitor createPathVisitor(JsonNode input, boolean lax)
     {
-        Session session = testSessionBuilder().build();
-        return new PathEvaluationVisitor(
-                lax,
-                JsonItems.fromJsonNode(input),
-                buildParameters(),
-                new JsonPathEvaluator.Invoker(session.toConnectorSession(), createTestingFunctionManager()),
-                new CachingResolver(createTestingMetadataManager(), getCharVarcharCoercion(session)));
+        return new PathEvaluationVisitor(lax, JsonItems.fromJsonNode(input), buildParameters(), INVOKER, RESOLVER);
     }
 
     private static PathPredicateEvaluationVisitor createPredicateVisitor(JsonNode input, boolean lax)
     {
-        Session session = testSessionBuilder().build();
-        return new PathPredicateEvaluationVisitor(
-                lax,
-                createPathVisitor(input, lax),
-                new JsonPathEvaluator.Invoker(session.toConnectorSession(), createTestingFunctionManager()),
-                new CachingResolver(createTestingMetadataManager(), getCharVarcharCoercion(session)));
+        return new PathPredicateEvaluationVisitor(lax, createPathVisitor(input, lax), INVOKER, RESOLVER);
     }
 
     /// Converts the test's PARAMETERS map (values are JsonNode/TypedValue/sentinel)

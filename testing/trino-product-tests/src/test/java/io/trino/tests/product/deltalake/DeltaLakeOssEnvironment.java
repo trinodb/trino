@@ -30,6 +30,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static io.trino.testing.containers.environment.QueryRetry.executeWithRetry;
 
@@ -70,14 +71,17 @@ public class DeltaLakeOssEnvironment
         floci = new Floci()
                 .withNetwork(network)
                 .withNetworkAliases(FLOCI_HOST_NAME);
-        floci.start();
-        floci.createBucket(BUCKET_NAME);
-
         hadoop = new HadoopContainer()
                 .withNetwork(network)
                 .withNetworkAliases(HadoopContainer.HOST_NAME)
                 .withS3Config(s3Endpoint, Floci.FLOCI_ACCESS_KEY, Floci.FLOCI_SECRET_KEY);
-        hadoop.start();
+        CompletableFuture.allOf(
+                        CompletableFuture.runAsync(() -> {
+                            floci.start();
+                            floci.createBucket(BUCKET_NAME);
+                        }),
+                        CompletableFuture.runAsync(hadoop::start))
+                .join();
 
         spark = new SparkDeltaContainer()
                 .withNetwork(network)
@@ -86,7 +90,6 @@ public class DeltaLakeOssEnvironment
                 .withWarehouseDir("s3a://" + BUCKET_NAME + "/warehouse")
                 .build();
         spark.dependsOn(hadoop);
-        spark.start();
 
         String metastoreUri = "thrift://" + HadoopContainer.HOST_NAME + ":" + HadoopContainer.HIVE_METASTORE_PORT;
         trino = TrinoProductTestContainer.builder()
@@ -120,7 +123,7 @@ public class DeltaLakeOssEnvironment
                         Map.entry("hive.rcfile.time-zone", "UTC")))
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();
-        TrinoProductTestContainer.startAndWait(trino);
+        CompletableFuture.allOf(CompletableFuture.runAsync(spark::start), CompletableFuture.runAsync(() -> TrinoProductTestContainer.startAndWait(trino))).join();
     }
 
     public Connection createSparkConnection()
@@ -168,13 +171,6 @@ public class DeltaLakeOssEnvironment
     public void deleteObject(String key)
     {
         floci.deleteObject(BUCKET_NAME, key);
-    }
-
-    public void deleteObjects(String prefix)
-    {
-        for (String key : floci.listObjects(BUCKET_NAME, prefix)) {
-            floci.deleteObject(BUCKET_NAME, key);
-        }
     }
 
     public String getBucketName()

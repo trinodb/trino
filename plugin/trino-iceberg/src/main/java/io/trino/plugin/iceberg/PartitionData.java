@@ -91,7 +91,14 @@ public class PartitionData
             generator.writeStartObject();
             generator.writeArrayPropertyStart(PARTITION_VALUES_FIELD);
             for (int i = 0; i < structLike.size(); i++) {
-                generator.writePOJO(structLike.get(i, Object.class));
+                Object value = structLike.get(i, Object.class);
+                if (Float.valueOf(-0.0f).equals(value) || Double.valueOf(-0.0).equals(value)) {
+                    // Floating point numbers are parsed as BigDecimal, which has no negative zero
+                    generator.writeString(value.toString());
+                }
+                else {
+                    generator.writePOJO(value);
+                }
             }
             generator.writeEndArray();
             generator.writeEndObject();
@@ -168,7 +175,7 @@ public class PartitionData
             case INTEGER, DATE -> partitionValue.asInt();
             case LONG, TIME, TIMESTAMP, TIMESTAMP_NANO -> partitionValue.asLong();
             case FLOAT -> {
-                // NaN and infinities are written as strings
+                // NaN, infinities and negative zero are written as strings
                 if (partitionValue.isString()) {
                     yield parseSpecialFloat(partitionValue.stringValue());
                 }

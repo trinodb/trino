@@ -16,30 +16,32 @@ package io.trino.plugin.faker;
 
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
-import jakarta.validation.constraints.Max;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
 
 import java.util.Locale;
 
 public class FakerConfig
 {
-    private double nullProbability = 0.5;
+    private Ratio nullProbability = Ratio.of(0.5);
     private long defaultLimit = 1000L;
     private Locale locale = Locale.ENGLISH;
     private boolean sequenceDetectionEnabled = true;
     private boolean dictionaryDetectionEnabled = true;
     private boolean generatorDetectionEnabled;
 
-    @Max(1)
-    @Min(0)
-    public double getNullProbability()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getNullProbability()
     {
         return nullProbability;
     }
 
     @Config("faker.null-probability")
     @ConfigDescription("Default null probability for any column in any table that allows them")
-    public FakerConfig setNullProbability(double value)
+    public FakerConfig setNullProbability(Ratio value)
     {
         this.nullProbability = value;
         return this;

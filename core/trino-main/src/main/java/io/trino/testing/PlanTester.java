@@ -302,7 +302,7 @@ public class PlanTester
 
     private final Session defaultSession;
     private final ExecutorService notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
+    private final ScheduledExecutorService scheduledExecutor;
     private final FinalizerService finalizerService;
 
     private final SqlParser sqlParser;
@@ -366,7 +366,7 @@ public class PlanTester
         Tracer tracer = noopTracer();
         this.taskManagerConfig = new TaskManagerConfig().setTaskConcurrency(4);
         this.notificationExecutor = newCachedThreadPool(daemonThreadsNamed("local-query-runner-executor-%s"));
-        this.yieldExecutor = newScheduledThreadPool(2, daemonThreadsNamed("local-query-runner-scheduler-%s"));
+        this.scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed("local-query-runner-scheduler-%s"));
         this.finalizerService = new FinalizerService();
         finalizerService.start();
 
@@ -385,7 +385,7 @@ public class PlanTester
         this.catalogManager = new CoordinatorDynamicCatalogManager(new InMemoryCatalogStore(), catalogFactory, cacheManagerRegistry, directExecutor());
         this.transactionManager = InMemoryTransactionManager.create(
                 new TransactionManagerConfig().setIdleTimeout(new Duration(1, TimeUnit.DAYS)),
-                yieldExecutor,
+                scheduledExecutor,
                 catalogManager,
                 notificationExecutor);
 
@@ -615,7 +615,7 @@ public class PlanTester
     public void close()
     {
         notificationExecutor.shutdownNow();
-        yieldExecutor.shutdownNow();
+        scheduledExecutor.shutdownNow();
         catalogManager.stop();
         cacheManagerRegistry.shutdown();
         finalizerService.destroy();
@@ -803,7 +803,7 @@ public class PlanTester
         subplan.getFragment().getRoot().accept(visitor, null);
         ImmutableMap<PlanNodeId, ConnectorTableCredentials> tableCredentials = tableCredentialsBuilder.buildOrThrow();
 
-        TaskContext taskContext = createTaskContext(notificationExecutor, yieldExecutor, session, tableCredentials);
+        TaskContext taskContext = createTaskContext(notificationExecutor, scheduledExecutor, session, tableCredentials);
         TableExecuteContextManager tableExecuteContextManager = new TableExecuteContextManager();
         tableExecuteContextManager.registerTableExecuteContextForQuery(taskContext.getQueryContext().getQueryId());
         LocalExecutionPlanner executionPlanner = new LocalExecutionPlanner(

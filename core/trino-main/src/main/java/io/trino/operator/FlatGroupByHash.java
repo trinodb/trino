@@ -32,6 +32,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.operator.FlatHash.sumExact;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
@@ -119,7 +120,13 @@ public class FlatGroupByHash
                 flatHash.getEstimatedSize(),
                 currentPageSizeInBytes,
                 sizeOf(currentHashes),
-                (dictionaryLookBack != null ? dictionaryLookBack.getRetainedSizeInBytes() : 0));
+                getDictionaryLookBackSizeInBytes());
+    }
+
+    @Override
+    public long getDictionaryLookBackSizeInBytes()
+    {
+        return dictionaryLookBack == null ? 0 : dictionaryLookBack.getRetainedSizeInBytes();
     }
 
     @Override
@@ -133,8 +140,7 @@ public class FlatGroupByHash
     {
         currentHashes = null;
         dictionaryLookBack = null;
-        Arrays.fill(currentBlocks, null);
-        currentPageSizeInBytes = 0;
+        releaseInput();
         flatHash.startReleasingOutput();
     }
 
@@ -178,7 +184,8 @@ public class FlatGroupByHash
             return new CompletedWork<>(new int[0]);
         }
 
-        currentPageSizeInBytes = page.getRetainedSizeInBytes();
+        // the page and the group ids it returns are reserved until the caller takes the group ids
+        currentPageSizeInBytes = page.getRetainedSizeInBytes() + sizeOfIntArray(page.getPositionCount());
         Block[] blocks = getBlocksFromPage(page);
 
         if (isRunLengthEncoded(blocks)) {
@@ -235,6 +242,15 @@ public class FlatGroupByHash
         if (dictionaryLookBack == null || dictionaryLookBack.getDictionary() != dictionary) {
             dictionaryLookBack = new DictionaryLookBack(dictionary);
         }
+        // the look-back already accounts for the dictionary
+        currentPageSizeInBytes -= dictionary.getRetainedSizeInBytes();
+    }
+
+    private void releaseInput()
+    {
+        // the works share currentBlocks; clear it so the hash does not retain the previous input
+        Arrays.fill(currentBlocks, null);
+        currentPageSizeInBytes = 0;
     }
 
     private boolean canProcessDictionary(Block[] blocks)
@@ -285,65 +301,13 @@ public class FlatGroupByHash
         return groupId;
     }
 
-    private static final class DictionaryLookBack
-    {
-        private static final int INSTANCE_SIZE = instanceSize(DictionaryLookBack.class);
-        private final Block dictionary;
-        private final int[] processed;
-
-        public DictionaryLookBack(Block dictionary)
-        {
-            this.dictionary = dictionary;
-            this.processed = new int[dictionary.getPositionCount()];
-            Arrays.fill(processed, -1);
-        }
-
-        private DictionaryLookBack(DictionaryLookBack other)
-        {
-            dictionary = other.dictionary;
-            processed = Arrays.copyOf(other.processed, other.processed.length);
-        }
-
-        public Block getDictionary()
-        {
-            return dictionary;
-        }
-
-        public int getGroupId(int position)
-        {
-            return processed[position];
-        }
-
-        public boolean isProcessed(int position)
-        {
-            return processed[position] != -1;
-        }
-
-        public void setProcessed(int position, int groupId)
-        {
-            processed[position] = groupId;
-        }
-
-        public long getRetainedSizeInBytes()
-        {
-            return sumExact(
-                    INSTANCE_SIZE,
-                    sizeOf(processed),
-                    dictionary.getRetainedSizeInBytes());
-        }
-
-        public DictionaryLookBack copy()
-        {
-            return new DictionaryLookBack(this);
-        }
-    }
-
     @VisibleForTesting
     class AddNonDictionaryPageWork
             implements Work<Void>
     {
         private final Block[] blocks;
         private int lastPosition;
+        private boolean finished;
 
         public AddNonDictionaryPageWork(Block[] blocks)
         {
@@ -353,6 +317,7 @@ public class FlatGroupByHash
         @Override
         public boolean process()
         {
+            checkState(!finished);
             int positionCount = blocks[0].getPositionCount();
             checkState(lastPosition <= positionCount, "position count out of bound");
 
@@ -374,6 +339,8 @@ public class FlatGroupByHash
                 remainingPositions -= batchSize;
             }
             verify(lastPosition == positionCount);
+            finished = true;
+            releaseInput();
             return true;
         }
 
@@ -391,6 +358,7 @@ public class FlatGroupByHash
         private final DictionaryBlock dictionaryBlock;
         private final Block[] dictionaries;
         private int lastPosition;
+        private boolean finished;
 
         public AddDictionaryPageWork(Block[] blocks)
         {
@@ -406,6 +374,7 @@ public class FlatGroupByHash
         @Override
         public boolean process()
         {
+            checkState(!finished);
             int positionCount = dictionaryBlock.getPositionCount();
             checkState(lastPosition <= positionCount, "position count out of bound");
 
@@ -413,7 +382,12 @@ public class FlatGroupByHash
                 registerGroupId(dictionaries, dictionaryBlock.getId(lastPosition));
                 lastPosition++;
             }
-            return lastPosition == positionCount;
+            if (lastPosition < positionCount) {
+                return false;
+            }
+            finished = true;
+            releaseInput();
+            return true;
         }
 
         @Override
@@ -429,6 +403,7 @@ public class FlatGroupByHash
         private final Block[] blocks;
         private final int[] combinationIdToPosition;
         private int nextCombinationId;
+        private boolean finished;
 
         public AddLowCardinalityDictionaryPageWork(Block[] blocks)
         {
@@ -439,6 +414,7 @@ public class FlatGroupByHash
         @Override
         public boolean process()
         {
+            checkState(!finished);
             for (int combinationId = nextCombinationId; combinationId < combinationIdToPosition.length; combinationId++) {
                 int position = combinationIdToPosition[combinationId];
                 if (position != -1) {
@@ -449,6 +425,8 @@ public class FlatGroupByHash
                     putIfAbsent(blocks, position);
                 }
             }
+            finished = true;
+            releaseInput();
             return true;
         }
 
@@ -488,7 +466,7 @@ public class FlatGroupByHash
             // Only needs to process the first row since it is Run Length Encoded
             putIfAbsent(blocks, 0);
             finished = true;
-
+            releaseInput();
             return true;
         }
 
@@ -546,9 +524,10 @@ public class FlatGroupByHash
         @Override
         public int[] getResult()
         {
-            checkState(lastPosition == currentBlocks[0].getPositionCount(), "process has not yet finished");
+            checkState(lastPosition == groupIds.length, "process has not yet finished");
             checkState(!finished, "result has produced");
             finished = true;
+            releaseInput();
             return groupIds;
         }
     }
@@ -581,6 +560,7 @@ public class FlatGroupByHash
         @Override
         public boolean process()
         {
+            checkState(!finished);
             for (int position = nextPosition; position < positionToCombinationId.length; position++) {
                 short combinationId = positionToCombinationId[position];
                 int groupId = combinationIdToGroupId[combinationId];
@@ -602,6 +582,7 @@ public class FlatGroupByHash
         {
             checkState(!finished, "result has produced");
             finished = true;
+            releaseInput();
             return groupIds;
         }
     }
@@ -649,6 +630,7 @@ public class FlatGroupByHash
             checkState(lastPosition == groupIds.length, "process has not yet finished");
             checkState(!finished, "result has produced");
             finished = true;
+            releaseInput();
             return groupIds;
         }
     }
@@ -698,6 +680,7 @@ public class FlatGroupByHash
 
             int[] groupIds = new int[positionCount];
             Arrays.fill(groupIds, groupId);
+            releaseInput();
             return groupIds;
         }
     }

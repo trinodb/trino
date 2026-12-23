@@ -36,6 +36,7 @@ import java.util.stream.Stream;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestParquetDataSource
 {
@@ -106,6 +107,31 @@ public class TestParquetDataSource
         assertThat(memoryContext.getBytes()).isEqualTo(500);
         secondReader.free();
         // both readers using merged reader are freed, all memory is released
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testFailedReadReleasesRange()
+            throws IOException
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        IOException readFailure = new IOException("read failed");
+        TestingParquetDataSource dataSource = new TestingParquetDataSource(createTestingInput(), ParquetReaderOptions.defaultOptions())
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    throws IOException
+            {
+                // the range is charged before it is read
+                assertThat(memoryContext.getBytes()).isEqualTo(200);
+                throw readFailure;
+            }
+        };
+        ListMultimap<String, ChunkReader> chunkReaders = dataSource.planChunksRead(ImmutableListMultimap.of("1", new DiskRange(0, 200)), memoryContext);
+        ChunkReader reader = Iterables.getOnlyElement(chunkReaders.get("1"));
+
+        // a failed read rethrows its failure and releases its charge
+        assertThatThrownBy(reader::read).isSameAs(readFailure);
         assertThat(memoryContext.getBytes()).isEqualTo(0);
     }
 

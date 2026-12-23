@@ -155,7 +155,7 @@ public class BroadcastOutputBuffer
                         .collect(toImmutableList())),
                 Optional.of(new TDigestHistogram(memoryManager.getUtilizationHistogram())),
                 Optional.empty(),
-                Optional.empty());
+                Optional.of(memoryManager.getMetrics()));
     }
 
     @Override

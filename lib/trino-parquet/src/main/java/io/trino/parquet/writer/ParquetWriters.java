@@ -93,8 +93,6 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 
 final class ParquetWriters
 {
-    private static final int DEFAULT_DICTIONARY_PAGE_SIZE = 1024 * 1024;
-
     private ParquetWriters() {}
 
     static PrimitiveValueWriter getValueWriter(ValuesWriter valuesWriter, Type type, PrimitiveType parquetType, Optional<DateTimeZone> parquetTimeZone)
@@ -186,7 +184,7 @@ final class ParquetWriters
             ParquetWriterOptions writerOptions,
             Optional<DateTimeZone> parquetTimeZone)
     {
-        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(writerOptions, DEFAULT_DICTIONARY_PAGE_SIZE);
+        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(writerOptions);
         WriteBuilder writeBuilder = new WriteBuilder(
                 messageType,
                 trinoTypes,
@@ -208,6 +206,7 @@ final class ParquetWriters
         private final CompressionCodec compressionCodec;
         private final CompressionBuffers compressionBuffers;
         private final int maxPageSize;
+        private final boolean pageIndexEnabled;
         private final int pageValueCountLimit;
         private final Set<String> bloomFilterColumns;
         private final Optional<DateTimeZone> parquetTimeZone;
@@ -229,6 +228,7 @@ final class ParquetWriters
             this.valuesWriterFactory = requireNonNull(valuesWriterFactory, "valuesWriterFactory is null");
             this.compressionCodec = requireNonNull(compressionCodec, "compressionCodec is null");
             this.compressionBuffers = requireNonNull(compressionBuffers, "compressionBuffers is null");
+            this.pageIndexEnabled = writerOptions.isPageIndexEnabled();
             this.maxPageSize = writerOptions.getMaxPageSize();
             this.pageValueCountLimit = writerOptions.getMaxPageValueCount();
             this.maxBloomFilterSize = writerOptions.getMaxBloomFilterSize();
@@ -343,6 +343,7 @@ final class ParquetWriters
                     compressionBuffers,
                     maxPageSize,
                     pageValueCountLimit,
+                    pageIndexEnabled,
                     bloomFilter);
         }
 

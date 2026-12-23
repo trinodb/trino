@@ -13,7 +13,7 @@
  */
 package io.trino.hive.formats.encodings.text;
 
-import io.airlift.slice.DynamicSliceOutput;
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
@@ -33,8 +33,7 @@ public class StringEncoding
     private final Type type;
     private final Slice nullSequence;
     private final byte escapeByte;
-    private final boolean[] needsEscape;
-    private final DynamicSliceOutput escapeBuffer;
+    private final ByteSet escapedBytes;
 
     public StringEncoding(Type type, Slice nullSequence, Byte escapeChar, Slice separators)
     {
@@ -42,17 +41,15 @@ public class StringEncoding
         this.nullSequence = nullSequence;
         if (escapeChar == null) {
             escapeByte = 0;
-            escapeBuffer = null;
-            needsEscape = null;
+            escapedBytes = null;
         }
         else {
             escapeByte = escapeChar;
-            escapeBuffer = new DynamicSliceOutput(1024);
-            needsEscape = new boolean[256];
-            needsEscape[Byte.toUnsignedInt(escapeByte)] = true;
+            ByteSet.Builder escapedBytesBuilder = ByteSet.builder().add(escapeByte);
             for (int i = 0; i < separators.length(); i++) {
-                needsEscape[Byte.toUnsignedInt(separators.getByte(i))] = true;
+                escapedBytesBuilder.add(separators.getByte(i));
             }
+            escapedBytes = escapedBytesBuilder.build();
         }
     }
 
@@ -82,25 +79,27 @@ public class StringEncoding
         if (type instanceof CharType charType) {
             slice = Chars.padSpaces(charType.getSlice(block, position), charType);
         }
-        if (needsEscape == null) {
+        if (escapedBytes == null) {
             output.writeBytes(slice);
             return;
         }
 
-        escapeBuffer.reset();
-        for (int i = 0; i < slice.length(); i++) {
-            int b = slice.getUnsignedByte(i);
-            if (needsEscape[b]) {
-                output.appendByte(escapeByte);
-            }
-            output.appendByte(b);
+        int start = 0;
+        int match = slice.indexOfAnyByte(escapedBytes);
+        while (match >= 0) {
+            output.writeBytes(slice, start, match - start);
+            output.appendByte(escapeByte);
+            output.appendByte(slice.getByte(match));
+            start = match + 1;
+            match = slice.indexOfAnyByte(escapedBytes, start);
         }
+        output.writeBytes(slice, start, slice.length() - start);
     }
 
     @Override
     public Block decodeColumn(ColumnData columnData)
     {
-        if (needsEscape != null) {
+        if (escapedBytes != null) {
             columnData = unescape(columnData, escapeByte);
         }
 
@@ -127,7 +126,7 @@ public class StringEncoding
     {
         // Unescaping copies the value, so only do it for values that actually contain an escape.
         // The columnar path already skips the copy this way.
-        if (needsEscape != null && containsEscapeByte(slice, offset, length)) {
+        if (escapedBytes != null && containsEscapeByte(slice, offset, length)) {
             Slice newSlice = Slices.allocate(length);
             SliceOutput output = newSlice.getOutput();
             unescape(escapeByte, output, slice, offset, length);

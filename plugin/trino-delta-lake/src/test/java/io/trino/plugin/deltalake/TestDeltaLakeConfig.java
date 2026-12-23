@@ -16,6 +16,9 @@ package io.trino.plugin.deltalake;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.plugin.hive.HiveCompressionOption;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +29,8 @@ import java.util.concurrent.TimeUnit;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.hive.util.TestHiveUtil.nonDefaultTimeZone;
@@ -42,12 +47,14 @@ public class TestDeltaLakeConfig
         assertRecordedDefaults(recordDefaults(DeltaLakeConfig.class)
                 .setMetadataCacheTtl(new Duration(30, TimeUnit.MINUTES))
                 .setMetadataCacheMaxRetainedSize(DeltaLakeConfig.DEFAULT_METADATA_CACHE_MAX_RETAINED_SIZE)
+                .setTableStatisticsCacheTtl(new Duration(1, HOURS))
+                .setTableStatisticsCacheMaxRetainedSize(DataSize.of(128, MEGABYTE))
                 .setTransactionLogMaxCachedFileSize(DeltaLakeConfig.DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE)
                 .setDomainCompactionThreshold(1000)
                 .setMaxSplitsPerSecond(Integer.MAX_VALUE)
                 .setMaxOutstandingSplits(1_000)
                 .setMaxSplitSize(DataSize.of(128, DataSize.Unit.MEGABYTE))
-                .setMinimumAssignedSplitWeight(0.05)
+                .setMinimumAssignedSplitWeight(Ratio.of(0.05))
                 .setMaxPartitionsPerWriter(100)
                 .setS3TransactionLogConditionalWritesEnabled(true)
                 .setUnsafeWritesEnabled(false)
@@ -87,6 +94,8 @@ public class TestDeltaLakeConfig
         Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("delta.metadata.cache-ttl", "10m")
                 .put("delta.metadata.cache-max-retained-size", "1GB")
+                .put("delta.table-statistics.cache-ttl", "15m")
+                .put("delta.table-statistics.cache-max-retained-size", "256MB")
                 .put("delta.transaction-log.max-cached-file-size", "1MB")
                 .put("delta.domain-compaction-threshold", "500")
                 .put("delta.max-outstanding-splits", "200")
@@ -129,12 +138,14 @@ public class TestDeltaLakeConfig
         DeltaLakeConfig expected = new DeltaLakeConfig()
                 .setMetadataCacheTtl(new Duration(10, TimeUnit.MINUTES))
                 .setMetadataCacheMaxRetainedSize(DataSize.of(1, GIGABYTE))
+                .setTableStatisticsCacheTtl(new Duration(15, MINUTES))
+                .setTableStatisticsCacheMaxRetainedSize(DataSize.of(256, MEGABYTE))
                 .setTransactionLogMaxCachedFileSize(DataSize.of(1, MEGABYTE))
                 .setDomainCompactionThreshold(500)
                 .setMaxOutstandingSplits(200)
                 .setMaxSplitsPerSecond(10)
                 .setMaxSplitSize(DataSize.of(10, DataSize.Unit.MEGABYTE))
-                .setMinimumAssignedSplitWeight(0.01)
+                .setMinimumAssignedSplitWeight(Ratio.of(0.01))
                 .setMaxPartitionsPerWriter(200)
                 .setS3TransactionLogConditionalWritesEnabled(false)
                 .setUnsafeWritesEnabled(true)
@@ -168,5 +179,21 @@ public class TestDeltaLakeConfig
                 .setLoadMetadataFromChecksumFile(false);
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testMinimumAssignedSplitWeightValidation()
+    {
+        assertValidates(new DeltaLakeConfig().setMinimumAssignedSplitWeight(Ratio.ONE));
+        assertFailsValidation(
+                new DeltaLakeConfig().setMinimumAssignedSplitWeight(Ratio.ZERO),
+                "minimumAssignedSplitWeight",
+                "must be greater than 0",
+                MinRatio.class);
+        assertFailsValidation(
+                new DeltaLakeConfig().setMinimumAssignedSplitWeight(Ratio.of(1.1)),
+                "minimumAssignedSplitWeight",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }

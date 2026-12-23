@@ -63,8 +63,6 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>units</artifactId>
-            <!-- JDK11 support dropped by version 1.9+ -->
-            <version>1.8</version>
         </dependency>
 
         <dependency>
@@ -227,12 +225,6 @@
                 <artifactId>maven-enforcer-plugin</artifactId>
                 <configuration>
                     <rules combine.children="merge">
-                        <requireUpperBoundDeps>
-                            <excludes combine.children="append">
-                                <!-- JDK11 support dropped by units 1.9+ -->
-                                <exclude>io.airlift:units</exclude>
-                            </excludes>
-                        </requireUpperBoundDeps>
                         <enforceBytecodeVersion>
                             <excludes>
                                 <!-- jline-terminal-ffm works only on JDK 22+, but will fall back to JNI on lower JDKs -->

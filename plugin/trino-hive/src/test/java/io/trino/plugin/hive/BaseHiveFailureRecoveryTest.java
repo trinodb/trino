@@ -64,7 +64,7 @@ public abstract class BaseHiveFailureRecoveryTest
     // delete is unsupported for non ACID tables
     protected void testDeleteWithSubquery()
     {
-        assertThatThrownBy(super::testDelete)
+        assertThatThrownBy(super::testDeleteWithSubquery)
                 .hasMessageContaining(MODIFYING_NON_TRANSACTIONAL_TABLE_MESSAGE);
     }
 

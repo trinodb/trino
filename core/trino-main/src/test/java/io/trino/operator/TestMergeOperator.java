@@ -52,6 +52,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -172,6 +173,25 @@ public class TestMergeOperator
                 .buildPage();
         assertPageEquals(ImmutableList.of(BIGINT), getOnlyElement(pullAvailablePages(operator)), expected);
         operator.close();
+    }
+
+    @Test
+    public void testFetchFinishesWithOpenSplit()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        try (MergeOperator operator = createMergeOperator(types, ImmutableList.of(0), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST), OptionalLong.of(2))) {
+            operator.addSplit(createRemoteSplit(TASK_1_ID));
+            operator.noMoreSplits();
+            assertThat(operator.getOutput()).isNull();
+            assertOperatorIsBlocked(operator);
+
+            Page page = rowPagesBuilder(types).row(1).row(2).buildPage();
+            taskBuffers.getUnchecked(TASK_1_ID).addPage(page, false);
+            assertOperatorIsUnblocked(operator);
+            assertPageEquals(types, operator.getOutput(), page);
+            assertThat(operator.isFinished()).isTrue();
+        }
     }
 
     @Test
@@ -378,12 +398,55 @@ public class TestMergeOperator
         for (Page page : pages) {
             deserializer.deserialize(serializer.serialize(page));
         }
-        assertThat(operator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes())
-                .isEqualTo(deserializer.getRetainedSizeInBytes());
+        assertThat(userMemoryReservation(operator)).isEqualTo(deserializer.getRetainedSizeInBytes());
         operator.close();
     }
 
+    @Test
+    public void testMemoryReservationTracksEachExchangeClient()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        try (MergeOperator operator = createMergeOperator(types, ImmutableList.of(0), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST))) {
+            operator.addSplit(createRemoteSplit(TASK_1_ID));
+            operator.addSplit(createRemoteSplit(TASK_2_ID));
+            operator.noMoreSplits();
+            long deserializerBytes = userMemoryReservation(operator);
+
+            // No output is pulled, so each client keeps the page it fetched in its buffer
+            Page page = createSequencePage(types, 10_000);
+            taskBuffers.getUnchecked(TASK_1_ID).addPage(page, false);
+            long endTime = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (userMemoryReservation(operator) == deserializerBytes && System.nanoTime() - endTime < 0) {
+                Thread.sleep(10);
+            }
+            long clientBytes = userMemoryReservation(operator) - deserializerBytes;
+            assertThat(clientBytes).isPositive();
+
+            taskBuffers.getUnchecked(TASK_2_ID).addPage(page, false);
+            long expectedBytes = deserializerBytes + 2 * clientBytes;
+            endTime = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (userMemoryReservation(operator) != expectedBytes && System.nanoTime() - endTime < 0) {
+                Thread.sleep(10);
+            }
+            assertThat(userMemoryReservation(operator)).isEqualTo(expectedBytes);
+
+            operator.close();
+            assertThat(userMemoryReservation(operator)).isEqualTo(0);
+        }
+    }
+
+    private static long userMemoryReservation(Operator operator)
+    {
+        return operator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes();
+    }
+
     private MergeOperator createMergeOperator(List<Type> sourceTypes, List<Integer> outputChannels, List<Integer> sortChannels, List<SortOrder> sortOrder)
+    {
+        return createMergeOperator(sourceTypes, outputChannels, sortChannels, sortOrder, OptionalLong.empty());
+    }
+
+    private MergeOperator createMergeOperator(List<Type> sourceTypes, List<Integer> outputChannels, List<Integer> sortChannels, List<SortOrder> sortOrder, OptionalLong fetch)
     {
         int mergeOperatorId = operatorId.getAndIncrement();
         MergeOperator.MergeOperatorFactory factory = new MergeOperator.MergeOperatorFactory(
@@ -395,7 +458,8 @@ public class TestMergeOperator
                 sourceTypes,
                 outputChannels,
                 sortChannels,
-                sortOrder);
+                sortOrder,
+                fetch);
         DriverContext driverContext = createTaskContext(executor, executor, TEST_SESSION)
                 .addPipelineContext(0, true, true, false)
                 .addDriverContext();
@@ -437,7 +501,7 @@ public class TestMergeOperator
         operator.close();
         operator.getOperatorContext().destroy();
 
-        assertThat(operator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes()).isEqualTo(0);
+        assertThat(userMemoryReservation(operator)).isEqualTo(0);
 
         return outputPages;
     }

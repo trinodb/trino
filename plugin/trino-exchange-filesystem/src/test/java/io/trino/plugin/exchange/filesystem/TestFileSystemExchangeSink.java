@@ -15,6 +15,9 @@ package io.trino.plugin.exchange.filesystem;
 
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
+import io.airlift.slice.SliceInput;
+import io.airlift.slice.Slices;
 import io.trino.plugin.exchange.filesystem.local.LocalFileSystemExchangeStorage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -89,6 +92,36 @@ final class TestFileSystemExchangeSink
                 .hasRootCauseInstanceOf(IOException.class)
                 .hasRootCauseMessage("commit failed");
         assertThat(outputDirectory).doesNotExist();
+    }
+
+    @Test
+    void testPagesSpanningBuffers(@TempDir Path temporaryDirectory)
+            throws IOException
+    {
+        Path outputDirectory = Files.createDirectory(temporaryDirectory.resolve("sink"));
+        LocalFileSystemExchangeStorage storage = new LocalFileSystemExchangeStorage();
+        int bufferSize = storage.getWriteBufferSize();
+        FileSystemExchangeSink sink = new FileSystemExchangeSink(storage, new FileSystemExchangeStats(), outputDirectory.toUri(), 1, false, 2 * bufferSize, 1, 1, 4L * bufferSize);
+        // The first page leaves 2 bytes in the buffer, so the second length prefix spans two buffers
+        Slice first = sequentialBytes(bufferSize - Integer.BYTES - 2);
+        Slice second = sequentialBytes(bufferSize);
+        sink.add(0, first);
+        sink.add(0, second);
+        getFutureValue(sink.finish());
+
+        SliceInput input = Slices.wrappedBuffer(Files.readAllBytes(outputDirectory.resolve("0_0.data"))).getInput();
+        assertThat(input.readSlice(input.readInt())).isEqualTo(first);
+        assertThat(input.readSlice(input.readInt())).isEqualTo(second);
+        assertThat(input.isReadable()).isFalse();
+    }
+
+    private static Slice sequentialBytes(int length)
+    {
+        Slice slice = Slices.allocate(length);
+        for (int i = 0; i < length; i++) {
+            slice.setByte(i, i % 251);
+        }
+        return slice;
     }
 
     private static FileSystemExchangeSink createSink(FileSystemExchangeStorage storage, Path outputDirectory)

@@ -152,7 +152,7 @@ public enum StatisticsUpdateMode
         if (stats.basicStatistics().getRowCount().isEmpty() || columnStats.getNullsCount().isEmpty()) {
             return false;
         }
-        return stats.basicStatistics().getRowCount().orElseThrow() == columnStats.getNullsCount().orElseThrow();
+        return stats.basicStatistics().getRowCount().orElseThrow() <= columnStats.getNullsCount().orElseThrow();
     }
 
     private static OptionalDouble mergeAverageColumnLength(String column, PartitionStatistics first, PartitionStatistics second)
@@ -168,10 +168,10 @@ public enum StatisticsUpdateMode
         HiveColumnStatistics secondColumn = second.columnStatistics().get(column);
 
         // if one column is entirely null, return the average column length of the other column
-        if (firstRowCount == firstColumn.getNullsCount().orElse(0)) {
+        if (firstRowCount <= firstColumn.getNullsCount().orElse(0)) {
             return secondColumn.getAverageColumnLength();
         }
-        if (secondRowCount == secondColumn.getNullsCount().orElse(0)) {
+        if (secondRowCount <= secondColumn.getNullsCount().orElse(0)) {
             return firstColumn.getAverageColumnLength();
         }
 

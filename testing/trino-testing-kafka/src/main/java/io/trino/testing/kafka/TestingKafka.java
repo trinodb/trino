@@ -114,19 +114,9 @@ public final class TestingKafka
         return new TestingKafka(DEFAULT_CONFLUENT_PLATFORM_VERSION, false, SecurityMode.SSL);
     }
 
-    public static TestingKafka createSslWithSchemaRegistry()
-    {
-        return new TestingKafka(DEFAULT_CONFLUENT_PLATFORM_VERSION, true, SecurityMode.SSL);
-    }
-
     public static TestingKafka createSaslPlaintext()
     {
         return new TestingKafka(DEFAULT_CONFLUENT_PLATFORM_VERSION, false, SecurityMode.SASL_PLAINTEXT);
-    }
-
-    public static TestingKafka createSaslPlaintextWithSchemaRegistry()
-    {
-        return new TestingKafka(DEFAULT_CONFLUENT_PLATFORM_VERSION, true, SecurityMode.SASL_PLAINTEXT);
     }
 
     private TestingKafka(String confluentPlatformVersion, boolean withSchemaRegistry, SecurityMode securityMode)

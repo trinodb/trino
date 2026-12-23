@@ -38,6 +38,8 @@ import java.util.Comparator;
 import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
+import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -62,7 +64,7 @@ public class TestMemoryConnectorTest
                         .put("dynamic-filtering.partitioned.range-row-limit-per-driver", "100000")
                         .put("dynamic-filtering.partitioned.max-size-per-driver", "50kB")
                         // apply dynamic row filters regardless of selectivity to keep the probe row counts
-                        // in testJoinLargeBuildSideDynamicFiltering and testSemiJoinLargeBuildSideDynamicFiltering exact
+                        // in the dynamic filtering tests exact
                         .put("dynamic-row-filtering.selectivity-threshold", "1.0")
                         // disable semi join to inner join rewrite to test semi join operators explicitly
                         .put("optimizer.rewrite-filtering-semi-join-to-inner-join", "false")
@@ -216,10 +218,23 @@ public class TestMemoryConnectorTest
             // Probe-side is not scanned at all, due to dynamic filtering:
             assertDynamicFiltering(
                     "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.totalprice < 0",
-                    noJoinReordering(joinDistributionType),
+                    withJoinShortCircuit(noJoinReordering(joinDistributionType), false),
                     0,
                     0,
                     0);
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringNoneWithJoinShortCircuit()
+    {
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(
+                    withJoinShortCircuit(noJoinReordering(joinDistributionType), true),
+                    "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.totalprice < 0");
+            assertThat(result.result().getRowCount()).isEqualTo(0);
+            assertThat(getScanOutputPositions(getDistributedQueryRunner(), result.queryId())).containsOnly(0);
         }
     }
 
@@ -280,6 +295,75 @@ public class TestMemoryConnectorTest
                 6,
                 6,
                 1);
+    }
+
+    @Test
+    public void testJoinDynamicFilteringLegacyVarcharToCharCoercion()
+    {
+        try (TestTable probe = newTrinoTable("legacy_coercion_probe", "AS SELECT CAST(v AS varchar(5)) v FROM (VALUES 'ab', 'ab ', 'ab  ', U&'ab \\0001', 'ab !', 'abc', 'x', 'x ', 'y', 'b', NULL) t(v)");
+                TestTable build = newTrinoTable("legacy_coercion_build", "AS SELECT CAST(c AS char(5)) c FROM (VALUES 'ab', 'x') t(c)")) {
+            Session legacyCoercion = Session.builder(noJoinReordering(BROADCAST))
+                    .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                    .build();
+            // Probe rows within the bounds of a build value pass the filter, and the join keeps those that cast to it
+            // U&'ab \0001' is within the bounds of 'ab', so it passes the filter but does not join, while 'ab !' is above them
+            assertDynamicFiltering(
+                    "SELECT * FROM %s p JOIN %s b ON p.v = b.c".formatted(probe.getName(), build.getName()),
+                    legacyCoercion,
+                    5,
+                    6,
+                    2);
+        }
+    }
+
+    @Test
+    public void testJoinDynamicFilteringLegacyVarcharToCharCoercionManyRanges()
+    {
+        try (TestTable probe = newTrinoTable("legacy_ranges_probe", "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS varchar(10)) v FROM lineitem");
+                TestTable build = newTrinoTable("legacy_ranges_build", "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS char(7)) c FROM orders WHERE orderkey BETWEEN 1000 AND 2000 AND orderkey % 10 = 0")) {
+            Session legacyCoercion = Session.builder(noJoinReordering(BROADCAST))
+                    .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                    .build();
+            // Probe rows within the span of the build values pass the filter
+            assertDynamicFiltering(
+                    "SELECT * FROM %s p JOIN %s b ON p.v = b.c".formatted(probe.getName(), build.getName()),
+                    legacyCoercion,
+                    91,
+                    970,
+                    25);
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    public void testJoinLargeBuildSideDynamicFilteringCharVarcharCoercion()
+    {
+        try (TestTable probe = newTrinoTable(
+                "lineitem_text_key",
+                "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS char(7)) char_key, CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS varchar(7)) varchar_key FROM lineitem");
+                TestTable build = newTrinoTable(
+                        "orders_text_key",
+                        "AS SELECT CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS char(7)) char_key, CAST(lpad(CAST(orderkey AS varchar), 7, '0') AS varchar(7)) varchar_key, custkey FROM orders")) {
+            for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+                Session session = noJoinReordering(joinDistributionType);
+                Session legacyCoercion = Session.builder(session)
+                        .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                        .build();
+                // Probe-side is filtered by the min/max range extracted from the large build-side, through the implicit cast on the probe column
+                assertDynamicFiltering(
+                        "SELECT * FROM %s l JOIN %s o ON l.char_key = o.varchar_key AND o.custkey BETWEEN 300 AND 700".formatted(probe.getName(), build.getName()),
+                        session,
+                        15793,
+                        60139,
+                        3977);
+                assertDynamicFiltering(
+                        "SELECT * FROM %s l JOIN %s o ON l.varchar_key = o.char_key AND o.custkey BETWEEN 300 AND 700".formatted(probe.getName(), build.getName()),
+                        legacyCoercion,
+                        15793,
+                        60139,
+                        3977);
+            }
+        }
     }
 
     @Test
@@ -440,6 +524,23 @@ public class TestMemoryConnectorTest
     }
 
     @Test
+    public void testIsNotDistinctFromMultipleKeysWithOnlyNulls()
+    {
+        assertUpdate("DROP TABLE IF EXISTS probe_only_nulls");
+        assertUpdate("CREATE TABLE probe_only_nulls (h BIGINT, k1 VARCHAR, k2 VARCHAR)");
+        assertUpdate("INSERT INTO probe_only_nulls VALUES (1, 'a', NULL), (1, 'a', 'x'), (2, 'b', NULL), (0, NULL, NULL)", 4);
+
+        assertUpdate("DROP TABLE IF EXISTS build_only_nulls");
+        assertUpdate("CREATE TABLE build_only_nulls (h BIGINT, k1 VARCHAR, k2 VARCHAR)");
+        assertUpdate("INSERT INTO build_only_nulls VALUES (1, 'a', NULL)", 1);
+
+        // k2 has only nulls on the build side, which must not empty the dynamic filters of the other join keys
+        Session session = noJoinReordering(BROADCAST);
+        assertDynamicFiltering("SELECT * FROM probe_only_nulls p JOIN build_only_nulls b ON p.k1 IS NOT DISTINCT FROM b.k1 AND p.k2 IS NOT DISTINCT FROM b.k2", session, 1, 1, 1);
+        assertDynamicFiltering("SELECT * FROM probe_only_nulls p JOIN build_only_nulls b ON p.h = b.h AND p.k2 IS NOT DISTINCT FROM b.k2", session, 1, 1, 1);
+    }
+
+    @Test
     public void testCrossJoinLargeBuildSideDynamicFiltering()
     {
         // Every probe-side row is filtered out by the min/max range extracted from the large build-side combined with the o.custkey > 1000 filter
@@ -479,6 +580,13 @@ public class TestMemoryConnectorTest
 
         assertThat(result.result().getRowCount()).isEqualTo(expectedRowCount);
         assertThat(getScanOutputPositions(getDistributedQueryRunner(), result.queryId())).isEqualTo(Ints.asList(expectedScanOutputPositions));
+    }
+
+    private static Session withJoinShortCircuit(Session session, boolean enabled)
+    {
+        return Session.builder(session)
+                .setSystemProperty(JOIN_SHORT_CIRCUIT_ENABLED, Boolean.toString(enabled))
+                .build();
     }
 
     private static List<Integer> getScanOutputPositions(QueryRunner runner, QueryId queryId)

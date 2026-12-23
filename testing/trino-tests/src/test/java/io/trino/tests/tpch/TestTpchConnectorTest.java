@@ -13,12 +13,14 @@
  */
 package io.trino.tests.tpch;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
 import io.trino.Session;
+import io.trino.operator.OperatorStats;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.planprinter.IoPlanPrinter;
@@ -38,6 +40,9 @@ import java.util.Optional;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.limit;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.planprinter.IoPlanPrinter.FormattedMarker.Bound.ABOVE;
 import static io.trino.sql.planner.planprinter.IoPlanPrinter.FormattedMarker.Bound.BELOW;
 import static io.trino.sql.planner.planprinter.IoPlanPrinter.FormattedMarker.Bound.EXACTLY;
@@ -172,15 +177,27 @@ public class TestTpchConnectorTest
     public void testPreSortedInput()
     {
         // TPCH connector produces pre-sorted data for orders and lineitem tables
-        assertExplain(
-                "EXPLAIN SELECT * FROM orders ORDER BY orderkey ASC NULLS FIRST LIMIT 10",
-                "\\QLimitPartial[count = 10, inputPreSortedBy = [orderkey]]");
-        assertExplain(
-                "EXPLAIN SELECT * FROM lineitem ORDER BY orderkey ASC NULLS FIRST LIMIT 10",
-                "\\QLimitPartial[count = 10, inputPreSortedBy = [orderkey]]");
-        assertExplain(
-                "EXPLAIN SELECT * FROM lineitem ORDER BY orderkey ASC NULLS FIRST, linenumber ASC NULLS FIRST LIMIT 10",
-                "\\QLimitPartial[count = 10, inputPreSortedBy = [orderkey, linenumber]]");
+        assertThat(query("SELECT * FROM orders ORDER BY orderkey ASC NULLS FIRST LIMIT 10"))
+                .matches(anyTree(limit(
+                        10,
+                        ImmutableList.of(),
+                        true,
+                        ImmutableList.of("orderkey"),
+                        tableScan("orders", ImmutableMap.of("orderkey", "orderkey")))));
+        assertThat(query("SELECT * FROM lineitem ORDER BY orderkey ASC NULLS FIRST LIMIT 10"))
+                .matches(anyTree(limit(
+                        10,
+                        ImmutableList.of(),
+                        true,
+                        ImmutableList.of("orderkey"),
+                        tableScan("lineitem", ImmutableMap.of("orderkey", "orderkey")))));
+        assertThat(query("SELECT * FROM lineitem ORDER BY orderkey ASC NULLS FIRST, linenumber ASC NULLS FIRST LIMIT 10"))
+                .matches(anyTree(limit(
+                        10,
+                        ImmutableList.of(),
+                        true,
+                        ImmutableList.of("orderkey", "linenumber"),
+                        tableScan("lineitem", ImmutableMap.of("orderkey", "orderkey", "linenumber", "linenumber")))));
         assertExplain(
                 "EXPLAIN SELECT * FROM lineitem ORDER BY orderkey ASC NULLS FIRST, linenumber LIMIT 10",
                 "\\QTopNPartial[count = 10, orderBy = [orderkey ASC NULLS FIRST, linenumber ASC NULLS LAST]]");
@@ -191,6 +208,36 @@ public class TestTpchConnectorTest
         assertQuery(
                 "SELECT * FROM lineitem WHERE orderkey IS NOT NULL ORDER BY orderkey ASC NULLS FIRST LIMIT 10",
                 "SELECT * FROM lineitem ORDER BY orderkey ASC LIMIT 10");
+    }
+
+    @Test
+    public void testBoundedLocalMerge()
+    {
+        assertQueryStats(
+                getSession(),
+                "SELECT orderkey FROM orders ORDER BY orderkey DESC LIMIT 10",
+                stats -> {
+                    assertThat(stats.getOperatorSummaries()).extracting(OperatorStats::getOperatorType)
+                            .doesNotContain("LimitOperator");
+                    assertThat(stats.getOperatorSummaries())
+                            .filteredOn(operator -> operator.getOperatorType().equals("LocalMergeSourceOperator"))
+                            .singleElement()
+                            .satisfies(operator -> assertThat(operator.getOutputPositions()).isBetween(1L, 10 * operator.getTotalDrivers()));
+                },
+                result -> assertThat(result.getRowCount()).isEqualTo(10));
+    }
+
+    @Test
+    public void testBoundedRemoteMerge()
+    {
+        assertQueryStats(
+                getSession(),
+                "SELECT orderkey FROM (SELECT orderkey FROM orders ORDER BY orderkey DESC LIMIT ALL) ORDER BY orderkey DESC LIMIT 10",
+                stats -> assertThat(stats.getOperatorSummaries())
+                        .filteredOn(operator -> operator.getOperatorType().equals("MergeOperator"))
+                        .singleElement()
+                        .satisfies(operator -> assertThat(operator.getOutputPositions()).isEqualTo(10)),
+                result -> assertThat(result.getRowCount()).isEqualTo(10));
     }
 
     @Test

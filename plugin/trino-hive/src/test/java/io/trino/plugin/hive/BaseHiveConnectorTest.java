@@ -53,6 +53,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.planprinter.IoPlanPrinter;
 import io.trino.sql.planner.planprinter.IoPlanPrinter.ColumnConstraint;
@@ -77,6 +78,9 @@ import org.assertj.core.api.AbstractLongAssert;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
@@ -120,6 +124,7 @@ import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.SystemSessionProperties.ALLOW_PUSHDOWN_INTO_CONNECTORS;
 import static io.trino.SystemSessionProperties.COLOCATED_JOIN;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_ARBITRARY_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE_MAX;
@@ -129,6 +134,7 @@ import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_ARBITRAR
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_HASH_DISTRIBUTION_COMPUTE_TASK_TARGET_SIZE;
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_HASH_DISTRIBUTION_WRITE_TASK_TARGET_SIZE;
 import static io.trino.SystemSessionProperties.ITERATIVE_OPTIMIZER_TIMEOUT;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.MAX_WRITER_TASK_COUNT;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
 import static io.trino.SystemSessionProperties.REDISTRIBUTE_WRITES;
@@ -169,6 +175,7 @@ import static io.trino.plugin.hive.util.HiveTypeTranslator.toHiveType;
 import static io.trino.plugin.hive.util.HiveTypeUtil.getTypeDescriptor;
 import static io.trino.plugin.hive.util.HiveUtil.columnExtraInfo;
 import static io.trino.spi.security.Identity.ofUser;
+import static io.trino.spi.security.SelectedRole.Type.NONE;
 import static io.trino.spi.security.SelectedRole.Type.ROLE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -866,7 +873,7 @@ public abstract class BaseHiveConnectorTest
                 .setCatalog(getSession().getCatalog())
                 .setSchema("test_createschema_authorization_role")
                 .setIdentity(Identity.forUser("user")
-                        .withConnectorRoles(ImmutableMap.of())
+                        .withConnectorRole("hive", new SelectedRole(NONE, Optional.empty()))
                         .build())
                 .build();
 
@@ -887,7 +894,7 @@ public abstract class BaseHiveConnectorTest
         assertUpdate(user, "CREATE TABLE test_createschema_authorization_role.test (x bigint)");
 
         // "user" without the role enabled cannot create new tables
-        assertQueryFails(userWithoutRole, "CREATE TABLE test_schema_authorization_role.test1 (x bigint)", "Access Denied: Cannot create table test_schema_authorization_role.test1");
+        assertQueryFails(userWithoutRole, "CREATE TABLE test_createschema_authorization_role.test1 (x bigint)", "Access Denied: Cannot create table test_createschema_authorization_role.test1");
 
         // another user should not be able to drop the table
         assertQueryFails(anotherUser, "DROP TABLE test_createschema_authorization_role.test", "Access Denied: Cannot drop table test_createschema_authorization_role.test");
@@ -3063,6 +3070,12 @@ public abstract class BaseHiveConnectorTest
         assertUpdate(format("CALL system.register_partition('%s', '%s', ARRAY['part'], ARRAY['first'], '%s')", TPCH_SCHEMA, tableName, firstPartition));
 
         assertQuery(getSession(), format("SELECT count(*) FROM \"%s$partitions\"", tableName), "SELECT 3");
+        assertQuery(getSession(), "SELECT count(*) FROM " + tableName, "SELECT 3");
+
+        // Re-register using default partition location
+        assertUpdate(format("CALL system.unregister_partition('%s', '%s', ARRAY['part'], ARRAY['second'])", TPCH_SCHEMA, tableName));
+        assertQuery(getSession(), "SELECT count(*) FROM " + tableName, "SELECT 2");
+        assertUpdate(format("CALL system.register_partition('%s', '%s', ARRAY['part'], ARRAY['second'])", TPCH_SCHEMA, tableName));
         assertQuery(getSession(), "SELECT count(*) FROM " + tableName, "SELECT 3");
 
         assertUpdate("DROP TABLE " + tableName);
@@ -5680,6 +5693,118 @@ public abstract class BaseHiveConnectorTest
         }
     }
 
+    private static final String DERIVED_CONSTRAINT_QUERY = "SELECT a FROM (SELECT a, CAST(%s AS bigint) AS e FROM %s) WHERE e = 2 OR e BETWEEN 4 AND 7";
+    private static final String DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY = "SELECT a FROM (SELECT a, CAST(%s AS bigint) AS e FROM %s WHERE b > 0) WHERE e = 2 OR e BETWEEN 4 AND 7";
+    private static final String EVEN_VALUES_ABOVE_COMPACTION_THRESHOLD = IntStream.rangeClosed(1, 1001)
+            .mapToObj(value -> String.valueOf(2 * value))
+            .collect(joining(", "));
+
+    @Test
+    public void testDerivedConstraintThroughProjectionWithResidualFilter()
+    {
+        // a derived constraint and a residual filter are both applied
+        try (TestTable table = newTrinoTable("test_derived_constraint_data_column", "AS SELECT * FROM (VALUES (1, 10), (2, 5), (3, NULL), (7, 3)) v(a, b)")) {
+            assertThat(query(shortOptimizerTimeoutSession(), format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "a", table.getName())))
+                    .matches("VALUES 2, 7");
+        }
+
+        // a constraint derived for a partition column is enforced, so partitions are still pruned
+        try (TestTable table = newTrinoTable("test_derived_constraint_partition_column", "WITH (partitioned_by = ARRAY['p']) AS SELECT * FROM (VALUES (1, 10, 1), (2, 5, 2), (3, NULL, 3), (7, 3, 7)) v(a, b, p)")) {
+            assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "p", table.getName()), 2);
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintPrunesFilesWithResidualFilter()
+    {
+        for (HiveStorageFormat storageFormat : List.of(ORC, PARQUET)) {
+            try (TestTable table = newTrinoTable("test_derived_constraint_file_pruning_" + storageFormat.name().toLowerCase(ENGLISH), "(a integer, b integer) WITH (format = '" + storageFormat + "')")) {
+                for (int a : List.of(1, 2, 5, 10)) {
+                    assertUpdate("INSERT INTO " + table.getName() + " VALUES (" + a + ", 1)", 1);
+                }
+                assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_QUERY, "a", table.getName()), 2);
+                assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "a", table.getName()), 2);
+
+                // the residual filter has more values than the domain compaction threshold
+                assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + EVEN_VALUES_ABOVE_COMPACTION_THRESHOLD + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002", 3);
+            }
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintPrunesBucketsWithResidualFilter()
+    {
+        try (TestTable table = newTrinoTable("test_derived_constraint_bucket_pruning", "(a integer, b integer) WITH (bucketed_by = ARRAY['a'], bucket_count = 16, bucketing_version = 1)")) {
+            assertUpdate(singleWriterSession(), "INSERT INTO " + table.getName() + " VALUES (1, 1), (17, 1), (2, 1), (18, 1), (5, 1), (21, 1)", 6);
+            assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_QUERY, "a", table.getName()), 4);
+            assertPhysicalInputPositions(format(DERIVED_CONSTRAINT_WITH_RESIDUAL_FILTER_QUERY, "a", table.getName()), 4);
+
+            // the residual filter and the derived constraint both select buckets
+            assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (2, 17)) WHERE e = 2 OR e BETWEEN 4 AND 7", 2);
+        }
+
+        // the derived constraint's 2000 values cover all 512 buckets, so it produces no bucket filter and the residual's is kept
+        // they do not cover 4096 buckets, so it produces a bucket filter that is intersected with the residual's
+        for (int bucketCount : ImmutableList.of(512, 4096)) {
+            try (TestTable table = newTrinoTable("test_derived_constraint_bucket_pruning_wide", "(a integer, b integer) WITH (bucketed_by = ARRAY['a'], bucket_count = " + bucketCount + ", bucketing_version = 1)")) {
+                assertUpdate(singleWriterSession(), "INSERT INTO " + table.getName() + " VALUES (1, 1), (17, 1), (2, 1), (18, 1), (5, 1), (21, 1)", 6);
+                assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + EVEN_VALUES_ABOVE_COMPACTION_THRESHOLD + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002", 2);
+            }
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintPrunesBucketsOfMultipleColumnsWithResidualFilter()
+    {
+        try (TestTable table = newTrinoTable("test_derived_constraint_multi_column_bucket_pruning", "(a integer, b integer) WITH (bucketed_by = ARRAY['a', 'b'], bucket_count = 16, bucketing_version = 1)")) {
+            assertUpdate(singleWriterSession(), "INSERT INTO " + table.getName() + " SELECT a, b FROM UNNEST(sequence(1, 8)) x(a) CROSS JOIN UNNEST(ARRAY[5, 6]) y(b)", 16);
+            assertPhysicalInputPositions("SELECT a FROM " + table.getName() + " WHERE b = 5 AND a IN (2, 4, 5)", 6);
+            assertPhysicalInputPositions("SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE b = 5) WHERE e = 2 OR e BETWEEN 4 AND 5", 6);
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintContradictingResidualFilter()
+    {
+        try (TestTable table = newTrinoTable("test_derived_constraint_contradiction", "AS SELECT * FROM (VALUES (1, 1), (5, 1), (20, 1)) v(a, b)")) {
+            assertQuery(
+                    shortOptimizerTimeoutSession(),
+                    "SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a > 10) WHERE e = 2 OR e BETWEEN 4 AND 7",
+                    "SELECT 1 WHERE false",
+                    plan -> assertThat(searchFrom(plan.getRoot()).whereIsInstanceOfAny(TableScanNode.class).findAll()).isEmpty());
+        }
+    }
+
+    private void assertPhysicalInputPositions(@Language("SQL") String query, long expected)
+    {
+        Session session = shortOptimizerTimeoutSession();
+        Session withoutPushdown = Session.builder(session)
+                .setSystemProperty(ALLOW_PUSHDOWN_INTO_CONNECTORS, "false")
+                .build();
+        assertQueryStats(
+                session,
+                query,
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).as(query).isEqualTo(expected),
+                results -> assertEqualsIgnoreOrder(results.getMaterializedRows(), computeActual(withoutPushdown, query).getMaterializedRows(), query));
+    }
+
+    private Session shortOptimizerTimeoutSession()
+    {
+        return Session.builder(getSession())
+                .setSystemProperty(ITERATIVE_OPTIMIZER_TIMEOUT, "10s")
+                .build();
+    }
+
+    private Session singleWriterSession()
+    {
+        return Session.builder(getSession())
+                .setSystemProperty(TASK_MIN_WRITER_COUNT, "1")
+                .setSystemProperty(TASK_MAX_WRITER_COUNT, "1")
+                .setSystemProperty(SCALE_WRITERS, "false")
+                .setSystemProperty(TASK_SCALE_WRITERS_ENABLED, "false")
+                .build();
+    }
+
     @Test
     public void testBucketFilteringByInPredicate()
     {
@@ -6287,16 +6412,18 @@ public abstract class BaseHiveConnectorTest
         }
     }
 
-    @Test
-    public void testBucketedSelect()
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    public void testBucketedSelect(int bucketingVersion)
     {
+        String table = "test_bucketed_select_" + bucketingVersion;
         try {
             assertUpdate(
                     """
-                    CREATE TABLE test_bucketed_select
-                    WITH (bucket_count = 13, bucketed_by = ARRAY['key1']) AS
+                    CREATE TABLE %s
+                    WITH (bucket_count = 13, bucketed_by = ARRAY['key1'], bucketing_version = %s) AS
                     SELECT orderkey key1, comment value1 FROM orders
-                    """,
+                    """.formatted(table, bucketingVersion),
                     15000);
             Session planWithTableNodePartitioning = Session.builder(getSession())
                     .setSystemProperty(USE_TABLE_SCAN_NODE_PARTITIONING, "true")
@@ -6306,24 +6433,87 @@ public abstract class BaseHiveConnectorTest
                     .build();
 
             // a basic scan should not use a partitioned read as it is not helpful to the query
-            @Language("SQL") String query = "SELECT value1 FROM test_bucketed_select WHERE key1 < 10";
+            @Language("SQL") String query = "SELECT value1 FROM %s WHERE key1 < 10".formatted(table);
             @Language("SQL") String expectedQuery = "SELECT comment FROM orders WHERE orderkey < 10";
             assertQuery(planWithTableNodePartitioning, query, expectedQuery, assertNoReadPartitioning("key1"));
 
             // aggregation on key1 should not require a remote exchange
-            query = "SELECT count(value1) FROM test_bucketed_select GROUP BY key1";
+            query = "SELECT count(value1) FROM %s GROUP BY key1".formatted(table);
             expectedQuery = "SELECT count(comment) FROM orders GROUP BY orderkey";
             assertQuery(planWithTableNodePartitioning, query, expectedQuery, assertRemoteExchangesCount(0));
             assertQuery(planWithoutTableNodePartitioning, query, expectedQuery, assertRemoteExchangesCount(1));
 
             // join on key1 should not require a remote exchange
-            query = "SELECT key1 FROM test_bucketed_select JOIN test_bucketed_select USING (key1)";
+            query = "SELECT key1 FROM %s JOIN %s USING (key1)".formatted(table, table);
             expectedQuery = "SELECT a.orderkey FROM orders a JOIN orders USING (orderkey)";
             assertQuery(planWithTableNodePartitioning, query, expectedQuery, assertRemoteExchangesCount(0));
             assertQuery(planWithoutTableNodePartitioning, query, expectedQuery, assertRemoteExchangesCount(2));
         }
         finally {
-            assertUpdate("DROP TABLE IF EXISTS test_bucketed_select");
+            assertUpdate("DROP TABLE IF EXISTS " + table);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DOUBLE, 1", "DOUBLE, 2", "REAL, 1", "REAL, 2"})
+    public void testBucketedJoinWithSignedZeros(String keyType, int bucketingVersion)
+    {
+        Session partitionedJoin = Session.builder(getSession())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
+                .build();
+
+        String table = "test_bucketed_signed_zeros_" + randomNameSuffix();
+        assertUpdate(
+                """
+                CREATE TABLE %s
+                WITH (bucketed_by = ARRAY['k'], bucket_count = 32, bucketing_version = %s)
+                AS SELECT * FROM (VALUES (1, %s '-0.0'), (2, %s '0.0')) t(id, k)
+                """.formatted(table, bucketingVersion, keyType, keyType),
+                2);
+        try {
+            assertQuery("SELECT count(DISTINCT \"$bucket\") FROM " + table, bucketingVersion == 1 ? "SELECT 1" : "SELECT 2");
+            @Language("SQL") String join = "SELECT l.id, r.id FROM %s l JOIN %s r ON l.k = r.k".formatted(table, table);
+            List<MaterializedRow> expected = resultBuilder(INTEGER, INTEGER)
+                    .row(1, 1)
+                    .row(1, 2)
+                    .row(2, 1)
+                    .row(2, 2)
+                    .build()
+                    .getMaterializedRows();
+            for (boolean useTablePartitioning : List.of(false, true)) {
+                Session session = Session.builder(partitionedJoin)
+                        .setSystemProperty(USE_TABLE_SCAN_NODE_PARTITIONING, Boolean.toString(useTablePartitioning))
+                        .build();
+                MaterializedResultWithPlan result = getQueryRunner().executeWithPlan(session, join);
+                assertEqualsIgnoreOrder(result.result().getMaterializedRows(), expected);
+                assertRemoteExchangesCount(session, useTablePartitioning && bucketingVersion == 1 ? 0 : 2)
+                        .accept(result.queryPlan().orElseThrow());
+            }
+        }
+        finally {
+            assertUpdate("DROP TABLE " + table);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DOUBLE, 1", "DOUBLE, 2", "REAL, 1", "REAL, 2"})
+    public void testBucketPruningWithSignedZeros(String keyType, int bucketingVersion)
+    {
+        String table = "test_bucket_pruning_signed_zeros_" + randomNameSuffix();
+        assertUpdate(
+                """
+                CREATE TABLE %s
+                WITH (bucketed_by = ARRAY['k'], bucket_count = 32, bucketing_version = %s)
+                AS SELECT * FROM (VALUES (1, %s '-0.0'), (2, %s '0.0')) t(id, k)
+                """.formatted(table, bucketingVersion, keyType, keyType),
+                2);
+        try {
+            assertQuery("SELECT id FROM %s WHERE k = %s '0.0'".formatted(table, keyType), "VALUES 1, 2");
+            assertQuery("SELECT id FROM %s WHERE k = %s '-0.0'".formatted(table, keyType), "VALUES 1, 2");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + table);
         }
     }
 
@@ -8598,13 +8788,25 @@ public abstract class BaseHiveConnectorTest
         @Language("SQL") String expected = "SELECT custkey FROM customer ORDER BY 1 NULLS FIRST LIMIT 100";
         @Language("SQL") String actual = format("SELECT custkey FROM %s ORDER BY 1 NULLS FIRST LIMIT 100", tableName);
         Session session = getSession();
-        assertQuery(session, actual, expected, assertPartialLimitWithPreSortedInputsCount(session, 0));
+        assertQuery(session, actual, expected, assertPreSortedLimitOnTableScanCount(session, 0));
 
         session = Session.builder(getSession())
                 .setCatalogSessionProperty("hive", "propagate_table_scan_sorting_properties", "true")
                 .build();
-        assertQuery(session, actual, expected, assertPartialLimitWithPreSortedInputsCount(session, 1));
+        assertQuery(session, actual, expected, assertPreSortedLimitOnTableScanCount(session, 1));
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    private Consumer<Plan> assertPreSortedLimitOnTableScanCount(Session session, int expectedCount)
+    {
+        return plan -> assertThat(searchFrom(plan.getRoot())
+                .where(node -> node instanceof LimitNode limit
+                        && limit.isPartial()
+                        && limit.requiresPreSortedInputs()
+                        && limit.getSource() instanceof TableScanNode)
+                .count())
+                .as(() -> "partial limits using the table scan ordering in plan:\n" + formatPlan(session, plan))
+                .isEqualTo(expectedCount);
     }
 
     @Test
@@ -10099,7 +10301,7 @@ public abstract class BaseHiveConnectorTest
         return (String) computeScalar("SELECT DISTINCT regexp_replace(\"$path\", '/[^/]*$', '') FROM " + tableName);
     }
 
-    private TrinoFileSystem getTrinoFileSystem()
+    protected TrinoFileSystem getTrinoFileSystem()
     {
         return getConnectorService(getQueryRunner(), TrinoFileSystemFactory.class).create(ConnectorIdentity.ofUser("test"));
     }

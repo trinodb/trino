@@ -25,7 +25,6 @@ import java.util.function.Supplier;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.reader.flat.DictionaryDecoder.getDictionaryDecoder;
-import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.IntColumnAdapter.INT_ADAPTER;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.util.Objects.requireNonNull;
@@ -94,7 +93,6 @@ public class TestFlatColumnReaderRowRanges
         return new FlatColumnReader<>(
                 field,
                 valueDecodersProvider,
-                maxDefinitionLevel -> getFlatDefinitionLevelDecoder(maxDefinitionLevel, false),
                 (dictionaryPage, isNonNull) -> getDictionaryDecoder(
                         dictionaryPage,
                         INT_ADAPTER,

@@ -20,8 +20,8 @@ import io.trino.spi.security.SelectedRole;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Optional;
 import java.util.Set;
@@ -32,9 +32,8 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.QueryAssertions.assertContains;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD)
+@SequentialMethods
 abstract class AbstractTestHiveRoles
         extends AbstractTestQueryFramework
 {
@@ -520,14 +519,14 @@ abstract class AbstractTestHiveRoles
         return getQueryRunner().execute(createUserSession(user), sql);
     }
 
-    private Session createAdminSession()
+    protected Session createAdminSession()
     {
         return Session.builder(getSession())
                 .setIdentity(Identity.forUser("admin").withConnectorRole("hive", new SelectedRole(SelectedRole.Type.ROLE, Optional.of("admin"))).build())
                 .build();
     }
 
-    private Session createUserSession(String user)
+    protected Session createUserSession(String user)
     {
         return Session.builder(getSession())
                 .setIdentity(Identity.ofUser(user))

@@ -15,6 +15,7 @@ package io.trino.spiller;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slices;
+import io.airlift.units.Ratio;
 import io.trino.FeaturesConfig;
 import io.trino.RowPagesBuilder;
 import io.trino.execution.TaskManagerConfig;
@@ -24,12 +25,12 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.spi.Page;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Type;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.File;
 import java.io.IOException;
@@ -51,10 +52,9 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestBinaryFileSpiller
 {
     private static final List<Type> TYPES = ImmutableList.of(BIGINT, VARCHAR, DOUBLE, BIGINT);
@@ -79,7 +79,7 @@ public class TestBinaryFileSpiller
         spillerStats = new SpillerStats();
         FeaturesConfig featuresConfig = new FeaturesConfig();
         featuresConfig.setSpillerSpillPaths(ImmutableList.of(spillPath.getAbsolutePath()));
-        featuresConfig.setSpillMaxUsedSpaceThreshold(1.0);
+        featuresConfig.setSpillMaxUsedSpaceThreshold(Ratio.ONE);
         NodeSpillConfig nodeSpillConfig = new NodeSpillConfig();
         singleStreamSpillerFactory = new FileSingleStreamSpillerFactory(TESTING_BLOCK_ENCODING_SERDE, spillerStats, featuresConfig, nodeSpillConfig, new TaskManagerConfig());
         factory = new GenericSpillerFactory(singleStreamSpillerFactory);

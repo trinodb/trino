@@ -19,21 +19,24 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
 import com.google.common.io.Resources;
+import io.airlift.slice.Slices;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.Table;
+import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.testing.sql.TestTable;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.io.File;
 import java.io.IOException;
@@ -74,9 +77,10 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.toCollection;
+import static org.assertj.core.api.Assertions.assertThat;
 
-// single-threaded as DistributedQueryRunner.spans is shared mutable state
-@Execution(ExecutionMode.SAME_THREAD)
+// Run methods sequentially as DistributedQueryRunner.spans is shared mutable state
+@SequentialMethods
 public class TestDeltaLakeFileOperations
         extends AbstractTestQueryFramework
 {
@@ -106,6 +110,87 @@ public class TestDeltaLakeFileOperations
         metastore = getConnectorService(queryRunner, HiveMetastoreFactory.class).createMetastore(Optional.empty());
         metadataScheduler = getConnectorService(queryRunner, DeltaLakeTableMetadataScheduler.class);
         return queryRunner;
+    }
+
+    @Test
+    public void testPageIndexReads()
+            throws IOException
+    {
+        try (TestTable table = new TestTable(getQueryRunner()::execute, "test_page_index_reads", "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNotNull();
+                                assertThat(column.getOffsetIndexReference()).isNotNull();
+                            }));
+            for (boolean useColumnIndex : ImmutableList.of(false, true)) {
+                Session session = Session.builder(getSession())
+                        .setCatalogSessionProperty("delta", "parquet_small_file_threshold", "0B")
+                        .setCatalogSessionProperty("delta", "parquet_use_column_index", Boolean.toString(useColumnIndex))
+                        .build();
+                var result = getDistributedQueryRunner().executeWithPlan(session, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+                assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+                List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                        .filter(span -> span.getName().startsWith("Input."))
+                        .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                        .map(SpanData::getName)
+                        .toList();
+                if (useColumnIndex) {
+                    // Column and offset indexes share one additional range read.
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully", "Input.readFully");
+                }
+                else {
+                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testPageIndexWriterDisabled()
+            throws IOException
+    {
+        Session writeSession = Session.builder(getSession())
+                .setCatalogSessionProperty("delta", "parquet_writer_page_index_enabled", "false")
+                .build();
+        try (TestTable table = new TestTable(
+                sql -> getQueryRunner().execute(writeSession, sql),
+                "test_page_index_writer_disabled",
+                "AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            ParquetMetadata metadata = readParquetMetadata(dataFile);
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNull();
+                                assertThat(column.getOffsetIndexReference()).isNull();
+                            }));
+            Session readSession = Session.builder(getSession())
+                    .setCatalogSessionProperty("delta", "parquet_small_file_threshold", "0B")
+                    .setCatalogSessionProperty("delta", "parquet_use_column_index", "true")
+                    .build();
+            var result = getDistributedQueryRunner().executeWithPlan(readSession, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+            assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+            List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                    .filter(span -> span.getName().startsWith("Input."))
+                    .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                    .map(SpanData::getName)
+                    .toList();
+            assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+        }
+    }
+
+    private static ParquetMetadata readParquetMetadata(String dataFile)
+            throws IOException
+    {
+        byte[] fileBytes = Files.readAllBytes(Path.of(URI.create(dataFile)));
+        return MetadataReader.parseFooter(new ParquetDataSourceId(dataFile), fileBytes.length, Slices.wrappedBuffer(fileBytes), Optional.empty(), Optional.empty());
     }
 
     @Test
@@ -237,6 +322,131 @@ public class TestDeltaLakeFileOperations
                         .build());
 
         assertUpdate("DROP TABLE test_read_unpartitioned");
+    }
+
+    @Test
+    public void testSelfJoinStatistics()
+    {
+        assertUpdate("CREATE TABLE test_self_join_statistics(name varchar, age integer, id varchar) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_self_join_statistics VALUES ('a', 1, 'id1'), ('b', 2, 'id2')", 2);
+        assertUpdate("INSERT INTO test_self_join_statistics VALUES ('c', 3, 'id3')", 1);
+
+        assertFileSystemAccesses(
+                "EXPLAIN SELECT t1.name, t1.age FROM test_self_join_statistics t1 JOIN test_self_join_statistics t2 ON t1.id = t2.id",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+
+        assertFileSystemAccesses(
+                "EXPLAIN SELECT t1.age FROM test_self_join_statistics t1 JOIN test_self_join_statistics t2 ON t1.id = t2.id WHERE t2.age > 0",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 3)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 3)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+        assertUpdate("DROP TABLE test_self_join_statistics");
+    }
+
+    @Test
+    public void testShowStatsReusesCachedStatistics()
+    {
+        assertUpdate("CREATE TABLE test_show_stats_cache(key varchar, data varchar) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p1', '1-abc'), ('p1', '1-def'), ('p2', '2-abc'), ('p2', '2-def')", 4);
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p1', '1-baz'), ('p2', '2-baz')", 2);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_cache')");
+        getQueryRunner().execute("SHOW STATS FOR test_show_stats_cache");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .build());
+
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p3', '3-abc')", 1);
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_cache')");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+        assertUpdate("DROP TABLE test_show_stats_cache");
+    }
+
+    @Test
+    public void testShowStatsReusesMergedColumns()
+    {
+        assertUpdate("CREATE TABLE test_show_stats_merged(a integer, b integer) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_show_stats_merged VALUES (1, 1)", 1);
+        assertUpdate("INSERT INTO test_show_stats_merged VALUES (2, 2)", 1);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_merged')");
+        getQueryRunner().execute("SHOW STATS FOR (SELECT a FROM test_show_stats_merged)");
+        getQueryRunner().execute("SHOW STATS FOR (SELECT b FROM test_show_stats_merged)");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR (SELECT a, b FROM test_show_stats_merged)",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .build());
+        assertUpdate("DROP TABLE test_show_stats_merged");
+    }
+
+    @Test
+    public void testShowStatsCachedPerPredicate()
+    {
+        assertUpdate("CREATE TABLE test_show_stats_predicate(a integer, b integer) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_show_stats_predicate VALUES (1, 1)", 1);
+        assertUpdate("INSERT INTO test_show_stats_predicate VALUES (2, 2)", 1);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_predicate')");
+        getQueryRunner().execute("SHOW STATS FOR (SELECT b FROM test_show_stats_predicate WHERE a = 1)");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR (SELECT b FROM test_show_stats_predicate WHERE a = 1)",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .build());
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR (SELECT b FROM test_show_stats_predicate WHERE a = 2)",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"))
+                        .build());
+        assertUpdate("DROP TABLE test_show_stats_predicate");
     }
 
     @Test

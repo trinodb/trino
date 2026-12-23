@@ -13,9 +13,11 @@
  */
 package io.trino.plugin.hive;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.SourcePage;
 import org.junit.jupiter.api.Test;
@@ -23,6 +25,9 @@ import org.junit.jupiter.api.Test;
 import java.util.Optional;
 import java.util.function.ObjLongConsumer;
 
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
+import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -47,6 +52,46 @@ public class TestTransformConnectorPageSource
         assertThat(page.getPositionCount()).isEqualTo(2);
         assertThat(BIGINT.getLong(page.getBlock(0), 0)).isEqualTo(13);
         assertThat(BIGINT.getLong(page.getBlock(0), 1)).isEqualTo(11);
+    }
+
+    @Test
+    public void testRetainedSizeCountsTransformedBlocks()
+    {
+        Block input = new LongArrayBlock(3, Optional.empty(), new long[] {10, 11, 12});
+        // a larger backing array than the input's, so charging the wrong block changes the size
+        Block coerced = new LongArrayBlock(3, Optional.empty(), new long[] {20, 21, 22, 23, 24, 25});
+        ConnectorPageSource pageSource = TransformConnectorPageSource.builder()
+                .transform(0, _ -> coerced)
+                .transform(0, block -> RowBlock.fromFieldBlocks(block.getPositionCount(), new Block[] {block}))
+                .build(new SinglePageSource(new SelectingSourcePage(input)));
+
+        SourcePage page = pageSource.getNextSourcePage();
+        assertThat(page.getBlock(0)).isSameAs(coerced);
+        Block row = page.getBlock(1);
+        assertThat(getRowFieldsFromBlock(row)).singleElement().isSameAs(input);
+
+        // the row reports the input block as one whole part before the input page walks it part by part,
+        // and the row's retained size already includes the shared input block
+        long expectedSize = instanceSize(page.getClass()) + sizeOfObjectArray(2) + coerced.getRetainedSizeInBytes() + row.getRetainedSizeInBytes();
+        assertThat(page.getRetainedSizeInBytes()).isEqualTo(expectedSize);
+    }
+
+    @Test
+    public void testRetainedSizeCountsDereferencedFieldOnce()
+    {
+        Block field = new LongArrayBlock(3, Optional.empty(), new long[] {10, 11, 12});
+        Block row = RowBlock.fromFieldBlocks(3, new Block[] {field});
+        ConnectorPageSource pageSource = TransformConnectorPageSource.builder()
+                .dereferenceField(ImmutableList.of(0, 0))
+                .build(new SinglePageSource(new SelectingSourcePage(row)));
+
+        SourcePage page = pageSource.getNextSourcePage();
+        assertThat(page.getBlock(0)).isSameAs(field);
+
+        // the dereferenced channel walks the field part by part before the input row reports it as one whole part,
+        // and the row's retained size already includes the field
+        long expectedSize = instanceSize(page.getClass()) + sizeOfObjectArray(1) + row.getRetainedSizeInBytes();
+        assertThat(page.getRetainedSizeInBytes()).isEqualTo(expectedSize);
     }
 
     private static final class SelectingSourcePage

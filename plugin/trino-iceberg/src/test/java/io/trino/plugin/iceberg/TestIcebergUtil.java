@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.spi.connector.ColumnMetadata;
 import org.apache.iceberg.Schema;
@@ -21,13 +22,19 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.junit.jupiter.api.Test;
 
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnMetadatas;
+import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumnNames;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.parseVersion;
+import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabledColumns;
+import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.groups.Tuple.tuple;
@@ -135,5 +142,38 @@ public class TestIcebergUtil
                         tuple(1, "id", 1, ImmutableList.of()),
                         tuple(4, "list", 2, ImmutableList.of(4)),
                         tuple(5, "element", 2, ImmutableList.of(4, 5)));
+    }
+
+    @Test
+    public void testParquetDictionaryDisabledColumnsWithVariant()
+    {
+        Schema schema = new Schema(
+                NestedField.optional(1, "plain", Types.StringType.get()),
+                NestedField.optional(2, "payload", Types.VariantType.get()),
+                NestedField.optional(3, "a-b", Types.VariantType.get()),
+                NestedField.optional(4, "nested", Types.StructType.of(
+                        NestedField.optional(5, "payload", Types.VariantType.get()))),
+                NestedField.optional(6, "items", Types.ListType.ofOptional(7, Types.VariantType.get())),
+                NestedField.optional(8, "attributes", Types.MapType.ofOptional(9, 10, Types.StringType.get(), Types.VariantType.get())));
+
+        assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "false")))
+                .containsExactly("plain");
+        assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "true")))
+                .isEmpty();
+        assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "payload", "false")))
+                .containsExactlyInAnyOrder("payload.metadata", "payload.value");
+        assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "a-b", "false")))
+                .containsExactlyInAnyOrder("a_x2Db.metadata", "a_x2Db.value");
+        assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "nested.payload", "false")))
+                .containsExactlyInAnyOrder("nested.payload.metadata", "nested.payload.value");
+        assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "items.element", "false")))
+                .containsExactlyInAnyOrder("items.list.element.metadata", "items.list.element.value");
+        assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "attributes.value", "false")))
+                .containsExactlyInAnyOrder("attributes.key_value.value.metadata", "attributes.key_value.value.value");
+    }
+
+    private static Set<String> disabledColumns(Schema schema, Map<String, String> properties)
+    {
+        return resolveParquetDictionaryDisabledColumns(schema, convert(schema, "table"), getParquetDictionaryDisabledColumnNames(properties));
     }
 }

@@ -13,12 +13,14 @@
  */
 package io.trino.type;
 
+import io.trino.Session;
 import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.SqlNumber;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.sql.query.QueryAssertions.ExpressionAssertProvider;
-import io.trino.testing.QueryFailedException;
+import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -26,12 +28,16 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
+import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Strings.nullToEmpty;
+import static io.trino.SystemSessionProperties.COLUMNAR_PROJECTION_ENABLED;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
@@ -62,7 +68,9 @@ import static java.lang.Double.POSITIVE_INFINITY;
 import static java.lang.Double.isFinite;
 import static java.lang.Double.parseDouble;
 import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.math.RoundingMode.HALF_UP;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.offset;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -135,6 +143,11 @@ public class TestNumberOperators
             "1234",
     };
 
+    // Bound the width of each single-row DECIMAL projection to avoid oversized plans and bytecode.
+    // DECIMAL uses one wide row instead of multi-row VALUES because multi-row VALUES coerces
+    // operands across rows to a single decimal precision and scale.
+    private static final int DECIMAL_BATCH_SIZE = 24;
+
     private QueryAssertions assertions;
 
     @BeforeAll
@@ -166,32 +179,37 @@ public class TestNumberOperators
     @Test
     void testVerifyArithmeticWithBigDecimal()
     {
-        for (String left : bigDecimals) {
-            BigDecimal leftBigDecimal = new BigDecimal(left);
-            String leftExpression = "NUMBER '%s'".formatted(left);
-            for (String right : bigDecimals) {
-                BigDecimal rightBigDecimal = new BigDecimal(right);
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedArithmeticOperator.values()) {
-                    ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression);
+        for (var testedOperator : TestedArithmeticOperator.values()) {
+            List<BinaryInput> inputs = new ArrayList<>();
+            List<SqlNumber> expectedValues = new ArrayList<>();
+            for (String left : bigDecimals) {
+                BigDecimal leftBigDecimal = new BigDecimal(left);
+                String leftExpression = "NUMBER '%s'".formatted(left);
+                for (String right : bigDecimals) {
+                    BigDecimal rightBigDecimal = new BigDecimal(right);
+                    String rightExpression = "NUMBER '%s'".formatted(right);
                     BigDecimal expected;
                     try {
                         expected = testedOperator.bigDecimalReferenceImplementation.apply(leftBigDecimal, rightBigDecimal);
                     }
                     catch (ArithmeticException e) {
                         if (nullToEmpty(e.getMessage()).matches("/ by zero|Division by zero|Division undefined|BigInteger divide by zero")) {
+                            ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
+                                    .binding("l", leftExpression)
+                                    .binding("r", rightExpression);
                             assertTrinoExceptionThrownBy(operatorCall::evaluate)
                                     .hasErrorCode(DIVISION_BY_ZERO);
                             continue;
                         }
                         throw new RuntimeException("Failed to calculate expected value for %s(%s, %s)".formatted(testedOperator.name(), left, right), e);
                     }
-                    assertThat(operatorCall).as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(number(expected.stripTrailingZeros().toString()));
+                    inputs.add(new BinaryInput(left, right));
+                    expectedValues.add(number(expected.stripTrailingZeros().toString()));
                 }
             }
+
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
         }
     }
 
@@ -201,21 +219,20 @@ public class TestNumberOperators
     @Test
     void testVerifyComparisonWithBigDecimal()
     {
-        for (String left : bigDecimals) {
-            BigDecimal leftBigDecimal = new BigDecimal(left);
-            String leftExpression = "NUMBER '%s'".formatted(left);
-            for (String right : bigDecimals) {
-                BigDecimal rightBigDecimal = new BigDecimal(right);
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedComparisonOperator.values()) {
-                    boolean expected = testedOperator.bigDecimalReferenceImplementation.test(leftBigDecimal, rightBigDecimal);
-                    assertThat(assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression))
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(expected);
+        for (var testedOperator : TestedComparisonOperator.values()) {
+            List<BinaryInput> inputs = new ArrayList<>();
+            List<Boolean> expectedValues = new ArrayList<>();
+            for (String left : bigDecimals) {
+                BigDecimal leftBigDecimal = new BigDecimal(left);
+                for (String right : bigDecimals) {
+                    BigDecimal rightBigDecimal = new BigDecimal(right);
+                    inputs.add(new BinaryInput(left, right));
+                    expectedValues.add(testedOperator.bigDecimalReferenceImplementation.test(leftBigDecimal, rightBigDecimal));
                 }
             }
+
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
         }
     }
 
@@ -225,32 +242,35 @@ public class TestNumberOperators
     @Test
     void testVerifyArithmeticWithTrinoDecimal()
     {
-        for (String left : decimals) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
-            for (String right : decimals) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedArithmeticOperator.values()) {
-                    ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression);
-                    SqlDecimal expected;
-                    try {
-                        expected = (SqlDecimal) assertions.expression("l %s r".formatted(testedOperator.operator))
+        for (var testedOperator : TestedArithmeticOperator.values()) {
+            List<BinaryInput> inputs = new ArrayList<>();
+            for (String left : decimals) {
+                for (String right : decimals) {
+                    if (new BigDecimal(right).signum() == 0 && List.of("/", "%").contains(testedOperator.operator)) {
+                        ExpressionAssertProvider decimalCall = assertions.expression("l %s r".formatted(testedOperator.operator))
                                 .binding("l", "DECIMAL '%s'".formatted(left))
-                                .binding("r", "DECIMAL '%s'".formatted(right))
-                                .evaluate().value();
+                                .binding("r", "DECIMAL '%s'".formatted(right));
+                        assertTrinoExceptionThrownBy(decimalCall::evaluate)
+                                .hasErrorCode(DIVISION_BY_ZERO);
+                        ExpressionAssertProvider numberCall = assertions.expression("l %s r".formatted(testedOperator.operator))
+                                .binding("l", "NUMBER '%s'".formatted(left))
+                                .binding("r", "NUMBER '%s'".formatted(right));
+                        assertTrinoExceptionThrownBy(numberCall::evaluate)
+                                .hasErrorCode(DIVISION_BY_ZERO);
+                        continue;
                     }
-                    catch (QueryFailedException e) {
-                        if (nullToEmpty(e.getMessage()).matches("Division by zero")) {
-                            assertTrinoExceptionThrownBy(operatorCall::evaluate)
-                                    .hasErrorCode(DIVISION_BY_ZERO);
-                            continue;
-                        }
-                        throw new RuntimeException("Failed to calculate expected value for %s(%s, %s)".formatted(testedOperator.name(), left, right), e);
-                    }
-                    assertThat(operatorCall).as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(number(expected.toBigDecimal().stripTrailingZeros().toString()));
+                    inputs.add(new BinaryInput(left, right));
                 }
+            }
+
+            List<Object> expectedDecimals = evaluateDecimalBinaryOperator(testedOperator.operator, inputs);
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            for (int i = 0; i < inputs.size(); i++) {
+                BinaryInput input = inputs.get(i);
+                SqlDecimal expected = (SqlDecimal) expectedDecimals.get(i);
+                assertThat(actualValues.get(i))
+                        .as("%s(NUMBER '%s', NUMBER '%s')", testedOperator.operator, input.left(), input.right())
+                        .isEqualTo(number(expected.toBigDecimal().stripTrailingZeros().toString()));
             }
         }
     }
@@ -261,22 +281,17 @@ public class TestNumberOperators
     @Test
     void testVerifyComparisonWithTrinoDecimal()
     {
+        List<BinaryInput> inputs = new ArrayList<>();
         for (String left : decimals) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
             for (String right : decimals) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedComparisonOperator.values()) {
-                    boolean expected = (boolean) assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", "DECIMAL '%s'".formatted(left))
-                            .binding("r", "DECIMAL '%s'".formatted(right))
-                            .evaluate().value();
-                    assertThat(assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression))
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(expected);
-                }
+                inputs.add(new BinaryInput(left, right));
             }
+        }
+
+        for (var testedOperator : TestedComparisonOperator.values()) {
+            List<Object> expectedValues = evaluateDecimalBinaryOperator(testedOperator.operator, inputs);
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
         }
     }
 
@@ -286,32 +301,41 @@ public class TestNumberOperators
     @Test
     void testVerifyArithmeticWithTrinoDouble()
     {
+        List<BinaryInput> allInputs = new ArrayList<>();
         for (String left : doubles) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
             for (String right : doubles) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedArithmeticOperator.values()) {
+                allInputs.add(new BinaryInput(left, right));
+            }
+        }
+
+        for (var testedOperator : TestedArithmeticOperator.values()) {
+            List<Object> doubleResults = evaluateBinaryOperator(testedOperator.operator, allInputs, "DOUBLE");
+            List<BinaryInput> inputs = new ArrayList<>();
+            List<Double> expectedValues = new ArrayList<>();
+            for (int i = 0; i < allInputs.size(); i++) {
+                BinaryInput input = allInputs.get(i);
+                Double expected = (Double) doubleResults.get(i);
+                if (isFinite(parseDouble(input.left())) && parseDouble(input.right()) == 0.0 && List.of("/", "%").contains(testedOperator.operator) && !isFinite(expected)) {
+                    // For "Division by zero" we align with decimal semantics instead
                     ExpressionAssertProvider operatorCall = assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression);
-                    Double expected = (Double) assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", "DOUBLE '%s'".formatted(left))
-                            .binding("r", "DOUBLE '%s'".formatted(right))
-                            .evaluate().value();
-                    if (isFinite(parseDouble(left)) && parseDouble(right) == 0.0 && List.of("/", "%").contains(testedOperator.operator) && !isFinite(expected)) {
-                        // For "Division by zero" we align with decimal semantics instead
-                        assertTrinoExceptionThrownBy(operatorCall::evaluate)
-                                .hasErrorCode(DIVISION_BY_ZERO);
-                        continue;
-                    }
-                    assertThat(operatorCall)
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .satisfies(result -> {
-                                SqlNumber sqlNumber = (SqlNumber) result;
-                                assertThat(parseDouble(sqlNumber.toString()))
-                                        .isEqualTo(expected, offset(1e-4));
-                            });
+                            .binding("l", "NUMBER '%s'".formatted(input.left()))
+                            .binding("r", "NUMBER '%s'".formatted(input.right()));
+                    assertTrinoExceptionThrownBy(operatorCall::evaluate)
+                            .hasErrorCode(DIVISION_BY_ZERO);
+                    continue;
                 }
+                inputs.add(input);
+                expectedValues.add(expected);
+            }
+
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            for (int i = 0; i < inputs.size(); i++) {
+                BinaryInput input = inputs.get(i);
+                Double expected = expectedValues.get(i);
+                SqlNumber sqlNumber = (SqlNumber) actualValues.get(i);
+                assertThat(parseDouble(sqlNumber.toString()))
+                        .as("%s(NUMBER '%s', NUMBER '%s')", testedOperator.operator, input.left(), input.right())
+                        .isEqualTo(expected, offset(1e-4));
             }
         }
     }
@@ -322,24 +346,175 @@ public class TestNumberOperators
     @Test
     void testVerifyComparisonWithTrinoDouble()
     {
+        List<BinaryInput> inputs = new ArrayList<>();
         for (String left : doubles) {
-            String leftExpression = "NUMBER '%s'".formatted(left);
             for (String right : doubles) {
-                String rightExpression = "NUMBER '%s'".formatted(right);
-                for (var testedOperator : TestedComparisonOperator.values()) {
-                    boolean expected = (Boolean) assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", "DOUBLE '%s'".formatted(left))
-                            .binding("r", "DOUBLE '%s'".formatted(right))
-                            .evaluate().value();
-                    assertThat(assertions.expression("l %s r".formatted(testedOperator.operator))
-                            .binding("l", leftExpression)
-                            .binding("r", rightExpression))
-                            .as("%s(%s, %s)".formatted(testedOperator.operator, leftExpression, rightExpression))
-                            .isEqualTo(expected);
-                }
+                inputs.add(new BinaryInput(left, right));
             }
         }
+
+        for (var testedOperator : TestedComparisonOperator.values()) {
+            List<Object> expectedValues = evaluateBinaryOperator(testedOperator.operator, inputs, "DOUBLE");
+            List<Object> actualValues = evaluateBinaryOperator(testedOperator.operator, inputs, "NUMBER");
+            assertResults(testedOperator.operator, inputs, actualValues, expectedValues);
+        }
     }
+
+    private static void assertResults(String operator, List<BinaryInput> inputs, List<Object> actualValues, List<?> expectedValues)
+    {
+        for (int i = 0; i < inputs.size(); i++) {
+            BinaryInput input = inputs.get(i);
+            assertThat(actualValues.get(i))
+                    .as("%s(NUMBER '%s', NUMBER '%s')", operator, input.left(), input.right())
+                    .isEqualTo(expectedValues.get(i));
+        }
+    }
+
+    private List<Object> evaluateBinaryOperator(String operator, List<BinaryInput> inputs, String literalType)
+    {
+        String fullQuery = buildBinaryValuesQuery(operator, inputs, literalType) + "WHERE rand() >= 0";
+        String foldedQuery = buildFoldedBinaryValuesQuery(operator, inputs, literalType);
+        return evaluateInAllModes(
+                operator,
+                inputs,
+                literalType,
+                fullQuery,
+                foldedQuery,
+                result -> extractIndexedResults(result, inputs.size()));
+    }
+
+    private static String buildBinaryValuesQuery(String operator, List<BinaryInput> inputs, String literalType)
+    {
+        String rows = IntStream.range(0, inputs.size())
+                .mapToObj(i -> {
+                    BinaryInput input = inputs.get(i);
+                    return "ROW(%d, %s '%s', %s '%s')".formatted(i, literalType, input.left(), literalType, input.right());
+                })
+                .collect(joining(",\n"));
+        return """
+               SELECT idx, l %s r
+               FROM (
+                   VALUES
+                   %s
+               ) t(idx, l, r)
+               """.formatted(operator, rows);
+    }
+
+    private static String buildFoldedBinaryValuesQuery(String operator, List<BinaryInput> inputs, String literalType)
+    {
+        String rows = IntStream.range(0, inputs.size())
+                .mapToObj(i -> {
+                    BinaryInput input = inputs.get(i);
+                    return "ROW(%d, %s '%s' %s %s '%s')".formatted(i, literalType, input.left(), operator, literalType, input.right());
+                })
+                .collect(joining(",\n"));
+        return """
+               VALUES
+               %s
+               """.formatted(rows);
+    }
+
+    private static List<Object> extractIndexedResults(MaterializedResult result, int expectedSize)
+    {
+        Object[] ordered = new Object[expectedSize];
+        assertThat(result.getRowCount()).isEqualTo(expectedSize);
+        for (MaterializedRow row : result.getMaterializedRows()) {
+            ordered[(Integer) row.getField(0)] = row.getField(1);
+        }
+        List<Object> values = new ArrayList<>(expectedSize);
+        for (Object value : ordered) {
+            values.add(value);
+        }
+        return values;
+    }
+
+    private List<Object> evaluateDecimalBinaryOperator(String operator, List<BinaryInput> inputs)
+    {
+        List<Object> results = new ArrayList<>(inputs.size());
+        for (int start = 0; start < inputs.size(); start += DECIMAL_BATCH_SIZE) {
+            int end = min(start + DECIMAL_BATCH_SIZE, inputs.size());
+            List<BinaryInput> batch = inputs.subList(start, end);
+            List<String> selectItems = new ArrayList<>(batch.size());
+            List<String> values = new ArrayList<>(batch.size() * 2);
+            List<String> columns = new ArrayList<>(batch.size() * 2);
+            for (int slot = 0; slot < batch.size(); slot++) {
+                BinaryInput input = batch.get(slot);
+                selectItems.add("l%d %s r%d".formatted(slot, operator, slot));
+                values.add("DECIMAL '%s'".formatted(input.left()));
+                values.add("DECIMAL '%s'".formatted(input.right()));
+                columns.add("l" + slot);
+                columns.add("r" + slot);
+            }
+            String baseQuery =
+                    """
+                    SELECT %s
+                    FROM (
+                        VALUES ROW(%s)
+                    ) t(%s)
+                    """.formatted(
+                            String.join(", ", selectItems),
+                            String.join(", ", values),
+                            String.join(", ", columns));
+            String fullQuery = baseQuery + "WHERE rand() >= 0";
+
+            results.addAll(evaluateInAllModes(
+                    operator,
+                    batch,
+                    "DECIMAL",
+                    fullQuery,
+                    baseQuery,
+                    result -> result.getMaterializedRows().getFirst().getFields()));
+        }
+        return results;
+    }
+
+    // Mirrors QueryAssertions.ExpressionAssertProvider.evaluate: fullQuery adds "WHERE rand() >= 0"
+    // to prevent constant folding so both columnar and generated projections run, while foldedQuery
+    // exercises constant folding in the interpreter.
+    private List<Object> evaluateInAllModes(
+            String operator,
+            List<BinaryInput> inputs,
+            String literalType,
+            String fullQuery,
+            String foldedQuery,
+            Function<MaterializedResult, List<Object>> extractor)
+    {
+        Session defaultSession = assertions.getDefaultSession();
+        Session columnarSession = assertions.sessionBuilder()
+                .setSystemProperty(COLUMNAR_PROJECTION_ENABLED, "true")
+                .build();
+        Session generatedSession = assertions.sessionBuilder()
+                .setSystemProperty(COLUMNAR_PROJECTION_ENABLED, "false")
+                .build();
+
+        MaterializedResult columnarResult = assertions.getQueryRunner().execute(columnarSession, fullQuery);
+        MaterializedResult generatedResult = assertions.getQueryRunner().execute(generatedSession, fullQuery);
+        MaterializedResult foldedResult = assertions.getQueryRunner().execute(defaultSession, foldedQuery);
+
+        assertThat(generatedResult.getTypes())
+                .as("columnar vs generated type mismatch for %s %s", literalType, operator)
+                .isEqualTo(columnarResult.getTypes());
+        assertThat(foldedResult.getTypes())
+                .as("evaluation engine vs interpreter type mismatch for %s %s", literalType, operator)
+                .isEqualTo(columnarResult.getTypes());
+
+        List<Object> columnar = extractor.apply(columnarResult);
+        List<Object> generated = extractor.apply(generatedResult);
+        List<Object> folded = extractor.apply(foldedResult);
+
+        for (int i = 0; i < inputs.size(); i++) {
+            BinaryInput input = inputs.get(i);
+            assertThat(generated.get(i))
+                    .as("columnar vs generated mismatch for %s '%s' %s %s '%s'", literalType, input.left(), operator, literalType, input.right())
+                    .isEqualTo(columnar.get(i));
+            assertThat(folded.get(i))
+                    .as("evaluation engine vs interpreter mismatch for %s '%s' %s %s '%s'", literalType, input.left(), operator, literalType, input.right())
+                    .isEqualTo(columnar.get(i));
+        }
+        return columnar;
+    }
+
+    private record BinaryInput(String left, String right) {}
 
     @Test
     void testAdd()

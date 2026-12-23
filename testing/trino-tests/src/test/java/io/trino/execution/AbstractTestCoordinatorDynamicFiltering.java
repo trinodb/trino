@@ -66,6 +66,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -73,11 +74,13 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.FILTERING_SEMI_JOIN_TO_INNER;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
@@ -99,6 +102,8 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
     private static final TestingMetadata.TestingColumnHandle ORDERKEY_HANDLE = new TestingMetadata.TestingColumnHandle("orderkey", 0, BIGINT);
     private static final TestingMetadata.TestingColumnHandle SUPP_KEY_HANDLE = new TestingMetadata.TestingColumnHandle("suppkey", 2, BIGINT);
     private static final TestingMetadata.TestingColumnHandle ADDRESS_KEY_HANDLE = new TestingMetadata.TestingColumnHandle("address", 2, createVarcharType(40));
+    private static final TestingMetadata.TestingColumnHandle CHAR_NAME_HANDLE = new TestingMetadata.TestingColumnHandle("name", 1, createCharType(25));
+    private static final TestingMetadata.TestingColumnHandle VARCHAR_NAME_HANDLE = new TestingMetadata.TestingColumnHandle("name", 1, createVarcharType(25));
     private static final TestingMetadata.TestingColumnHandle SS_SOLD_SK_HANDLE = new TestingMetadata.TestingColumnHandle("ss_sold_date_sk", 0, INTEGER);
 
     private volatile Set<ColumnHandle> expectedDynamicFilterColumnsCovered;
@@ -244,6 +249,11 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
                 "SELECT * FROM store_sales JOIN tpcds.tiny.store ON store_sales.ss_sold_date_sk IS NOT DISTINCT FROM store.s_closed_date_sk AND store.s_closed_date_sk < 0",
                 Set.of(SS_SOLD_SK_HANDLE),
                 TupleDomain.withColumnDomains(ImmutableMap.of(
+                        SS_SOLD_SK_HANDLE, Domain.none(INTEGER))));
+        assertQueryDynamicFilters(
+                "SELECT * FROM store_sales JOIN tpcds.tiny.store ON store_sales.ss_sold_date_sk IS NOT DISTINCT FROM store.s_closed_date_sk AND (store.s_closed_date_sk < 0 OR store.s_closed_date_sk IS NULL)",
+                Set.of(SS_SOLD_SK_HANDLE),
+                TupleDomain.withColumnDomains(ImmutableMap.of(
                         SS_SOLD_SK_HANDLE, Domain.onlyNull(INTEGER))));
     }
 
@@ -272,6 +282,51 @@ public abstract class AbstractTestCoordinatorDynamicFiltering
                 Set.of(ADDRESS_KEY_HANDLE),
                 TupleDomain.withColumnDomains(ImmutableMap.of(
                         ADDRESS_KEY_HANDLE, multipleValues(createVarcharType(40), values))));
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinWithCharVarcharCoercion()
+    {
+        computeActual("CREATE TABLE customer_char AS SELECT custkey, CAST(name AS char(25)) name FROM tpch.tiny.customer");
+        computeActual("CREATE TABLE memory.default.customer_varchar AS SELECT custkey, name FROM tpch.tiny.customer");
+
+        List<Slice> values = computeActual("SELECT name FROM memory.default.customer_varchar WHERE custkey <= 10")
+                .getOnlyColumn()
+                .map(value -> utf8Slice((String) value))
+                .collect(toImmutableList());
+        TupleDomain<ColumnHandle> expected = TupleDomain.withColumnDomains(ImmutableMap.of(
+                CHAR_NAME_HANDLE, multipleValues(createCharType(25), values)));
+        String query = "SELECT * FROM customer_char c JOIN memory.default.customer_varchar s ON c.name = s.name AND s.custkey <= 10";
+
+        assertQueryDynamicFilters(query, Set.of(CHAR_NAME_HANDLE), expected);
+
+        Session legacyCoercion = Session.builder(getSession())
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        assertQueryDynamicFilters(legacyCoercion, query, Set.of(CHAR_NAME_HANDLE), expected);
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinVarcharProbeCharBuildLegacyCoercion()
+    {
+        computeActual("CREATE TABLE customer_varchar AS SELECT custkey, name FROM tpch.tiny.customer");
+        computeActual("CREATE TABLE memory.default.customer_char AS SELECT custkey, CAST(name AS char(25)) name FROM tpch.tiny.customer");
+
+        Session legacyCoercion = Session.builder(getSession())
+                .setSystemProperty(LEGACY_VARCHAR_TO_CHAR_COERCION, "true")
+                .build();
+        String query = "SELECT * FROM customer_varchar c JOIN memory.default.customer_char s ON c.name = s.name AND s.custkey <= 10";
+
+        // Each name becomes a range that includes the name with trailing spaces
+        TupleDomain<ColumnHandle> expected = TupleDomain.withColumnDomains(ImmutableMap.of(
+                VARCHAR_NAME_HANDLE, Domain.create(ValueSet.ofRanges(
+                        IntStream.rangeClosed(1, 10)
+                                .mapToObj("Customer#%09d"::formatted)
+                                .map(name -> range(createVarcharType(25), utf8Slice(name), true, utf8Slice(name + " ".repeat(6) + "!"), false))
+                                .collect(toImmutableList())), false)));
+        assertQueryDynamicFilters(legacyCoercion, query, Set.of(VARCHAR_NAME_HANDLE), expected);
     }
 
     @Test

@@ -59,6 +59,8 @@ public final class VarcharApproximateMostFrequent
         ApproximateMostFrequentHistogram<Slice> get();
 
         void set(ApproximateMostFrequentHistogram<Slice> value);
+
+        void addMemoryUsage(long value);
     }
 
     @InputFunction
@@ -71,11 +73,14 @@ public final class VarcharApproximateMostFrequent
                     toIntExact(buckets),
                     toIntExact(capacity),
                     StringApproximateMostFrequentStateSerializer::serializeBucket,
-                    StringApproximateMostFrequentStateSerializer::deserializeBucket);
+                    StringApproximateMostFrequentStateSerializer::deserializeBucket,
+                    StringApproximateMostFrequentStateSerializer::estimatedKeySize);
             state.set(histogram);
         }
 
+        state.addMemoryUsage(-histogram.estimatedInMemorySize());
         histogram.add(value);
+        state.addMemoryUsage(histogram.estimatedInMemorySize());
     }
 
     @CombineFunction
@@ -88,7 +93,9 @@ public final class VarcharApproximateMostFrequent
             state.set(otherHistogram);
         }
         else {
+            state.addMemoryUsage(-histogram.estimatedInMemorySize());
             histogram.merge(otherHistogram);
+            state.addMemoryUsage(histogram.estimatedInMemorySize());
         }
     }
 

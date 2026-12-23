@@ -14,10 +14,9 @@
 package io.trino.filesystem.gcs;
 
 import io.trino.testing.containers.FlociGcp;
+import org.junit.jupiter.api.AutoClose;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.TestInstance;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.io.IOException;
 import java.security.GeneralSecurityException;
@@ -25,23 +24,23 @@ import java.util.Optional;
 
 import static io.trino.testing.containers.FlociGcp.FLOCI_GCP_PROJECT_ID;
 
-@Testcontainers
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class TestGcsFileSystemFloci
         extends AbstractTestGcsFileSystem
 {
-    @Container
-    private static final FlociGcp FLOCI_GCP = new FlociGcp();
+    @AutoClose
+    private final FlociGcp flociGcp = new FlociGcp();
 
     @BeforeAll
     void setup()
             throws IOException, GeneralSecurityException
     {
+        flociGcp.start();
         TestingSigningCredentials credentials = new TestingSigningCredentials();
         GcsAuth gcsAuth = (builder, _) -> builder.setCredentials(credentials);
         initialize(
                 new GcsFileSystemConfig()
-                        .setEndpoint(Optional.of(FLOCI_GCP.getEndpoint().toString()))
+                        .setEndpoint(Optional.of(flociGcp.getEndpoint().toString()))
                         .setProjectId(FLOCI_GCP_PROJECT_ID),
                 gcsAuth);
     }

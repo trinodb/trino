@@ -26,7 +26,7 @@ import java.sql.Statement;
  * Abstract base class for PostgreSQL product test environments.
  * <p>
  * This allows tests to be written against the common interface and run
- * in multiple PostgreSQL environment variants (basic, spooling, etc.).
+ * in multiple PostgreSQL environment variants (basic, secrets provider, etc.).
  */
 public abstract class PostgresqlEnvironment
         extends ProductTestEnvironment

@@ -25,6 +25,7 @@ import io.trino.execution.buffer.OutputBufferInfo;
 import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PageDeserializer;
+import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.BucketPartitionFunction;
@@ -116,16 +117,23 @@ public class TestPagePartitionerPool
         // second split makes the split partitioner buffer full so the split is flushed
         processSplitsConcurrently(factory, memoryContext, split);
         assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(1);
-        // The flushed partitioner retains its page builder for reuse.
         long flushedPartitionerBytes = memoryContext.getBytes();
-        assertThat(flushedPartitionerBytes).isGreaterThan(unusedPartitionerBytes);
-        assertThat(bufferedPartitionerBytes).isGreaterThanOrEqualTo(flushedPartitionerBytes + split.getSizeInBytes());
+        // The serializer keeps a page buffer sized for the flushed page, which holds the rows of both splits.
+        PageSerializer serializer = createTestingPagesSerdeFactory().createSerializer(Optional.empty());
+        long unusedSerializerBytes = serializer.getRetainedSizeInBytes();
+        serializer.serialize(new Page(createLongsBlock(1, 1)));
+        long serializerPageBufferBytes = serializer.getRetainedSizeInBytes() - unusedSerializerBytes;
+        // The flushed partitioner retains its page builder for reuse.
+        assertThat(flushedPartitionerBytes).isGreaterThan(unusedPartitionerBytes + serializerPageBufferBytes);
+        // The flushed rows are released.
+        assertThat(bufferedPartitionerBytes + serializerPageBufferBytes).isGreaterThanOrEqualTo(flushedPartitionerBytes + split.getSizeInBytes());
 
         // One partitioner is reused and one is new. Neither flushes after a single split.
         long retainedBeforeInput = processSplitsConcurrently(factory, memoryContext, split, split);
         assertThat(retainedBeforeInput).isEqualTo(flushedPartitionerBytes + unusedPartitionerBytes);
         assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(1);
-        assertThat(memoryContext.getBytes()).isGreaterThanOrEqualTo(2 * (flushedPartitionerBytes + split.getSizeInBytes()));
+        // Only the reused partitioner's serializer keeps a page buffer.
+        assertThat(memoryContext.getBytes() + serializerPageBufferBytes).isGreaterThanOrEqualTo(2 * (flushedPartitionerBytes + split.getSizeInBytes()));
 
         // another pair of splits should flush both buffers
         processSplitsConcurrently(factory, memoryContext, split, split);

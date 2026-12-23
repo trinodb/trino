@@ -32,6 +32,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static io.trino.testing.containers.environment.QueryRetry.executeWithRetry;
 import static io.trino.tests.product.iceberg.IcebergCatalogPropertiesBuilder.icebergCatalog;
@@ -53,8 +54,6 @@ import static io.trino.tests.product.utils.DownloadedJars.downloadedJar;
  *   <li>Spark uses "iceberg_test" catalog</li>
  *   <li>Both share the same Hive Metastore, enabling cross-engine table access</li>
  * </ul>
- * <p>
- * This environment supports approximately 100 Spark/Iceberg compatibility tests.
  */
 public class SparkIcebergEnvironment
         extends ProductTestEnvironment
@@ -90,27 +89,23 @@ public class SparkIcebergEnvironment
 
         network = Network.newNetwork();
 
-        // Start Hadoop first (provides HDFS and HMS)
+        // Start Hadoop (HDFS and HMS) and Floci in parallel
         hadoop = new HadoopContainer()
                 .withNetwork(network)
                 .withNetworkAliases(HadoopContainer.HOST_NAME);
-        hadoop.start();
-
         floci = new Floci()
                 .withNetwork(network)
                 .withNetworkAliases(FLOCI_HOST_NAME);
-        floci.start();
+        CompletableFuture.allOf(CompletableFuture.runAsync(hadoop::start), CompletableFuture.runAsync(floci::start)).join();
 
-        // Start Spark (depends on Hadoop for HMS)
+        // Start Spark and Trino in parallel (both depend on Hadoop and Floci)
         spark = new SparkIcebergContainer()
                 .withNetwork(network)
                 .withNetworkAliases(SparkIcebergContainer.HOST_NAME)
                 .withIcebergSparkRuntime(findIcebergSparkRuntimeJar(), findIcebergAwsBundleJar(), ICEBERG_VERSION)
                 .withAwsKmsEncryption(FLOCI_ENDPOINT);
         spark.dependsOn(hadoop, floci);
-        spark.start();
 
-        // Start Trino with Iceberg and Hive connectors
         trino = TrinoProductTestContainer.builder()
                 .withNetwork(network)
                 .withHdfsConfiguration(hadoop.getHdfsClientSiteXml())
@@ -130,7 +125,7 @@ public class SparkIcebergEnvironment
                         "fs.hadoop.enabled", "true",
                         "hive.config.resources", "/etc/trino/hdfs-site.xml"))
                 .build();
-        TrinoProductTestContainer.startAndWait(trino);
+        CompletableFuture.allOf(CompletableFuture.runAsync(spark::start), CompletableFuture.runAsync(() -> TrinoProductTestContainer.startAndWait(trino))).join();
     }
 
     // Spark JDBC methods
@@ -334,23 +329,6 @@ public class SparkIcebergEnvironment
                 .getOnlyValue();
     }
 
-    /**
-     * Gets the filename of the latest metadata file for an Iceberg table.
-     *
-     * @param catalog the catalog name
-     * @param schema the schema name
-     * @param tableName the table name
-     * @return the latest metadata filename
-     */
-    public String getLatestMetadataFilename(String catalog, String schema, String tableName)
-    {
-        return (String) executeTrino(
-                ("SELECT substring(file, strpos(file, '/', -1) + 1) " +
-                        "FROM %s.%s.\"%s$metadata_log_entries\" " +
-                        "ORDER BY timestamp DESC LIMIT 1").formatted(catalog, schema, tableName))
-                .getOnlyValue();
-    }
-
     private static Path findIcebergSparkRuntimeJar()
     {
         return downloadedJar("iceberg-spark-runtime.jar");
@@ -359,16 +337,5 @@ public class SparkIcebergEnvironment
     private static Path findIcebergAwsBundleJar()
     {
         return downloadedJar("iceberg-aws-bundle.jar");
-    }
-
-    /**
-     * Strips the namenode URI from an HDFS path, returning just the path component.
-     *
-     * @param location the full HDFS URI (e.g., "hdfs://namenode:9000/path/to/table")
-     * @return just the path (e.g., "/path/to/table")
-     */
-    public static String stripNamenodeURI(String location)
-    {
-        return URI.create(location).getPath();
     }
 }

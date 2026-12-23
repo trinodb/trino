@@ -19,6 +19,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import jakarta.annotation.Nullable;
 
+import java.util.Collection;
 import java.util.function.Predicate;
 
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -74,6 +75,15 @@ public final class TypeUtils
         return blockBuilder.buildValueBlock();
     }
 
+    public static ValueBlock writeNativeValues(Type type, Collection<?> values)
+    {
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, values.size());
+        for (Object value : values) {
+            writeNativeValue(type, blockBuilder, value);
+        }
+        return blockBuilder.buildValueBlock();
+    }
+
     /**
      * Write a native value object to the current entry of {@code blockBuilder}.
      */
@@ -119,6 +129,16 @@ public final class TypeUtils
     }
 
     /**
+     * Returns whether {@code type} is an array, map or row, whose values are composed of
+     * values of other types. Types whose values are opaque to the type system, such as JSON
+     * and VARIANT, are not structural.
+     */
+    public static boolean isStructural(Type type)
+    {
+        return type instanceof ArrayType || type instanceof MapType || type instanceof RowType;
+    }
+
+    /**
      * Returns whether values of {@code type} are equal exactly when their {@code long} representations
      * are equal, and are ordered like their {@code long} representations. Such values can be compared,
      * hashed and sorted directly as {@code long}, instead of going through the type specific operators.
@@ -148,6 +168,26 @@ public final class TypeUtils
         }
         if (type == NUMBER) {
             return ((TrinoNumber) value).isNaN();
+        }
+        return false;
+    }
+
+    public static boolean isFloatingPointNaN(Type type, Block block, int position)
+    {
+        requireNonNull(type, "type is null");
+        requireNonNull(block, "block is null");
+
+        if (block.isNull(position)) {
+            return false;
+        }
+        if (type == REAL) {
+            return Float.isNaN(REAL.getFloat(block, position));
+        }
+        if (type == DOUBLE) {
+            return Double.isNaN(DOUBLE.getDouble(block, position));
+        }
+        if (type == NUMBER) {
+            return ((TrinoNumber) NUMBER.getObject(block, position)).isNaN();
         }
         return false;
     }

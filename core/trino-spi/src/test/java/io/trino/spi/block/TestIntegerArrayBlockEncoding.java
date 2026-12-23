@@ -18,9 +18,11 @@ import io.airlift.slice.Slices;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Random;
 
 import static io.trino.spi.block.Bitmap.compactBitmap;
+import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.IntArrayBlockEncoding.compactIntsWithNulls;
 import static io.trino.spi.block.IntArrayBlockEncoding.compactIntsWithNullsVectorized;
@@ -28,6 +30,8 @@ import static io.trino.spi.block.IntArrayBlockEncoding.expandIntsWithNulls;
 import static io.trino.spi.block.IntArrayBlockEncoding.expandIntsWithNullsVectorized;
 import static io.trino.spi.block.TestEncoderUtil.assertBlockEquals;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestIntegerArrayBlockEncoding
         extends BaseBlockEncodingTest<Integer>
@@ -67,9 +71,30 @@ final class TestIntegerArrayBlockEncoding
                     assertBlockEquals(INTEGER, actualBlock, expectedBlock);
 
                     byte[] vectorizedCompactedValues = compactIntsVectorized(values, validity, offset, length);
+                    assertThat(vectorizedCompactedValues).isEqualTo(compactedValues);
                     IntArrayBlock vectorizedActualBlock = expandIntsWithNullsVectorized(Slices.wrappedBuffer(vectorizedCompactedValues).getInput(), length, compactedValidity);
                     assertBlockEquals(INTEGER, vectorizedActualBlock, expectedBlock);
                 }
+            }
+        }
+    }
+
+    @Test
+    void testExpandIntsWithNullsRejectsMismatchedNonNullCount()
+    {
+        int length = 530;
+        for (long[] validity : TestEncoderUtil.getValidityArrays(length)) {
+            if (!hasSetBit(validity, 0, length) || !hasUnsetBit(validity, 0, length)) {
+                continue;
+            }
+            int nonNullCount = Arrays.stream(validity).mapToInt(Long::bitCount).sum();
+            for (int count : new int[] {nonNullCount - 1, nonNullCount + 1}) {
+                DynamicSliceOutput out = new DynamicSliceOutput(Integer.BYTES + count * Integer.BYTES);
+                out.writeInt(count);
+                out.writeInts(randomInts(count));
+                assertThatThrownBy(() -> expandIntsWithNulls(out.slice().getInput(), length, validity))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessage("nonNullPositionCount must match the number of non-null positions, found: " + count);
             }
         }
     }

@@ -24,11 +24,11 @@ import io.trino.execution.QueryManager;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.tests.tpch.TpchQueryRunner;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.Execution;
 
 import static io.trino.SystemSessionProperties.REQUIRED_WORKERS_COUNT;
 import static io.trino.SystemSessionProperties.REQUIRED_WORKERS_MAX_WAIT_TIME;
@@ -40,11 +40,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Fail.fail;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-// run single threaded to avoid creating multiple query runners at once
+// run methods sequentially to avoid creating multiple query runners at once
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestMinWorkerRequirement
 {
     @Test

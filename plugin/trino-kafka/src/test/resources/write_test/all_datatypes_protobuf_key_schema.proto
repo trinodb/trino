@@ -1,0 +1,5 @@
+syntax = "proto3";
+
+message schema {
+  int64 kafka_key = 1;
+}

@@ -15,23 +15,49 @@ package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.XxHash64;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.Page;
+import io.trino.spi.Plugin;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.BlockBuilderStatus;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.IntArrayBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.FlatFixed;
+import io.trino.spi.function.FlatFixedOffset;
+import io.trino.spi.function.FlatVariableOffset;
+import io.trino.spi.function.FlatVariableWidth;
+import io.trino.spi.function.OperatorType;
+import io.trino.spi.function.ScalarOperator;
+import io.trino.spi.type.AbstractIntType;
+import io.trino.spi.type.AbstractLongType;
+import io.trino.spi.type.AbstractType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeDescriptor;
+import io.trino.spi.type.TypeOperatorDeclaration;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
@@ -48,13 +74,24 @@ import static io.trino.block.BlockAssertions.createLongDecimalsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
+import static io.trino.spi.function.OperatorType.EQUAL;
+import static io.trino.spi.function.OperatorType.HASH_CODE;
+import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
+import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.supportsRawRead;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static java.lang.invoke.MethodHandles.lookup;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestColumnarFilterCompiler
@@ -309,6 +346,44 @@ public class TestColumnarFilterCompiler
         assertThat(second.toString()).contains("77").doesNotContain("42");
     }
 
+    @Test
+    public void testBlockSubtypesAssumedByGeneratedFilters()
+    {
+        // generated loops treat any block that is neither a value block nor a dictionary as RLE
+        assertThat(Block.class.getPermittedSubclasses())
+                .containsExactlyInAnyOrder(ValueBlock.class, DictionaryBlock.class, RunLengthEncodedBlock.class);
+    }
+
+    @Test
+    public void testRawReadsLimitedToBuiltInTypes()
+    {
+        assertThat(supportsRawRead(INTEGER)).isTrue();
+        assertThat(supportsRawRead(new PluginIntegerType())).isFalse();
+    }
+
+    @Test
+    public void testPluginTypeReadThroughTypeOperators()
+    {
+        PluginUnsignedIntegerType type = new PluginUnsignedIntegerType();
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(new Plugin()
+        {
+            @Override
+            public Iterable<Type> getTypes()
+            {
+                return ImmutableList.of(type);
+            }
+        });
+        ColumnarFilterCompiler compiler = functionResolution.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(type, "$col_0"), 0);
+        Reference column = new Reference(type, "$col_0");
+        // stored -1 and -2 decode to 4294967295 and 4294967294
+        Block block = new IntArrayBlock(5, Optional.of(new long[] {0b10111}), new int[] {1, -1, 7, -2, 4});
+
+        Expression lessThan = IrExpressions.comparison(functionResolution.getMetadata(), CHAR_VARCHAR_COERCION, LESS_THAN, column, new Constant(type, 5L));
+        assertMatchCount(compiler.generateFilter(CHAR_VARCHAR_COERCION, lessThan, layout).orElseThrow().get(), block, 2);
+        assertMatchCount(compiler.generateFilter(CHAR_VARCHAR_COERCION, inExpression(type, 4294967295L, 7L), layout).orElseThrow().get(), block, 2);
+    }
+
     private static int filterGreaterThan(ColumnarFilterCompiler compiler, Map<Symbol, Integer> layout, long value)
     {
         Expression expression = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, value));
@@ -348,5 +423,162 @@ public class TestColumnarFilterCompiler
         assertThat(filter.filterPositionsRange(SESSION, output, 0, positionCount, page)).isEqualTo(expected);
         int[] activePositions = IntStream.range(0, positionCount).toArray();
         assertThat(filter.filterPositionsList(SESSION, output, activePositions, 0, positionCount, page)).isEqualTo(expected);
+    }
+
+    private static final class PluginIntegerType
+            extends AbstractIntType
+    {
+        private PluginIntegerType()
+        {
+            super(new TypeDescriptor("plugin_integer"));
+        }
+
+        @Override
+        public Object getObjectValue(Block block, int position)
+        {
+            if (block.isNull(position)) {
+                return null;
+            }
+            return getInt(block, position);
+        }
+    }
+
+    private static final class PluginUnsignedIntegerType
+            extends AbstractType
+            implements FixedWidthType
+    {
+        private static final TypeOperatorDeclaration TYPE_OPERATOR_DECLARATION = extractOperatorDeclaration(PluginUnsignedIntegerType.class, lookup(), long.class);
+        private static final VarHandle INT_HANDLE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+
+        private PluginUnsignedIntegerType()
+        {
+            super(new TypeDescriptor("plugin_unsigned_integer"), long.class, IntArrayBlock.class);
+        }
+
+        @Override
+        public int getFixedSize()
+        {
+            return Integer.BYTES;
+        }
+
+        @Override
+        public int getFlatFixedSize()
+        {
+            return Integer.BYTES;
+        }
+
+        @Override
+        public boolean isComparable()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean isOrderable()
+        {
+            return true;
+        }
+
+        @Override
+        public TypeOperatorDeclaration getTypeOperatorDeclaration(TypeOperators typeOperators)
+        {
+            return TYPE_OPERATOR_DECLARATION;
+        }
+
+        @Override
+        public Object getObjectValue(Block block, int position)
+        {
+            if (block.isNull(position)) {
+                return null;
+            }
+            return getLong(block, position);
+        }
+
+        @Override
+        public long getLong(Block block, int position)
+        {
+            return read((IntArrayBlock) block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
+        }
+
+        @Override
+        public void writeLong(BlockBuilder blockBuilder, long value)
+        {
+            ((IntArrayBlockBuilder) blockBuilder).writeInt((int) value);
+        }
+
+        @Override
+        public BlockBuilder createBlockBuilder(BlockBuilderStatus blockBuilderStatus, int expectedEntries)
+        {
+            return new IntArrayBlockBuilder(blockBuilderStatus, expectedEntries);
+        }
+
+        @Override
+        public BlockBuilder createFixedSizeBlockBuilder(int positionCount)
+        {
+            return new IntArrayBlockBuilder(null, positionCount);
+        }
+
+        @ScalarOperator(READ_VALUE)
+        private static long read(@BlockPosition IntArrayBlock block, @BlockIndex int position)
+        {
+            return Integer.toUnsignedLong(block.getInt(position));
+        }
+
+        @ScalarOperator(READ_VALUE)
+        private static long readFlat(
+                @FlatFixed byte[] fixedSizeSlice,
+                @FlatFixedOffset int fixedSizeOffset,
+                @FlatVariableWidth byte[] unusedVariableSizeSlice,
+                @FlatVariableOffset int unusedVariableSizeOffset)
+        {
+            return Integer.toUnsignedLong((int) INT_HANDLE.get(fixedSizeSlice, fixedSizeOffset));
+        }
+
+        @ScalarOperator(READ_VALUE)
+        private static void writeFlat(
+                long value,
+                @FlatFixed byte[] fixedSizeSlice,
+                @FlatFixedOffset int fixedSizeOffset,
+                @FlatVariableWidth byte[] unusedVariableSizeSlice,
+                @FlatVariableOffset int unusedVariableSizeOffset)
+        {
+            INT_HANDLE.set(fixedSizeSlice, fixedSizeOffset, (int) value);
+        }
+
+        @ScalarOperator(EQUAL)
+        private static boolean equalOperator(long left, long right)
+        {
+            return left == right;
+        }
+
+        @ScalarOperator(HASH_CODE)
+        private static long hashCodeOperator(long value)
+        {
+            return AbstractLongType.hash(value);
+        }
+
+        @ScalarOperator(XX_HASH_64)
+        private static long xxHash64Operator(long value)
+        {
+            return XxHash64.hash(value);
+        }
+
+        @ScalarOperator(COMPARISON_UNORDERED_LAST)
+        private static long comparisonOperator(long left, long right)
+        {
+            return Long.compare(left, right);
+        }
+
+        @ScalarOperator(OperatorType.LESS_THAN)
+        private static boolean lessThanOperator(long left, long right)
+        {
+            return left < right;
+        }
+
+        @ScalarOperator(LESS_THAN_OR_EQUAL)
+        private static boolean lessThanOrEqualOperator(long left, long right)
+        {
+            return left <= right;
+        }
     }
 }

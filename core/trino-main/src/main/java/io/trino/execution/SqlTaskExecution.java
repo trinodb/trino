@@ -41,6 +41,7 @@ import io.trino.operator.DriverFactory;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.TaskContext;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
@@ -176,7 +177,9 @@ public class SqlTaskExecution
             // don't register the task if it is already completed (most likely failed during planning above)
             if (taskStateMachine.getState().isTerminatingOrDone()) {
                 taskHandle = null;
-                driverFactories.forEach(DriverFactory::noMoreDrivers);
+                try (var closer = UncheckedCloser.create()) {
+                    registerPipelineCleanup(closer, driverFactories, driverAndTaskTerminationTracker);
+                }
             }
             else {
                 List<PipelineContext> leafPipelineContexts = this.driverRunnerFactoriesWithSplitLifeCycle.values().stream()
@@ -199,18 +202,16 @@ public class SqlTaskExecution
     public synchronized void start()
     {
         try (SetThreadName _ = new SetThreadName("Task-" + getTaskId())) {
-            // Signal immediate termination complete if task termination has started
-            if (taskStateMachine.getState().isTerminating()) {
-                taskStateMachine.terminationComplete();
+            // Pipeline cleanup completes termination of a terminating task; a done task has nothing to schedule
+            if (taskHandle == null || taskStateMachine.getState().isTerminatingOrDone()) {
+                return;
             }
-            else if (taskHandle != null) {
-                // The scheduleDriversForTaskLifeCycle method calls enqueueDriverSplitRunner, which registers a callback with access to this object.
-                // The call back is accessed from another thread, so this code cannot be placed in the constructor. This must also happen before outputBuffer
-                // callbacks are registered to prevent a task completion check before task lifecycle splits are created
-                scheduleDriversForTaskLifeCycle();
-                // Output buffer state change listener callback must not run in the constructor to avoid leaking a reference to "this" across to another thread
-                outputBuffer.addStateChangeListener(new CheckTaskCompletionOnBufferFinish(SqlTaskExecution.this));
-            }
+            // The scheduleDriversForTaskLifeCycle method calls enqueueDriverSplitRunner, which registers a callback with access to this object.
+            // The call back is accessed from another thread, so this code cannot be placed in the constructor. This must also happen before outputBuffer
+            // callbacks are registered to prevent a task completion check before task lifecycle splits are created
+            scheduleDriversForTaskLifeCycle();
+            // Output buffer state change listener callback must not run in the constructor to avoid leaking a reference to "this" across to another thread
+            outputBuffer.addStateChangeListener(new CheckTaskCompletionOnBufferFinish(SqlTaskExecution.this));
         }
     }
 
@@ -232,20 +233,27 @@ public class SqlTaskExecution
                 getMaxDriversPerTask(taskContext.getSession()),
                 taskMemory);
         taskStateMachine.addStateChangeListener(state -> {
-            if (state.isTerminatingOrDone()) {
-                if (!taskHandle.isDestroyed()) {
-                    taskExecutor.removeTask(taskHandle);
-                    for (DriverFactory factory : driverFactories) {
-                        factory.noMoreDrivers();
-                    }
-                }
-                // Need to re-check the live driver count since termination may have occurred without any running
-                if (state.isTerminating()) {
-                    driverAndTaskTerminationTracker.checkTaskTermination();
-                }
+            if (!state.isTerminatingOrDone()) {
+                return;
+            }
+            // Every cleanup step runs even if an earlier one fails. Removing the task from the executor is registered last,
+            // so it runs first
+            try (var closer = UncheckedCloser.create()) {
+                registerPipelineCleanup(closer, driverFactories, driverAndTaskTerminationTracker);
+                closer.register(() -> taskExecutor.removeTask(taskHandle));
             }
         });
         return taskHandle;
+    }
+
+    private static void registerPipelineCleanup(UncheckedCloser closer, List<DriverFactory> driverFactories, DriverAndTaskTerminationTracker driverAndTaskTerminationTracker)
+    {
+        // The closer runs steps in reverse, so register completion first to run it after every pipeline has had its chance to close,
+        // and the factories in reverse to close them in plan order
+        closer.register(driverAndTaskTerminationTracker::pipelineCleanupComplete);
+        for (DriverFactory driverFactory : driverFactories.reversed()) {
+            closer.register(driverFactory::noMoreDrivers);
+        }
     }
 
     private static final QueryContextVisitor<Void, Long> LEAF_DRIVER_BYTES = new TraversingQueryContextVisitor<>()
@@ -525,14 +533,14 @@ public class SqlTaskExecution
         return noMoreSplits.build();
     }
 
-    private synchronized void checkTaskCompletion()
+    synchronized void checkTaskCompletion()
     {
         TaskState taskState = taskStateMachine.getState();
         if (taskState.isDone()) {
             return;
         }
 
-        // have all drivers finished terminating?
+        // have all drivers exited and has pipeline cleanup finished?
         if (taskState.isTerminating()) {
             driverAndTaskTerminationTracker.checkTaskTermination();
             return;
@@ -988,6 +996,9 @@ public class SqlTaskExecution
     {
         private final TaskStateMachine taskStateMachine;
         private final AtomicLong liveCreatedDrivers = new AtomicLong();
+        // Volatile, so a thread setting this and then reading the live driver count, and a thread
+        // updating the count and then reading this, cannot both miss the other's write
+        private volatile boolean pipelineCleanupComplete;
 
         private DriverAndTaskTerminationTracker(TaskStateMachine taskStateMachine)
         {
@@ -1018,9 +1029,16 @@ public class SqlTaskExecution
             return liveCreatedDrivers.get();
         }
 
+        public void pipelineCleanupComplete()
+        {
+            pipelineCleanupComplete = true;
+            checkTaskTermination();
+        }
+
         public void checkTaskTermination()
         {
-            if (taskStateMachine.getState().isTerminating()) {
+            // Pipelines hold task memory until they are closed, so termination must wait until every pipeline has had its chance to close
+            if (pipelineCleanupComplete && taskStateMachine.getState().isTerminating()) {
                 long liveCreatedDrivers = this.liveCreatedDrivers.get();
                 // Allow unexpectedly negative values to complete task termination to avoid having stuck tasks, but
                 // throw an exception afterwards to avoid masking bugs

@@ -76,9 +76,7 @@ class HashDistributionSplitAssigner
             FaultTolerantPartitioningScheme sourcePartitioningScheme,
             Map<PlanNodeId, OutputDataSizeEstimate> sourceDataSizeEstimates,
             PlanFragment fragment,
-            long targetPartitionSizeInBytes,
-            int targetMinTaskCount,
-            int targetMaxTaskCount)
+            TaskSizing.Hash sizing)
     {
         if (fragment.getPartitioning().isScaleWriters()) {
             verify(fragment.getPartitionedSources().isEmpty() && fragment.getRemoteSourceNodes().size() == 1,
@@ -94,9 +92,7 @@ class HashDistributionSplitAssigner
                         sourcePartitioningScheme,
                         partitionedSources,
                         sourceDataSizeEstimates,
-                        targetPartitionSizeInBytes,
-                        targetMinTaskCount,
-                        targetMaxTaskCount,
+                        sizing,
                         _ -> fragment.getPartitioning().isScaleWriters(),
                         // never merge partitions for table write to avoid running into the maximum writers limit per task
                         !isWriteFragment(fragment)));
@@ -214,9 +210,7 @@ class HashDistributionSplitAssigner
             FaultTolerantPartitioningScheme sourcePartitioningScheme,
             Set<PlanNodeId> partitionedSources,
             Map<PlanNodeId, OutputDataSizeEstimate> sourceDataSizeEstimates,
-            long targetPartitionSizeInBytes,
-            int targetMinTaskCount,
-            int targetMaxTaskCount,
+            TaskSizing.Hash sizing,
             Predicate<PlanNodeId> canSplit,
             boolean canMerge)
     {
@@ -236,20 +230,7 @@ class HashDistributionSplitAssigner
                 .collect(toImmutableList());
         OutputDataSizeEstimate mergedEstimate = OutputDataSizeEstimate.merge(partitionedSourcesEstimates);
 
-        // adjust targetPartitionSizeInBytes based on total input bytes
-        if (targetMaxTaskCount != Integer.MAX_VALUE || targetMinTaskCount != 0) {
-            long totalBytes = mergedEstimate.getTotalSizeInBytes();
-
-            if (totalBytes / targetPartitionSizeInBytes > targetMaxTaskCount) {
-                // targetMaxTaskCount is only used to adjust targetPartitionSizeInBytes to avoid excessive number
-                // of tasks; actual number of tasks depend on the data size distribution and may exceed its value
-                targetPartitionSizeInBytes = (totalBytes + targetMaxTaskCount - 1) / targetMaxTaskCount;
-            }
-
-            if (totalBytes / targetPartitionSizeInBytes < targetMinTaskCount) {
-                targetPartitionSizeInBytes = Math.max(totalBytes / targetMinTaskCount, 1);
-            }
-        }
+        long targetPartitionSizeInBytes = sizing.effectiveTargetSizeInBytes(mergedEstimate::getTotalSizeInBytes);
 
         ImmutableMap.Builder<Integer, TaskPartition> result = ImmutableMap.builder();
         PriorityQueue<PartitionAssignment> assignments = new PriorityQueue<>();

@@ -27,6 +27,9 @@ import io.trino.spi.NodeVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.io.IOException;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.util.Map;
 import java.util.Optional;
@@ -34,15 +37,25 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.net.MediaType.JSON_UTF_8;
+import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpStatus.OK;
 import static io.trino.node.NodeState.ACTIVE;
+import static io.trino.node.NodeState.DRAINED;
+import static io.trino.node.NodeState.DRAINING;
+import static io.trino.node.NodeState.GONE;
 import static io.trino.node.NodeState.INACTIVE;
+import static io.trino.node.NodeState.INVALID;
+import static io.trino.node.NodeState.SHUTTING_DOWN;
 import static io.trino.node.RemoteNodeState.UNKNOWN_INSTANCE_ID;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -50,6 +63,7 @@ class TestCoordinatorNodeManager
 {
     private static final JsonCodec<ServerInfo> SERVER_INFO_JSON_CODEC = JsonCodec.jsonCodec(ServerInfo.class);
     private static final String EXPECTED_ENVIRONMENT = "test_1";
+    private static final Duration GONE_HOST_RETENTION = new Duration(1, MINUTES);
 
     private final Set<InternalNode> activeNodes;
     private final Set<InternalNode> inactiveNodes;
@@ -96,10 +110,7 @@ class TestCoordinatorNodeManager
             if (serverInfo == null) {
                 throw new IllegalArgumentException("Unknown host: " + input.getUri().getHost());
             }
-            return new TestingResponse(
-                    OK,
-                    ImmutableListMultimap.of(CONTENT_TYPE, JSON_UTF_8.toString()),
-                    SERVER_INFO_JSON_CODEC.toJsonBytes(serverInfo));
+            return serverInfoResponse(serverInfo);
         });
     }
 
@@ -112,6 +123,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
+                GONE_HOST_RETENTION,
                 new TestingTicker());
         try {
             AllNodes allNodes = manager.getAllNodes();
@@ -158,6 +170,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
+                GONE_HOST_RETENTION,
                 new TestingTicker());
         try {
             assertThat(manager.getCoordinators()).isEqualTo(ImmutableSet.of(coordinator));
@@ -182,6 +195,7 @@ class TestCoordinatorNodeManager
                 () -> ACTIVE,
                 EXPECTED_ENVIRONMENT,
                 testHttpClient,
+                GONE_HOST_RETENTION,
                 testingTicker);
         try {
             BlockingQueue<AllNodes> notifications = new ArrayBlockingQueue<>(100);
@@ -201,7 +215,7 @@ class TestCoordinatorNodeManager
             assertThat(allNodes.activeCoordinators()).isEqualTo(ImmutableSet.of(coordinator));
 
             // only announce current node and inactive nodes
-            // node manager tracks all nodes until they have not been seen for a while
+            // node manager keeps an unlisted node for 30 seconds, unless it is drained or invalid
             testingTicker.increment(30, SECONDS);
             selector.announceNodes(ImmutableSet.of(currentNode), inactiveNodes);
             manager.refreshNodes(true);
@@ -213,6 +227,297 @@ class TestCoordinatorNodeManager
         finally {
             manager.stop();
         }
+    }
+
+    @Test
+    void testMarksOnlyNodesRefusingConnectionsAsGone()
+    {
+        InternalNode node = new InternalNode("failing", "failing-instance", URI.create("https://192.0.6.1"), currentNode.getNodeVersion(), false);
+        AtomicReference<IOException> probeFailure = new AtomicReference<>();
+        TestingHttpClient httpClient = new TestingHttpClient(_ -> {
+            IOException failure = probeFailure.get();
+            if (failure != null) {
+                throw failure;
+            }
+            return serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT));
+        });
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                () -> ImmutableSet.of(node.getInternalUri()),
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                GONE_HOST_RETENTION,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+
+            probeFailure.set(new SocketTimeoutException("Read timed out"));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().inactiveNodes()).containsExactly(node);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+
+            probeFailure.set(new ConnectException("Connection refused"));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().inactiveNodes()).isEmpty();
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // A subsequent timeout keeps the node GONE until a process answers again
+            probeFailure.set(new SocketTimeoutException("Read timed out"));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().inactiveNodes()).isEmpty();
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            probeFailure.set(null);
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, node);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
+    @Test
+    void testRemovesOnlyDrainedAndInvalidNodesOnceUnlisted()
+    {
+        ImmutableMap.Builder<NodeState, InternalNode> nodesBuilder = ImmutableMap.builder();
+        ImmutableMap.Builder<String, InternalNode> nodesByHostBuilder = ImmutableMap.builder();
+        Map<String, NodeState> simulatedStates = new ConcurrentHashMap<>();
+        NodeVersion version = currentNode.getNodeVersion();
+        for (NodeState state : NodeState.values()) {
+            URI uri = URI.create("https://192.0.5." + (state.ordinal() + 1));
+            InternalNode node = new InternalNode(state.name(), state.name() + "-instance", uri, version, false);
+            nodesBuilder.put(state, node);
+            nodesByHostBuilder.put(uri.getHost(), node);
+            simulatedStates.put(uri.getHost(), state);
+        }
+        InternalNode listedDrainedNode = new InternalNode("listed-drained", "listed-drained-instance", URI.create("https://192.0.5.100"), version, false);
+        nodesByHostBuilder.put(listedDrainedNode.getInternalUri().getHost(), listedDrainedNode);
+        simulatedStates.put(listedDrainedNode.getInternalUri().getHost(), DRAINED);
+        Map<NodeState, InternalNode> nodes = nodesBuilder.buildOrThrow();
+        Map<String, InternalNode> nodesByHost = nodesByHostBuilder.buildOrThrow();
+        InternalNode inactiveNode = nodes.get(INACTIVE);
+        InternalNode goneNode = nodes.get(GONE);
+        // workers never report INACTIVE or GONE, so these nodes are active until their probes fail
+        simulatedStates.put(inactiveNode.getInternalUri().getHost(), ACTIVE);
+        simulatedStates.put(goneNode.getInternalUri().getHost(), ACTIVE);
+        TestingHttpClient httpClient = new TestingHttpClient(request -> {
+            String host = request.getUri().getHost();
+            InternalNode node = nodesByHost.get(host);
+            NodeState simulatedState = simulatedStates.get(host);
+            return switch (simulatedState) {
+                case INACTIVE -> throw new SocketTimeoutException("Read timed out");
+                case GONE -> throw new ConnectException("Connection refused");
+                case INVALID -> serverInfoResponse(toServerInfo(node, ACTIVE, "bad_environment"));
+                case ACTIVE, DRAINING, DRAINED, SHUTTING_DOWN -> serverInfoResponse(toServerInfo(node, simulatedState, EXPECTED_ENVIRONMENT));
+            };
+        });
+        AtomicReference<Set<URI>> listedNodes = new AtomicReference<>(nodesByHost.values().stream()
+                .map(InternalNode::getInternalUri)
+                .collect(toImmutableSet()));
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                listedNodes::get,
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                GONE_HOST_RETENTION,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().drainedNodes()).containsExactlyInAnyOrder(nodes.get(DRAINED), listedDrainedNode);
+            assertThat(manager.getInvalidNodes()).containsExactly(nodes.get(INVALID));
+
+            // the inactive node times out and the gone node stops accepting connections as they leave the inventory
+            listedNodes.set(ImmutableSet.of(listedDrainedNode.getInternalUri()));
+            simulatedStates.put(inactiveNode.getInternalUri().getHost(), INACTIVE);
+            simulatedStates.put(goneNode.getInternalUri().getHost(), GONE);
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            AllNodes allNodes = manager.getAllNodes();
+            assertThat(allNodes.activeNodes()).containsExactlyInAnyOrder(currentNode, nodes.get(ACTIVE));
+            assertThat(allNodes.inactiveNodes()).containsExactly(inactiveNode);
+            assertThat(allNodes.drainingNodes()).containsExactly(nodes.get(DRAINING));
+            assertThat(allNodes.drainedNodes()).containsExactly(listedDrainedNode);
+            assertThat(allNodes.shuttingDownNodes()).containsExactly(nodes.get(SHUTTING_DOWN));
+            assertThat(manager.getInvalidNodes()).isEmpty();
+            assertThat(manager.isGone(goneNode.getHostAndPort())).isTrue();
+
+            // the next refresh sees the failed probes and still keeps both nodes
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().inactiveNodes()).containsExactly(inactiveNode);
+            assertThat(manager.isGone(goneNode.getHostAndPort())).isTrue();
+
+            testingTicker.increment(30, SECONDS);
+            manager.refreshNodes(true);
+            allNodes = manager.getAllNodes();
+            assertThat(allNodes.activeNodes()).containsExactly(currentNode);
+            assertThat(allNodes.inactiveNodes()).isEmpty();
+            assertThat(allNodes.drainingNodes()).isEmpty();
+            assertThat(allNodes.drainedNodes()).containsExactly(listedDrainedNode);
+            assertThat(allNodes.shuttingDownNodes()).isEmpty();
+            assertThat(manager.isGone(inactiveNode.getHostAndPort())).isFalse();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
+    @Test
+    void testRemembersGoneHostForLateRequestFailures()
+    {
+        InternalNode node = new InternalNode("crashed", "crashed-instance", URI.create("https://192.0.6.3"), currentNode.getNodeVersion(), false);
+        AtomicReference<TestingHttpClient.Processor> probeAnswer = new AtomicReference<>(_ -> serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT)));
+        TestingHttpClient httpClient = new TestingHttpClient(request -> probeAnswer.get().handle(request));
+        AtomicReference<Set<URI>> listedNodes = new AtomicReference<>(ImmutableSet.of(node.getInternalUri()));
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                listedNodes::get,
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                GONE_HOST_RETENTION,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+
+            probeAnswer.set(_ -> {
+                throw new ConnectException("Connection refused");
+            });
+            listedNodes.set(ImmutableSet.of());
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // a later timeout before the entry is dropped keeps the node gone, and retention has not started yet
+            probeAnswer.set(_ -> {
+                throw new SocketTimeoutException("Read timed out");
+            });
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // the node is no longer tracked once it has not been listed for 30 seconds; retention starts now
+            testingTicker.increment(25, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            testingTicker.increment(59, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // expiry takes effect on read without another refresh
+            testingTicker.increment(1, SECONDS);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
+    @Test
+    void testForgetsGoneHostOnceNodeAtItsAddressIsActive()
+    {
+        URI uri = URI.create("https://192.0.6.4");
+        InternalNode node = new InternalNode("crashed", "crashed-instance", uri, currentNode.getNodeVersion(), false);
+        InternalNode restartedNode = new InternalNode("crashed", "restarted-instance", uri, currentNode.getNodeVersion(), false);
+        AtomicReference<TestingHttpClient.Processor> probeAnswer = new AtomicReference<>(_ -> serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT)));
+        TestingHttpClient httpClient = new TestingHttpClient(request -> probeAnswer.get().handle(request));
+        AtomicReference<Set<URI>> listedNodes = new AtomicReference<>(ImmutableSet.of(uri));
+        TestingTicker testingTicker = new TestingTicker();
+        CoordinatorNodeManager manager = new CoordinatorNodeManager(
+                listedNodes::get,
+                copy(currentNode),
+                () -> ACTIVE,
+                EXPECTED_ENVIRONMENT,
+                httpClient,
+                GONE_HOST_RETENTION,
+                testingTicker);
+        try {
+            manager.refreshNodes(true);
+
+            probeAnswer.set(_ -> {
+                throw new ConnectException("Connection refused");
+            });
+            listedNodes.set(ImmutableSet.of());
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            testingTicker.increment(30, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            // relisting alone does not clear the retained host while it still refuses connections
+            listedNodes.set(ImmutableSet.of(uri));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.isGone(node.getHostAndPort())).isTrue();
+
+            probeAnswer.set(_ -> serverInfoResponse(toServerInfo(restartedNode, ACTIVE, EXPECTED_ENVIRONMENT)));
+            testingTicker.increment(5, SECONDS);
+            manager.refreshNodes(true);
+            assertThat(manager.getAllNodes().activeNodes()).containsExactlyInAnyOrder(currentNode, restartedNode);
+            assertThat(manager.isGone(node.getHostAndPort())).isFalse();
+        }
+        finally {
+            manager.stop();
+        }
+    }
+
+    @Test
+    void testRemembersDrainedStateOnlyFromExpectedVersion()
+    {
+        URI uri = URI.create("https://192.0.6.2");
+        InternalNode node = new InternalNode("restarted", "restarted-instance", uri, currentNode.getNodeVersion(), false);
+        InternalNode nextVersionNode = new InternalNode("restarted", "restarted-next-instance", uri, new NodeVersion("2"), false);
+        AtomicReference<TestingHttpClient.Processor> probeAnswer = new AtomicReference<>();
+        TestingHttpClient httpClient = new TestingHttpClient(request -> probeAnswer.get().handle(request));
+        RemoteNodeState remoteNodeState = new RemoteNodeState(uri, EXPECTED_ENVIRONMENT, currentNode.getNodeVersion(), httpClient, new TestingTicker());
+
+        probeAnswer.set(_ -> serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT)));
+        getFutureValue(remoteNodeState.asyncRefresh(true));
+        assertThat(remoteNodeState.lastReportedDrainedOrShuttingDown()).isFalse();
+
+        probeAnswer.set(_ -> serverInfoResponse(toServerInfo(node, DRAINED, EXPECTED_ENVIRONMENT)));
+        getFutureValue(remoteNodeState.asyncRefresh(true));
+        assertThat(remoteNodeState.lastReportedDrainedOrShuttingDown()).isTrue();
+
+        // the drained process stops, and a process of the next version starts at the same address
+        probeAnswer.set(_ -> {
+            throw new ConnectException("Connection refused");
+        });
+        getFutureValue(remoteNodeState.asyncRefresh(true));
+        assertThat(remoteNodeState.getState()).isEqualTo(GONE);
+        assertThat(remoteNodeState.lastReportedDrainedOrShuttingDown()).isTrue();
+
+        probeAnswer.set(_ -> serverInfoResponse(toServerInfo(nextVersionNode, ACTIVE, EXPECTED_ENVIRONMENT)));
+        getFutureValue(remoteNodeState.asyncRefresh(true));
+        assertThat(remoteNodeState.getState()).isEqualTo(INVALID);
+        assertThat(remoteNodeState.lastReportedDrainedOrShuttingDown()).isTrue();
+
+        // a drained node can become active again
+        probeAnswer.set(_ -> serverInfoResponse(toServerInfo(node, ACTIVE, EXPECTED_ENVIRONMENT)));
+        getFutureValue(remoteNodeState.asyncRefresh(true));
+        assertThat(remoteNodeState.lastReportedDrainedOrShuttingDown()).isFalse();
+
+        probeAnswer.set(_ -> serverInfoResponse(toServerInfo(node, SHUTTING_DOWN, EXPECTED_ENVIRONMENT)));
+        getFutureValue(remoteNodeState.asyncRefresh(true));
+        assertThat(remoteNodeState.lastReportedDrainedOrShuttingDown()).isTrue();
+
+        probeAnswer.set(_ -> serverInfoResponse(toServerInfo(nextVersionNode, ACTIVE, EXPECTED_ENVIRONMENT)));
+        getFutureValue(remoteNodeState.asyncRefresh(true));
+        assertThat(remoteNodeState.getState()).isEqualTo(INVALID);
+        assertThat(remoteNodeState.lastReportedDrainedOrShuttingDown()).isTrue();
     }
 
     private final class TestingNodeInventory
@@ -248,6 +553,14 @@ class TestCoordinatorNodeManager
         {
             return nodes;
         }
+    }
+
+    private static TestingResponse serverInfoResponse(ServerInfo serverInfo)
+    {
+        return new TestingResponse(
+                OK,
+                ImmutableListMultimap.of(CONTENT_TYPE, JSON_UTF_8.toString()),
+                SERVER_INFO_JSON_CODEC.toJsonBytes(serverInfo));
     }
 
     private static InternalNode copy(InternalNode node)

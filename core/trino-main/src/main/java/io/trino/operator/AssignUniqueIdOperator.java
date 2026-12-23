@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.execution.TaskId;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.spi.Page;
@@ -60,7 +61,7 @@ public class AssignUniqueIdOperator
         }
 
         @Override
-        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages)
+        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages, ListenableFuture<Void> sourcePagesFinished)
         {
             checkState(!closed, "Factory is already closed");
             return new AssignUniqueIdOperator(operatorContext, sourcePages, valuePool);

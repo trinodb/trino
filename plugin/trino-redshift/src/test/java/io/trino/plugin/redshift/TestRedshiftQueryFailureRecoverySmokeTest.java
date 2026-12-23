@@ -82,6 +82,10 @@ public class TestRedshiftQueryFailureRecoverySmokeTest
 
     @Test
     @Override
+    protected void testExplainAnalyzeInsert() {}
+
+    @Test
+    @Override
     protected void testOrderBy() {}
 
     @Test

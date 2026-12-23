@@ -67,6 +67,10 @@ public interface InternalNodeManager
                 .orElse(node);
     }
 
+    /**
+     * Returns true when the host is tracked as gone or was recently dropped as gone and its
+     * retention deadline has not passed, and false once a node at that address is active.
+     */
     boolean isGone(HostAddress hostAddress);
 
     boolean refreshNodes(boolean forceAndWait);

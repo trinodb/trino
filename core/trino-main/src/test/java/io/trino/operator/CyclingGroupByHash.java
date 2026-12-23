@@ -49,6 +49,12 @@ public class CyclingGroupByHash
     }
 
     @Override
+    public long getDictionaryLookBackSizeInBytes()
+    {
+        return 0;
+    }
+
+    @Override
     public int getGroupCount()
     {
         return maxGroupId + 1;

@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
@@ -45,9 +46,11 @@ import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.trino.node.NodeState.ACTIVE;
+import static io.trino.node.NodeState.DRAINED;
 import static io.trino.node.NodeState.GONE;
 import static io.trino.node.NodeState.INACTIVE;
 import static io.trino.node.NodeState.INVALID;
+import static io.trino.node.NodeState.SHUTTING_DOWN;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElseGet;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -71,6 +74,7 @@ public class RemoteNodeState
     private final AtomicReference<InternalNode> internalNode = new AtomicReference<>();
     private final AtomicReference<NodeState> nodeState = new AtomicReference<>(INACTIVE);
     private final AtomicBoolean hasBeenActive = new AtomicBoolean(false);
+    private final AtomicBoolean lastReportedDrainedOrShuttingDown = new AtomicBoolean(false);
     private final AtomicReference<ListenableFuture<Boolean>> future = new AtomicReference<>();
     private final AtomicLong lastSeenNanos;
     private final AtomicLong lastUpdateNanos;
@@ -105,6 +109,16 @@ public class RemoteNodeState
         return hasBeenActive.get();
     }
 
+    /**
+     * Returns whether the last response from the expected environment and version reported the node
+     * as drained or shutting down. Unlike {@link #getState()}, it is not overwritten when the node stops
+     * responding or a process of another version answers in its place.
+     */
+    public boolean lastReportedDrainedOrShuttingDown()
+    {
+        return lastReportedDrainedOrShuttingDown.get();
+    }
+
     public void setSeen()
     {
         lastSeenNanos.set(ticker.read());
@@ -119,9 +133,6 @@ public class RemoteNodeState
     public synchronized ListenableFuture<Boolean> asyncRefresh(boolean forceAndWait)
     {
         long millisSinceUpdate = millisSince(lastUpdateNanos.get());
-        if (millisSinceUpdate > 10_000 && future.get() != null) {
-            logWarning("Node state update request to %s has not returned in %sms", infoUri, millisSinceUpdate);
-        }
         if (!forceAndWait && (millisSinceUpdate < 1_000 || future.get() != null)) {
             return requireNonNullElseGet(future.get(), () -> Futures.immediateFuture(true));
         }
@@ -154,6 +165,7 @@ public class RemoteNodeState
                             }
                             else {
                                 nodeState = serverInfo.state();
+                                lastReportedDrainedOrShuttingDown.set(nodeState == DRAINED || nodeState == SHUTTING_DOWN);
                             }
 
                             // Only a node of a different version may not report the instance id. Such node is INVALID and is never used.
@@ -189,8 +201,8 @@ public class RemoteNodeState
                 transformSuccess,
                 Throwable.class,
                 t -> {
-                    // Any failure results in the node being marked a GONE or INACTIVE to prevent work from being scheduled on it
-                    nodeState.set(t instanceof ConnectException ? GONE : INACTIVE);
+                    // Keep a GONE node gone across subsequent transport failures until a process answers again
+                    nodeState.updateAndGet(current -> isConnectionRefused(t) || current == GONE ? GONE : INACTIVE);
                     logWarning("Error fetching node state from %s: %s", infoUri, t.getMessage());
                     return false;
                 },
@@ -203,6 +215,12 @@ public class RemoteNodeState
         });
 
         return catching;
+    }
+
+    private static boolean isConnectionRefused(Throwable throwable)
+    {
+        // the response handler wraps the ConnectException in an UncheckedIOException
+        return getCausalChain(throwable).stream().anyMatch(ConnectException.class::isInstance);
     }
 
     private long millisSince(long startNanos)

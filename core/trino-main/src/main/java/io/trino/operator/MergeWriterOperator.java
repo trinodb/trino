@@ -178,6 +178,7 @@ public class MergeWriterOperator
 
         Collection<Slice> fragments = getFutureValue(finishFuture);
         committed = true;
+        updateWrittenBytes();
 
         // output page will only be constructed once,
         // so a new PageBuilder is constructed (instead of using PageBuilder.reset)

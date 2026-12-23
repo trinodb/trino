@@ -22,10 +22,9 @@ import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
 import io.trino.plugin.iceberg.util.FileOperationUtils.FileType;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -43,8 +42,8 @@ import static io.trino.plugin.iceberg.util.FileOperationUtils.FileType.SNAPSHOT;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 import static java.util.stream.Collectors.toCollection;
 
-// single-threaded as DistributedQueryRunner.spans is shared mutable state
-@Execution(ExecutionMode.SAME_THREAD)
+// Run methods sequentially as DistributedQueryRunner.spans is shared mutable state
+@SequentialMethods
 public class TestIcebergAlluxioCacheFileOperations
         extends AbstractTestQueryFramework
 {

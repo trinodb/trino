@@ -23,6 +23,7 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.sql.gen.columnar.PageFilterEvaluator;
@@ -145,7 +146,7 @@ public class TestPageProcessor
             }
 
             @Override
-            public SelectedPositions filter(ConnectorSession session, SourcePage page)
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
             {
                 page.getBlock(0);
                 return positionsList(selectedPositions, 0, selectedPositions.length);
@@ -218,7 +219,7 @@ public class TestPageProcessor
             }
 
             @Override
-            public SelectedPositions filter(ConnectorSession session, SourcePage page)
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
             {
                 page.getBlock(0);
                 return positionsRange(2, 3);
@@ -265,7 +266,7 @@ public class TestPageProcessor
             }
 
             @Override
-            public SelectedPositions filter(ConnectorSession session, SourcePage page)
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
             {
                 page.getBlock(0);
                 return positionsList(new int[] {1, 3, 5}, 0, 3);
@@ -508,6 +509,26 @@ public class TestPageProcessor
     }
 
     @Test
+    public void testRetainedSizeCountsNestedBlockOnce()
+    {
+        PageProcessor pageProcessor = new PageProcessor(
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableList.of(new TestingPassthroughProjection(0), new TestingPassthroughProjection(1)),
+                OptionalInt.of(1));
+
+        Block field = createLongSequenceBlock(0, 100_000);
+        Block row = RowBlock.fromFieldBlocks(field.getPositionCount(), new Block[] {field});
+        SourcePage inputPage = SourcePage.create(new Page(field, row));
+
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, memoryContext, inputPage);
+        assertThat(output.hasNext()).isTrue();
+
+        assertThat(memoryContext.getBytes()).isCloseTo(row.getRetainedSizeInBytes(), Offset.offset(500L));
+    }
+
+    @Test
     public void testIncreasingBatchSize()
     {
         int rows = 1024;
@@ -745,7 +766,7 @@ public class TestPageProcessor
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
             return selectedPositions;
         }
@@ -767,9 +788,9 @@ public class TestPageProcessor
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
-            return positionsRange(0, page.getPositionCount());
+            return activePositions;
         }
     }
 
@@ -789,7 +810,7 @@ public class TestPageProcessor
         }
 
         @Override
-        public SelectedPositions filter(ConnectorSession session, SourcePage page)
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
         {
             return positionsRange(0, 0);
         }

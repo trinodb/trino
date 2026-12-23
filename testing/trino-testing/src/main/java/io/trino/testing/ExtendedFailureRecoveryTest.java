@@ -124,24 +124,25 @@ public abstract class ExtendedFailureRecoveryTest
                 .failsAlways(failure -> failure.hasMessageContaining(FAILURE_INJECTION_MESSAGE));
     }
 
+    // extra test cases not covered by general timeout cases scattered around
     @Test
-    @Override
-    protected void testRequestTimeouts()
+    protected void testLeafStageManagementRequestTimeout()
     {
-        // extra test cases not covered by general timeout cases scattered around
         assertThatQuery("SELECT * FROM nation")
                 .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
                 .at(leafStage())
                 .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node"))
                 .finishesSuccessfully();
+    }
 
+    @Test
+    protected void testBoundaryStageManagementRequestTimeout()
+    {
         assertThatQuery("SELECT * FROM nation")
                 .experiencing(TASK_MANAGEMENT_REQUEST_TIMEOUT)
                 .at(boundaryDistributedStage())
                 .failsWithoutRetries(failure -> failure.hasMessageContaining("Encountered too many errors talking to a worker node"))
                 .finishesSuccessfully();
-
-        super.testRequestTimeouts();
     }
 
     @Override

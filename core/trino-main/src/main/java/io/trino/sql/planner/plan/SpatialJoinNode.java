@@ -105,6 +105,17 @@ public class SpatialJoinNode
                 .build();
 
         checkArgument(inputSymbols.containsAll(outputSymbols), "Left and right join inputs do not contain all output symbols");
+        // The join operator emits left output symbols before right output symbols
+        Set<Symbol> leftSymbols = ImmutableSet.copyOf(left.getOutputSymbols());
+        boolean rightSymbolSeen = false;
+        for (Symbol symbol : outputSymbols) {
+            if (leftSymbols.contains(symbol)) {
+                checkArgument(!rightSymbolSeen, "Left output symbols do not precede right output symbols");
+            }
+            else {
+                rightSymbolSeen = true;
+            }
+        }
         if (kdbTree.isPresent()) {
             checkArgument(leftPartitionSymbol.isPresent(), "Left partition symbol is missing");
             checkArgument(rightPartitionSymbol.isPresent(), "Right partition symbol is missing");

@@ -222,6 +222,42 @@ public class BenchmarkSortedRangeSet
         return benchmarkIntersectionSingle(data.largeDiscreteSortedRangeSet, SortedRangeSet::binarySearchIntersect);
     }
 
+    @Benchmark
+    public ValueSet binaryIntersectDiscreteSparse(Data data)
+    {
+        return data.largeDiscreteSortedRangeSet.intersect(data.sparseSingleRange);
+    }
+
+    @Benchmark
+    public ValueSet intersectDiscreteDense(Data data)
+    {
+        return data.largeDiscreteSortedRangeSet.intersect(data.denseDiscreteSortedRangeSet);
+    }
+
+    @Benchmark
+    public ValueSet intersectDiscreteSparse(Data data)
+    {
+        return data.largeDiscreteSortedRangeSet.intersect(data.sparseDiscreteSortedRangeSet);
+    }
+
+    @Benchmark
+    public ValueSet intersectRangeDense(Data data)
+    {
+        return data.largeRangeSortedRangeSet.intersect(data.denseRangeSortedRangeSet);
+    }
+
+    @Benchmark
+    public ValueSet intersectRangeSparse(Data data)
+    {
+        return data.largeRangeSortedRangeSet.intersect(data.sparseRangeSortedRangeSet);
+    }
+
+    @Benchmark
+    public ValueSet unionRangeCoveringLarge(Data data)
+    {
+        return data.largeRangeSortedRangeSet.union(data.coveringSingleRange);
+    }
+
     private List<ValueSet> benchmarkIntersectionSingle(SortedRangeSet target, BiFunction<SortedRangeSet, SortedRangeSet, SortedRangeSet> intersection)
     {
         List<ValueSet> result = new ArrayList<>(10);
@@ -323,6 +359,61 @@ public class BenchmarkSortedRangeSet
         return result;
     }
 
+    @Benchmark
+    public boolean containsFirst(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.firstPoint);
+    }
+
+    @Benchmark
+    public boolean containsLast(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.lastPoint);
+    }
+
+    @Benchmark
+    public boolean containsDense(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.denseSetPoints);
+    }
+
+    @Benchmark
+    public boolean containsClusteredPrefix(RangeOperationsData data)
+    {
+        return data.largeDisjointRanges.contains(data.clusteredPrefixPoints);
+    }
+
+    @Benchmark
+    public ValueSet unionDiscreteSetsAndRange(RangeOperationsData data)
+    {
+        return data.discreteSetsAndRange.getFirst().union(data.discreteSetsAndRange.subList(1, data.discreteSetsAndRange.size()));
+    }
+
+    @State(Scope.Thread)
+    public static class RangeOperationsData
+    {
+        // 10,000 disjoint ranges, a point inside each of them, and the first and last value
+        public SortedRangeSet largeDisjointRanges = SortedRangeSet.copyOf(BIGINT, LongStream.range(0, 10_000)
+                .mapToObj(index -> range(BIGINT, index * 4, true, index * 4 + 2, true)).toList());
+        public SortedRangeSet denseSetPoints = SortedRangeSet.of(BIGINT, LongStream.range(0, 10_000).map(index -> index * 4 + 1).boxed().toList());
+        public SortedRangeSet clusteredPrefixPoints = SortedRangeSet.of(BIGINT, LongStream.range(0, 100).map(index -> index * 4 + 1).boxed().toList());
+        public SortedRangeSet firstPoint = SortedRangeSet.of(BIGINT, 0L);
+        public SortedRangeSet lastPoint = SortedRangeSet.of(BIGINT, 9_999L * 4);
+        // 99 discrete sets of 100 points each and one range
+        public List<ValueSet> discreteSetsAndRange = generateDiscreteSetsAndRange();
+
+        private static List<ValueSet> generateDiscreteSetsAndRange()
+        {
+            List<ValueSet> sets = new ArrayList<>(100);
+            sets.add(SortedRangeSet.of(range(BIGINT, 0L, true, 1_000L, true)));
+            for (int setIndex = 0; setIndex < 99; setIndex++) {
+                int offset = setIndex;
+                sets.add(SortedRangeSet.of(BIGINT, LongStream.range(0, 100).map(index -> 2_000 + index * 99 + offset).boxed().toList()));
+            }
+            return sets;
+        }
+    }
+
     @State(Scope.Thread)
     public static class Data
     {
@@ -334,10 +425,25 @@ public class BenchmarkSortedRangeSet
         public SortedRangeSet largeRangeSortedRangeSet = SortedRangeSet.of(
                 Range.range(BIGINT, 0L, true, 9L, true),
                 LongStream.rangeClosed(1L, 100_000L).mapToObj(l -> Range.range(BIGINT, l * 10, l % 2 == 1, (l + 1) * 10 - 1, l % 2 == 0)).toList().toArray(Range[]::new));
+        public SortedRangeSet sparseSingleRange = SortedRangeSet.of(Range.range(BIGINT, 49_999L, true, 50_001L, true));
+        public SortedRangeSet coveringSingleRange = SortedRangeSet.of(Range.range(BIGINT, -1L, true, 2_000_000L, true));
+        public SortedRangeSet denseDiscreteSortedRangeSet = SortedRangeSet.of(BIGINT, 0L, LongStream.range(1, 100_000).boxed().toList().toArray());
+        // shares a single value with largeDiscreteSortedRangeSet
+        public SortedRangeSet sparseDiscreteSortedRangeSet = SortedRangeSet.of(BIGINT, 99_999L, LongStream.range(100_000, 199_999).boxed().toList().toArray());
+        public SortedRangeSet denseRangeSortedRangeSet = rangeSetStartingAt(0, 5);
+        // overlaps only the last range of largeRangeSortedRangeSet
+        public SortedRangeSet sparseRangeSortedRangeSet = rangeSetStartingAt(100_000, 0);
         // disjoint discrete sets whose values interleave, like the per-task domains of a partitioned dynamic filter
         public List<ValueSet> manyDiscreteSets = generateInterleavedDiscreteSets(20, 5_000);
         public List<ValueSet> twoSmallDiscreteSets = generateInterleavedDiscreteSets(2, 8);
         public List<ValueSet> manySmallDiscreteSets = generateInterleavedDiscreteSets(20, 8);
+
+        private static SortedRangeSet rangeSetStartingAt(long firstRange, long offset)
+        {
+            return SortedRangeSet.copyOf(BIGINT, LongStream.range(firstRange, firstRange + 100_000)
+                    .mapToObj(l -> Range.range(BIGINT, l * 10 + offset, true, (l + 1) * 10 - 1 + offset, true))
+                    .toList());
+        }
 
         private static List<ValueSet> generateInterleavedDiscreteSets(int setCount, int valuesPerSet)
         {
@@ -410,6 +516,13 @@ public class BenchmarkSortedRangeSet
         unionManySmallDiscrete(data);
         linearUnionDiscreteOnLarge(data);
 
+        RangeOperationsData rangeOperationsData = new RangeOperationsData();
+        containsFirst(rangeOperationsData);
+        containsLast(rangeOperationsData);
+        containsDense(rangeOperationsData);
+        containsClusteredPrefix(rangeOperationsData);
+        unionDiscreteSetsAndRange(rangeOperationsData);
+
         overlapsSmall(data);
         overlapsLarge(data);
         overlapsSmallOnVeryLarge(data);
@@ -426,6 +539,12 @@ public class BenchmarkSortedRangeSet
         binaryIntersectSmallOnVeryLarge(data);
         binaryIntersectRangeOnLarge(data);
         binaryIntersectDiscreteOnLarge(data);
+        binaryIntersectDiscreteSparse(data);
+        intersectDiscreteDense(data);
+        intersectDiscreteSparse(data);
+        intersectRangeDense(data);
+        intersectRangeSparse(data);
+        unionRangeCoveringLarge(data);
 
         containsValueSmall(data);
         containsValueLarge(data);

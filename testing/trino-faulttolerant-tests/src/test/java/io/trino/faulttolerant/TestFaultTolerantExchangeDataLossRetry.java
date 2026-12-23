@@ -13,6 +13,7 @@
  */
 package io.trino.faulttolerant;
 
+import io.airlift.json.JsonCodec;
 import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.execution.FailureInjector;
@@ -20,6 +21,9 @@ import io.trino.plugin.memory.MemoryQueryRunner;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.ErrorType;
 import io.trino.spi.TrinoException;
+import io.trino.spi.eventlistener.EventListener;
+import io.trino.spi.eventlistener.QueryCompletedEvent;
+import io.trino.spi.eventlistener.StageTaskStatistics;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.FaultTolerantExecutionConnectorTestHelper;
 import io.trino.testing.QueryRunner;
@@ -30,11 +34,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
+import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.trino.execution.FailureInjector.InjectedErrorCode.INJECTED_EXTERNAL_ERROR;
 import static io.trino.execution.FailureInjector.InjectedFailureType.TASK_FAILURE;
+import static io.trino.spi.StandardErrorCode.CLUSTER_OUT_OF_MEMORY;
 import static io.trino.spi.StandardErrorCode.EXCHANGE_DATA_UNRECOVERABLE;
 import static io.trino.tpch.TpchTable.NATION;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -50,6 +57,7 @@ public class TestFaultTolerantExchangeDataLossRetry
 
     // shared by all servers of the query runner, as they run in the same JVM
     private final ErrorCodeFailureInjector failureInjector = new ErrorCodeFailureInjector();
+    private final Map<String, CompletableFuture<List<StageTaskStatistics>>> completedTaskStatistics = new ConcurrentHashMap<>();
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -60,6 +68,9 @@ public class TestFaultTolerantExchangeDataLossRetry
                 .withExchange("filesystem")
                 .setInitialTables(List.of(NATION))
                 .setAdditionalModule(binder -> newOptionalBinder(binder, FailureInjector.class).setBinding().toInstance(failureInjector))
+                .setEventListener((QueryCompletionListener) event ->
+                        completedTaskStatistics.computeIfAbsent(event.getMetadata().getQueryId(), _ -> new CompletableFuture<>())
+                                .complete(event.getStatistics().getTaskStatistics()))
                 .build();
     }
 
@@ -89,6 +100,32 @@ public class TestFaultTolerantExchangeDataLossRetry
         assertThat(query(session, QUERY)).matches("VALUES BIGINT '25'");
     }
 
+    @Test
+    public void testOutOfMemoryTaskCountExcludesExchangeDataLoss()
+            throws Exception
+    {
+        Session session = sessionFailingAttempts(CLUSTER_OUT_OF_MEMORY.toErrorCode(), 1, 2);
+        failureInjector.injectTaskFailure(session.getTraceToken().orElseThrow(), EXCHANGE_READING_STAGE_ID, 0, 0, EXCHANGE_DATA_UNRECOVERABLE.toErrorCode());
+
+        var result = getDistributedQueryRunner().executeWithPlan(session, QUERY);
+        assertThat(result.result().getOnlyValue()).isEqualTo(25L);
+
+        List<StageTaskStatistics> statistics = completedTaskStatistics.computeIfAbsent(result.queryId().toString(), _ -> new CompletableFuture<>())
+                .get(30, SECONDS);
+        assertThat(statistics)
+                .filteredOn(stage -> stage.getStageId() == EXCHANGE_READING_STAGE_ID)
+                .singleElement()
+                .satisfies(stage -> {
+                    assertThat(stage.getTasks()).isEqualTo(4);
+                    JsonCodec<StageTaskStatistics> codec = jsonCodec(StageTaskStatistics.class);
+                    assertThat(codec.fromJson(codec.toJson(stage)).getOutOfMemoryTaskCount()).isEqualTo(2);
+                });
+        assertThat(statistics)
+                .filteredOn(stage -> stage.getStageId() != EXCHANGE_READING_STAGE_ID)
+                .isNotEmpty()
+                .allSatisfy(stage -> assertThat(stage.getOutOfMemoryTaskCount()).isZero());
+    }
+
     private Session sessionFailingAttempts(ErrorCode errorCode, int... attemptIds)
     {
         String traceToken = UUID.randomUUID().toString();
@@ -98,6 +135,14 @@ public class TestFaultTolerantExchangeDataLossRetry
         return Session.builder(getSession())
                 .setTraceToken(Optional.of(traceToken))
                 .build();
+    }
+
+    @FunctionalInterface
+    private interface QueryCompletionListener
+            extends EventListener
+    {
+        @Override
+        void queryCompleted(QueryCompletedEvent event);
     }
 
     // TestingFailureInjector can only inject a generic error code per error type

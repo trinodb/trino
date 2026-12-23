@@ -124,6 +124,7 @@ public class SparkIcebergRestEnvironment
                         "iceberg.allowed-extra-properties", "custom.table-property"))
                 .build();
         TrinoProductTestContainer.startAndWait(trino);
+        executeTrinoUpdate("CREATE SCHEMA IF NOT EXISTS iceberg.default");
     }
 
     /**

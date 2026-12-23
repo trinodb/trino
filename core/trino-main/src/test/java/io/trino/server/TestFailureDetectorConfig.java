@@ -15,6 +15,8 @@ package io.trino.server;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import io.trino.failuredetector.FailureDetectorConfig;
 import org.junit.jupiter.api.Test;
 
@@ -24,6 +26,8 @@ import java.util.concurrent.TimeUnit;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 
 public class TestFailureDetectorConfig
 {
@@ -32,7 +36,7 @@ public class TestFailureDetectorConfig
     {
         assertRecordedDefaults(recordDefaults(FailureDetectorConfig.class)
                 .setExpirationGraceInterval(new Duration(10, TimeUnit.MINUTES))
-                .setFailureRatioThreshold(0.1)
+                .setFailureRatioThreshold(Ratio.of(0.1))
                 .setHeartbeatInterval(new Duration(500, TimeUnit.MILLISECONDS))
                 .setWarmupInterval(new Duration(5, TimeUnit.SECONDS))
                 .setEnabled(true));
@@ -53,9 +57,21 @@ public class TestFailureDetectorConfig
                 .setExpirationGraceInterval(new Duration(5, TimeUnit.MINUTES))
                 .setWarmupInterval(new Duration(60, TimeUnit.SECONDS))
                 .setHeartbeatInterval(new Duration(10, TimeUnit.SECONDS))
-                .setFailureRatioThreshold(0.5)
+                .setFailureRatioThreshold(Ratio.of(0.5))
                 .setEnabled(false);
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testFailureRatioThresholdValidation()
+    {
+        assertValidates(new FailureDetectorConfig().setFailureRatioThreshold(Ratio.ZERO));
+        assertValidates(new FailureDetectorConfig().setFailureRatioThreshold(Ratio.ONE));
+        assertFailsValidation(
+                new FailureDetectorConfig().setFailureRatioThreshold(Ratio.of(1.1)),
+                "failureRatioThreshold",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }

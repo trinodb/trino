@@ -17,15 +17,9 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.ClassDefinition;
 import io.airlift.bytecode.FieldDefinition;
 import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.expression.BytecodeExpressions;
 import io.airlift.log.Logger;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
@@ -34,7 +28,6 @@ import io.trino.metadata.Metadata;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageFieldsToInputParametersRewriter;
 import io.trino.spi.TrinoException;
-import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.CallSiteBinder;
@@ -52,7 +45,6 @@ import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.lang.invoke.MethodHandle;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -61,18 +53,11 @@ import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.bytecode.Access.FINAL;
 import static io.airlift.bytecode.Access.PRIVATE;
 import static io.airlift.bytecode.Access.PUBLIC;
 import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.inlineIf;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
@@ -84,7 +69,6 @@ import static io.trino.sql.gen.columnar.IsNullColumnarFilter.createIsNullColumna
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.Reflection.constructorMethodHandle;
-import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public class ColumnarFilterCompiler
@@ -318,6 +302,9 @@ public class ColumnarFilterCompiler
         try {
             return compilation.get();
         }
+        catch (FilterMethodTooLargeException e) {
+            throw e;
+        }
         catch (Exception e) {
             throw handleCompilationError(e);
         }
@@ -332,90 +319,5 @@ public class ColumnarFilterCompiler
                     e);
         }
         return new TrinoException(COMPILER_ERROR, e.getCause());
-    }
-
-    static void declareBlockVariables(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Parameter page, Scope scope, BytecodeBlock body)
-    {
-        Set<Integer> inputFields = new HashSet<>(); // There may be multiple References on the same input block
-        for (Expression expression : expressions) {
-            if (!(expression instanceof Reference reference)) {
-                continue;
-            }
-            Integer field = layout.get(Symbol.from(reference));
-            checkState(field != null, "Reference not in layout: %s", reference.name());
-            if (inputFields.contains(field)) {
-                continue;
-            }
-            scope.declareVariable(
-                    "block_" + field,
-                    body,
-                    page.invoke(
-                            "getBlock",
-                            Block.class,
-                            constantInt(field)));
-            inputFields.add(field);
-        }
-    }
-
-    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope)
-    {
-        return generateBlockMayHaveNull(expressions, layout, nCopies(expressions.size(), false), scope);
-    }
-
-    static BytecodeExpression generateBlockMayHaveNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope)
-    {
-        checkArgument(
-                expressions.size() == isNullableArgument.size(),
-                "expressions size %s does not match isNullableArgument size %s",
-                expressions.size(),
-                isNullableArgument.size());
-        BytecodeExpression mayHaveNull = constantFalse();
-        for (int i = 0; i < expressions.size(); i++) {
-            Expression expression = expressions.get(i);
-            // Function with nullable argument should get adapted to a MethodHandle which returns false on NULL, so explicit isNull check isn't needed
-            if (expression instanceof Reference reference && !isNullableArgument.get(i)) {
-                Integer field = layout.get(Symbol.from(reference));
-                checkState(field != null, "Reference not in layout: %s", reference.name());
-                mayHaveNull = BytecodeExpressions.or(
-                        mayHaveNull,
-                        scope.getVariable("block_" + field).invoke("mayHaveNull", boolean.class));
-            }
-        }
-        return mayHaveNull;
-    }
-
-    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, Scope scope, Variable position)
-    {
-        return generateBlockPositionNotNull(expressions, layout, nCopies(expressions.size(), false), scope, position);
-    }
-
-    static BytecodeExpression generateBlockPositionNotNull(List<? extends Expression> expressions, Map<Symbol, Integer> layout, List<Boolean> isNullableArgument, Scope scope, Variable position)
-    {
-        checkArgument(
-                expressions.size() == isNullableArgument.size(),
-                "expressions size %s does not match isNullableArgument size %s",
-                expressions.size(),
-                isNullableArgument.size());
-        BytecodeExpression isNotNull = constantTrue();
-        for (int i = 0; i < expressions.size(); i++) {
-            Expression expression = expressions.get(i);
-            // Function with nullable argument should get adapted to a MethodHandle which returns false on NULL, so explicit isNull check isn't needed
-            if (expression instanceof Reference reference && !isNullableArgument.get(i)) {
-                Integer field = layout.get(Symbol.from(reference));
-                checkState(field != null, "Reference not in layout: %s", reference.name());
-                isNotNull = BytecodeExpressions.and(
-                        isNotNull,
-                        BytecodeExpressions.not(scope.getVariable("block_" + field).invoke("isNull", boolean.class, position)));
-            }
-        }
-        return isNotNull;
-    }
-
-    static BytecodeBlock updateOutputPositions(Variable result, Variable position, Parameter outputPositions, Variable outputPositionsCount)
-    {
-        return new BytecodeBlock()
-                .append(outputPositions.setElement(outputPositionsCount, position))
-                .append(outputPositionsCount.set(
-                        add(outputPositionsCount, inlineIf(result, constantInt(1), constantInt(0)))));
     }
 }

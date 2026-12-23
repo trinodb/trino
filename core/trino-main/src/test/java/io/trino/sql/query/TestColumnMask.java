@@ -33,11 +33,10 @@ import io.trino.spi.type.VarcharType;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingAccessControlManager;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.time.Duration;
 import java.util.Optional;
@@ -57,7 +56,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
 @TestInstance(PER_CLASS)
-@Execution(ExecutionMode.SAME_THREAD)
+@SequentialMethods
 public class TestColumnMask
 {
     private static final String LOCAL_CATALOG = "local";

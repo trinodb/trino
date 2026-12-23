@@ -17,6 +17,8 @@ import io.airlift.slice.SizeOf;
 import io.airlift.slice.Slice;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.MapHashTables;
+import io.trino.spi.block.VariantBlock;
+import io.trino.spi.block.VariantMetadataCache;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -37,6 +39,33 @@ public final class ReferenceCountMap
         extends Long2IntOpenHashMap
 {
     private static final int INSTANCE_SIZE = instanceSize(ReferenceCountMap.class);
+
+    int referenceCount(Object key)
+    {
+        return get(getHashCode(key));
+    }
+
+    int addAndGet(Object key, int delta)
+    {
+        long hashCode = getHashCode(key);
+        int updatedCount = addTo(hashCode, delta) + delta;
+        if (updatedCount == 0) {
+            remove(hashCode);
+        }
+        return updatedCount;
+    }
+
+    /**
+     * Returns true if removing up to {@code replacedKeys} keys before inserting at most
+     * as many replacement keys cannot trigger a shrink or grow rehash in
+     * {@link Long2IntOpenHashMap}. Callers must remove the old keys before inserting the
+     * replacements (which prevents growth), and the remaining size check mirrors fastutil's
+     * {@code size < maxFill / 4} shrink condition.
+     */
+    boolean canReplaceWithoutResizing(int replacedKeys)
+    {
+        return n <= minN || size - replacedKeys >= maxFill / 4;
+    }
 
     /**
      * Increments the reference count of an object by 1 and returns the updated reference count
@@ -92,17 +121,29 @@ public final class ReferenceCountMap
         if (key == null) {
             extraIdentity = 0;
         }
+        else if (key instanceof VariantBlock variantBlock) {
+            // VariantBlock's retained size grows lazily as its VariantMetadataCache populates,
+            // so use a stable extra identity to keep increment and decrement keys consistent.
+            extraIdentity = variantBlock.getPositionCount();
+        }
         else if (key instanceof Block block) {
             extraIdentity = (int) block.getRetainedSizeInBytes();
         }
         else if (key instanceof Slice slice) {
-            extraIdentity = (int) slice.getRetainedSize();
+            // All views into equally sized pages have the same retained size.
+            // A collision makes both views look shared and can prevent releasing both pages.
+            extraIdentity = (int) slice.getRetainedSize() ^ slice.byteArrayOffset();
         }
         else if (key.getClass().isArray()) {
             extraIdentity = getLength(key);
         }
         else if (key instanceof MapHashTables mapHashTables) {
             extraIdentity = (int) mapHashTables.getRetainedSizeInBytes();
+        }
+        else if (key instanceof VariantMetadataCache) {
+            // VariantMetadataCache grows lazily as metadata entries are parsed, so use a
+            // stable extra identity to keep increment and decrement keys consistent.
+            extraIdentity = 0;
         }
         else {
             throw new IllegalArgumentException(format("Unsupported type for %s", key));

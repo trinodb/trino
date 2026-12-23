@@ -167,7 +167,8 @@ public final class SuiteRunner
             String runName,
             List<String> includeTags,
             List<String> excludeTags,
-            List<MethodSource> excludedTests)
+            List<MethodSource> excludedTests,
+            int parallelism)
             throws Exception
     {
         checkState(initializedSuite != null, "SuiteRunner.initialize must be called first");
@@ -199,6 +200,9 @@ public final class SuiteRunner
         System.out.println("Starting test run: " + runName);
         System.out.println("Expected environment: " + environmentClass.getSimpleName());
         System.out.println("Tag filter: " + tagExpression);
+        if (parallelism > 1) {
+            System.out.println("Parallelism: " + parallelism);
+        }
         excludedTests.forEach(test -> System.out.println("Excluded test: " + test.getClassName() + "." + test.getMethodName()));
         System.out.println("========================================\n");
 
@@ -209,6 +213,7 @@ public final class SuiteRunner
 
             LauncherDiscoveryRequestBuilder requestBuilder = LauncherDiscoveryRequestBuilder.request()
                     .selectors(DiscoverySelectors.selectPackage(TEST_PACKAGE));
+            configureParallelExecution(requestBuilder, parallelism);
             requestBuilder.filters(TagFilter.includeTags(tagExpression));
             if (!excludedTests.isEmpty()) {
                 requestBuilder.filters(MethodFilter.excludeMethodNamePatterns(excludedTests.stream()
@@ -242,6 +247,22 @@ public final class SuiteRunner
         finally {
             System.out.println("Shutting down environment for next run...");
             manager.shutdown();
+        }
+    }
+
+    public static void configureParallelExecution(LauncherDiscoveryRequestBuilder requestBuilder, int parallelism)
+    {
+        checkArgument(parallelism >= 1, "parallelism must be at least 1: %s", parallelism);
+        if (parallelism > 1) {
+            requestBuilder
+                    .configurationParameter("junit.jupiter.execution.parallel.enabled", "true")
+                    .configurationParameter("junit.jupiter.execution.parallel.mode.default", "concurrent")
+                    .configurationParameter("junit.jupiter.execution.parallel.mode.classes.default", "concurrent")
+                    .configurationParameter("junit.jupiter.execution.parallel.config.strategy", "fixed")
+                    .configurationParameter("junit.jupiter.execution.parallel.config.fixed.parallelism", Integer.toString(parallelism));
+        }
+        else {
+            requestBuilder.configurationParameter("junit.jupiter.execution.parallel.enabled", "false");
         }
     }
 
@@ -371,6 +392,7 @@ public final class SuiteRunner
         private final List<Class<? extends Annotation>> includeTags = new ArrayList<>();
         private final List<Class<? extends Annotation>> excludeTags = new ArrayList<>();
         private final List<MethodSource> excludedTests = new ArrayList<>();
+        private int parallelism = 1;
 
         private TestRun(Class<? extends ProductTestEnvironment> environmentClass)
         {
@@ -400,6 +422,13 @@ public final class SuiteRunner
             return this;
         }
 
+        public TestRun parallelism(int parallelism)
+        {
+            checkArgument(parallelism >= 1, "parallelism must be at least 1: %s", parallelism);
+            this.parallelism = parallelism;
+            return this;
+        }
+
         public TestRunResult run()
                 throws Exception
         {
@@ -418,7 +447,7 @@ public final class SuiteRunner
                     ? "all"
                     : tagOf(includeTags.getFirst());
 
-            return SuiteRunner.run(environmentClass, runName, includeTagNames, excludeTagNames, excludedTests);
+            return SuiteRunner.run(environmentClass, runName, includeTagNames, excludeTagNames, excludedTests, parallelism);
         }
     }
 

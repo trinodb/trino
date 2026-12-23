@@ -37,6 +37,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Comparator.comparingLong;
@@ -328,10 +329,16 @@ public abstract class AbstractParquetDataSource
             checkState(referenceCount > 0, "Chunk reader is already closed");
 
             if (data == null) {
-                byte[] buffer = new byte[toIntExact(range.length())];
-                readerMemoryUsage.setBytes(buffer.length);
-                readFully(range.offset(), buffer, 0, buffer.length);
-                data = Slices.wrappedBuffer(buffer);
+                // Charge the range before allocating its buffer, so a refused charge allocates nothing
+                int length = toIntExact(range.length());
+                readerMemoryUsage.setBytes(length);
+                try {
+                    data = readFully(range.offset(), length);
+                }
+                catch (Throwable failure) {
+                    closeAllSuppress(failure, () -> readerMemoryUsage.setBytes(0));
+                    throw failure;
+                }
             }
 
             return data;

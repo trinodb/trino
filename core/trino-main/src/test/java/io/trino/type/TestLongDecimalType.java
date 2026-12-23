@@ -13,6 +13,7 @@
  */
 package io.trino.type;
 
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.DecimalType;
@@ -20,12 +21,20 @@ import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandle;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.List;
 import java.util.Optional;
 
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.Decimals.MAX_SHORT_PRECISION;
@@ -159,6 +168,54 @@ public class TestLongDecimalType
                         .hasMessage("Value out of range for DECIMAL(%s, %s): %s", precision, scale, tenToPrecision.negate());
             }
         }
+    }
+
+    @Test
+    public void testSortKeyPrefixClamping()
+            throws Throwable
+    {
+        DecimalType longDecimal = createDecimalType(38, 2);
+        TypeOperators typeOperators = new TypeOperators();
+        MethodHandle blockPrefix = typeOperators.getSortKeyPrefixOperator(longDecimal, ASC_NULLS_LAST, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
+        MethodHandle stackPrefix = typeOperators.getSortKeyPrefixOperator(longDecimal, ASC_NULLS_LAST, simpleConvention(FAIL_ON_NULL, NEVER_NULL));
+
+        List<Int128> values = List.of(
+                Int128.valueOf(-2, 0),
+                Int128.valueOf(-1, Long.MAX_VALUE), // -2^63 - 1
+                Int128.valueOf(-1, Long.MIN_VALUE), // -2^63
+                Int128.valueOf(-1, Long.MIN_VALUE + 1),
+                Int128.valueOf(-1, -1),
+                Int128.ZERO,
+                Int128.ONE,
+                Int128.valueOf(0, Long.MAX_VALUE - 1),
+                Int128.valueOf(0, Long.MAX_VALUE), // 2^63 - 1
+                Int128.valueOf(0, Long.MIN_VALUE), // 2^63
+                Int128.valueOf(2, 0));
+
+        BlockBuilder builder = longDecimal.createFixedSizeBlockBuilder(values.size());
+        for (Int128 value : values) {
+            longDecimal.writeObject(builder, value);
+        }
+        Block block = builder.build();
+
+        long[] keys = new long[values.size()];
+        for (int i = 0; i < values.size(); i++) {
+            keys[i] = (long) blockPrefix.invokeExact(block, i);
+            assertThat(keys[i]).isEqualTo((long) stackPrefix.invokeExact(values.get(i)));
+        }
+
+        // values <= -2^63 saturate to 0
+        assertThat(keys[0]).isEqualTo(0L);
+        assertThat(keys[1]).isEqualTo(0L);
+        assertThat(keys[2]).isEqualTo(0L);
+        // values within signed 64-bit range get distinct strictly increasing keys
+        for (int i = 2; i < 8; i++) {
+            assertThat(Long.compareUnsigned(keys[i], keys[i + 1])).isLessThan(0);
+        }
+        // values >= 2^63 - 1 saturate to -1
+        assertThat(keys[8]).isEqualTo(-1L);
+        assertThat(keys[9]).isEqualTo(-1L);
+        assertThat(keys[10]).isEqualTo(-1L);
     }
 
     private static ValueBlock blockOf(DecimalType type, Int128 unscaledValue)

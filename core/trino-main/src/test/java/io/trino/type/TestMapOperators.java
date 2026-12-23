@@ -19,13 +19,30 @@ import com.google.common.collect.Lists;
 import io.airlift.slice.Slice;
 import io.trino.json.Json;
 import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.project.GeneratedPageProjection;
+import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.SelectedPositions;
+import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlockBuilder;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.MapBlockBuilder;
+import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
+import io.trino.sql.gen.ColumnarProjectionAssertions;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -36,13 +53,19 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.function.IntPredicate;
 
+import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
+import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -57,6 +80,9 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.varcharBlock;
 import static io.trino.testing.DateTimeTestingUtils.sqlTimestampOf;
 import static io.trino.testing.SqlVarbinaryTestingUtil.sqlVarbinary;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -76,6 +102,15 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestMapOperators
 {
     private QueryAssertions assertions;
+
+    private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(FUNCTIONS);
+    private static final int POSITION_COUNT = 40;
+    private static final MapType BIGINT_VARCHAR_MAP = mapType(BIGINT, VARCHAR);
+    private static final MapType VARCHAR_MAP = mapType(VARCHAR, VARCHAR);
+    private static final MapType VARCHAR_BIGINT_MAP = mapType(VARCHAR, BIGINT);
+    // positions with invalid arguments for the functions that can fail
+    private static final IntPredicate INVALID = position -> position % 3 == 1;
 
     @BeforeAll
     public void init()
@@ -1670,6 +1705,9 @@ public class TestMapOperators
 
         assertTrinoExceptionThrownBy(assertions.function("map_from_entries", "ARRAY[(1, 2), null]")::evaluate)
                 .hasMessage("map entry cannot be null");
+
+        assertTrinoExceptionThrownBy(assertions.function("map_from_entries", "ARRAY[ROW(1, 'a'), ROW(1, 'b'), NULL]")::evaluate)
+                .hasMessage("map entry cannot be null");
     }
 
     @Test
@@ -1884,5 +1922,456 @@ public class TestMapOperators
     private static Type entryType(Type keyType, Type valueType)
     {
         return new ArrayType(RowType.anonymous(ImmutableList.of(keyType, valueType)));
+    }
+
+    @Test
+    public void testColumnarMapFunctions()
+    {
+        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(BIGINT_VARCHAR_MAP, "input")),
+                    new Input("input", BIGINT_VARCHAR_MAP, mapBlock()));
+        }
+    }
+
+    private static Block mapBlock()
+    {
+        // every seventh map is null, the maps have up to three entries, and the value of the second entry is null
+        MapBlockBuilder builder = BIGINT_VARCHAR_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                builder.appendNull();
+                continue;
+            }
+            int value = position;
+            builder.buildEntry((keyBuilder, valueBuilder) -> {
+                for (int entry = 0; entry < value % 4; entry++) {
+                    BIGINT.writeLong(keyBuilder, value * 10L + entry);
+                    if (entry == 1) {
+                        valueBuilder.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(valueBuilder, "value-" + value + "-" + entry);
+                    }
+                }
+            });
+        }
+        return builder.build();
+    }
+
+    @Test
+    public void testColumnarCardinality()
+    {
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("cardinality", new Reference(BIGINT_VARCHAR_MAP, "input")),
+                new Input("input", BIGINT_VARCHAR_MAP, mapBlock()));
+        // the offsets of a region do not start at the first map
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("cardinality", new Reference(BIGINT_VARCHAR_MAP, "input")),
+                new Input("input", BIGINT_VARCHAR_MAP, region(BIGINT_VARCHAR_MAP, mapBlock())));
+    }
+
+    @Test
+    public void testColumnarElementAt()
+    {
+        // key-3 is only in every fourth map
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("element_at", new Reference(VARCHAR_MAP, "input"), new Constant(VARCHAR, utf8Slice("key-3"))),
+                new Input("input", VARCHAR_MAP, varcharMapBlock()));
+        // the offsets of a region do not start at the first map
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("element_at", new Reference(VARCHAR_MAP, "input"), new Constant(VARCHAR, utf8Slice("key-2"))),
+                new Input("input", VARCHAR_MAP, region(VARCHAR_MAP, varcharMapBlock())));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("element_at", new Reference(VARCHAR_MAP, "input"), new Reference(VARCHAR, "key")),
+                new Input("input", VARCHAR_MAP, varcharMapBlock()),
+                new Input("key", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 5 == 1, position -> "key-" + (position % 5))));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("element_at", new Reference(BIGINT_VARCHAR_MAP, "input"), new Reference(BIGINT, "key")),
+                new Input("input", BIGINT_VARCHAR_MAP, mapBlock()),
+                new Input("key", BIGINT, longBlock(POSITION_COUNT, position -> position * 10L + (position % 3))));
+    }
+
+    @Test
+    public void testColumnarSubscript()
+    {
+        // subscript fails for a missing key
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.operator(SUBSCRIPT, new Reference(VARCHAR_MAP, "input"), new Reference(VARCHAR, "key")),
+                INVALID,
+                new Input("input", VARCHAR_MAP, varcharMapBlock()),
+                // the value of key-1 is null, and a null key selects a null
+                new Input("key", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 5 == 2, position -> INVALID.test(position) ? "missing" : position % 4 == 2 ? "key-1" : "key-0")));
+    }
+
+    @Test
+    public void testColumnarFixedWidthMapValues()
+    {
+        // fixed width values are selected by the generated projection
+        Input map = new Input("input", VARCHAR_BIGINT_MAP, VARCHAR_BIGINT_MAP.createBlockBuilder(null, 0).build());
+        Input key = new Input("key", VARCHAR, varcharBlock(POSITION_COUNT, _ -> false, position -> "key-" + position));
+        COLUMNAR.assertGenerated(COLUMNAR.function("element_at", new Reference(VARCHAR_BIGINT_MAP, "input"), new Reference(VARCHAR, "key")), map, key);
+        COLUMNAR.assertGenerated(COLUMNAR.operator(SUBSCRIPT, new Reference(VARCHAR_BIGINT_MAP, "input"), new Reference(VARCHAR, "key")), map, key);
+    }
+
+    @Test
+    public void testColumnarMapFromEntries()
+    {
+        RowType entryType = RowType.anonymous(ImmutableList.of(BIGINT, VARCHAR));
+        ArrayType entriesType = new ArrayType(entryType);
+        ArrayBlockBuilder validBuilder = entriesType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                validBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            validBuilder.buildEntry(elements -> {
+                RowBlockBuilder rowBuilder = (RowBlockBuilder) elements;
+                for (int entry = 0; entry < value % 4; entry++) {
+                    int entryIndex = entry;
+                    rowBuilder.buildEntry(fields -> {
+                        BIGINT.writeLong(fields.get(0), value * 10L + entryIndex);
+                        if (entryIndex == 1) {
+                            fields.get(1).appendNull();
+                        }
+                        else {
+                            VARCHAR.writeString(fields.get(1), "value-" + value + "-" + entryIndex);
+                        }
+                    });
+                }
+            });
+        }
+        Block validEntries = validBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map_from_entries", new Reference(entriesType, "input")),
+                new Input("input", entriesType, validEntries));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map_from_entries", new Reference(entriesType, "input")),
+                new Input("input", entriesType, region(entriesType, validEntries)));
+
+        // duplicate keys, null entries, and null keys fail when selected and are ignored when filtered out
+        // interior symmetric invalid positions (none null under position % 7 == 3) exercise filtering inside regions and under dictionary reversal
+        IntPredicate invalid = position -> position == 4 || position == 6 || position == 9
+                || position == POSITION_COUNT - 1 - 4 || position == POSITION_COUNT - 1 - 6 || position == POSITION_COUNT - 1 - 9;
+        ArrayBlockBuilder invalidBuilder = entriesType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                invalidBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            invalidBuilder.buildEntry(elements -> {
+                RowBlockBuilder rowBuilder = (RowBlockBuilder) elements;
+                if (invalid.test(value)) {
+                    if (value == 4 || value == POSITION_COUNT - 1 - 4) {
+                        rowBuilder.appendNull();
+                    }
+                    else if (value == 6 || value == POSITION_COUNT - 1 - 6) {
+                        rowBuilder.buildEntry(fields -> {
+                            fields.get(0).appendNull();
+                            VARCHAR.writeString(fields.get(1), "v");
+                        });
+                    }
+                    else {
+                        for (int i = 0; i < 2; i++) {
+                            rowBuilder.buildEntry(fields -> {
+                                BIGINT.writeLong(fields.get(0), 1L);
+                                VARCHAR.writeString(fields.get(1), "dup");
+                            });
+                        }
+                    }
+                }
+                else {
+                    for (int entry = 0; entry < (value % 3) + 1; entry++) {
+                        int entryIndex = entry;
+                        rowBuilder.buildEntry(fields -> {
+                            BIGINT.writeLong(fields.get(0), entryIndex);
+                            VARCHAR.writeString(fields.get(1), "v-" + entryIndex);
+                        });
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("map_from_entries", new Reference(entriesType, "input")),
+                invalid,
+                new Input("input", entriesType, invalidBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarMapConstructor()
+    {
+        ArrayType keysType = new ArrayType(BIGINT);
+        ArrayType valuesType = new ArrayType(VARCHAR);
+        ArrayBlockBuilder keysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                keysBuilder.appendNull();
+            }
+            else {
+                int value = position;
+                keysBuilder.buildEntry(elements -> {
+                    for (int i = 0; i < value % 4; i++) {
+                        BIGINT.writeLong(elements, value * 10L + i);
+                    }
+                });
+            }
+        }
+        Block keys = keysBuilder.build();
+        // lengths must match even under dictionary reversal, so test with matching constant length as well
+        ArrayBlockBuilder fixedKeysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        ArrayBlockBuilder fixedValuesBuilder = valuesType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            int value = position;
+            fixedKeysBuilder.buildEntry(elements -> {
+                BIGINT.writeLong(elements, value * 10L);
+                BIGINT.writeLong(elements, value * 10L + 1);
+            });
+            fixedValuesBuilder.buildEntry(elements -> {
+                VARCHAR.writeString(elements, "a-" + value);
+                VARCHAR.writeString(elements, "b-" + value);
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                new Input("keys", keysType, fixedKeysBuilder.build()),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                new Input("keys", keysType, region(keysType, fixedKeysBuilder.build())),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+
+        // mismatched lengths fail on invalid positions and succeed when filtered out
+        ArrayBlockBuilder mismatchValuesBuilder = valuesType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            int value = position;
+            mismatchValuesBuilder.buildEntry(elements -> {
+                VARCHAR.writeString(elements, "a-" + value);
+                if (!INVALID.test(value)) {
+                    VARCHAR.writeString(elements, "b-" + value);
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                INVALID,
+                new Input("keys", keysType, fixedKeysBuilder.build()),
+                new Input("values", valuesType, mismatchValuesBuilder.build()));
+
+        // duplicate keys and null keys fail when selected and succeed when filtered out
+        // interior symmetric invalid positions exercise filtering inside regions and under dictionary reversal
+        IntPredicate symmetricInvalid = position -> position == 4 || position == POSITION_COUNT - 1 - 4;
+        ArrayBlockBuilder dupKeysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        ArrayBlockBuilder nullKeysBuilder = keysType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            int value = position;
+            dupKeysBuilder.buildEntry(elements -> {
+                BIGINT.writeLong(elements, value * 10L);
+                BIGINT.writeLong(elements, symmetricInvalid.test(value) ? value * 10L : value * 10L + 1);
+            });
+            nullKeysBuilder.buildEntry(elements -> {
+                BIGINT.writeLong(elements, value * 10L);
+                if (symmetricInvalid.test(value)) {
+                    elements.appendNull();
+                }
+                else {
+                    BIGINT.writeLong(elements, value * 10L + 1);
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                symmetricInvalid,
+                new Input("keys", keysType, dupKeysBuilder.build()),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                symmetricInvalid,
+                new Input("keys", keysType, nullKeysBuilder.build()),
+                new Input("values", valuesType, fixedValuesBuilder.build()));
+        assertTrinoExceptionThrownBy(assertions.function("map", "ARRAY[1, 1, NULL]", "ARRAY['a', 'b', 'c']")::evaluate)
+                .hasMessageContaining("map key cannot be null");
+
+        // Row-0 null key error must take precedence over row-1 length mismatch (matching scalar evaluation order)
+        ArrayBlockBuilder mixedKeysBuilder = keysType.createBlockBuilder(null, 2);
+        mixedKeysBuilder.buildEntry(BlockBuilder::appendNull);
+        mixedKeysBuilder.buildEntry(elements -> {
+            BIGINT.writeLong(elements, 1);
+            BIGINT.writeLong(elements, 2);
+        });
+        ArrayBlockBuilder mixedValuesBuilder = valuesType.createBlockBuilder(null, 2);
+        mixedValuesBuilder.buildEntry(elements -> VARCHAR.writeString(elements, "a"));
+        mixedValuesBuilder.buildEntry(elements -> VARCHAR.writeString(elements, "b"));
+        PageProjection mapProjection = FUNCTIONS.getPageFunctionCompiler()
+                .compileProjection(
+                        COLUMNAR.function("map", new Reference(keysType, "keys"), new Reference(valuesType, "values")),
+                        ImmutableMap.of(new Symbol(keysType, "keys"), 0, new Symbol(valuesType, "values"), 1),
+                        getCharVarcharCoercion(TEST_SESSION),
+                        Optional.empty(),
+                        true)
+                .get();
+        assertThat(mapProjection).isNotInstanceOf(GeneratedPageProjection.class);
+        assertTrinoExceptionThrownBy(() -> mapProjection.project(
+                TEST_SESSION.toConnectorSession(),
+                SourcePage.create(new Page(mixedKeysBuilder.build(), mixedValuesBuilder.build())),
+                SelectedPositions.positionsRange(0, 2)))
+                .hasMessageContaining("map key cannot be null");
+
+        // verify nulls in keys and values
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("map", new Reference(keysType, "keys"), new Constant(valuesType, null)),
+                new Input("keys", keysType, keys));
+    }
+
+    private static Block varcharMapBlock()
+    {
+        // every non-null map has key-0, and the value of key-1 is null
+        MapBlockBuilder builder = VARCHAR_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                builder.appendNull();
+                continue;
+            }
+            int value = position;
+            builder.buildEntry((keyBuilder, valueBuilder) -> {
+                for (int entry = 0; entry <= value % 4; entry++) {
+                    VARCHAR.writeString(keyBuilder, "key-" + entry);
+                    if (entry == 1) {
+                        valueBuilder.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(valueBuilder, "value-" + value + "-" + entry);
+                    }
+                }
+            });
+        }
+        return builder.build();
+    }
+
+    @Test
+    public void testColumnarMapToMapCast()
+    {
+        // Value-only conversion (keys reused without duplicate checking), including a region offset
+        MapType narrowedValueMap = mapType(BIGINT, createVarcharType(5));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_MAP, "input"), narrowedValueMap),
+                new Input("input", BIGINT_VARCHAR_MAP, mapBlock()));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_MAP, "input"), narrowedValueMap),
+                new Input("input", BIGINT_VARCHAR_MAP, region(BIGINT_VARCHAR_MAP, mapBlock())));
+
+        // Key-only conversion (values reused)
+        MapType bigintMap = mapType(BIGINT, BIGINT);
+        MapBlockBuilder keyOnlyBuilder = VARCHAR_BIGINT_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                keyOnlyBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            keyOnlyBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                for (int entry = 0; entry < value % 4; entry++) {
+                    VARCHAR.writeString(keyBuilder, Long.toString(value * 10L + entry));
+                    if (entry == 1) {
+                        valueBuilder.appendNull();
+                    }
+                    else {
+                        BIGINT.writeLong(valueBuilder, value * 100L + entry);
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_BIGINT_MAP, "input"), bigintMap),
+                new Input("input", VARCHAR_BIGINT_MAP, keyOnlyBuilder.build()));
+
+        // Both keys and values converted
+        MapBlockBuilder bothBuilder = VARCHAR_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                bothBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            bothBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                for (int entry = 0; entry < value % 4; entry++) {
+                    VARCHAR.writeString(keyBuilder, Long.toString(value * 10L + entry));
+                    if (entry == 1) {
+                        valueBuilder.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(valueBuilder, Long.toString(value * 100L + entry));
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_MAP, "input"), bigintMap),
+                new Input("input", VARCHAR_MAP, bothBuilder.build()));
+
+        // Duplicate keys after cast at interior positions (symmetric under reverse dictionary encoding):
+        // cover both the 2-entry shortcut and the 3-entry BlockSet path
+        IntPredicate invalid = position -> position % 10 == 3 || position % 10 == 6;
+        for (int duplicateMapSize : new int[] {2, 3}) {
+            MapBlockBuilder duplicateBuilder = VARCHAR_BIGINT_MAP.createBlockBuilder(null, POSITION_COUNT);
+            for (int position = 0; position < POSITION_COUNT; position++) {
+                if (!invalid.test(position) && position % 7 == 4) {
+                    duplicateBuilder.appendNull();
+                    continue;
+                }
+                int value = position;
+                duplicateBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                    if (invalid.test(value)) {
+                        VARCHAR.writeString(keyBuilder, "1");
+                        BIGINT.writeLong(valueBuilder, 10L);
+                        if (duplicateMapSize == 3) {
+                            VARCHAR.writeString(keyBuilder, "2");
+                            BIGINT.writeLong(valueBuilder, 20L);
+                        }
+                        VARCHAR.writeString(keyBuilder, "01");
+                        BIGINT.writeLong(valueBuilder, 30L);
+                    }
+                    else {
+                        for (int entry = 0; entry < value % 4; entry++) {
+                            VARCHAR.writeString(keyBuilder, Long.toString(value * 10L + entry));
+                            BIGINT.writeLong(valueBuilder, entry);
+                        }
+                    }
+                });
+            }
+            COLUMNAR.assertEquivalentForValidPositions(
+                    COLUMNAR.cast(new Reference(VARCHAR_BIGINT_MAP, "input"), bigintMap),
+                    invalid,
+                    INVALID_CAST_ARGUMENT,
+                    new Input("input", VARCHAR_BIGINT_MAP, duplicateBuilder.build()));
+        }
+
+        // Value cast failure at interior positions must not fail when filtered out
+        MapBlockBuilder failingValueBuilder = BIGINT_VARCHAR_MAP.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (!invalid.test(position) && position % 7 == 4) {
+                failingValueBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            failingValueBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                BIGINT.writeLong(keyBuilder, value);
+                if (invalid.test(value)) {
+                    VARCHAR.writeString(valueBuilder, "not-a-number");
+                }
+                else if (value % 5 == 1) {
+                    valueBuilder.appendNull();
+                }
+                else {
+                    VARCHAR.writeString(valueBuilder, Integer.toString(value * 10));
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.cast(new Reference(BIGINT_VARCHAR_MAP, "input"), bigintMap),
+                invalid,
+                INVALID_CAST_ARGUMENT,
+                new Input("input", BIGINT_VARCHAR_MAP, failingValueBuilder.build()));
     }
 }

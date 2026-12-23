@@ -23,9 +23,15 @@ import io.airlift.slice.Slices;
 import io.airlift.slice.SpookyHashV2;
 import io.airlift.slice.XxHash64;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 
@@ -47,12 +53,37 @@ public final class VarbinaryFunctions
 
     private VarbinaryFunctions() {}
 
+    @ColumnarScalar
+    @ScalarFunction("length")
+    @SqlType(StandardTypes.BIGINT)
+    public static Block lengthColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return LengthBlockProjection.byteLength(selectedPositions, column);
+    }
+
     @Description("Length of the given binary")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.BIGINT)
     public static long length(@SqlType(StandardTypes.VARBINARY) Slice slice)
     {
         return slice.length();
+    }
+
+    @ScalarFunction("length")
+    @SqlType(StandardTypes.BIGINT)
+    public static long length(
+            @BlockPosition @SqlType(value = StandardTypes.VARBINARY, nativeContainerType = Slice.class) VariableWidthBlock block,
+            @BlockIndex int position)
+    {
+        return block.getSliceLength(position);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("to_base64")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block toBase64Columnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return Base64BlockProjection.toBase64(selectedPositions, column);
     }
 
     @Description("Encode binary data as base64")
@@ -88,6 +119,14 @@ public final class VarbinaryFunctions
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
         }
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("to_base64url")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block toBase64UrlColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return Base64BlockProjection.toBase64Url(selectedPositions, column);
     }
 
     @Description("Encode binary data as base64 using the URL safe alphabet")
@@ -166,19 +205,41 @@ public final class VarbinaryFunctions
         }
     }
 
+    @ColumnarScalar
+    @ScalarFunction("to_hex")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block toHexColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return HexBlockProjection.toHex(selectedPositions, column);
+    }
+
     @Description("Encode binary data as hex")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARCHAR)
     public static Slice toHex(@SqlType(StandardTypes.VARBINARY) Slice slice)
     {
         byte[] result = new byte[slice.length() * 2];
-        byte[] source = slice.byteArray();
-        for (int sourceIndex = slice.byteArrayOffset(), resultIndex = 0; resultIndex < result.length; sourceIndex++, resultIndex += 2) {
-            int value = source[sourceIndex] & 0xFF;
-            result[resultIndex] = UPPERCASE_HEX_DIGITS[(value & 0xF0) >>> 4];
-            result[resultIndex + 1] = UPPERCASE_HEX_DIGITS[(value & 0x0F)];
-        }
+        encodeHex(slice.byteArray(), slice.byteArrayOffset(), result, 0, slice.length());
         return Slices.wrappedBuffer(result);
+    }
+
+    static void encodeHex(byte[] source, int sourceOffset, byte[] destination, int destinationOffset, int sourceLength)
+    {
+        int destinationEnd = destinationOffset + sourceLength * 2;
+        for (int sourceIndex = sourceOffset, resultIndex = destinationOffset; resultIndex < destinationEnd; sourceIndex++, resultIndex += 2) {
+            int value = source[sourceIndex] & 0xFF;
+            destination[resultIndex] = UPPERCASE_HEX_DIGITS[(value & 0xF0) >>> 4];
+            destination[resultIndex + 1] = UPPERCASE_HEX_DIGITS[value & 0x0F];
+        }
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_hex")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block fromHexVarcharColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return HexBlockProjection.fromHex(selectedPositions, column);
     }
 
     @Description("Decode hex encoded binary data")
@@ -187,20 +248,30 @@ public final class VarbinaryFunctions
     @SqlType(StandardTypes.VARBINARY)
     public static Slice fromHexVarchar(@SqlType("varchar(x)") Slice slice)
     {
-        int resultLength = slice.length() / 2;
-        if (resultLength * 2 != slice.length()) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "invalid input length " + slice.length());
-        }
+        int resultLength = decodeHexLength(slice.length());
+        byte[] result = new byte[resultLength];
+        decodeHex(slice.byteArray(), slice.byteArrayOffset(), result, 0, resultLength);
+        return Slices.wrappedBuffer(result);
+    }
 
+    static int decodeHexLength(int inputLength)
+    {
+        int resultLength = inputLength / 2;
+        if (resultLength * 2 != inputLength) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "invalid input length " + inputLength);
+        }
+        return resultLength;
+    }
+
+    static void decodeHex(byte[] source, int sourceOffset, byte[] destination, int destinationOffset, int outputLength)
+    {
         try {
-            byte[] result = new byte[resultLength];
-            byte[] source = slice.byteArray();
-            for (int sourceIndex = slice.byteArrayOffset(), resultIndex = 0; resultIndex < result.length; resultIndex++, sourceIndex += 2) {
+            int destinationEnd = destinationOffset + outputLength;
+            for (int sourceIndex = sourceOffset, resultIndex = destinationOffset; resultIndex < destinationEnd; resultIndex++, sourceIndex += 2) {
                 int high = HexFormat.fromHexDigit(source[sourceIndex]);
                 int low = HexFormat.fromHexDigit(source[sourceIndex + 1]);
-                result[resultIndex] = (byte) ((high << 4) | low);
+                destination[resultIndex] = (byte) ((high << 4) | low);
             }
-            return Slices.wrappedBuffer(result);
         }
         catch (NumberFormatException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e.getMessage());
@@ -361,6 +432,14 @@ public final class VarbinaryFunctions
         return hash;
     }
 
+    @ColumnarScalar
+    @ScalarFunction("from_hex")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block fromHexVarbinaryColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return HexBlockProjection.fromHex(selectedPositions, column);
+    }
+
     @Description("Decode hex encoded binary data")
     @ScalarFunction("from_hex")
     @SqlType(StandardTypes.VARBINARY)
@@ -379,6 +458,14 @@ public final class VarbinaryFunctions
         return crc32.getValue();
     }
 
+    @ColumnarScalar
+    @ScalarFunction("substr")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block substrColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType(StandardTypes.BIGINT) Block start)
+    {
+        return SubstringBlockProjection.projectVarbinary(selectedPositions, column, start, null);
+    }
+
     @Description("Suffix starting at given index")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARBINARY)
@@ -387,13 +474,33 @@ public final class VarbinaryFunctions
         return substr(slice, start, slice.length() - start + 1);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("substr")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block substrColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType(StandardTypes.BIGINT) Block start, @SqlType(StandardTypes.BIGINT) Block length)
+    {
+        return SubstringBlockProjection.projectVarbinary(selectedPositions, column, start, length);
+    }
+
     @Description("Substring of given length starting at an index")
     @ScalarFunction(neverFails = true)
     @SqlType(StandardTypes.VARBINARY)
     public static Slice substr(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
     {
-        if (start == 0 || length <= 0 || slice.length() == 0) {
+        long range = byteSubstringRange(slice.length(), start, length);
+        int indexStart = (int) (range >>> 32);
+        int rangeLength = (int) range;
+        if (rangeLength == 0) {
             return EMPTY_SLICE;
+        }
+        return slice.slice(indexStart, rangeLength);
+    }
+
+    /// Returns the start offset in the upper 32 bits and the length in the lower 32 bits.
+    static long byteSubstringRange(int valueLength, long start, long length)
+    {
+        if (start == 0 || length <= 0 || valueLength == 0) {
+            return 0L;
         }
 
         int startByte = Ints.saturatedCast(start);
@@ -401,34 +508,29 @@ public final class VarbinaryFunctions
 
         if (startByte > 0) {
             int indexStart = startByte - 1; // index starts with 1.
-            if (indexStart >= slice.length()) {
-                return EMPTY_SLICE;
+            if (indexStart >= valueLength) {
+                return 0L;
             }
-            int indexEnd = (int) Math.min((long) indexStart + byteLength, slice.length());
-            return slice.slice(indexStart, indexEnd - indexStart);
+            int indexEnd = (int) Math.min((long) indexStart + byteLength, valueLength);
+            return (((long) indexStart) << 32) | (indexEnd - indexStart);
         }
 
         // negative start is relative to end of string
-        startByte += slice.length();
+        startByte += valueLength;
 
         // before beginning of string
         if (startByte < 0) {
-            return EMPTY_SLICE;
+            return 0L;
         }
 
         int indexStart = startByte;
-        int indexEnd = (int) Math.min((long) indexStart + byteLength, slice.length());
-
-        return slice.slice(indexStart, indexEnd - indexStart);
+        int indexEnd = (int) Math.min((long) indexStart + byteLength, valueLength);
+        return (((long) indexStart) << 32) | (indexEnd - indexStart);
     }
 
     private static Slice pad(Slice inputSlice, long targetLength, Slice padSlice, int paddingOffset)
     {
-        checkCondition(
-                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
-                INVALID_FUNCTION_ARGUMENT,
-                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
-        checkCondition(padSlice.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding bytes must not be empty");
+        validatePadArguments(targetLength, padSlice);
 
         int inputLength = inputSlice.length();
         int resultLength = (int) targetLength;
@@ -464,6 +566,23 @@ public final class VarbinaryFunctions
         return buffer;
     }
 
+    static void validatePadArguments(long targetLength, Slice padSlice)
+    {
+        checkCondition(
+                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
+                INVALID_FUNCTION_ARGUMENT,
+                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
+        checkCondition(padSlice.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding bytes must not be empty");
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("lpad")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block leftPadColumnar(SelectedPositions selectedPositions, @SqlType("varbinary") Block input, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varbinary") Block padBytes)
+    {
+        return PadBlockProjection.lpadVarbinary(selectedPositions, input, targetLength, padBytes);
+    }
+
     @Description("Pads a varbinary on the left")
     @ScalarFunction("lpad")
     @SqlType(StandardTypes.VARBINARY)
@@ -472,12 +591,28 @@ public final class VarbinaryFunctions
         return pad(inputSlice, targetLength, padBytes, 0);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("rpad")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block rightPadColumnar(SelectedPositions selectedPositions, @SqlType("varbinary") Block input, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varbinary") Block padBytes)
+    {
+        return PadBlockProjection.rpadVarbinary(selectedPositions, input, targetLength, padBytes);
+    }
+
     @Description("Pads a varbinary on the right")
     @ScalarFunction("rpad")
     @SqlType(StandardTypes.VARBINARY)
     public static Slice rightPad(@SqlType("varbinary") Slice inputSlice, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varbinary") Slice padBytes)
     {
         return pad(inputSlice, targetLength, padBytes, inputSlice.length());
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("reverse")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block reverseColumnar(SelectedPositions selectedPositions, @SqlType("varbinary") Block column)
+    {
+        return ReverseBlockProjection.reverseVarbinary(selectedPositions, column);
     }
 
     @Description("Reverse a given varbinary")

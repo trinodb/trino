@@ -18,13 +18,12 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.testing.sql.JdbcSqlExecutor;
 import io.trino.testing.sql.TestTable;
 import org.assertj.core.error.AssertJMultipleFailuresError;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.util.Map;
 import java.util.Optional;
@@ -44,10 +43,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.abort;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
-// Single-threaded because H2 DDL operations can sometimes take a global lock, leading to apparent deadlocks
+// Run methods sequentially because H2 DDL operations can sometimes take a global lock, leading to apparent deadlocks
 // like in https://github.com/trinodb/trino/issues/7209.
 @TestInstance(PER_CLASS)
-@Execution(ExecutionMode.SAME_THREAD)
+@SequentialMethods
 public class TestJdbcConnectorTest
         extends BaseJdbcConnectorTest
 {
@@ -393,5 +392,11 @@ public class TestJdbcConnectorTest
     protected OptionalInt maxTableNameLength()
     {
         return OptionalInt.of(256);
+    }
+
+    @Override
+    protected TestTable createCollatedVarcharTable(String namePrefix)
+    {
+        return abort("H2 has no column collations");
     }
 }

@@ -13,81 +13,54 @@
  */
 package io.trino.plugin.resourcegroups.db;
 
-import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.Isolated;
-import org.testcontainers.containers.JdbcDatabaseContainer;
 
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
-@Isolated
 public abstract class BaseTestDbResourceGroupsFlywayMigration
 {
-    protected final JdbcDatabaseContainer<?> container = startContainer();
-    protected final Jdbi jdbi = Jdbi.create(ClassLoaderAwareConnectionFactory.create(container.getJdbcUrl(), container.getUsername(), container.getPassword()));
+    private final TestingResourceGroupsDatabase database;
+    private final Jdbi jdbi;
 
-    protected abstract JdbcDatabaseContainer<?> startContainer();
-
-    @AfterAll
-    public final void close()
+    protected BaseTestDbResourceGroupsFlywayMigration(TestingResourceGroupsDatabase.DatabaseType databaseType)
     {
-        container.close();
+        database = TestingResourceGroupsDatabase.create(databaseType);
+        jdbi = database.createJdbi();
     }
 
     @Test
     public void testMigrationWithEmptyDatabase()
     {
-        migrateDatabase();
+        database.migrate();
         verifyResourceGroupsSchema(0);
-
-        dropAllTables();
     }
 
     @Test
     public void testMigrationWithNonEmptyDatabase()
     {
-        String t1Create = "CREATE TABLE t1 (id INT)";
-        String t2Create = "CREATE TABLE t2 (id INT)";
-        Handle jdbiHandle = jdbi.open();
-        jdbiHandle.execute(t1Create);
-        jdbiHandle.execute(t2Create);
-        migrateDatabase();
+        jdbi.useHandle(handle -> {
+            handle.execute("CREATE TABLE t1 (id INT)");
+            handle.execute("CREATE TABLE t2 (id INT)");
+        });
+        database.migrate();
         verifyResourceGroupsSchema(0);
-        String t1Drop = "DROP TABLE t1";
-        String t2Drop = "DROP TABLE t2";
-        jdbiHandle.execute(t1Drop);
-        jdbiHandle.execute(t2Drop);
-        jdbiHandle.close();
-
-        dropAllTables();
     }
 
     @Test
     public void testMigrationForConstraints()
     {
-        migrateDatabase();
-        String cpuInsert = "INSERT INTO resource_groups_global_properties VALUES ('cpu_quota_period', '1h')";
-        String dataInsert = "INSERT INTO resource_groups_global_properties VALUES ('physical_data_scan_quota_period', '1h')";
-        Handle handle = jdbi.open();
-        handle.execute(cpuInsert);
-        handle.execute(dataInsert);
-        handle.close();
+        database.migrate();
+        jdbi.useHandle(handle -> {
+            handle.execute("INSERT INTO resource_groups_global_properties VALUES ('cpu_quota_period', '1h')");
+            handle.execute("INSERT INTO resource_groups_global_properties VALUES ('physical_data_scan_quota_period', '1h')");
+        });
         verifyResourceGroupsSchema(2);
-
-        dropAllTables();
     }
 
-    protected void verifyResourceGroupsSchema(int expectedPropertiesCount)
+    private void verifyResourceGroupsSchema(int expectedPropertiesCount)
     {
         verifyResultSetCount("SELECT name FROM resource_groups_global_properties", expectedPropertiesCount);
         verifyResultSetCount("SELECT name FROM resource_groups", 0);
@@ -100,26 +73,5 @@ public abstract class BaseTestDbResourceGroupsFlywayMigration
         List<String> results = jdbi.withHandle(handle ->
                 handle.createQuery(sql).mapTo(String.class).list());
         assertThat(results).hasSize(expectedCount);
-    }
-
-    protected void dropAllTables()
-    {
-        String propertiesTable = "DROP TABLE IF EXISTS resource_groups_global_properties";
-        String resourceGroupsTable = "DROP TABLE IF EXISTS resource_groups";
-        String selectorsTable = "DROP TABLE IF EXISTS selectors";
-        String exactMatchTable = "DROP TABLE IF EXISTS exact_match_source_selectors";
-        String flywayHistoryTable = "DROP TABLE IF EXISTS flyway_schema_history";
-        Handle jdbiHandle = jdbi.open();
-        jdbiHandle.execute(propertiesTable);
-        jdbiHandle.execute(selectorsTable);
-        jdbiHandle.execute(resourceGroupsTable);
-        jdbiHandle.execute(exactMatchTable);
-        jdbiHandle.execute(flywayHistoryTable);
-        jdbiHandle.close();
-    }
-
-    private void migrateDatabase()
-    {
-        new FlywayDatabaseMigrator(container.getJdbcUrl(), container.getUsername(), container.getPassword(), SupportedDatabase.requireSupported(container.getJdbcUrl()).getMigrationLocation()).migrate();
     }
 }

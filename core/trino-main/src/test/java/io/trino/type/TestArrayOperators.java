@@ -21,15 +21,26 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.trino.json.Json;
 import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.ArrayShuffleFunction;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.StandardTypes;
+import io.trino.sql.gen.ColumnarProjectionAssertions;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -39,7 +50,10 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.IntPredicate;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockSerdeUtil.writeBlock;
 import static io.trino.operator.scalar.BlockSet.MAX_FUNCTION_MEMORY;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_FUNCTION_CALL;
@@ -58,6 +72,7 @@ import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
+import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -75,7 +90,11 @@ import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.varcharBlock;
 import static io.trino.testing.DateTimeTestingUtils.sqlTimestampOf;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
@@ -98,6 +117,14 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestArrayOperators
 {
     private QueryAssertions assertions;
+
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(new TestingFunctionResolution());
+    private static final int POSITION_COUNT = 40;
+    private static final ArrayType BIGINT_ARRAY = new ArrayType(BIGINT);
+    private static final ArrayType VARCHAR_ARRAY = new ArrayType(VARCHAR);
+    private static final ArrayType NESTED_ARRAY = new ArrayType(VARCHAR_ARRAY);
+    // positions with invalid arguments for the functions that can fail
+    private static final IntPredicate INVALID = position -> position % 3 == 1;
 
     @BeforeAll
     public void init()
@@ -3118,6 +3145,9 @@ public class TestArrayOperators
 
         assertThat(assertions.function("element_at", "ARRAY[1, 2, 3]", "BIGINT '-9223372036854775808'"))
                 .isNull(INTEGER);
+
+        assertThat(assertions.function("element_at", "ARRAY[ARRAY[1], ARRAY[2]]", "BIGINT '-9223372036854775808'"))
+                .isNull(new ArrayType(INTEGER));
 
         assertThat(assertions.function("element_at", "ARRAY[NULL]", "1"))
                 .isNull(UNKNOWN);
@@ -6140,5 +6170,695 @@ public class TestArrayOperators
                             ARRAY[1e0],
                             ARRAY[nan()],
                             ARRAY[CAST(NULL AS DOUBLE)]""");
+    }
+
+    @Test
+    public void testColumnarSlice()
+    {
+        // slice fails for a zero start index or a negative length
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("slice", new Reference(VARCHAR_ARRAY, "input"), new Reference(BIGINT, "start"), new Reference(BIGINT, "length")),
+                INVALID,
+                new Input("input", VARCHAR_ARRAY, varcharArrayBlock()),
+                new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> INVALID.test(position) && position % 2 == 0 ? 0L : 1L)),
+                new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> INVALID.test(position) && position % 2 == 1 ? -1L : 2L)));
+    }
+
+    @Test
+    public void testColumnarArrayFirstAndLast()
+    {
+        for (String function : ImmutableList.of("array_first", "array_last")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(NESTED_ARRAY, "input")),
+                    new Input("input", NESTED_ARRAY, nestedArrayBlock()));
+        }
+    }
+
+    @Test
+    public void testColumnarElementAt()
+    {
+        // element_at fails for a zero index, and returns null for an index past the end of the array
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("element_at", new Reference(NESTED_ARRAY, "input"), new Reference(BIGINT, "index")),
+                INVALID,
+                new Input("input", NESTED_ARRAY, nestedArrayBlock()),
+                new Input("index", BIGINT, longBlock(POSITION_COUNT, TestArrayOperators::elementAtIndex)));
+    }
+
+    @Test
+    public void testColumnarSubscript()
+    {
+        // subscript fails for an index past the end of the array
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.operator(SUBSCRIPT, new Reference(NESTED_ARRAY, "input"), new Reference(BIGINT, "index")),
+                INVALID,
+                new Input("input", NESTED_ARRAY, nestedArrayBlock()),
+                new Input("index", BIGINT, longBlock(POSITION_COUNT, position -> INVALID.test(position) ? 100L : 1L)));
+    }
+
+    private static long elementAtIndex(int position)
+    {
+        if (INVALID.test(position)) {
+            return 0;
+        }
+        // first, last, second, and past the end of the array
+        return switch (position % 4) {
+            case 0 -> 1;
+            case 1 -> -1;
+            case 2 -> 2;
+            default -> 5;
+        };
+    }
+
+    private static Block varcharArrayBlock()
+    {
+        // every seventh array is null, and the arrays have up to three elements
+        ArrayBlockBuilder builder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                builder.appendNull();
+                continue;
+            }
+            int value = position;
+            builder.buildEntry(elements -> writeVarchars(elements, value, value % 4));
+        }
+        return builder.build();
+    }
+
+    private static Block nestedArrayBlock()
+    {
+        // every non-null outer array has at least one element, so the first element can always be selected
+        ArrayBlockBuilder builder = NESTED_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                builder.appendNull();
+                continue;
+            }
+            int value = position;
+            builder.buildEntry(innerArrays -> {
+                ArrayBlockBuilder innerArrayBuilder = (ArrayBlockBuilder) innerArrays;
+                for (int array = 0; array < (value % 3) + 1; array++) {
+                    if ((value + array) % 5 == 4) {
+                        innerArrayBuilder.appendNull();
+                        continue;
+                    }
+                    int arrayIndex = array;
+                    innerArrayBuilder.buildEntry(elements -> writeVarchars(elements, value * 10 + arrayIndex, (value + arrayIndex) % 3));
+                }
+            });
+        }
+        return builder.build();
+    }
+
+    private static void writeVarchars(BlockBuilder builder, int value, int count)
+    {
+        // every sixth element is null
+        for (int element = 0; element < count; element++) {
+            if ((value + element) % 6 == 5) {
+                builder.appendNull();
+            }
+            else {
+                VARCHAR.writeString(builder, "value-" + value + "-" + element);
+            }
+        }
+    }
+
+    @Test
+    public void testColumnarCardinality()
+    {
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("cardinality", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, varcharArrayBlock()));
+        // the offsets of a region do not start at the first array
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("cardinality", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, varcharArrayBlock())));
+    }
+
+    @Test
+    public void testColumnarArrayToArrayCast()
+    {
+        // Narrowing varchar elements, including null arrays, null elements, and a region offset
+        ArrayType narrowedVarcharArray = new ArrayType(createVarcharType(5));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_ARRAY, "input"), narrowedVarcharArray),
+                new Input("input", VARCHAR_ARRAY, varcharArrayBlock()));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(VARCHAR_ARRAY, "input"), narrowedVarcharArray),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, varcharArrayBlock())));
+
+        // Widening fixed-width elements: array(integer) -> array(bigint)
+        ArrayType integerArray = new ArrayType(INTEGER);
+        ArrayType bigintArray = new ArrayType(BIGINT);
+        ArrayBlockBuilder intArrayBuilder = integerArray.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                intArrayBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            intArrayBuilder.buildEntry(elements -> {
+                for (int element = 0; element < value % 4; element++) {
+                    if ((value + element) % 5 == 4) {
+                        elements.appendNull();
+                    }
+                    else {
+                        INTEGER.writeLong(elements, value * 10 + element);
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.cast(new Reference(integerArray, "input"), bigintArray),
+                new Input("input", integerArray, intArrayBuilder.build()));
+
+        // Element cast failure at interior positions (symmetric under reverse dictionary encoding) must not fail when filtered out
+        IntPredicate invalid = position -> position % 10 == 3 || position % 10 == 6;
+        ArrayBlockBuilder failingArrayBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (!invalid.test(position) && position % 7 == 4) {
+                failingArrayBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            failingArrayBuilder.buildEntry(elements -> {
+                if (invalid.test(value)) {
+                    VARCHAR.writeString(elements, "not-a-number");
+                }
+                else {
+                    for (int element = 0; element < value % 4; element++) {
+                        if ((value + element) % 5 == 4) {
+                            elements.appendNull();
+                        }
+                        else {
+                            VARCHAR.writeString(elements, Integer.toString(value * 10 + element));
+                        }
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.cast(new Reference(VARCHAR_ARRAY, "input"), bigintArray),
+                invalid,
+                INVALID_CAST_ARGUMENT,
+                new Input("input", VARCHAR_ARRAY, failingArrayBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarZip()
+    {
+        Block first = varcharArrayBlock();
+        ArrayBlockBuilder secondBuilder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 11 == 5) {
+                secondBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            secondBuilder.buildEntry(elements -> {
+                for (int i = 0; i < (value + 1) % 5; i++) {
+                    BIGINT.writeLong(elements, value * 10L + i);
+                }
+            });
+        }
+        Block second = secondBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("zip", new Reference(VARCHAR_ARRAY, "first"), new Reference(BIGINT_ARRAY, "second")),
+                new Input("first", VARCHAR_ARRAY, first),
+                new Input("second", BIGINT_ARRAY, second));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("zip", new Reference(VARCHAR_ARRAY, "first"), new Reference(BIGINT_ARRAY, "second")),
+                new Input("first", VARCHAR_ARRAY, region(VARCHAR_ARRAY, first)),
+                new Input("second", BIGINT_ARRAY, second));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("zip", new Reference(VARCHAR_ARRAY, "first"), new Constant(BIGINT_ARRAY, null)),
+                new Input("first", VARCHAR_ARRAY, first));
+    }
+
+    @Test
+    public void testColumnarRepeat()
+    {
+        Block elements = varcharBlock(POSITION_COUNT, position -> position % 7 == 3, position -> "elem-" + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Constant(BIGINT, 3L)),
+                new Input("element", VARCHAR, elements));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Reference(BIGINT, "count")),
+                new Input("element", VARCHAR, elements),
+                new Input("count", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 4)));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Reference(BIGINT, "count")),
+                INVALID,
+                new Input("element", VARCHAR, elements),
+                new Input("count", BIGINT, longBlock(POSITION_COUNT, position -> INVALID.test(position) ? -1L : position % 3)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR, "element"), new Constant(BIGINT, null)),
+                new Input("element", VARCHAR, elements));
+
+        // Array of small strings backed by a dictionary dominated by large strings must measure the referenced values, not the dictionary average
+        Block dictionary = varcharBlock(50, _ -> false, position -> position == 0 ? "a" : "x".repeat(1000));
+        Block dictionaryElements = DictionaryBlock.create(6, dictionary, new int[] {0, 0, 0, 0, 0, 0});
+        Block smallArrayOverLargeDictionary = ArrayBlock.fromElementBlock(3, Optional.empty(), new int[] {0, 2, 4, 6}, dictionaryElements);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("repeat", new Reference(VARCHAR_ARRAY, "element"), new Constant(BIGINT, 10_000L)),
+                new Input("element", VARCHAR_ARRAY, smallArrayOverLargeDictionary));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testColumnarShuffle()
+    {
+        Block input = varcharArrayBlock();
+        int[] dictionaryIds = new int[POSITION_COUNT];
+        for (int i = 0; i < POSITION_COUNT; i++) {
+            dictionaryIds[i] = POSITION_COUNT - 1 - i;
+        }
+        Block dictionary = DictionaryBlock.create(POSITION_COUNT, input, dictionaryIds);
+        Block rleNonNull = RunLengthEncodedBlock.create(input.getSingleValueBlock(1), POSITION_COUNT);
+        Block rleNull = RunLengthEncodedBlock.create(VARCHAR_ARRAY, null, POSITION_COUNT);
+        for (Block block : ImmutableList.of(input, region(VARCHAR_ARRAY, input), dictionary, rleNonNull, rleNull)) {
+            Block result = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsRange(0, POSITION_COUNT), block);
+            assertThat(result.getPositionCount()).isEqualTo(POSITION_COUNT);
+            for (int position = 0; position < POSITION_COUNT; position++) {
+                assertThat(result.isNull(position)).isEqualTo(block.isNull(position));
+                if (!block.isNull(position)) {
+                    assertEqualsIgnoreOrder(
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(result, position),
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(block, position));
+                }
+            }
+            int[] positions = new int[] {0, 3, 5, 10, 20};
+            Block filtered = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsList(positions, 0, positions.length), block);
+            assertThat(filtered.getPositionCount()).isEqualTo(positions.length);
+            for (int index = 0; index < positions.length; index++) {
+                int position = positions[index];
+                assertThat(filtered.isNull(index)).isEqualTo(block.isNull(position));
+                if (!block.isNull(position)) {
+                    assertEqualsIgnoreOrder(
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(filtered, index),
+                            (List<Object>) VARCHAR_ARRAY.getObjectValue(block, position));
+                }
+            }
+            // empty selection
+            Block empty = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsRange(0, 0), block);
+            assertThat(empty.getPositionCount()).isEqualTo(0);
+        }
+        // all-null selection on a mixed block
+        int[] nullPositions = new int[] {3, 10, 17};
+        Block allNullSelection = ArrayShuffleFunction.shuffleColumnar(SelectedPositions.positionsList(nullPositions, 0, nullPositions.length), input);
+        assertThat(allNullSelection.getPositionCount()).isEqualTo(nullPositions.length);
+        for (int i = 0; i < nullPositions.length; i++) {
+            assertThat(allNullSelection.isNull(i)).isTrue();
+        }
+    }
+
+    @Test
+    public void testColumnarArraySort()
+    {
+        ArrayBlockBuilder unsortedBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                unsortedBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            unsortedBuilder.buildEntry(elements -> {
+                for (int i = value % 5; i > 0; i--) {
+                    if (i == 2 && value % 2 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(elements, "v-" + i);
+                    }
+                }
+            });
+        }
+        Block unsorted = unsortedBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_sort", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, unsorted));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_sort", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, unsorted)));
+        // already sorted arrays (with nulls last) return the input directly without copying
+        ArrayBlockBuilder sortedBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                sortedBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            sortedBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 4; i++) {
+                    VARCHAR.writeString(elements, "v-" + i);
+                }
+                if (value % 2 == 0) {
+                    elements.appendNull();
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_sort", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, sortedBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarNgrams()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("ngrams", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("ngrams", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)));
+        BlockBuilder nBuilder = INTEGER.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 11 == 5) {
+                nBuilder.appendNull();
+            }
+            else {
+                INTEGER.writeInt(nBuilder, INVALID.test(position) ? 0 : (position % 3) + 1);
+            }
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("ngrams", new Reference(VARCHAR_ARRAY, "input"), new Reference(INTEGER, "n")),
+                INVALID,
+                new Input("input", VARCHAR_ARRAY, input),
+                new Input("n", INTEGER, nBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarCombinations()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 0L)),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Constant(INTEGER, 2L)),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)));
+        BlockBuilder nBuilder = INTEGER.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 11 == 5) {
+                nBuilder.appendNull();
+            }
+            else {
+                INTEGER.writeInt(nBuilder, INVALID.test(position) ? -1 : position % 4);
+            }
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("combinations", new Reference(VARCHAR_ARRAY, "input"), new Reference(INTEGER, "n")),
+                INVALID,
+                new Input("input", VARCHAR_ARRAY, input),
+                new Input("n", INTEGER, nBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarArrayDistinct()
+    {
+        ArrayBlockBuilder dupBuilder = VARCHAR_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                dupBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            dupBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 5; i++) {
+                    if (i % 3 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(elements, "v-" + (i % 2));
+                    }
+                }
+            });
+        }
+        Block withDups = dupBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, withDups));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, withDups)));
+        // no duplicates: returns input directly without copying
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(VARCHAR_ARRAY, "input")),
+                new Input("input", VARCHAR_ARRAY, varcharArrayBlock()));
+
+        ArrayBlockBuilder bigintBuilder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                bigintBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            bigintBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 5; i++) {
+                    if (i % 3 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        BIGINT.writeLong(elements, i % 2);
+                    }
+                }
+            });
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_distinct", new Reference(BIGINT_ARRAY, "input")),
+                new Input("input", BIGINT_ARRAY, bigintBuilder.build()));
+    }
+
+    @Test
+    public void testColumnarArrayRemove()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice("value-0-0"))),
+                new Input("input", VARCHAR_ARRAY, input));
+        // no match: returns input directly without copying
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice("missing"))),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Reference(VARCHAR, "value")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)),
+                new Input("value", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 11 == 5, position -> "value-" + position + "-0")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR_ARRAY, input));
+
+        Block bigintInput = bigintArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(BIGINT_ARRAY, "input"), new Constant(BIGINT, 1L)),
+                new Input("input", BIGINT_ARRAY, bigintInput));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_remove", new Reference(BIGINT_ARRAY, "input"), new Reference(BIGINT, "value")),
+                new Input("input", BIGINT_ARRAY, bigintInput),
+                new Input("value", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 3)));
+    }
+
+    @Test
+    public void testColumnarArrayExcept()
+    {
+        Block left = varcharArrayBlock();
+        Block right = region(VARCHAR_ARRAY, varcharArrayBlock());
+        BlockBuilder constBuilder = VARCHAR.createBlockBuilder(null, 2);
+        VARCHAR.writeString(constBuilder, "value-0-0");
+        VARCHAR.writeString(constBuilder, "value-1-0");
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, constBuilder.build())),
+                new Input("left", VARCHAR_ARRAY, left));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, VARCHAR.createBlockBuilder(null, 0).build())),
+                new Input("left", VARCHAR_ARRAY, left));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Reference(VARCHAR_ARRAY, "right")),
+                new Input("left", VARCHAR_ARRAY, left),
+                new Input("right", VARCHAR_ARRAY, right));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_except", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, null)),
+                new Input("left", VARCHAR_ARRAY, left));
+    }
+
+    @Test
+    public void testColumnarArrayIntersect()
+    {
+        Block left = varcharArrayBlock();
+        Block right = region(VARCHAR_ARRAY, varcharArrayBlock());
+        BlockBuilder constBuilder = VARCHAR.createBlockBuilder(null, 3);
+        VARCHAR.writeString(constBuilder, "value-0-0");
+        VARCHAR.writeString(constBuilder, "value-2-0");
+        constBuilder.appendNull();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, constBuilder.build())),
+                new Input("left", VARCHAR_ARRAY, left));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(VARCHAR_ARRAY, "left"), new Reference(VARCHAR_ARRAY, "right")),
+                new Input("left", VARCHAR_ARRAY, left),
+                new Input("right", VARCHAR_ARRAY, right));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(VARCHAR_ARRAY, "left"), new Constant(VARCHAR_ARRAY, null)),
+                new Input("left", VARCHAR_ARRAY, left));
+
+        // Verify left-shorter branch preserves element instances from the larger (right) array, e.g. -0.0 vs 0.0
+        ArrayType doubleArray = new ArrayType(DOUBLE);
+        ArrayBlockBuilder shortDoubleLeft = doubleArray.createBlockBuilder(null, 4);
+        ArrayBlockBuilder longDoubleRight = doubleArray.createBlockBuilder(null, 4);
+        // Row 0: left shorter (1 vs 3), right has -0.0
+        shortDoubleLeft.buildEntry(elements -> DOUBLE.writeDouble(elements, 0.0));
+        longDoubleRight.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, -0.0);
+            DOUBLE.writeDouble(elements, 1.0);
+            DOUBLE.writeDouble(elements, 2.0);
+        });
+        // Row 1: left longer (3 vs 1), left has -0.0
+        shortDoubleLeft.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, -0.0);
+            DOUBLE.writeDouble(elements, 1.0);
+            DOUBLE.writeDouble(elements, 2.0);
+        });
+        longDoubleRight.buildEntry(elements -> DOUBLE.writeDouble(elements, 0.0));
+        // Row 2: equal length (2 vs 2)
+        shortDoubleLeft.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, 0.0);
+            DOUBLE.writeDouble(elements, 3.0);
+        });
+        longDoubleRight.buildEntry(elements -> {
+            DOUBLE.writeDouble(elements, -0.0);
+            DOUBLE.writeDouble(elements, 4.0);
+        });
+        // Row 3: null
+        shortDoubleLeft.appendNull();
+        longDoubleRight.buildEntry(elements -> DOUBLE.writeDouble(elements, 1.0));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_intersect", new Reference(doubleArray, "left"), new Reference(doubleArray, "right")),
+                new Input("left", doubleArray, shortDoubleLeft.build()),
+                new Input("right", doubleArray, longDoubleRight.build()));
+    }
+
+    @Test
+    public void testColumnarArrayMinAndMax()
+    {
+        for (String function : ImmutableList.of("array_min", "array_max")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR_ARRAY, "input")),
+                    new Input("input", VARCHAR_ARRAY, varcharArrayBlock()));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(NESTED_ARRAY, "input")),
+                    new Input("input", NESTED_ARRAY, nestedArrayBlock()));
+            COLUMNAR.assertGenerated(
+                    COLUMNAR.function(function, new Reference(BIGINT_ARRAY, "input")),
+                    new Input("input", BIGINT_ARRAY, bigintArrayBlock()));
+        }
+    }
+
+    @Test
+    public void testColumnarContains()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice("value-0-0"))),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(VARCHAR_ARRAY, "input"), new Reference(VARCHAR, "value")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)),
+                new Input("value", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 11 == 5, position -> "value-" + position + "-0")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR_ARRAY, input));
+
+        Block bigintInput = bigintArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(BIGINT_ARRAY, "input"), new Constant(BIGINT, 1L)),
+                new Input("input", BIGINT_ARRAY, bigintInput));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("contains", new Reference(BIGINT_ARRAY, "input"), new Reference(BIGINT, "value")),
+                new Input("input", BIGINT_ARRAY, bigintInput),
+                new Input("value", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 4)));
+
+        // Non-BIGINT/VARCHAR/VARBINARY element types stay on the generated path
+        ArrayType doubleArray = new ArrayType(DOUBLE);
+        COLUMNAR.assertGenerated(
+                COLUMNAR.function("contains", new Reference(doubleArray, "input"), new Constant(DOUBLE, 1.0)),
+                new Input("input", doubleArray, doubleArray.createBlockBuilder(null, 0).build()));
+    }
+
+    @Test
+    public void testColumnarArrayPosition()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_position", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice("value-0-0"))),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_position", new Reference(VARCHAR_ARRAY, "input"), new Reference(VARCHAR, "value")),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)),
+                new Input("value", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 11 == 5, position -> "value-" + position + "-0")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_position", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR_ARRAY, input));
+
+        Block bigintInput = bigintArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_position", new Reference(BIGINT_ARRAY, "input"), new Constant(BIGINT, 1L)),
+                new Input("input", BIGINT_ARRAY, bigintInput));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_position", new Reference(BIGINT_ARRAY, "input"), new Reference(BIGINT, "value")),
+                new Input("input", BIGINT_ARRAY, bigintInput),
+                new Input("value", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 4)));
+
+        // Non-BIGINT/VARCHAR/VARBINARY element types stay on the generated path
+        ArrayType doubleArray = new ArrayType(DOUBLE);
+        COLUMNAR.assertGenerated(
+                COLUMNAR.function("array_position", new Reference(doubleArray, "input"), new Constant(DOUBLE, 1.0)),
+                new Input("input", doubleArray, doubleArray.createBlockBuilder(null, 0).build()));
+    }
+
+    @Test
+    public void testColumnarArrayJoin()
+    {
+        Block input = varcharArrayBlock();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_join", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", VARCHAR_ARRAY, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_join", new Reference(VARCHAR_ARRAY, "input"), new Constant(VARCHAR, utf8Slice(",")), new Constant(VARCHAR, utf8Slice("<null>"))),
+                new Input("input", VARCHAR_ARRAY, region(VARCHAR_ARRAY, input)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("array_join", new Reference(VARCHAR_ARRAY, "input"), new Reference(VARCHAR, "delimiter"), new Reference(VARCHAR, "nullReplacement")),
+                new Input("input", VARCHAR_ARRAY, input),
+                new Input("delimiter", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 11 == 5, position -> position % 2 == 0 ? "," : ":")),
+                new Input("nullReplacement", VARCHAR, varcharBlock(POSITION_COUNT, position -> position % 13 == 6, _ -> "N")));
+        COLUMNAR.assertGenerated(
+                COLUMNAR.function("array_join", new Reference(BIGINT_ARRAY, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", BIGINT_ARRAY, bigintArrayBlock()));
+    }
+
+    private static Block bigintArrayBlock()
+    {
+        ArrayBlockBuilder builder = BIGINT_ARRAY.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                builder.appendNull();
+                continue;
+            }
+            int value = position;
+            builder.buildEntry(elements -> {
+                for (int i = 0; i < value % 5; i++) {
+                    if (i % 3 == 0) {
+                        elements.appendNull();
+                    }
+                    else {
+                        BIGINT.writeLong(elements, i % 3);
+                    }
+                }
+            });
+        }
+        return builder.build();
     }
 }

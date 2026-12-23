@@ -16,7 +16,9 @@ package io.trino.operator.index;
 import com.google.common.collect.ImmutableList;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.project.PageProcessor;
+import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -30,9 +32,14 @@ import java.util.OptionalInt;
 
 import static com.google.common.collect.Iterators.getOnlyElement;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
+import static io.trino.operator.project.SelectedPositions.positionsList;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -42,6 +49,20 @@ import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 
 public class TestTupleFilterProcessor
 {
+    @Test
+    public void testActivePositions()
+    {
+        var filter = new TuplePageFilter(
+                new Page(createLongsBlock(5)),
+                ImmutableList.of(new BlockTypeOperators(new TypeOperators()).getEqualOperator(BIGINT)),
+                ImmutableList.of(0));
+        SourcePage page = SourcePage.create(createLongsBlock(5, 4, 5, 5, 4, 5));
+        Block positionNumbers = createLongSequenceBlock(0, page.getPositionCount());
+        SelectedPositions list = positionsList(new int[] {-1, 1, 3, 5, -1}, 1, 3);
+        assertBlockEquals(BIGINT, filter.filter(SESSION, page, list).select(positionNumbers), createLongsBlock(3, 5));
+        assertBlockEquals(BIGINT, filter.filter(SESSION, page, positionsRange(1, 4)).select(positionNumbers), createLongsBlock(2, 3));
+    }
+
     @Test
     public void testFilter()
     {

@@ -18,9 +18,11 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import com.google.common.io.Resources;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.parquet.Column;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetCorruptionException;
@@ -28,6 +30,7 @@ import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.BlockMetadata;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.writer.ParquetWriterOptions;
@@ -54,6 +57,7 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
@@ -77,16 +81,21 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTestUtils.createArrayBlock;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
@@ -269,6 +278,61 @@ public class TestParquetReader
     }
 
     @Test
+    public void testColumnChunksReleasedOnceRead()
+            throws IOException
+    {
+        // One row group with one compressed page per column, whose two column chunks are read as one range
+        int rowCount = 100;
+        List<String> columnNames = ImmutableList.of("columnA", "columnB");
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(ParquetWriterOptions.builder().build(), types, columnNames, generateInputPages(types, rowCount, 1)),
+                ParquetReaderOptions.defaultOptions());
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        List<ColumnChunkMetadata> columnChunks = getOnlyElement(parquetMetadata.getBlocks()).columns();
+        long rangeBytes = columnChunks.getLast().getStartingPos() + columnChunks.getLast().getTotalSize() - columnChunks.getFirst().getStartingPos();
+
+        // The memory charged to each kind of context, and the page charge when the range is released
+        Map<String, Long> charges = new HashMap<>();
+        AtomicLong pageChargeAtRelease = new AtomicLong(-1);
+        AggregatedMemoryContext memoryContext = newRootAggregatedMemoryContext(new MemoryReservationHandler()
+        {
+            @Override
+            public ListenableFuture<Void> reserveMemory(String allocationTag, long delta)
+            {
+                if (allocationTag.equals("ReferenceCountedReader") && delta < 0) {
+                    pageChargeAtRelease.set(charges.getOrDefault(ColumnReader.class.getSimpleName(), 0L));
+                }
+                charges.merge(allocationTag, delta, Long::sum);
+                return immediateVoidFuture();
+            }
+
+            @Override
+            public boolean tryReserveMemory(String allocationTag, long delta)
+            {
+                reserveMemory(allocationTag, delta);
+                return true;
+            }
+        }, 0);
+
+        try (ParquetReader reader = createParquetReader(dataSource, parquetMetadata, memoryContext, types, columnNames)) {
+            SourcePage page = reader.nextPage();
+            // The first batch ends before the row group does
+            assertThat(page.getPositionCount()).isLessThan(rowCount);
+
+            // The range stays while the second column is still to be read from it
+            page.getBlock(0);
+            assertThat(charges).containsEntry("ReferenceCountedReader", rangeBytes);
+
+            // Once both columns have read and charged their only page, the range is released before the row group ends
+            page.getBlock(1);
+            assertThat(charges).containsEntry("ReferenceCountedReader", 0L);
+            // Both pages are charged before the range is released
+            assertThat(pageChargeAtRelease.get()).isPositive().isEqualTo(charges.get(ColumnReader.class.getSimpleName()));
+        }
+    }
+
+    @Test
     public void testEmptyRowRangesWithColumnIndex()
             throws URISyntaxException, IOException
     {
@@ -349,7 +413,7 @@ public class TestParquetReader
             }
         }
 
-        try (ParquetReader reader = createParquetReaderWithRowNumbers(new FileParquetDataSource(file, options), parquetMetadata, options, types, columnNames, sortedLineitemPageSkippingPredicate())) {
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(new FileParquetDataSource(file, options), parquetMetadata, options, types, columnNames, ImmutableList.of(sortedLineitemPageSkippingPredicate()))) {
             int rowsRead = 0;
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 rowsRead += page.getPositionCount();
@@ -486,13 +550,52 @@ public class TestParquetReader
                         "l_commitdate", Domain.create(ValueSet.ofRanges(Range.greaterThan(DATE, LocalDate.of(1995, 1, 1).toEpochDay())), false)));
     }
 
+    @Test
+    public void testPageIndexWithDisjuncts()
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        List<String> columnNames = ImmutableList.of("a", "b");
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        ParquetDataSource source = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(50).build(),
+                        types,
+                        columnNames,
+                        generateInputPages(types, 100, LongStream.range(0, 300).boxed().toList())),
+                options);
+        ParquetMetadata metadata = MetadataReader.readFooter(source, Optional.empty());
+        List<TupleDomain<String>> disjuncts = ImmutableList.of(
+                TupleDomain.withColumnDomains(ImmutableMap.of("a", Domain.singleValue(BIGINT, 5L))),
+                TupleDomain.withColumnDomains(ImmutableMap.of("b", Domain.singleValue(BIGINT, 250L))));
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(source, metadata, options, types, columnNames, disjuncts)) {
+            ImmutableList.Builder<Long> values = ImmutableList.builder();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                values.addAll(blockValues(page.getBlock(0)));
+            }
+            assertThat(values.build()).containsExactlyElementsOf(LongStream.range(0, 300)
+                    .filter(value -> value < 100 || value >= 200)
+                    .boxed()
+                    .toList());
+        }
+
+        // Without b in the projection, its disjunct cannot exclude any page.
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(source, metadata, options, ImmutableList.of(BIGINT), ImmutableList.of("a"), disjuncts)) {
+            long rows = 0;
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                rows += page.getPositionCount();
+            }
+            assertThat(rows).isEqualTo(300);
+        }
+    }
+
     private static ParquetReader createParquetReaderWithRowNumbers(
             ParquetDataSource dataSource,
             ParquetMetadata parquetMetadata,
             ParquetReaderOptions options,
             List<Type> types,
             List<String> columnNames,
-            TupleDomain<String> predicate)
+            List<TupleDomain<String>> disjuncts)
             throws IOException
     {
         MessageType fileSchema = parquetMetadata.getFileMetaData().getSchema();
@@ -502,15 +605,19 @@ public class TestParquetReader
             columnFields.add(new Column(columnNames.get(i), constructField(types.get(i), lookupColumnByName(messageColumnIO, columnNames.get(i))).orElseThrow()));
         }
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, fileSchema);
-        TupleDomain<ColumnDescriptor> parquetTupleDomain = predicate.transformKeys(columnName -> descriptorsByPath.get(ImmutableList.of(columnName)));
-        TupleDomainParquetPredicate parquetPredicate = buildPredicate(fileSchema, parquetTupleDomain, descriptorsByPath, UTC);
+        List<TupleDomain<ColumnDescriptor>> parquetTupleDomains = disjuncts.stream()
+                .map(predicate -> predicate.transformKeys(columnName -> descriptorsByPath.get(ImmutableList.of(columnName))))
+                .collect(toImmutableList());
+        List<TupleDomainParquetPredicate> parquetPredicates = parquetTupleDomains.stream()
+                .map(domain -> buildPredicate(fileSchema, domain, descriptorsByPath, UTC))
+                .collect(toImmutableList());
         List<RowGroupInfo> rowGroups = getFilteredRowGroups(
                 0,
                 dataSource.getEstimatedSize(),
                 dataSource,
                 parquetMetadata,
-                ImmutableList.of(parquetTupleDomain),
-                ImmutableList.of(parquetPredicate),
+                parquetTupleDomains,
+                parquetPredicates,
                 descriptorsByPath,
                 UTC,
                 1000,
@@ -525,7 +632,7 @@ public class TestParquetReader
                 newSimpleAggregatedMemoryContext(),
                 options,
                 RuntimeException::new,
-                Optional.of(parquetPredicate),
+                parquetPredicates,
                 Optional.empty(),
                 Optional.empty());
     }
@@ -1407,7 +1514,13 @@ public class TestParquetReader
 
         ParquetMetadata metadata = MetadataReader.parseFooter(new ParquetDataSourceId("test"), parquetFile.length(), footerBytes, Optional.empty(), Optional.empty());
 
-        assertThat(metadata.getBlocks().stream().mapToLong(BlockMetadata::rowCount).sum()).isEqualTo(500);
+        // Binary statistics are decoded lazily and must outlive the supplied bytes.
+        footerBytes.clear();
+        List<BlockMetadata> blocks = metadata.getBlocks();
+        assertThat(blocks.stream().mapToLong(BlockMetadata::rowCount).sum()).isEqualTo(500);
+        assertThat(blocks.stream()
+                .mapToInt(block -> ((IntStatistics) block.columns().getFirst().getStatistics()).getMax())
+                .max()).hasValue(9);
     }
 
     private void assertReadValues(File file, List<String> columnNames, Type columnType, List<?> expectedValues)

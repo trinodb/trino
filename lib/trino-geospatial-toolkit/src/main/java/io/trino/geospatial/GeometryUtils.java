@@ -16,6 +16,7 @@ package io.trino.geospatial;
 import io.trino.spi.TrinoException;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.CoordinateSequence;
+import org.locationtech.jts.geom.CoordinateSequenceFilter;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryCollection;
@@ -42,9 +43,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static java.lang.Math.abs;
+import static java.lang.Math.clamp;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.util.stream.Collectors.joining;
 
 public final class GeometryUtils
@@ -66,6 +72,9 @@ public final class GeometryUtils
     private static final long GEOMETRY_COLLECTION_INSTANCE_SIZE = instanceSize(GeometryCollection.class);
     private static final long COORDINATE_ARRAY_SEQUENCE_INSTANCE_SIZE = instanceSize(CoordinateArraySequence.class);
     private static final long COORDINATE_INSTANCE_SIZE = instanceSize(Coordinate.class);
+    // Relative to the larger of the distance and the largest finite ordinate of the geometry.
+    // The distance between two points rounds by a few multiples of 2^-53 of that value, which 2^-40 covers with a wide allowance.
+    private static final double DISTANCE_ROUNDING_MARGIN = 0x1p-40;
 
     private GeometryUtils() {}
 
@@ -152,6 +161,91 @@ public final class GeometryUtils
         return geometry.contains(tileGeometry);
     }
 
+    /**
+     * Returns the envelope of the geometry expanded on every side by {@code distance} plus a margin that covers the rounding error of the distance to the geometry.
+     * The result has finite bounds, like the result of {@link #toFiniteEnvelope(Envelope)}.
+     */
+    public static Envelope expandByDistance(Geometry geometry, double distance)
+    {
+        checkArgument(distance >= 0, "distance is negative or NaN");
+        if (Double.isInfinite(distance)) {
+            return new Envelope(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE, Double.MAX_VALUE);
+        }
+        Envelope envelope = geometry.getEnvelopeInternal();
+        double expansion = min(distance + max(distance, largestFiniteOrdinate(geometry, envelope)) * DISTANCE_ROUNDING_MARGIN, Double.MAX_VALUE);
+        return new Envelope(
+                finiteLowerBound(envelope.getMinX() - expansion),
+                finiteUpperBound(envelope.getMaxX() + expansion),
+                finiteLowerBound(envelope.getMinY() - expansion),
+                finiteUpperBound(envelope.getMaxY() + expansion));
+    }
+
+    /**
+     * Returns the envelope with infinite bounds moved to {@code -Double.MAX_VALUE} or {@code Double.MAX_VALUE} and NaN bounds widened to the whole axis.
+     * Finite bounds keep the envelope centre defined, which an R-tree needs to order its entries.
+     */
+    public static Envelope toFiniteEnvelope(Envelope envelope)
+    {
+        if (hasFiniteBounds(envelope)) {
+            return envelope;
+        }
+        return new Envelope(
+                finiteLowerBound(envelope.getMinX()),
+                finiteUpperBound(envelope.getMaxX()),
+                finiteLowerBound(envelope.getMinY()),
+                finiteUpperBound(envelope.getMaxY()));
+    }
+
+    private static double finiteLowerBound(double bound)
+    {
+        if (Double.isNaN(bound)) {
+            return -Double.MAX_VALUE;
+        }
+        return clamp(bound, -Double.MAX_VALUE, Double.MAX_VALUE);
+    }
+
+    private static double finiteUpperBound(double bound)
+    {
+        if (Double.isNaN(bound)) {
+            return Double.MAX_VALUE;
+        }
+        return clamp(bound, -Double.MAX_VALUE, Double.MAX_VALUE);
+    }
+
+    private static boolean hasFiniteBounds(Envelope envelope)
+    {
+        return Double.isFinite(envelope.getMinX()) && Double.isFinite(envelope.getMaxX()) && Double.isFinite(envelope.getMinY()) && Double.isFinite(envelope.getMaxY());
+    }
+
+    public static boolean hasNaNBound(Envelope envelope)
+    {
+        return Double.isNaN(envelope.getMinX()) || Double.isNaN(envelope.getMaxX()) || Double.isNaN(envelope.getMinY()) || Double.isNaN(envelope.getMaxY());
+    }
+
+    private static double largestFiniteOrdinate(Geometry geometry, Envelope envelope)
+    {
+        if (hasFiniteBounds(envelope)) {
+            return max(
+                    max(abs(envelope.getMinX()), abs(envelope.getMaxX())),
+                    max(abs(envelope.getMinY()), abs(envelope.getMaxY())));
+        }
+        // An infinite or NaN bound hides the finite ordinates on its side of the envelope
+        double largestOrdinate = 0;
+        for (Coordinate coordinate : geometry.getCoordinates()) {
+            largestOrdinate = max(largestOrdinate, max(finiteMagnitude(coordinate.x), finiteMagnitude(coordinate.y)));
+        }
+        return largestOrdinate;
+    }
+
+    // A non-finite ordinate has no rounding error to cover
+    private static double finiteMagnitude(double ordinate)
+    {
+        if (Double.isFinite(ordinate)) {
+            return abs(ordinate);
+        }
+        return 0;
+    }
+
     public static boolean isPointOrRectangle(Geometry geometry, Envelope envelope)
     {
         if (geometry instanceof Point) {
@@ -185,6 +279,33 @@ public final class GeometryUtils
             }
         }
 
+        return true;
+    }
+
+    /**
+     * Returns whether the geometry is a polygon covering its whole envelope with a positive area.
+     * Unlike {@link Polygon#isRectangle()}, rejects degenerate rings such as
+     * {@code (0 0, 10 0, 10 10, 10 0, 0 0)}, whose consecutive edges run along the same axis.
+     */
+    public static boolean isProperRectangle(Geometry geometry)
+    {
+        if (!(geometry instanceof Polygon polygon) || !polygon.isRectangle()) {
+            return false;
+        }
+        Envelope envelope = polygon.getEnvelopeInternal();
+        if (!(envelope.getMinX() < envelope.getMaxX() && envelope.getMinY() < envelope.getMaxY())) {
+            return false;
+        }
+        // Edges must alternate between horizontal and vertical, so that all four corners are visited
+        CoordinateSequence coordinates = polygon.getExteriorRing().getCoordinateSequence();
+        boolean previousXChanged = coordinates.getX(1) != coordinates.getX(0);
+        for (int i = 2; i <= 4; i++) {
+            boolean xChanged = coordinates.getX(i) != coordinates.getX(i - 1);
+            if (xChanged == previousXChanged) {
+                return false;
+            }
+            previousXChanged = xChanged;
+        }
         return true;
     }
 
@@ -309,6 +430,76 @@ public final class GeometryUtils
             return error.getMessage();
         }
         return "%s at or near (%s %s)".formatted(error.getMessage(), coordinate.getX(), coordinate.getY());
+    }
+
+    /**
+     * Returns the geometry with -0.0 X and Y ordinates replaced by 0.0, or the geometry itself
+     * when it has none. {@code RelateNG} keys points by {@link Coordinate#hashCode()}, which
+     * tells -0.0 from 0.0, so equal points would otherwise compare as different.
+     */
+    public static Geometry normalizeSignedZeros(Geometry geometry)
+    {
+        NegativeZeroFilter finder = NegativeZeroFilter.finder();
+        geometry.apply(finder);
+        if (!finder.found) {
+            return geometry;
+        }
+        // Copy, since the input may be a constant shared across threads
+        Geometry normalized = geometry.copy();
+        normalized.apply(NegativeZeroFilter.replacer());
+        return normalized;
+    }
+
+    private static final class NegativeZeroFilter
+            implements CoordinateSequenceFilter
+    {
+        private final boolean replace;
+        private boolean found;
+
+        private NegativeZeroFilter(boolean replace)
+        {
+            this.replace = replace;
+        }
+
+        private static NegativeZeroFilter finder()
+        {
+            return new NegativeZeroFilter(false);
+        }
+
+        private static NegativeZeroFilter replacer()
+        {
+            return new NegativeZeroFilter(true);
+        }
+
+        @Override
+        public void filter(CoordinateSequence sequence, int index)
+        {
+            for (int ordinate = 0; ordinate < 2; ordinate++) {
+                if (isNegativeZero(sequence.getOrdinate(index, ordinate))) {
+                    found = true;
+                    if (replace) {
+                        sequence.setOrdinate(index, ordinate, 0.0);
+                    }
+                }
+            }
+        }
+
+        @Override
+        public boolean isDone()
+        {
+            return found && !replace;
+        }
+
+        @Override
+        public boolean isGeometryChanged()
+        {
+            return replace && found;
+        }
+
+        private static boolean isNegativeZero(double value)
+        {
+            return Double.doubleToRawLongBits(value) == Long.MIN_VALUE;
+        }
     }
 
     /**

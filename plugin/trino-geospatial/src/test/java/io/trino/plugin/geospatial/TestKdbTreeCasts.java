@@ -76,6 +76,18 @@ public class TestKdbTreeCasts
         assertTrinoExceptionThrownBy(assertions.function("typeof", "cast('' AS KdbTree)")::evaluate)
                 .hasMessage("Invalid JSON string for KDB tree")
                 .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        // tree with an empty extent
+        assertTrinoExceptionThrownBy(assertions.function("typeof", "cast('{\"root\":{\"extent\":{\"xmin\":1.0,\"ymin\":1.0,\"xmax\":1.0,\"ymax\":1.0},\"leafId\":0}}' AS KdbTree)")::evaluate)
+                .hasMessage("Invalid JSON string for KDB tree")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        // tree with a gap between the partitions
+        assertTrinoExceptionThrownBy(assertions.function("typeof", "cast('{\"root\":{\"extent\":{\"xmin\":0.0,\"ymin\":0.0,\"xmax\":9.0,\"ymax\":4.0}," +
+                "\"left\":{\"extent\":{\"xmin\":0.0,\"ymin\":0.0,\"xmax\":4.0,\"ymax\":4.0},\"leafId\":0}," +
+                "\"right\":{\"extent\":{\"xmin\":5.0,\"ymin\":0.0,\"xmax\":9.0,\"ymax\":4.0},\"leafId\":1}}}' AS KdbTree)")::evaluate)
+                .hasMessage("Invalid JSON string for KDB tree")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
     }
 
     private String makeKdbTreeJson()

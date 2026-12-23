@@ -16,19 +16,30 @@ package io.trino.jdbc;
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Key;
 import io.airlift.log.Logging;
+import io.trino.client.auth.external.DesktopBrowserRedirectHandler;
+import io.trino.client.auth.external.RedirectException;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.security.oauth2.ChallengeFailedException;
 import io.trino.server.security.oauth2.OAuth2Client;
 import io.trino.server.security.oauth2.TokenPairSerializer;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ResourceLock;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.security.KeyStore;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -41,15 +52,17 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.io.Resources.getResource;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.testing.Closeables.closeAll;
+import static io.trino.client.uri.TrinoUri.setRedirectHandler;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
  * Tests that JDBC connections using the {@code accessToken} property transparently refresh
@@ -57,7 +70,8 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
  * when the server supports OAuth2 refresh tokens.
  */
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
+@ResourceLock("TrinoUri.redirectHandler")
 public class TestJdbcAccessTokenWithOAuth2RefreshToken
 {
     private static final String TEST_CATALOG = "test_catalog";
@@ -170,6 +184,80 @@ public class TestJdbcAccessTokenWithOAuth2RefreshToken
         }
     }
 
+    @Test
+    public void testExternalAuthReauthenticatesAfterUpstreamRefreshTokenExpires()
+            throws Exception
+    {
+        AtomicInteger redirectCount = new AtomicInteger();
+        int refreshCallsBefore = oauthClient.getRefreshCallCount();
+        HttpClient httpClient = createTrustingHttpClient();
+        setRedirectHandler(uri -> {
+            redirectCount.incrementAndGet();
+            try {
+                // Follow Trino's redirect URI -> stub OAuth2 callback directly
+                HttpResponse<Void> first = httpClient.send(HttpRequest.newBuilder(uri).GET().build(), HttpResponse.BodyHandlers.discarding());
+                assertThat(first.statusCode()).isBetween(300, 399);
+                URI location = URI.create(first.headers().firstValue("location").orElseThrow());
+                HttpResponse<Void> callback = httpClient.send(HttpRequest.newBuilder(location).GET().build(), HttpResponse.BodyHandlers.discarding());
+                assertThat(callback.statusCode()).isEqualTo(200);
+            }
+            catch (Exception e) {
+                throw new RedirectException("Failed OAuth2 redirect", e);
+            }
+        });
+        try {
+            oauthClient.setRefreshTokenExpired(false);
+            try (Connection connection = createExternalAuthConnection();
+                    Statement statement = connection.createStatement()) {
+                assertThat(statement.execute("SELECT 1")).isTrue();
+                assertThat(redirectCount.get()).isEqualTo(1);
+
+                // Simulate upstream refresh token expiring before Trino's 30s issued-token timeout
+                oauthClient.setRefreshTokenExpired(true);
+                Thread.sleep((ACCESS_TOKEN_TTL_SECONDS + 1) * 1000L);
+
+                // Refresh is attempted, fails, and triggers a second browser authentication redirect rather than hanging
+                assertThat(statement.execute("SELECT 1")).isTrue();
+                assertThat(oauthClient.getRefreshCallCount()).isGreaterThan(refreshCallsBefore);
+                assertThat(redirectCount.get()).isEqualTo(2);
+            }
+        }
+        finally {
+            oauthClient.setRefreshTokenExpired(false);
+            setRedirectHandler(new DesktopBrowserRedirectHandler());
+        }
+    }
+
+    private Connection createExternalAuthConnection()
+            throws Exception
+    {
+        String url = format("jdbc:trino://localhost:%s", server.getHttpsAddress().getPort());
+        Properties properties = new Properties();
+        properties.setProperty("SSL", "true");
+        properties.setProperty("SSLTrustStorePath", new File(getResource("localhost.truststore").toURI()).getPath());
+        properties.setProperty("SSLTrustStorePassword", "changeit");
+        properties.setProperty("externalAuthentication", "true");
+        properties.setProperty("externalAuthenticationTimeout", "10s");
+        return DriverManager.getConnection(url, properties);
+    }
+
+    private static HttpClient createTrustingHttpClient()
+            throws Exception
+    {
+        KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+        try (FileInputStream in = new FileInputStream(new File(getResource("localhost.truststore").toURI()))) {
+            trustStore.load(in, "changeit".toCharArray());
+        }
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(trustStore);
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(null, tmf.getTrustManagers(), null);
+        return HttpClient.newBuilder()
+                .sslContext(sslContext)
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+    }
+
     private Connection createConnection(String accessToken)
             throws Exception
     {
@@ -190,6 +278,18 @@ public class TestJdbcAccessTokenWithOAuth2RefreshToken
             implements OAuth2Client
     {
         private final Set<String> validTokens = ConcurrentHashMap.newKeySet();
+        private final AtomicBoolean refreshTokenExpired = new AtomicBoolean();
+        private final AtomicInteger refreshCallCount = new AtomicInteger();
+
+        public void setRefreshTokenExpired(boolean expired)
+        {
+            refreshTokenExpired.set(expired);
+        }
+
+        public int getRefreshCallCount()
+        {
+            return refreshCallCount.get();
+        }
 
         /**
          * Issues a fresh access token, registers it as valid, and returns its string value.
@@ -207,7 +307,7 @@ public class TestJdbcAccessTokenWithOAuth2RefreshToken
         @Override
         public Request createAuthorizationRequest(String state, URI callbackUri)
         {
-            return new Request(URI.create("http://example.com/authorize"), Optional.empty());
+            return new Request(URI.create(callbackUri + "?code=test-code&state=" + state), Optional.empty());
         }
 
         @Override
@@ -230,6 +330,10 @@ public class TestJdbcAccessTokenWithOAuth2RefreshToken
         public Response refreshTokens(String refreshToken)
                 throws ChallengeFailedException
         {
+            refreshCallCount.incrementAndGet();
+            if (refreshTokenExpired.get()) {
+                throw new RuntimeException("{\"error\":\"invalid_grant\",\"error_description\":\"refresh token expired\"}");
+            }
             if (REFRESH_TOKEN.equals(refreshToken)) {
                 String newToken = issueAccessToken();
                 // Refreshed token gets a generous TTL so subsequent queries do not re-trigger refresh

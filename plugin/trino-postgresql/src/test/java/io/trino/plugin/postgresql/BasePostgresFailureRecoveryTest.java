@@ -51,7 +51,7 @@ public abstract class BasePostgresFailureRecoveryTest
         this.postgreSqlServer = new TestingPostgreSqlServer();
         DistributedQueryRunner queryRunner = PostgreSqlQueryRunner.builder(closeAfterClass(this.postgreSqlServer))
                 .setExtraProperties(configProperties)
-                .setCoordinatorProperties(configProperties)
+                .setCoordinatorProperties(coordinatorProperties)
                 .withExchange("filesystem")
                 .setAdditionalModule(failureInjectionModule)
                 .setInitialTables(requiredTpchTables)

@@ -188,6 +188,7 @@ public class S3FileSystemConfig
     private S3AuthType authType = S3AuthType.DEFAULT;
     private SignerType signerType;
     private DataSize streamingPartSize = DataSize.of(32, MEGABYTE);
+    private int streamingMaxConcurrentUploads = 2;
     private boolean requesterPays;
     private Integer maxConnections = 500;
     private Duration connectionTtl;
@@ -578,6 +579,20 @@ public class S3FileSystemConfig
     public S3FileSystemConfig setStreamingPartSize(DataSize streamingPartSize)
     {
         this.streamingPartSize = streamingPartSize;
+        return this;
+    }
+
+    @Min(1)
+    public int getStreamingMaxConcurrentUploads()
+    {
+        return streamingMaxConcurrentUploads;
+    }
+
+    @Config("s3.streaming.max-concurrent-uploads")
+    @ConfigDescription("Maximum number of parts each S3 output stream uploads concurrently")
+    public S3FileSystemConfig setStreamingMaxConcurrentUploads(int streamingMaxConcurrentUploads)
+    {
+        this.streamingMaxConcurrentUploads = streamingMaxConcurrentUploads;
         return this;
     }
 

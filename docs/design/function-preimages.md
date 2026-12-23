@@ -247,10 +247,11 @@ is then extracted as an ordinary range over the input.
 | SQL null result | Preserved | Only true admits a row |
 
 Domain extraction uses providers as the authority for cast extraction. The
-`CAST(varchar AS date)`, `CAST(char AS varchar)` ordering under the standard unpadded
-policy, and truncating `CAST(varchar AS char)` cases are conservative. The
-varchar-to-date provider declines ranges unbounded on either side, because string
-order does not follow year order across year lengths.
+`CAST(varchar AS date)` and `CAST(varchar AS char)` cases, and `CAST(char AS varchar)`
+ordering under the standard unpadded policy, are conservative. The only exact
+`CAST(varchar AS char)` case is equality to a value at least as long as a bounded
+varchar type. The varchar-to-date provider declines ranges unbounded on either side,
+because string order does not follow year order across year lengths.
 
 ## Runtime domains and cast preimages
 

@@ -45,11 +45,6 @@ public @interface TestGroup
     // Core functionality
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("functions")
-    @interface Functions {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("cli")
     @interface Cli {}
 
@@ -57,16 +52,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("configured_features")
     @interface ConfiguredFeatures {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("tpch")
-    @interface Tpch {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("tpcds")
-    @interface Tpcds {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -85,29 +70,14 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("sql_cancel")
-    @interface SqlCancel {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("compatibility")
     @interface Compatibility {}
 
     // JDBC
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("jdbc")
-    @interface Jdbc {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("jdbc_kerberos_constrained_delegation")
     @interface JdbcKerberosConstrainedDelegation {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("trino_jdbc")
-    @interface TrinoJdbc {}
 
     // Authentication
     @Target({TYPE, METHOD})
@@ -127,33 +97,8 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("ldap_and_file")
-    @interface LdapAndFile {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("ldap_cli")
-    @interface LdapCli {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("ldap_and_file_cli")
-    @interface LdapAndFileCli {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("ldap_multiple_binds")
-    @interface LdapMultipleBinds {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("tls")
     @interface Tls {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("tls_kerberos")
-    @interface TlsKerberos {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -180,11 +125,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("postgresql_secrets_provider")
     @interface PostgresqlSecretsProvider {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("postgresql_postgis")
-    @interface PostgresqlPostgis {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -237,17 +177,11 @@ public @interface TestGroup
     @Tag("loki")
     @interface Loki {}
 
-    // Blackhole
+    // Protocol / Schema Registry
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("blackhole")
-    @interface Blackhole {}
-
-    // Spooling / Schema Registry subtags
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("postgresql_spooling")
-    @interface PostgresqlSpooling {}
+    @Tag("spooling")
+    @interface Spooling {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -262,16 +196,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("storage_formats_detailed")
-    @interface StorageFormatsDetailed {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("hms_only")
-    @interface HmsOnly {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hdfs_impersonation")
     @interface HdfsImpersonation {}
 
@@ -282,11 +206,6 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("hive_gcs")
-    @interface HiveGcs {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hive4")
     @interface Hive4 {}
 
@@ -294,16 +213,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("hive_spark")
     @interface HiveSpark {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("hive_spark_no_stats_fallback")
-    @interface HiveSparkNoStatsFallback {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("hive_compression")
-    @interface HiveCompression {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -327,18 +236,8 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("hive_hudi_redirections")
-    @interface HiveHudiRedirections {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("hive_kerberos")
     @interface HiveKerberos {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("hive_file_header")
-    @interface HiveFileHeader {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -350,21 +249,6 @@ public @interface TestGroup
     @Retention(RUNTIME)
     @Tag("iceberg")
     @interface Iceberg {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("iceberg_gcs")
-    @interface IcebergGcs {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("iceberg_azure")
-    @interface IcebergAzure {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("iceberg_alluxio_caching")
-    @interface IcebergAlluxioCaching {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
@@ -399,33 +283,8 @@ public @interface TestGroup
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
-    @Tag("delta-lake-floci")
-    @interface DeltaLakeFloci {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("delta-lake-azure")
-    @interface DeltaLakeAzure {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("delta-lake-gcs")
-    @interface DeltaLakeGcs {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
     @Tag("delta-lake-databricks")
     @interface DeltaLakeDatabricks {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("delta-lake-exclude-18")
-    @interface DeltaLakeExclude18 {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("delta-lake-alluxio-caching")
-    @interface DeltaLakeAlluxioCaching {}
 
     // Other data lake formats
     @Target({TYPE, METHOD})
@@ -433,33 +292,28 @@ public @interface TestGroup
     @Tag("hudi")
     @interface Hudi {}
 
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("parquet")
-    @interface Parquet {}
-
     // Cloud
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
     @Tag("azure")
     @interface Azure {}
 
+    @Target({TYPE, METHOD})
+    @Retention(RUNTIME)
+    @Tag("gcs")
+    @interface Gcs {}
+
     // Test categories
 
     /**
-     * Marks tests that should only run when a suite explicitly selects their
-     * environment-specific tag, such as {@link Mysql}, {@link Ldap}, or
+     * Marks tests that require a specialized environment or profile alongside an
+     * environment-specific tag such as {@link Mysql}, {@link Ldap}, or
      * {@link HdfsImpersonation}.
      */
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)
     @Tag("profile_specific_tests")
     @interface ProfileSpecificTests {}
-
-    @Target({TYPE, METHOD})
-    @Retention(RUNTIME)
-    @Tag("large_query")
-    @interface LargeQuery {}
 
     @Target({TYPE, METHOD})
     @Retention(RUNTIME)

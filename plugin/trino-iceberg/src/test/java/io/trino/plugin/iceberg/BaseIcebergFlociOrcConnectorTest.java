@@ -21,7 +21,6 @@ import io.trino.testing.QueryRunner;
 import io.trino.testing.containers.Floci;
 import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.Map;
@@ -37,12 +36,10 @@ import static io.trino.testing.containers.Floci.FLOCI_REGION;
 import static io.trino.testing.containers.Floci.FLOCI_SECRET_KEY;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
  * Iceberg connector test ORC and with S3-compatible storage (but without real metastore).
  */
-@Execution(SAME_THREAD)
 public abstract class BaseIcebergFlociOrcConnectorTest
         extends BaseIcebergConnectorTest
 {

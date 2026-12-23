@@ -25,8 +25,8 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.DynamicFilterSourceConsumer;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
-import java.util.Arrays;
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -56,7 +56,7 @@ public class DynamicFilterSourceOperator
         private final int maxDistinctValues;
         private final DataSize maxFilterSize;
         private final int minMaxCollectionLimit;
-        private final TypeOperators typeOperators;
+        private final JoinDomainBuilder.Operators[] channelOperators;
 
         private boolean closed;
         private int createdOperatorsCount;
@@ -71,6 +71,26 @@ public class DynamicFilterSourceOperator
                 int minMaxCollectionLimit,
                 TypeOperators typeOperators)
         {
+            this(operatorId,
+                    planNodeId,
+                    dynamicPredicateConsumer,
+                    channels,
+                    maxDistinctValues,
+                    maxFilterSize,
+                    minMaxCollectionLimit,
+                    createChannelOperators(channels, requireNonNull(typeOperators, "typeOperators is null")));
+        }
+
+        private DynamicFilterSourceOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                DynamicFilterSourceConsumer dynamicPredicateConsumer,
+                List<Channel> channels,
+                int maxDistinctValues,
+                DataSize maxFilterSize,
+                int minMaxCollectionLimit,
+                JoinDomainBuilder.Operators[] channelOperators)
+        {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.dynamicPredicateConsumer = requireNonNull(dynamicPredicateConsumer, "dynamicPredicateConsumer is null");
@@ -82,7 +102,17 @@ public class DynamicFilterSourceOperator
             this.maxDistinctValues = maxDistinctValues;
             this.maxFilterSize = maxFilterSize;
             this.minMaxCollectionLimit = minMaxCollectionLimit;
-            this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
+            this.channelOperators = requireNonNull(channelOperators, "channelOperators is null");
+        }
+
+        private static JoinDomainBuilder.Operators[] createChannelOperators(List<Channel> channels, TypeOperators typeOperators)
+        {
+            requireNonNull(channels, "channels is null");
+            JoinDomainBuilder.Operators[] operators = new JoinDomainBuilder.Operators[channels.size()];
+            for (int i = 0; i < channels.size(); i++) {
+                operators[i] = JoinDomainBuilder.Operators.create(channels.get(i).type(), typeOperators);
+            }
+            return operators;
         }
 
         @Override
@@ -99,7 +129,7 @@ public class DynamicFilterSourceOperator
                         maxDistinctValues,
                         maxFilterSize,
                         minMaxCollectionLimit,
-                        typeOperators);
+                        channelOperators);
             }
             // Return a pass-through operator which adds little overhead
             return new PassthroughDynamicFilterSourceOperator(operatorContext);
@@ -145,7 +175,7 @@ public class DynamicFilterSourceOperator
                     maxDistinctValues,
                     maxFilterSize,
                     minMaxCollectionLimit,
-                    typeOperators);
+                    channelOperators);
         }
     }
 
@@ -156,7 +186,12 @@ public class DynamicFilterSourceOperator
     private final DynamicFilterSourceConsumer dynamicPredicateConsumer;
 
     private final List<Channel> channels;
-    private final JoinDomainBuilder[] joinDomainBuilders;
+    private final JoinDomainBuilder.Operators[] channelOperators;
+    private final int maxDistinctValues;
+    private final DataSize maxFilterSize;
+
+    @Nullable
+    private JoinDomainBuilder[] joinDomainBuilders;
 
     private int minMaxCollectionLimit;
     private boolean collectionStopped;
@@ -168,28 +203,16 @@ public class DynamicFilterSourceOperator
             int maxDistinctValues,
             DataSize maxFilterSize,
             int minMaxCollectionLimit,
-            TypeOperators typeOperators)
+            JoinDomainBuilder.Operators[] channelOperators)
     {
         this.context = requireNonNull(context, "context is null");
         this.userMemoryContext = context.localUserMemoryContext();
         this.minMaxCollectionLimit = minMaxCollectionLimit;
         this.dynamicPredicateConsumer = requireNonNull(dynamicPredicateConsumer, "dynamicPredicateConsumer is null");
         this.channels = requireNonNull(channels, "channels is null");
-
-        this.joinDomainBuilders = channels.stream()
-                .map(Channel::type)
-                .map(type -> new JoinDomainBuilder(
-                        type,
-                        maxDistinctValues,
-                        maxFilterSize,
-                        minMaxCollectionLimit > 0,
-                        this::finishDomainCollectionIfNecessary,
-                        typeOperators))
-                .toArray(JoinDomainBuilder[]::new);
-
-        userMemoryContext.setBytes(stream(joinDomainBuilders)
-                .mapToLong(JoinDomainBuilder::getRetainedSizeInBytes)
-                .sum());
+        this.channelOperators = requireNonNull(channelOperators, "channelOperators is null");
+        this.maxDistinctValues = maxDistinctValues;
+        this.maxFilterSize = requireNonNull(maxFilterSize, "maxFilterSize is null");
     }
 
     @Override
@@ -210,8 +233,21 @@ public class DynamicFilterSourceOperator
         verify(!finished, "DynamicFilterSourceOperator: addInput() may not be called after finish()");
         current = page;
 
-        if (collectionStopped || stopIfConsumerComplete()) {
+        if (collectionStopped || channels.isEmpty() || page.getPositionCount() == 0 || stopIfConsumerComplete()) {
             return;
+        }
+
+        if (joinDomainBuilders == null) {
+            boolean minMaxEnabled = minMaxCollectionLimit > 0;
+            joinDomainBuilders = new JoinDomainBuilder[channels.size()];
+            for (int channelIndex = 0; channelIndex < channels.size(); channelIndex++) {
+                joinDomainBuilders[channelIndex] = new JoinDomainBuilder(
+                        channelOperators[channelIndex],
+                        maxDistinctValues,
+                        maxFilterSize,
+                        minMaxEnabled,
+                        this::finishDomainCollectionIfNecessary);
+            }
         }
 
         if (minMaxCollectionLimit >= 0) {
@@ -259,6 +295,14 @@ public class DynamicFilterSourceOperator
         if (collectionStopped || stopIfConsumerComplete()) {
             return;
         }
+        if (channels.isEmpty()) {
+            dynamicPredicateConsumer.addPartition(TupleDomain.all());
+            return;
+        }
+        if (joinDomainBuilders == null) {
+            dynamicPredicateConsumer.addPartition(TupleDomain.none());
+            return;
+        }
 
         ImmutableMap.Builder<DynamicFilterId, Domain> domainsBuilder = ImmutableMap.builder();
         for (int channelIndex = 0; channelIndex < channels.size(); ++channelIndex) {
@@ -284,7 +328,7 @@ public class DynamicFilterSourceOperator
 
     private void finishDomainCollectionIfNecessary()
     {
-        if (!collectionStopped && stream(joinDomainBuilders).noneMatch(JoinDomainBuilder::isCollecting)) {
+        if (!collectionStopped && joinDomainBuilders != null && stream(joinDomainBuilders).noneMatch(JoinDomainBuilder::isCollecting)) {
             // allow all probe-side values to be read.
             dynamicPredicateConsumer.addPartition(TupleDomain.all());
             collectionStopped = true;
@@ -306,7 +350,7 @@ public class DynamicFilterSourceOperator
     private void releaseCollectedState()
     {
         userMemoryContext.setBytes(0);
-        Arrays.fill(joinDomainBuilders, null);
+        joinDomainBuilders = null;
     }
 
     private static class PassthroughDynamicFilterSourceOperator

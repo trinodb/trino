@@ -65,6 +65,7 @@ import io.trino.plugin.hive.procedure.OptimizeTableProcedure;
 import io.trino.plugin.hive.projection.PartitionProjection;
 import io.trino.plugin.hive.security.AccessControlMetadata;
 import io.trino.plugin.hive.statistics.HiveStatisticsProvider;
+import io.trino.plugin.hive.util.HiveBucketing;
 import io.trino.plugin.hive.util.HiveUtil;
 import io.trino.plugin.hive.util.SerdeConstants;
 import io.trino.spi.ErrorType;
@@ -3320,6 +3321,11 @@ public class HiveMetadata
         }
 
         if (!hiveTablePartitioning.columns().equals(columns)) {
+            return Optional.empty();
+        }
+        if (hiveTablePartitioning.partitioningHandle().getBucketingVersion() == BUCKETING_V2
+                && hiveTablePartitioning.columns().stream().map(HiveColumnHandle::getType).anyMatch(HiveBucketing::hasSignedZeroSensitiveV2Hash)) {
+            // Hive v2 can store equal values with opposite zero signs in different buckets.
             return Optional.empty();
         }
 

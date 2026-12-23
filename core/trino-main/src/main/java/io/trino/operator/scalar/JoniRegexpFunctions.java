@@ -18,6 +18,7 @@ import io.airlift.joni.Option;
 import io.airlift.joni.Regex;
 import io.airlift.joni.Region;
 import io.airlift.joni.exception.ValueException;
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
@@ -26,6 +27,9 @@ import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameters;
@@ -47,6 +51,8 @@ import static java.lang.String.format;
 
 public final class JoniRegexpFunctions
 {
+    private static final ByteSet REPLACEMENT_SPECIAL_BYTES = ByteSet.of((byte) '$', (byte) '\\');
+
     private JoniRegexpFunctions() {}
 
     @Description("Returns whether the pattern is contained within the string")
@@ -57,6 +63,21 @@ public final class JoniRegexpFunctions
     {
         Matcher matcher = matcher(source, pattern);
         return search(matcher, source, 0) != -1;
+    }
+
+    @ScalarFunction("regexp_like")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean regexpLike(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock block,
+            @BlockIndex int position,
+            @SqlType(JoniRegexpType.NAME) JoniRegexp pattern)
+    {
+        Slice rawSlice = block.getRawSlice();
+        int base = rawSlice.byteArrayOffset() + block.getRawSliceOffset(position);
+        int end = base + block.getSliceLength(position);
+        Matcher matcher = pattern.regex().matcher(rawSlice.byteArray(), base, end);
+        return getSearchingOffset(matcher, base, end) != -1;
     }
 
     static Matcher matcher(Slice source, JoniRegexp pattern)
@@ -112,21 +133,27 @@ public final class JoniRegexpFunctions
     public static Slice regexpReplace(@SqlType("varchar(x)") Slice source, @SqlType(JoniRegexpType.NAME) JoniRegexp pattern, @SqlType("varchar(y)") Slice replacement)
     {
         Matcher matcher = matcher(source, pattern);
-        SliceOutput sliceOutput = new DynamicSliceOutput(source.length() + replacement.length() * 5);
-
-        int lastEnd = 0;
-        int nextStart = 0; // nextStart is the same as lastEnd, unless the last match was zero-width. In such case, nextStart is lastEnd + 1.
-        while (true) {
-            if (search(matcher, source, nextStart) == -1) {
-                break;
-            }
-            nextStart = getNextStart(source, matcher);
-            Slice sliceBetweenReplacements = source.slice(lastEnd, matcher.getBegin() - lastEnd);
-            lastEnd = matcher.getEnd();
-            sliceOutput.appendBytes(sliceBetweenReplacements);
-            appendReplacement(sliceOutput, source, pattern.regex(), matcher.getEagerRegion(), replacement);
+        if (search(matcher, source, 0) == -1) {
+            return source;
         }
-        sliceOutput.appendBytes(source.slice(lastEnd, source.length() - lastEnd));
+
+        SliceOutput sliceOutput = new DynamicSliceOutput(source.length() + replacement.length() * 5);
+        boolean literalReplacement = replacement.indexOfAnyByte(REPLACEMENT_SPECIAL_BYTES) < 0;
+        int lastEnd = 0;
+        int nextStart; // nextStart is the same as lastEnd, unless the last match was zero-width. In such case, nextStart is lastEnd + 1.
+        do {
+            nextStart = getNextStart(source, matcher);
+            sliceOutput.writeBytes(source, lastEnd, matcher.getBegin() - lastEnd);
+            lastEnd = matcher.getEnd();
+            if (literalReplacement) {
+                sliceOutput.appendBytes(replacement);
+            }
+            else {
+                appendReplacement(sliceOutput, source, pattern.regex(), matcher.getEagerRegion(), replacement);
+            }
+        }
+        while (search(matcher, source, nextStart) != -1);
+        sliceOutput.writeBytes(source, lastEnd, source.length() - lastEnd);
 
         return sliceOutput.slice();
     }
@@ -142,6 +169,15 @@ public final class JoniRegexpFunctions
         int idx = 0;
 
         while (idx < replacement.length()) {
+            int nextSpecial = replacement.indexOfAnyByte(REPLACEMENT_SPECIAL_BYTES, idx);
+            if (nextSpecial < 0) {
+                result.writeBytes(replacement, idx, replacement.length() - idx);
+                return;
+            }
+            if (nextSpecial > idx) {
+                result.writeBytes(replacement, idx, nextSpecial - idx);
+                idx = nextSpecial;
+            }
             byte nextByte = replacement.getByte(idx);
             if (nextByte == '$') {
                 idx++;
@@ -197,15 +233,12 @@ public final class JoniRegexpFunctions
                     result.appendBytes(source.slice(beg, end - beg));
                 }
             }
-            else { // case 3 and 4 in the above comment
-                if (nextByte == '\\') {
-                    idx++;
-                    if (idx == replacement.length()) { // not using checkArgument because `.toStringUtf8` is expensive
-                        throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Illegal replacement sequence: " + replacement.toStringUtf8());
-                    }
-                    nextByte = replacement.getByte(idx);
+            else { // case 3 in the above comment ('\\')
+                idx++;
+                if (idx == replacement.length()) { // not using checkArgument because `.toStringUtf8` is expensive
+                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Illegal replacement sequence: " + replacement.toStringUtf8());
                 }
-                result.appendByte(nextByte);
+                result.appendByte(replacement.getByte(idx));
                 idx++;
             }
         }

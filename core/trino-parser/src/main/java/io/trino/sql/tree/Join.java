@@ -136,6 +136,16 @@ public final class Join
             return false;
         }
 
-        return type.equals(((Join) other).type);
+        Join otherJoin = (Join) other;
+        if (!type.equals(otherJoin.type)) {
+            return false;
+        }
+
+        // the USING columns are not children, so compare them here
+        if (criteria.orElse(null) instanceof JoinUsing using) {
+            return otherJoin.criteria.orElse(null) instanceof JoinUsing otherUsing &&
+                    using.getColumns().equals(otherUsing.getColumns());
+        }
+        return criteria.map(Object::getClass).equals(otherJoin.criteria.map(Object::getClass));
     }
 }

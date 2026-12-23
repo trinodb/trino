@@ -86,6 +86,13 @@ public final class TrinoExceptionAssert
         return isTrinoExceptionCache.getUnchecked(type);
     }
 
+    public static Optional<ErrorCode> getErrorCode(Throwable throwable)
+    {
+        return getFailureInfo(throwable)
+                .map(FailureInfo::getErrorInfo)
+                .map(errorInfo -> new ErrorCode(errorInfo.getCode(), errorInfo.getName(), ErrorType.valueOf(errorInfo.getType())));
+    }
+
     private static Optional<FailureInfo> getFailureInfo(Throwable throwable)
     {
         return switch (throwable) {

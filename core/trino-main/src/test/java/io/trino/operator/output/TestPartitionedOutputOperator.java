@@ -15,6 +15,8 @@ package io.trino.operator.output;
 
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.OperatorContext;
+import io.trino.operator.OperatorStats;
+import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputInfo;
 import io.trino.operator.output.TestPagePartitioner.PagePartitionerBuilder;
 import io.trino.operator.output.TestPagePartitioner.TestOutputBuffer;
 import io.trino.spi.Page;
@@ -25,9 +27,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
@@ -83,6 +87,34 @@ public class TestPartitionedOutputOperator
     }
 
     @Test
+    void testPagePartitionersMemoryReportedForPipeline()
+            throws Exception
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        // the drivers of the pipeline share the page partitioner pool, so its memory is reported once, not once per driver
+        List<PartitionedOutputOperator> operators = new PagePartitionerBuilder(executor, scheduledExecutor, new TestOutputBuffer())
+                .withTypes(BIGINT)
+                .withMemoryContext(memoryContext)
+                .buildPartitionedOutputOperators(2);
+        try (PartitionedOutputOperator first = operators.getFirst();
+                PartitionedOutputOperator second = operators.getLast()) {
+            first.addInput(new Page(createLongSequenceBlock(0, 8)));
+            second.addInput(new Page(createLongSequenceBlock(0, 8)));
+
+            PartitionedOutputInfo info = getPipelineInfo(first);
+            assertThat(info.getPagePartitionersMemoryUsage()).isPositive().isEqualTo(memoryContext.getBytes());
+            assertThat(info.getPagePartitionersPeakMemoryUsage()).isGreaterThanOrEqualTo(info.getPagePartitionersMemoryUsage());
+
+            first.finish();
+            second.finish();
+
+            PartitionedOutputInfo finishedInfo = getPipelineInfo(first);
+            assertThat(finishedInfo.getPagePartitionersMemoryUsage()).isZero().isEqualTo(memoryContext.getBytes());
+            assertThat(finishedInfo.getPagePartitionersPeakMemoryUsage()).isGreaterThanOrEqualTo(info.getPagePartitionersPeakMemoryUsage());
+        }
+    }
+
+    @Test
     void testMemoryReleasedOnFinishFailure()
     {
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
@@ -99,5 +131,11 @@ public class TestPartitionedOutputOperator
 
         assertThatThrownBy(partitionedOutputOperator::finish).isSameAs(exception);
         assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    private static PartitionedOutputInfo getPipelineInfo(PartitionedOutputOperator operator)
+    {
+        OperatorStats operatorStats = getOnlyElement(operator.getOperatorContext().getDriverContext().getPipelineContext().getPipelineStats().getOperatorSummaries());
+        return (PartitionedOutputInfo) operatorStats.getInfo();
     }
 }

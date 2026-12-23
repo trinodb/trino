@@ -14,6 +14,7 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.primitives.Ints;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.AggregationMetrics;
 import io.trino.operator.UpdateMemory;
 import io.trino.spi.Page;
@@ -64,7 +65,12 @@ public class GroupedAggregator
 
     public long getEstimatedSize()
     {
-        return accumulator.getEstimatedSize();
+        return accumulator.getEstimatedSize() + maskBuilder.getRetainedSizeInBytes();
+    }
+
+    public void compactIfNecessary(LocalMemoryContext memoryContext)
+    {
+        accumulator.compactIfNecessary(memoryContext);
     }
 
     public Type getType()

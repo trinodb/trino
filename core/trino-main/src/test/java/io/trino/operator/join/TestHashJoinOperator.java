@@ -31,6 +31,7 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.Driver;
 import io.trino.operator.DriverContext;
 import io.trino.operator.IncrementalLoadFactorHashArraySizeSupplier;
+import io.trino.operator.JoinOperatorType;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
@@ -94,6 +95,7 @@ import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.OperatorFactories.spillingJoin;
 import static io.trino.operator.SpillMetrics.SPILL_COUNT_METRIC_NAME;
+import static io.trino.operator.join.BuildDriverWakeUp.assertBuildDriverFinishesWhenProbeFinishes;
 import static io.trino.operator.join.JoinTestUtils.buildLookupSource;
 import static io.trino.operator.join.JoinTestUtils.innerJoinOperatorFactory;
 import static io.trino.operator.join.JoinTestUtils.instantiateBuildDrivers;
@@ -110,6 +112,7 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -125,6 +128,7 @@ public class TestHashJoinOperator
     private static final long SMALL_MEMORY_POOL_BYTES = DataSize.of(1, DataSize.Unit.MEGABYTE).toBytes();
 
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-executor-%s"));
+    private final ExecutorService notificationExecutor = newCachedThreadPool(daemonThreadsNamed("test-notification-executor-%s"));
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
     private static final NullSafeHashCompiler HASH_COMPILER = new NullSafeHashCompiler(new TypeOperators());
     private final PartitionFunctionProvider partitionFunctionProvider = new PartitionFunctionProvider(
@@ -133,9 +137,19 @@ public class TestHashJoinOperator
 
     @AfterAll
     public void tearDown()
+            throws InterruptedException
     {
-        executor.shutdownNow();
-        scheduledExecutor.shutdownNow();
+        executor.shutdown();
+        try {
+            assertThat(executor.awaitTermination(10, SECONDS))
+                    .describedAs("Build drivers did not finish within 10 seconds; check for an unclosed probe operator factory")
+                    .isTrue();
+        }
+        finally {
+            executor.shutdownNow();
+            notificationExecutor.shutdownNow();
+            scheduledExecutor.shutdownNow();
+        }
     }
 
     @Test
@@ -267,6 +281,7 @@ public class TestHashJoinOperator
         Page probeInput = probePages.addSequencePage(100, 0).buildPage();
         OperatorFactory joinOperatorFactory = spillingJoin(
                 innerJoin(false, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactory,
@@ -280,6 +295,7 @@ public class TestHashJoinOperator
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
         try (Operator operator = joinOperatorFactory.createOperator(driverContext)) {
+            joinOperatorFactory.noMoreOperators();
             assertThat(operator.needsInput()).isTrue();
             operator.addInput(probeInput);
             operator.finish();
@@ -380,8 +396,8 @@ public class TestHashJoinOperator
     private void innerJoinWithSpill(List<WhenSpill> whenSpill, SingleStreamSpillerFactory buildSpillerFactory, PartitioningSpillerFactory joinSpillerFactory)
             throws Exception
     {
-        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), executor);
-        TaskContext taskContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, taskStateMachine);
+        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), notificationExecutor);
+        TaskContext taskContext = TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION, taskStateMachine);
 
         DriverContext joinDriverContext = taskContext.addPipelineContext(2, true, true, false).addDriverContext();
 
@@ -559,8 +575,8 @@ public class TestHashJoinOperator
     public void testBuildGracefulSpill()
             throws Exception
     {
-        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), executor);
-        TaskContext taskContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, taskStateMachine);
+        TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), notificationExecutor);
+        TaskContext taskContext = TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION, taskStateMachine);
 
         // build factory
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT))
@@ -1194,11 +1210,12 @@ public class TestHashJoinOperator
 
     private void testMemoryLimit(boolean parallelBuild)
     {
-        TaskContext taskContext = TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, DataSize.ofBytes(100));
+        TaskContext taskContext = TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION, DataSize.ofBytes(100));
 
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT, BIGINT))
                 .addSequencePage(10, 20, 30, 40);
         BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY);
+        innerJoinOperatorFactory(buildSideSetup.getLookupSourceFactoryManager(), buildPages, Ints.asList(0), PARTITIONING_SPILLER_FACTORY, false);
         instantiateBuildDrivers(buildSideSetup, taskContext);
 
         assertThatThrownBy(() -> buildLookupSource(executor, buildSideSetup))
@@ -1437,6 +1454,7 @@ public class TestHashJoinOperator
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
         OperatorFactory joinOperatorFactory = spillingJoin(
                 innerJoin(false, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -1451,6 +1469,7 @@ public class TestHashJoinOperator
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
         try (Operator operator = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext())) {
+            joinOperatorFactory.noMoreOperators();
             operator.addInput(probePages.row("test").buildPage());
             Page outputPage = operator.getOutput();
             assertThat(outputPage).isNull();
@@ -1481,6 +1500,7 @@ public class TestHashJoinOperator
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
         OperatorFactory joinOperatorFactory = spillingJoin(
                 lookupOuterJoin(false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -1495,6 +1515,7 @@ public class TestHashJoinOperator
         instantiateBuildDrivers(buildSideSetup, taskContext);
         buildLookupSource(executor, buildSideSetup);
         try (Operator operator = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext())) {
+            joinOperatorFactory.noMoreOperators();
             operator.addInput(probePages.row("test").buildPage());
             Page outputPage = operator.getOutput();
             assertThat(outputPage).isNull();
@@ -1529,6 +1550,7 @@ public class TestHashJoinOperator
                 .build();
         OperatorFactory joinOperatorFactory = spillingJoin(
                 probeOuterJoin(false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -1581,6 +1603,7 @@ public class TestHashJoinOperator
                 .build();
         OperatorFactory joinOperatorFactory = spillingJoin(
                 fullOuterJoin(),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -1632,6 +1655,7 @@ public class TestHashJoinOperator
         List<Page> probeInput = probePages.build();
         OperatorFactory joinOperatorFactory = spillingJoin(
                 innerJoin(false, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -1671,8 +1695,20 @@ public class TestHashJoinOperator
             assertThat(joinOperator.needsInput()).isFalse();
             joinOperator.finish();
             assertThat(joinOperator.getOutput()).isNull();
+            assertThat(joinOperator.getOutput()).isNull();
+            assertThat(joinOperator.isBlocked().isDone()).isTrue();
+            assertThat(joinOperator.isFinished()).isTrue();
+        }
 
-            // lookup join operator got blocked waiting for build side
+        // join that waits for build side to be collected, without short-circuit
+        taskContext = createTaskContext();
+        joinOperatorFactory = createJoinOperatorFactoryWithBlockingLookupSource(taskContext, parallelBuild, true, false);
+        driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        try (Operator joinOperator = joinOperatorFactory.createOperator(driverContext)) {
+            joinOperatorFactory.noMoreOperators();
+            assertThat(joinOperator.needsInput()).isFalse();
+            joinOperator.finish();
+            assertThat(joinOperator.getOutput()).isNull();
             assertThat(joinOperator.isBlocked().isDone()).isFalse();
             assertThat(joinOperator.isFinished()).isFalse();
         }
@@ -1743,7 +1779,91 @@ public class TestHashJoinOperator
         }
     }
 
+    @Test
+    public void testEmptyBuildFinishesProbe()
+            throws Exception
+    {
+        for (boolean parallelBuild : ImmutableList.of(false, true)) {
+            assertEmptyBuildFinishesProbe(parallelBuild, innerJoin(false, false), true, true);
+            assertEmptyBuildFinishesProbe(parallelBuild, JoinOperatorType.lookupOuterJoin(false), true, true);
+            assertEmptyBuildFinishesProbe(parallelBuild, JoinOperatorType.probeOuterJoin(false), true, false);
+            assertEmptyBuildFinishesProbe(parallelBuild, JoinOperatorType.fullOuterJoin(), true, false);
+            assertEmptyBuildFinishesProbe(parallelBuild, innerJoin(false, false), false, false);
+        }
+    }
+
+    private void assertEmptyBuildFinishesProbe(boolean parallelBuild, JoinOperatorType joinType, boolean finishOnEmptyBuild, boolean expectFinished)
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+
+        List<Type> types = ImmutableList.of(BIGINT);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, rowPagesBuilder(types), Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY);
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager = buildSideSetup.getLookupSourceFactoryManager();
+        OperatorFactory joinOperatorFactory = spillingJoin(joinType, finishOnEmptyBuild, 0, new PlanNodeId("test"), lookupSourceFactoryManager, types, Ints.asList(0), Optional.empty(), OptionalInt.of(1), PARTITIONING_SPILLER_FACTORY, HASH_COMPILER);
+
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+        buildLookupSource(executor, buildSideSetup);
+        try (Operator operator = joinOperatorFactory.createOperator(taskContext.addPipelineContext(0, true, true, false).addDriverContext())) {
+            joinOperatorFactory.noMoreOperators();
+            for (int i = 0; i < 3 && !operator.isFinished(); i++) {
+                assertThat(operator.getOutput()).isNull();
+            }
+            assertThat(operator.isFinished()).isEqualTo(expectFinished);
+            assertThat(operator.needsInput()).isEqualTo(!expectFinished);
+        }
+    }
+
+    @Test
+    public void testBuildFinishesWhenProbeFinishes()
+    {
+        testBuildFinishesWhenProbeFinishes(false);
+        testBuildFinishesWhenProbeFinishes(true);
+    }
+
+    private void testBuildFinishesWhenProbeFinishes(boolean parallelBuild)
+    {
+        TaskContext taskContext = createTaskContext();
+
+        List<Type> types = ImmutableList.of(BIGINT);
+        RowPagesBuilder buildPages = rowPagesBuilder(types)
+                .addSequencePage(10, 20);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY);
+        JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager = buildSideSetup.getLookupSourceFactoryManager();
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(lookupSourceFactoryManager, buildPages, Ints.asList(0), PARTITIONING_SPILLER_FACTORY, false);
+        instantiateBuildDrivers(buildSideSetup, taskContext);
+
+        // the probe side finishes without creating any operator
+        joinOperatorFactory.noMoreOperators();
+
+        assertThat(lookupSourceFactoryManager.getJoinBridge().isDestroyed().isDone()).isTrue();
+        for (Driver buildDriver : buildSideSetup.getBuildDrivers()) {
+            buildDriver.processForNumberOfIterations(1);
+            assertThat(buildDriver.isFinished()).isTrue();
+        }
+    }
+
+    @Test
+    public void testBuildDriverFinishesWhenWokenUpByProbeFinishing()
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+        RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(BIGINT))
+                .addSequencePage(10, 20);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, false, taskContext, buildPages, Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY);
+        OperatorFactory joinOperatorFactory = innerJoinOperatorFactory(buildSideSetup.getLookupSourceFactoryManager(), buildPages, Ints.asList(0), PARTITIONING_SPILLER_FACTORY, false);
+        DriverContext buildDriverContext = taskContext.addPipelineContext(1, true, true, false).addDriverContext();
+        HashBuilderOperator buildOperator = buildSideSetup.getBuildOperatorFactory().createOperator(buildDriverContext);
+
+        assertBuildDriverFinishesWhenProbeFinishes(buildDriverContext, buildOperator, joinOperatorFactory::noMoreOperators);
+    }
+
     private OperatorFactory createJoinOperatorFactoryWithBlockingLookupSource(TaskContext taskContext, boolean parallelBuild, boolean waitForBuild)
+    {
+        return createJoinOperatorFactoryWithBlockingLookupSource(taskContext, parallelBuild, waitForBuild, true);
+    }
+
+    private OperatorFactory createJoinOperatorFactoryWithBlockingLookupSource(TaskContext taskContext, boolean parallelBuild, boolean waitForBuild, boolean shortCircuit)
     {
         // build factory
         List<Type> buildTypes = ImmutableList.of(VARCHAR);
@@ -1756,6 +1876,7 @@ public class TestHashJoinOperator
         RowPagesBuilder probePages = rowPagesBuilder(probeTypes);
         OperatorFactory joinOperatorFactory = spillingJoin(
                 innerJoin(false, waitForBuild),
+                shortCircuit,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -1774,7 +1895,7 @@ public class TestHashJoinOperator
 
     private TaskContext createTaskContext()
     {
-        return TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION);
+        return TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION);
     }
 
     private OperatorFactory probeOuterJoinOperatorFactory(
@@ -1783,6 +1904,7 @@ public class TestHashJoinOperator
     {
         return spillingJoin(
                 probeOuterJoin(false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -1796,7 +1918,7 @@ public class TestHashJoinOperator
 
     private DriverTestContext createDriverTestContext()
     {
-        TaskContext taskContext = TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION)
+        TaskContext taskContext = TestingTaskContext.builder(notificationExecutor, scheduledExecutor, TEST_SESSION)
                 .setMemoryPoolSize(DataSize.ofBytes(SMALL_MEMORY_POOL_BYTES))
                 .build();
         DriverContext driverContext = taskContext

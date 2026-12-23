@@ -20,7 +20,6 @@ import io.trino.testing.containers.environment.ProductTestEnvironment;
 import io.trino.testing.containers.environment.QueryResult;
 import org.intellij.lang.annotations.Language;
 import org.testcontainers.containers.Network;
-import org.testcontainers.images.builder.Transferable;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -99,11 +98,6 @@ public class HiveStorageFormatsEnvironment
                         .withCommonProperties()
                         .withPartitionProcedures()
                         .build())
-                .withCatalog("iceberg", Map.of(
-                        "connector.name", "iceberg",
-                        "hive.metastore.uri", HiveCatalogPropertiesBuilder.hadoopMetastoreUri(),
-                        "fs.hadoop.enabled", "true",
-                        "hive.config.resources", "/etc/trino/hdfs-site.xml"))
                 .withCatalog("tpch", Map.of("connector.name", "tpch"))
                 .build();
         trinoCluster.start();
@@ -168,24 +162,6 @@ public class HiveStorageFormatsEnvironment
     public HdfsClient createHdfsClient()
     {
         return hadoop.createHdfsClient();
-    }
-
-    public void copyFileToContainers(String path, String contents)
-    {
-        hadoop.copyFileToContainer(Transferable.of(contents), path);
-        trinoCluster.getCoordinator().copyFileToContainer(Transferable.of(contents), path);
-        trinoCluster.getWorkers().forEach(worker ->
-                worker.copyFileToContainer(Transferable.of(contents), path));
-    }
-
-    /**
-     * Returns the default warehouse directory path in HDFS.
-     *
-     * @return the HDFS warehouse path (e.g., "/user/hive/warehouse")
-     */
-    public String getWarehouseDirectory()
-    {
-        return hadoop.getWarehouseDirectory();
     }
 
     // Hive version detection

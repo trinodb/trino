@@ -15,6 +15,7 @@ package io.trino.operator.join;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.DriverContext;
+import io.trino.operator.Operator;
 import io.trino.operator.TaskContext;
 import io.trino.operator.join.NestedLoopBuildOperator.NestedLoopBuildOperatorFactory;
 import io.trino.operator.project.PageProcessor;
@@ -36,6 +37,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.operator.join.BuildDriverWakeUp.assertBuildDriverFinishesWhenProbeFinishes;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -71,6 +73,7 @@ public class TestNestedLoopBuildOperator
         TaskContext taskContext = createTaskContext();
         List<Type> buildTypes = ImmutableList.of(BIGINT);
         JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
+                false,
                 false,
                 new NestedLoopJoinPagesSupplier(),
                 buildTypes);
@@ -108,6 +111,7 @@ public class TestNestedLoopBuildOperator
         List<Type> buildTypes = ImmutableList.of();
         JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
                 false,
+                false,
                 new NestedLoopJoinPagesSupplier(),
                 buildTypes);
         NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
@@ -142,6 +146,7 @@ public class TestNestedLoopBuildOperator
         List<Type> buildTypes = ImmutableList.of();
         JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
                 false,
+                false,
                 new NestedLoopJoinPagesSupplier(),
                 buildTypes);
         NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
@@ -162,6 +167,82 @@ public class TestNestedLoopBuildOperator
             assertThat(buildPages).hasSize(2);
             assertThat(buildPages.get(0).getPositionCount()).isEqualTo(PageProcessor.MAX_BATCH_SIZE);
             assertThat(buildPages.get(1).getPositionCount()).isEqualTo(100);
+        }
+    }
+
+    @Test
+    public void testNestedLoopBuildFinishesWhenProbeFinishes()
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+        List<Type> buildTypes = ImmutableList.of(BIGINT);
+        JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
+                false,
+                true,
+                new NestedLoopJoinPagesSupplier(),
+                buildTypes);
+        nestedLoopJoinBridgeManager.incrementProbeFactoryCount();
+        NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        try (NestedLoopBuildOperator nestedLoopBuildOperator = (NestedLoopBuildOperator) nestedLoopBuildOperatorFactory.createOperator(driverContext)) {
+            NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge();
+
+            nestedLoopBuildOperator.addInput(new Page(3, createLongSequenceBlock(11, 14)));
+            assertThat(nestedLoopBuildOperator.needsInput()).isTrue();
+            assertThat(nestedLoopBuildOperator.isFinished()).isFalse();
+
+            nestedLoopJoinBridgeManager.probeOperatorFactoryClosed();
+
+            assertThat(nestedLoopBuildOperator.isFinished()).isTrue();
+            assertThat(nestedLoopBuildOperator.needsInput()).isFalse();
+            nestedLoopBuildOperator.finish();
+            assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isFalse();
+        }
+    }
+
+    @Test
+    public void testNestedLoopBuildDriverFinishesWhenWokenUpByProbeFinishing()
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+        JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
+                false,
+                true,
+                new NestedLoopJoinPagesSupplier(),
+                ImmutableList.of(BIGINT));
+        nestedLoopJoinBridgeManager.incrementProbeFactoryCount();
+        NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        Operator nestedLoopBuildOperator = nestedLoopBuildOperatorFactory.createOperator(driverContext);
+
+        assertBuildDriverFinishesWhenProbeFinishes(driverContext, nestedLoopBuildOperator, nestedLoopJoinBridgeManager::probeOperatorFactoryClosed);
+    }
+
+    @Test
+    public void testNestedLoopBuildWaitsForProbeWhenShortCircuitDisabled()
+            throws Exception
+    {
+        TaskContext taskContext = createTaskContext();
+        List<Type> buildTypes = ImmutableList.of(BIGINT);
+        JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
+                false,
+                false,
+                new NestedLoopJoinPagesSupplier(),
+                buildTypes);
+        nestedLoopJoinBridgeManager.incrementProbeFactoryCount();
+        NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
+        DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
+        try (NestedLoopBuildOperator nestedLoopBuildOperator = (NestedLoopBuildOperator) nestedLoopBuildOperatorFactory.createOperator(driverContext)) {
+            NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge();
+
+            nestedLoopBuildOperator.addInput(new Page(3, createLongSequenceBlock(11, 14)));
+            nestedLoopJoinBridgeManager.probeOperatorFactoryClosed();
+
+            assertThat(nestedLoopBuildOperator.isFinished()).isFalse();
+            assertThat(nestedLoopBuildOperator.needsInput()).isTrue();
+            nestedLoopBuildOperator.finish();
+            assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isTrue();
+            assertThat(nestedLoopBuildOperator.isFinished()).isTrue();
         }
     }
 

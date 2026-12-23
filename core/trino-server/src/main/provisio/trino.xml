@@ -1,6 +1,10 @@
 <runtime>
     <!-- Target -->
-    <archive name="${project.artifactId}-${project.version}.tar.gz" streaming="true" gzipCompressionLevel="6" hardLinkIncludes="**/*.jar" />
+    <archive
+            name="${project.artifactId}-${project.version}.tar.gz"
+            streaming="true"
+            gzipCompressionLevel="${trino.ci.provisio.gzip-compression-level}"
+            hardLinkIncludes="**/*.jar" />
 
    <!-- Expand on top of trino-server-core -->
     <artifactSet to="">
@@ -189,12 +193,6 @@
 
     <artifactSet to="plugin/memory">
         <artifact id="${project.groupId}:trino-memory:zip:${project.version}">
-            <unpack />
-        </artifact>
-    </artifactSet>
-
-    <artifactSet to="plugin/ml">
-        <artifact id="${project.groupId}:trino-ml:zip:${project.version}">
             <unpack />
         </artifact>
     </artifactSet>

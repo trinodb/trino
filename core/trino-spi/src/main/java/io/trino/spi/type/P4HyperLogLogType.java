@@ -51,12 +51,6 @@ public class P4HyperLogLogType
     }
 
     @Override
-    public String getDisplayName()
-    {
-        return NAME;
-    }
-
-    @Override
     public Object getObjectValue(Block block, int position)
     {
         return HYPER_LOG_LOG.getObjectValue(block, position);

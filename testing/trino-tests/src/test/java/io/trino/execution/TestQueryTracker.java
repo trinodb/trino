@@ -22,11 +22,11 @@ import io.trino.spi.connector.ConnectorFactory;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.stream.IntStream;
@@ -41,12 +41,11 @@ import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 // Tests need to finish before strict timeouts. Any background work
 // may make them flaky
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD) // CountDownLatches are shared mutable state
+@SequentialMethods // CountDownLatches are shared mutable state
 public class TestQueryTracker
         extends AbstractTestQueryFramework
 {

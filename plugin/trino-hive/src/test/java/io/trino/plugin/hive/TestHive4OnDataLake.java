@@ -14,15 +14,14 @@
 package io.trino.plugin.hive;
 
 import io.trino.plugin.hive.containers.Hive4FlociDataLake;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.junit.jupiter.api.Assumptions.abort;
 
-@Execution(ExecutionMode.SAME_THREAD) // TODO Make custom hive4 image to support running queries concurrently
+@SequentialMethods // TODO Make custom hive4 image to support running queries concurrently
 class TestHive4OnDataLake
         extends BaseTestHiveOnDataLake
 {
@@ -30,7 +29,7 @@ class TestHive4OnDataLake
 
     public TestHive4OnDataLake()
     {
-        super(BUCKET_NAME, new Hive4FlociDataLake(BUCKET_NAME));
+        super(BUCKET_NAME, Hive4FlociDataLake.builder(BUCKET_NAME).withHiveServer().build());
     }
 
     @BeforeAll

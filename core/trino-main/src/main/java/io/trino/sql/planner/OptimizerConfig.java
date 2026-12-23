@@ -20,6 +20,8 @@ import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import jakarta.annotation.Nullable;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -45,7 +47,7 @@ public class OptimizerConfig
 
     private DataSize joinMaxBroadcastTableSize = DataSize.of(100, MEGABYTE);
     private JoinDistributionType joinDistributionType = JoinDistributionType.AUTOMATIC;
-    private double joinMultiClauseIndependenceFactor = 0.25;
+    private Ratio joinMultiClauseIndependenceFactor = Ratio.of(0.25);
 
     private JoinReorderingStrategy joinReorderingStrategy = JoinReorderingStrategy.AUTOMATIC;
     private int maxReorderedJoins = 8;
@@ -56,7 +58,7 @@ public class OptimizerConfig
     private boolean collectPlanStatisticsForAllQueries;
     private boolean ignoreStatsCalculatorFailures = true;
     private boolean defaultFilterFactorEnabled;
-    private double filterConjunctionIndependenceFactor = 0.75;
+    private Ratio filterConjunctionIndependenceFactor = Ratio.of(0.75);
     private boolean nonEstimatablePredicateApproximationEnabled = true;
 
     private boolean colocatedJoinsEnabled = true;
@@ -88,15 +90,16 @@ public class OptimizerConfig
     private boolean optimizeDuplicateInsensitiveJoins = true;
     private boolean useLegacyWindowFilterPushdown;
     private boolean useTableScanNodePartitioning = true;
-    private double tableScanNodePartitioningMinBucketToTaskRatio = 0.5;
+    private Ratio tableScanNodePartitioningMinBucketToTaskRatio = Ratio.of(0.5);
     private boolean mergeProjectWithValues = true;
     private boolean forceSingleNodeOutput;
     private boolean useExactPartitioning;
     private boolean useCostBasedPartitioning = true;
     private int pushFilterIntoValuesMaxRowCount = 100;
+    private int evaluateUnnestOverValuesMaxRowCount = 100;
     // adaptive partial aggregation
     private boolean adaptivePartialAggregationEnabled = true;
-    private double adaptivePartialAggregationUniqueRowsRatioThreshold = 0.8;
+    private Ratio adaptivePartialAggregationUniqueRowsRatioThreshold = Ratio.of(0.8);
     private long joinPartitionedBuildMinRowCount = 1_000_000L;
     private DataSize minInputSizePerTask = DataSize.of(5, GIGABYTE);
     private long minInputRowsPerTask = 10_000_000L;
@@ -205,16 +208,16 @@ public class OptimizerConfig
         return this;
     }
 
-    @Min(0)
-    @Max(1)
-    public double getJoinMultiClauseIndependenceFactor()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getJoinMultiClauseIndependenceFactor()
     {
         return joinMultiClauseIndependenceFactor;
     }
 
     @Config("optimizer.join-multi-clause-independence-factor")
     @ConfigDescription("Scales the strength of independence assumption for selectivity estimates of multi-clause joins")
-    public OptimizerConfig setJoinMultiClauseIndependenceFactor(double joinMultiClauseIndependenceFactor)
+    public OptimizerConfig setJoinMultiClauseIndependenceFactor(Ratio joinMultiClauseIndependenceFactor)
     {
         this.joinMultiClauseIndependenceFactor = joinMultiClauseIndependenceFactor;
         return this;
@@ -326,16 +329,16 @@ public class OptimizerConfig
         return this;
     }
 
-    @Min(0)
-    @Max(1)
-    public double getFilterConjunctionIndependenceFactor()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getFilterConjunctionIndependenceFactor()
     {
         return filterConjunctionIndependenceFactor;
     }
 
     @Config("optimizer.filter-conjunction-independence-factor")
     @ConfigDescription("Scales the strength of independence assumption for selectivity estimates of the conjunction of multiple filters")
-    public OptimizerConfig setFilterConjunctionIndependenceFactor(double filterConjunctionIndependenceFactor)
+    public OptimizerConfig setFilterConjunctionIndependenceFactor(Ratio filterConjunctionIndependenceFactor)
     {
         this.filterConjunctionIndependenceFactor = filterConjunctionIndependenceFactor;
         return this;
@@ -681,15 +684,15 @@ public class OptimizerConfig
         return this;
     }
 
-    @Min(0)
-    public double getTableScanNodePartitioningMinBucketToTaskRatio()
+    @NotNull
+    public Ratio getTableScanNodePartitioningMinBucketToTaskRatio()
     {
         return tableScanNodePartitioningMinBucketToTaskRatio;
     }
 
     @Config("optimizer.table-scan-node-partitioning-min-bucket-to-task-ratio")
     @ConfigDescription("Min table scan bucket to task ratio for which plan will be adopted to node pre-partitioned tables")
-    public OptimizerConfig setTableScanNodePartitioningMinBucketToTaskRatio(double tableScanNodePartitioningMinBucketToTaskRatio)
+    public OptimizerConfig setTableScanNodePartitioningMinBucketToTaskRatio(Ratio tableScanNodePartitioningMinBucketToTaskRatio)
     {
         this.tableScanNodePartitioningMinBucketToTaskRatio = tableScanNodePartitioningMinBucketToTaskRatio;
         return this;
@@ -731,14 +734,16 @@ public class OptimizerConfig
         return this;
     }
 
-    public double getAdaptivePartialAggregationUniqueRowsRatioThreshold()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getAdaptivePartialAggregationUniqueRowsRatioThreshold()
     {
         return adaptivePartialAggregationUniqueRowsRatioThreshold;
     }
 
     @Config("adaptive-partial-aggregation.unique-rows-ratio-threshold")
     @ConfigDescription("Ratio between aggregation output and input rows above which partial aggregation might be adaptively turned off")
-    public OptimizerConfig setAdaptivePartialAggregationUniqueRowsRatioThreshold(double adaptivePartialAggregationUniqueRowsRatioThreshold)
+    public OptimizerConfig setAdaptivePartialAggregationUniqueRowsRatioThreshold(Ratio adaptivePartialAggregationUniqueRowsRatioThreshold)
     {
         this.adaptivePartialAggregationUniqueRowsRatioThreshold = adaptivePartialAggregationUniqueRowsRatioThreshold;
         return this;
@@ -823,6 +828,20 @@ public class OptimizerConfig
     public OptimizerConfig setPushFilterIntoValuesMaxRowCount(int pushFilterIntoValuesMaxRowCount)
     {
         this.pushFilterIntoValuesMaxRowCount = pushFilterIntoValuesMaxRowCount;
+        return this;
+    }
+
+    @Min(0)
+    public int getEvaluateUnnestOverValuesMaxRowCount()
+    {
+        return evaluateUnnestOverValuesMaxRowCount;
+    }
+
+    @Config("optimizer.evaluate-unnest-over-values-max-row-count")
+    @ConfigDescription("Maximum number of rows produced by replacing unnest of constant arrays and maps with values")
+    public OptimizerConfig setEvaluateUnnestOverValuesMaxRowCount(int evaluateUnnestOverValuesMaxRowCount)
+    {
+        this.evaluateUnnestOverValuesMaxRowCount = evaluateUnnestOverValuesMaxRowCount;
         return this;
     }
 

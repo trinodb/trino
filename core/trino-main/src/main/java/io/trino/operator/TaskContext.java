@@ -45,6 +45,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
@@ -71,7 +73,7 @@ public class TaskContext
     private final Map<PlanNodeId, ConnectorTableCredentials> tableCredentials;
     private final GcMonitor gcMonitor;
     private final Executor notificationExecutor;
-    private final ScheduledExecutorService yieldExecutor;
+    private final DriverYieldScanner yieldScanner;
     private final ScheduledExecutorService timeoutExecutor;
     private final Session session;
 
@@ -108,6 +110,8 @@ public class TaskContext
 
     private final MemoryTrackingContext taskMemoryContext;
     private final DynamicFiltersCollector dynamicFiltersCollector;
+    private final Runnable notifyStatusChanged;
+    private final Set<PlanNodeId> abandonedRemoteSources = ConcurrentHashMap.newKeySet();
 
     // The collector is shared for dynamic filters collected from coordinator
     // as well as from local build-side of replicated joins. It is also shared
@@ -120,7 +124,7 @@ public class TaskContext
             Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             GcMonitor gcMonitor,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             Session session,
             MemoryTrackingContext taskMemoryContext,
@@ -134,7 +138,7 @@ public class TaskContext
                 tableCredentials,
                 gcMonitor,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 session,
                 taskMemoryContext,
@@ -151,7 +155,7 @@ public class TaskContext
             Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             GcMonitor gcMonitor,
             Executor notificationExecutor,
-            ScheduledExecutorService yieldExecutor,
+            DriverYieldScanner yieldScanner,
             ScheduledExecutorService timeoutExecutor,
             Session session,
             MemoryTrackingContext taskMemoryContext,
@@ -164,11 +168,12 @@ public class TaskContext
         this.gcMonitor = requireNonNull(gcMonitor, "gcMonitor is null");
         this.queryContext = requireNonNull(queryContext, "queryContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
-        this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
+        this.yieldScanner = requireNonNull(yieldScanner, "yieldScanner is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.session = session;
         this.taskMemoryContext = requireNonNull(taskMemoryContext, "taskMemoryContext is null");
         this.dynamicFiltersCollector = new DynamicFiltersCollector(notifyStatusChanged);
+        this.notifyStatusChanged = requireNonNull(notifyStatusChanged, "notifyStatusChanged is null");
         this.localDynamicFiltersCollector = new LocalDynamicFiltersCollector(session);
         this.perOperatorCpuTimerEnabled = perOperatorCpuTimerEnabled;
         this.cpuTimerEnabled = cpuTimerEnabled;
@@ -198,7 +203,7 @@ public class TaskContext
                 pipelineId,
                 this,
                 notificationExecutor,
-                yieldExecutor,
+                yieldScanner,
                 timeoutExecutor,
                 taskMemoryContext.newMemoryTrackingContext(),
                 inputPipeline,
@@ -249,6 +254,10 @@ public class TaskContext
             endNanos.compareAndSet(0, nanoTimeNow);
             endFullGcCount.compareAndSet(-1, majorGcCount);
             endFullGcTimeNanos.compareAndSet(-1, majorGcTime);
+
+            for (PipelineContext pipelineContext : pipelineContexts) {
+                pipelineContext.freezePipelineOperatorSuppliers();
+            }
         }
     }
 
@@ -433,6 +442,22 @@ public class TaskContext
     public void updateDomains(Map<DynamicFilterId, Domain> dynamicFilterDomains)
     {
         dynamicFiltersCollector.updateDomains(dynamicFilterDomains);
+    }
+
+    /**
+     * Records that the task stopped reading the remote source before it received all its locations,
+     * so that the coordinator can tell the source tasks to destroy the output buffers this task will never read.
+     */
+    public void remoteSourceAbandoned(PlanNodeId remoteSourceId)
+    {
+        if (abandonedRemoteSources.add(requireNonNull(remoteSourceId, "remoteSourceId is null"))) {
+            notifyStatusChanged.run();
+        }
+    }
+
+    public Set<PlanNodeId> getAbandonedRemoteSources()
+    {
+        return ImmutableSet.copyOf(abandonedRemoteSources);
     }
 
     public long getDynamicFiltersVersion()

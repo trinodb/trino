@@ -27,6 +27,7 @@ import io.trino.sql.ir.ExpressionTreeRewriter;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,13 +46,14 @@ import static java.util.Objects.requireNonNull;
 /**
  * Caches generated class bytes keyed on the expression structure with constant values
  * stripped. All non-boolean constants live in the class data, so structurally identical
- * expressions with different literals share one compiled template: a cache hit assembles
+ * expressions with different literals can share one compiled template: a cache hit assembles
  * fresh class data from the current literals and defines the cached bytes directly,
  * skipping expression compilation and bytecode serialization entirely.
  *
  * <p>Compilations whose bytecode or class data derives from constant values (rather than
  * holding the literal value objects themselves) must call
- * {@link CallSiteBinder#markValueDependent()} and are never templated.
+ * {@link CallSiteBinder#markValueDependent()} and are never templated. A compilation
+ * whose class data leaves out a literal is not templated either.
  */
 public final class ClassTemplateCache<T>
 {
@@ -84,8 +86,8 @@ public final class ClassTemplateCache<T>
 
     /**
      * A class data slot holding the value of the expression literals at the given ordinals.
-     * Multiple ordinals appear when equal literals were deduplicated into one binding, in
-     * which case a template use requires the literals at all ordinals to still be equal.
+     * Multiple ordinals appear when the same literal object was deduplicated into one binding,
+     * in which case a template use requires the literals at all ordinals to still be equal.
      */
     private record LiteralSlot(int[] ordinals)
             implements SlotRecipe {}
@@ -158,7 +160,8 @@ public final class ClassTemplateCache<T>
         List<Object> classData = callSiteBinder.getClassData();
         Class<? extends T> clazz = defineHiddenClassFromBytes(bytecode, superType, classData);
         if (!callSiteBinder.isValueDependent()) {
-            cache.put(templateKey, new ClassTemplate(bytecode, buildRecipe(classData, literals.parameterizableLiterals(), descriptionBinding.getBindingId())));
+            buildRecipe(classData, literals.parameterizableLiterals(), descriptionBinding.getBindingId())
+                    .ifPresent(recipe -> cache.put(templateKey, new ClassTemplate(bytecode, recipe)));
         }
         return clazz;
     }
@@ -246,7 +249,7 @@ public final class ClassTemplateCache<T>
         return new LiteralAnalysis(normalized, nonNullLiterals.build(), parameterizableLiterals.build());
     }
 
-    private static List<SlotRecipe> buildRecipe(List<Object> classData, List<Constant> literals, long descriptionBindingId)
+    private static Optional<List<SlotRecipe>> buildRecipe(List<Object> classData, List<Constant> literals, long descriptionBindingId)
     {
         // literal values are matched by identity: this is exactly how the binder deduplicated
         // them, so a class data slot holding a literal value maps back to its ordinals
@@ -255,6 +258,7 @@ public final class ClassTemplateCache<T>
             literalOrdinals.computeIfAbsent(literals.get(ordinal).value(), _ -> new ArrayList<>()).add(ordinal);
         }
 
+        BitSet boundOrdinals = new BitSet(literals.size());
         ImmutableList.Builder<SlotRecipe> recipe = ImmutableList.builder();
         for (int slot = 0; slot < classData.size(); slot++) {
             if (slot == descriptionBindingId) {
@@ -263,13 +267,20 @@ public final class ClassTemplateCache<T>
             }
             List<Integer> ordinals = literalOrdinals.get(classData.get(slot));
             if (ordinals != null) {
+                for (int ordinal : ordinals) {
+                    boundOrdinals.set(ordinal);
+                }
                 recipe.add(new LiteralSlot(Ints.toArray(ordinals)));
             }
             else {
                 recipe.add(new FixedSlot(classData.get(slot)));
             }
         }
-        return recipe.build();
+        // a literal missing from class data keeps its first value on a template hit
+        if (boundOrdinals.cardinality() != literals.size()) {
+            return Optional.empty();
+        }
+        return Optional.of(recipe.build());
     }
 
     private static Optional<List<Object>> assembleClassData(List<SlotRecipe> recipe, List<Constant> literals, Description description)

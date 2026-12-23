@@ -18,7 +18,7 @@ import dev.failsafe.RetryPolicy;
 import dev.failsafe.Timeout;
 import io.airlift.log.Logger;
 import io.trino.testing.sql.SqlExecutor;
-import org.testcontainers.containers.wait.strategy.LogMessageWaitStrategy;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.mssqlserver.MSSQLServerContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -38,7 +38,6 @@ import static com.google.common.base.Throwables.getCausalChain;
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.testing.containers.TestContainers.startOrReuse;
 import static java.lang.String.format;
-import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
 public final class TestingSqlServer
@@ -114,39 +113,23 @@ public final class TestingSqlServer
 
     private static InitializedState createContainer(String version, BiConsumer<SqlExecutor, String> databaseSetUp)
     {
-        class TestingMSSQLServerContainer
-                extends MSSQLServerContainer
+        String databaseName = "database_" + UUID.randomUUID().toString().replace("-", "");
+        MSSQLServerContainer container = new MSSQLServerContainer(IMAGE_NAME.withTag(version))
         {
-            TestingMSSQLServerContainer(DockerImageName dockerImageName)
-            {
-                super(dockerImageName);
-                waitStrategy = new LogMessageWaitStrategy()
-                        .withRegEx(".*The default collation was successfully changed.*")
-                        .withTimes(1)
-                        .withStartupTimeout(Duration.of(240, ChronoUnit.SECONDS));
-            }
-
             @Override
             protected void waitUntilContainerStarted()
             {
-                super.waitUntilContainerStarted();
-                getWaitStrategy().waitUntilReady(this);
+                try {
+                    super.waitUntilContainerStarted();
+                }
+                catch (RuntimeException e) {
+                    // start() removes the container before it throws
+                    logRequests(this);
+                    throw e;
+                }
             }
-
-            @Override
-            public String getUsername()
-            {
-                // SQL Server is case sensitive (see usage of MSSQL_COLLATION env variable),
-                // so user name has to be overridden to match actual case
-                return super.getUsername().toLowerCase(ENGLISH);
-            }
-        }
-
-        String databaseName = "database_" + UUID.randomUUID().toString().replace("-", "");
-        MSSQLServerContainer container = new TestingMSSQLServerContainer(IMAGE_NAME.withTag(version));
+        };
         container.acceptLicense();
-        // enable case sensitive (see the CS below) collation for SQL identifiers
-        container.addEnv("MSSQL_COLLATION", "Latin1_General_CS_AS");
 
         // TLS and certificate validation are on by default, and need
         // to be disabled for tests.
@@ -159,6 +142,7 @@ public final class TestingSqlServer
                 setUpDatabase(sqlExecutorForContainer(container), databaseName, databaseSetUp);
             }
             catch (Exception e) {
+                logRequests(container);
                 closeAllSuppress(e, cleanup);
                 throw e;
             }
@@ -169,6 +153,41 @@ public final class TestingSqlServer
             try (container) {
                 throw e;
             }
+        }
+    }
+
+    // TODO https://github.com/trinodb/trino/issues/23085 Remove once SQL Server no longer hangs on startup
+    private static void logRequests(MSSQLServerContainer container)
+    {
+        try {
+            if (!container.isRunning()) {
+                return;
+            }
+            // https://learn.microsoft.com/en-us/sql/tools/sqlcmd/sqlcmd-utility
+            ExecResult result = container.execInContainer(
+                    // -t only limits the query and execInContainer has no timeout
+                    "timeout",
+                    "--signal=KILL",
+                    "20",
+                    "/opt/mssql-tools18/bin/sqlcmd",
+                    // Port 1434 accepts connections when regular logins hang
+                    // https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/diagnostic-connection-for-database-administrators
+                    "-S127.0.0.1,1434",
+                    "-U" + container.getUsername(),
+                    "-P" + container.getPassword(),
+                    "-C", // trust the server certificate
+                    "-W", // remove trailing spaces
+                    "-s|", // column separator
+                    "-t10", // query timeout in seconds
+                    // https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-exec-requests-transact-sql
+                    "-QSELECT session_id, blocking_session_id, command, wait_type, wait_time, wait_resource FROM sys.dm_exec_requests");
+            log.warn("SQL Server requests (exit code %s):\n%s%s", result.getExitCode(), result.getStdout(), result.getStderr());
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        catch (Exception e) {
+            log.warn(e, "Failed to get SQL Server requests");
         }
     }
 
@@ -195,7 +214,8 @@ public final class TestingSqlServer
 
     private static void setUpDatabase(SqlExecutor executor, String databaseName, BiConsumer<SqlExecutor, String> databaseSetUp)
     {
-        executor.execute("CREATE DATABASE " + databaseName);
+        // enable case sensitive (see the CS below) collation for SQL identifiers
+        executor.execute("CREATE DATABASE " + databaseName + " COLLATE Latin1_General_CS_AS");
         databaseSetUp.accept(executor, databaseName);
     }
 
@@ -215,6 +235,9 @@ public final class TestingSqlServer
         return sql -> {
             try (Connection connection = container.createConnection("");
                     Statement statement = connection.createStatement()) {
+                // lockTimeout is not set during setup, and CREATE/ALTER DATABASE ignore it anyway
+                // https://learn.microsoft.com/en-us/sql/t-sql/statements/set-lock-timeout-transact-sql
+                statement.setQueryTimeout(120);
                 statement.execute(sql);
             }
             catch (Exception e) {

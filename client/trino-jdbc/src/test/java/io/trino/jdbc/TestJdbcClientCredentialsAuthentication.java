@@ -26,6 +26,7 @@ import io.trino.server.security.Authenticator;
 import io.trino.server.security.SecurityConfig;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.security.Identity;
+import io.trino.testing.services.junit.SequentialMethods;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import mockwebserver3.MockResponse;
 import mockwebserver3.MockWebServer;
@@ -35,7 +36,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -65,10 +65,9 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestJdbcClientCredentialsAuthentication
 {
     private static final String TEST_CATALOG = "test_catalog";

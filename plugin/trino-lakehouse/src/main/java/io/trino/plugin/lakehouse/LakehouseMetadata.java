@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterators;
 import io.airlift.slice.Slice;
 import io.trino.metastore.Table;
+import io.trino.plugin.deltalake.CorruptedDeltaLakeTableHandle;
 import io.trino.plugin.deltalake.DeltaLakeInsertTableHandle;
 import io.trino.plugin.deltalake.DeltaLakeMergeTableHandle;
 import io.trino.plugin.deltalake.DeltaLakeMetadata;
@@ -34,6 +35,7 @@ import io.trino.plugin.hive.HiveTableHandle;
 import io.trino.plugin.hive.TransactionalMetadata;
 import io.trino.plugin.hudi.HudiMetadata;
 import io.trino.plugin.hudi.HudiTableHandle;
+import io.trino.plugin.iceberg.CorruptedIcebergTableHandle;
 import io.trino.plugin.iceberg.IcebergMergeTableHandle;
 import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.IcebergPartitioningHandle;
@@ -1034,8 +1036,8 @@ public class LakehouseMetadata
     {
         return switch (handle) {
             case HiveTableHandle _ -> hiveMetadata;
-            case IcebergTableHandle _ -> icebergMetadata;
-            case DeltaLakeTableHandle _ -> deltaMetadata;
+            case IcebergTableHandle _, CorruptedIcebergTableHandle _ -> icebergMetadata;
+            case DeltaLakeTableHandle _, CorruptedDeltaLakeTableHandle _ -> deltaMetadata;
             case HudiTableHandle _ -> hudiMetadata;
             default -> throw new IllegalArgumentException("Unsupported table handle: " + handle.getClass().getName());
         };
@@ -1143,8 +1145,8 @@ public class LakehouseMetadata
     {
         return switch (handle) {
             case HiveTableHandle _ -> TableType.HIVE;
-            case IcebergTableHandle _ -> TableType.ICEBERG;
-            case DeltaLakeTableHandle _ -> TableType.DELTA;
+            case IcebergTableHandle _, CorruptedIcebergTableHandle _ -> TableType.ICEBERG;
+            case DeltaLakeTableHandle _, CorruptedDeltaLakeTableHandle _ -> TableType.DELTA;
             case HudiTableHandle _ -> TableType.HUDI;
             default -> throw new IllegalArgumentException("Unsupported table handle: " + handle.getClass().getName());
         };

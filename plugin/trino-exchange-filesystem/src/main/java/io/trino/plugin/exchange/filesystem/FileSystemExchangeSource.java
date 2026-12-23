@@ -254,11 +254,12 @@ public class FileSystemExchangeSource
 
     private void closeAndCreateReadersIfNecessary()
     {
-        int numberOfActiveReaders = getNumberOfActiveReaders();
-        if (numberOfActiveReaders == exchangeSourceConcurrentReaders) {
-            return;
-        }
-        if (numberOfActiveReaders > 0 && files.isEmpty()) {
+        List<ExchangeStorageReader> currentReaders = this.readers.get();
+        int numberOfActiveReaders = getNumberOfActiveReaders(currentReaders);
+        // Finished readers must always be removed, as their isBlocked() is done, which would make isBlocked() of this source
+        // return NOT_BLOCKED while read() has nothing to return, resulting in a busy loop in the driver
+        boolean hasFinishedReaders = numberOfActiveReaders < currentReaders.size();
+        if (!hasFinishedReaders && (numberOfActiveReaders == exchangeSourceConcurrentReaders || (numberOfActiveReaders > 0 && files.isEmpty()))) {
             return;
         }
 
@@ -338,9 +339,8 @@ public class FileSystemExchangeSource
         }
     }
 
-    private int getNumberOfActiveReaders()
+    private static int getNumberOfActiveReaders(List<ExchangeStorageReader> readers)
     {
-        List<ExchangeStorageReader> readers = this.readers.get();
         int result = 0;
         // regular loop for efficiency
         for (int i = 0; i < readers.size(); i++) {

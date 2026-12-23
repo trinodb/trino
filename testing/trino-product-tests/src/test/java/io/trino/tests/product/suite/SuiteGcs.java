@@ -32,18 +32,7 @@ public final class SuiteGcs
         List<TestRunResult> results = new ArrayList<>();
 
         results.add(SuiteRunner.forEnvironment(GcsEnvironment.class)
-                .includeTag(TestGroup.ConfiguredFeatures.class)
-                .includeTag(TestGroup.DeltaLakeGcs.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(GcsEnvironment.class)
-                .includeTag(TestGroup.ConfiguredFeatures.class)
-                .includeTag(TestGroup.IcebergGcs.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(GcsEnvironment.class)
-                .includeTag(TestGroup.ConfiguredFeatures.class)
-                .includeTag(TestGroup.HiveGcs.class)
+                .includeTag(TestGroup.Gcs.class)
                 .run());
 
         SuiteRunner.printSummary(results);

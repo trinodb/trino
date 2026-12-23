@@ -155,6 +155,7 @@ public class MockConnector
     private final BiFunction<ConnectorSession, SchemaTablePrefix, Map<SchemaTableName, ConnectorMaterializedViewDefinition>> getMaterializedViews;
     private final BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness;
     private final BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle;
+    private final BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials;
     private final Function<SchemaTableName, List<ColumnMetadata>> getColumns;
     private final Function<SchemaTableName, Optional<String>> getComment;
     private final Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles;
@@ -176,6 +177,7 @@ public class MockConnector
     private final Collection<FunctionMetadata> functions;
     private final Collection<String> branches;
     private final MockConnectorFactory.ListRoleGrants roleGrants;
+    private final Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles;
     private final Optional<ConnectorNodePartitioningProvider> partitioningProvider;
     private final Optional<ConnectorAccessControl> accessControl;
     private final Function<SchemaTableName, List<List<?>>> data;
@@ -197,6 +199,11 @@ public class MockConnector
     private final WriterScalingOptions writerScalingOptions;
     private final Supplier<Set<ConnectorCapabilities>> capabilities;
     private final boolean allowSplittingReadIntoMultipleSubQueries;
+    private final boolean singleStatementWritesOnly;
+    private final Supplier<ConnectorTransactionHandle> beginTransaction;
+    private final Consumer<ConnectorTransactionHandle> commit;
+    private final Consumer<ConnectorTransactionHandle> rollback;
+    private final MockConnectorFactory.CreateTable createTable;
 
     MockConnector(
             List<PropertyMetadata<?>> sessionProperties,
@@ -212,6 +219,7 @@ public class MockConnector
             BiFunction<ConnectorSession, SchemaTablePrefix, Map<SchemaTableName, ConnectorMaterializedViewDefinition>> getMaterializedViews,
             BiFunction<ConnectorSession, SchemaTableName, MaterializedViewFreshness> getMaterializedViewFreshness,
             BiFunction<ConnectorSession, SchemaTableName, ConnectorTableHandle> getTableHandle,
+            BiFunction<ConnectorSession, ConnectorTableHandle, Optional<ConnectorTableCredentials>> getTableCredentials,
             Function<SchemaTableName, List<ColumnMetadata>> getColumns,
             Function<SchemaTableName, Optional<String>> getComment,
             Optional<Function<SchemaTableName, List<MockConnectorColumnHandle>>> getColumnHandles,
@@ -233,6 +241,7 @@ public class MockConnector
             Collection<FunctionMetadata> functions,
             Collection<String> branches,
             ListRoleGrants roleGrants,
+            Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles,
             Optional<ConnectorNodePartitioningProvider> partitioningProvider,
             Optional<ConnectorAccessControl> accessControl,
             Function<SchemaTableName, List<List<?>>> data,
@@ -253,7 +262,12 @@ public class MockConnector
             BiFunction<ConnectorSession, ConnectorTableExecuteHandle, Optional<ConnectorTableLayout>> getLayoutForTableExecute,
             WriterScalingOptions writerScalingOptions,
             Supplier<Set<ConnectorCapabilities>> capabilities,
-            boolean allowSplittingReadIntoMultipleSubQueries)
+            boolean allowSplittingReadIntoMultipleSubQueries,
+            boolean singleStatementWritesOnly,
+            Supplier<ConnectorTransactionHandle> beginTransaction,
+            Consumer<ConnectorTransactionHandle> commit,
+            Consumer<ConnectorTransactionHandle> rollback,
+            MockConnectorFactory.CreateTable createTable)
     {
         this.sessionProperties = ImmutableList.copyOf(requireNonNull(sessionProperties, "sessionProperties is null"));
         this.metadataWrapper = requireNonNull(metadataWrapper, "metadataWrapper is null");
@@ -268,6 +282,7 @@ public class MockConnector
         this.getMaterializedViews = requireNonNull(getMaterializedViews, "getMaterializedViews is null");
         this.getMaterializedViewFreshness = requireNonNull(getMaterializedViewFreshness, "getMaterializedViewFreshness is null");
         this.getTableHandle = requireNonNull(getTableHandle, "getTableHandle is null");
+        this.getTableCredentials = requireNonNull(getTableCredentials, "getTableCredentials is null");
         this.getColumns = requireNonNull(getColumns, "getColumns is null");
         this.getComment = requireNonNull(getComment, "getComment is null");
         this.getColumnHandles = requireNonNull(getColumnHandles, "getColumnHandles is null");
@@ -289,6 +304,7 @@ public class MockConnector
         this.functions = ImmutableList.copyOf(functions);
         this.branches = ImmutableList.copyOf(branches);
         this.roleGrants = requireNonNull(roleGrants, "roleGrants is null");
+        this.listEnabledRoles = requireNonNull(listEnabledRoles, "listEnabledRoles is null");
         this.partitioningProvider = requireNonNull(partitioningProvider, "partitioningProvider is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.data = requireNonNull(data, "data is null");
@@ -310,6 +326,11 @@ public class MockConnector
         this.writerScalingOptions = requireNonNull(writerScalingOptions, "writerScalingOptions is null");
         this.capabilities = requireNonNull(capabilities, "capabilities is null");
         this.allowSplittingReadIntoMultipleSubQueries = allowSplittingReadIntoMultipleSubQueries;
+        this.singleStatementWritesOnly = singleStatementWritesOnly;
+        this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
+        this.commit = requireNonNull(commit, "commit is null");
+        this.rollback = requireNonNull(rollback, "rollback is null");
+        this.createTable = requireNonNull(createTable, "createTable is null");
     }
 
     @Override
@@ -319,15 +340,33 @@ public class MockConnector
     }
 
     @Override
+    public boolean isSingleStatementWritesOnly()
+    {
+        return singleStatementWritesOnly;
+    }
+
+    @Override
     public ConnectorTransactionHandle beginTransaction(IsolationLevel isolationLevel, boolean readOnly, boolean autoCommit)
     {
-        return MockConnectorTransactionHandle.INSTANCE;
+        return beginTransaction.get();
+    }
+
+    @Override
+    public void commit(ConnectorTransactionHandle transactionHandle)
+    {
+        commit.accept(transactionHandle);
+    }
+
+    @Override
+    public void rollback(ConnectorTransactionHandle transactionHandle)
+    {
+        rollback.accept(transactionHandle);
     }
 
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session, ConnectorTransactionHandle transaction)
     {
-        return metadataWrapper.apply(new MockConnectorMetadata());
+        return metadataWrapper.apply(new MockConnectorMetadata(transaction));
     }
 
     @Override
@@ -463,6 +502,13 @@ public class MockConnector
     private class MockConnectorMetadata
             implements ConnectorMetadata
     {
+        private final ConnectorTransactionHandle transaction;
+
+        private MockConnectorMetadata(ConnectorTransactionHandle transaction)
+        {
+            this.transaction = requireNonNull(transaction, "transaction is null");
+        }
+
         @Override
         public boolean schemaExists(ConnectorSession session, String schemaName)
         {
@@ -568,6 +614,12 @@ public class MockConnector
         }
 
         @Override
+        public Optional<ConnectorTableCredentials> getTableCredentials(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return getTableCredentials.apply(session, tableHandle);
+        }
+
+        @Override
         public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle tableHandle)
         {
             MockConnectorTableHandle table = (MockConnectorTableHandle) tableHandle;
@@ -652,7 +704,10 @@ public class MockConnector
         }
 
         @Override
-        public void createTable(ConnectorSession session, ConnectorTableMetadata tableMetadata, SaveMode saveMode) {}
+        public void createTable(ConnectorSession session, ConnectorTableMetadata tableMetadata, SaveMode saveMode)
+        {
+            createTable.apply(session, transaction, tableMetadata, saveMode);
+        }
 
         @Override
         public void dropTable(ConnectorSession session, ConnectorTableHandle tableHandle) {}
@@ -982,7 +1037,9 @@ public class MockConnector
         @Override
         public Set<String> listEnabledRoles(ConnectorSession session)
         {
-            return listRoles(session);
+            return listEnabledRoles
+                    .map(function -> function.apply(session))
+                    .orElseGet(() -> listRoles(session));
         }
 
         @Override

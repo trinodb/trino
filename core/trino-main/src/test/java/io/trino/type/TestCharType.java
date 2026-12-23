@@ -61,6 +61,9 @@ public class TestCharType
         CHAR_TYPE.writeString(blockBuilder, "cherry");
         CHAR_TYPE.writeString(blockBuilder, "cherry");
         CHAR_TYPE.writeString(blockBuilder, "date");
+        // "ab" is space-padded to 0x20, so it sorts after "ab\u0001"
+        CHAR_TYPE.writeString(blockBuilder, "ab");
+        CHAR_TYPE.writeString(blockBuilder, "ab\u0001");
         return blockBuilder.buildValueBlock();
     }
 

@@ -98,6 +98,7 @@ import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_COMMIT_ERROR;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_FILESYSTEM_ERROR;
 import static io.trino.plugin.iceberg.IcebergPageSourceProvider.withSessionOrcReaderOptions;
 import static io.trino.plugin.iceberg.IcebergPageSourceProvider.withSessionParquetReaderOptions;
+import static io.trino.plugin.iceberg.IcebergUtil.checkColumnNameNotReserved;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.procedure.MigrationUtils.buildDataFiles;
 import static io.trino.spi.StandardErrorCode.DUPLICATE_COLUMN_NAME;
@@ -218,6 +219,7 @@ public class MigrateProcedure
 
         HiveStorageFormat storageFormat = extractHiveStorageFormat(hiveTable.getStorage().getStorageFormat());
         Schema schema = toIcebergSchema(concat(hiveTable.getDataColumns().stream(), hiveTable.getPartitionColumns().stream()).toList(), toIcebergFileFormat(storageFormat));
+        schema.columns().forEach(column -> checkColumnNameNotReserved(formatVersion, column.name()));
         NameMapping nameMapping = MappingUtil.create(schema);
         String location = hiveTable.getStorage().getLocation();
 

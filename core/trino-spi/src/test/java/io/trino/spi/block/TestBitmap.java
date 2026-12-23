@@ -24,6 +24,7 @@ import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.countTransitions;
 import static io.trino.spi.block.Bitmap.expandBits;
+import static io.trino.spi.block.Bitmap.firstUnsetBit;
 import static io.trino.spi.block.Bitmap.getAlignedWord;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
@@ -226,6 +227,25 @@ final class TestBitmap
         assertThat(hasSetBit(validity, 0, new int[] {1, 2, 65}, 0, 3)).isTrue();
         assertThat(hasUnsetBit(validity, 0, new int[] {65}, 0, 1)).isFalse();
         assertThat(hasUnsetBit(validity, 0, new int[] {64, 65}, 0, 2)).isTrue();
+    }
+
+    @Test
+    void testFirstUnsetBit()
+    {
+        long[] validity = {-1L, -1L, -1L};
+        assertThat(firstUnsetBit(validity, 192)).isEqualTo(192);
+        // words past bitCount are ignored
+        assertThat(firstUnsetBit(new long[] {-1L, -1L, 0L}, 128)).isEqualTo(128);
+        // unset bits past bitCount in the last word are ignored
+        assertThat(firstUnsetBit(new long[] {-1L, lowBitsMask(6)}, 70)).isEqualTo(70);
+        assertThat(firstUnsetBit(new long[] {0L}, 0)).isZero();
+        assertThat(firstUnsetBit(new long[0], 0)).isZero();
+
+        clear(validity, 0, 130);
+        assertThat(firstUnsetBit(validity, 192)).isEqualTo(130);
+        clear(validity, 0, 5);
+        assertThat(firstUnsetBit(validity, 192)).isEqualTo(5);
+        assertThat(firstUnsetBit(validity, 3)).isEqualTo(3);
     }
 
     @Test

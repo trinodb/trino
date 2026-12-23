@@ -20,6 +20,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.SetBuilderOperator.SetSupplier;
 import io.trino.operator.WorkProcessor.TransformationState;
+import io.trino.operator.join.JoinBridgeManager;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -47,11 +48,11 @@ public class HashSemiJoinOperator
     public static OperatorFactory createOperatorFactory(
             int operatorId,
             PlanNodeId planNodeId,
-            SetSupplier setSupplier,
+            JoinBridgeManager<SetSupplier> setSupplierManager,
             List<? extends Type> probeTypes,
             int probeJoinChannel)
     {
-        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, setSupplier, probeTypes, probeJoinChannel));
+        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, setSupplierManager, probeTypes, probeJoinChannel));
     }
 
     private static class Factory
@@ -59,26 +60,29 @@ public class HashSemiJoinOperator
     {
         private final int operatorId;
         private final PlanNodeId planNodeId;
-        private final SetSupplier setSupplier;
+        private final JoinBridgeManager<SetSupplier> setSupplierManager;
         private final List<Type> probeTypes;
         private final int probeJoinChannel;
         private boolean closed;
 
-        private Factory(int operatorId, PlanNodeId planNodeId, SetSupplier setSupplier, List<? extends Type> probeTypes, int probeJoinChannel)
+        private Factory(int operatorId, PlanNodeId planNodeId, JoinBridgeManager<SetSupplier> setSupplierManager, List<? extends Type> probeTypes, int probeJoinChannel)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
-            this.setSupplier = setSupplier;
+            this.setSupplierManager = requireNonNull(setSupplierManager, "setSupplierManager is null");
             this.probeTypes = ImmutableList.copyOf(probeTypes);
             checkArgument(probeJoinChannel >= 0, "probeJoinChannel is negative");
             this.probeJoinChannel = probeJoinChannel;
+            setSupplierManager.incrementProbeFactoryCount();
         }
 
         @Override
-        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages)
+        public WorkProcessorOperator create(OperatorContext operatorContext, WorkProcessor<Page> sourcePages, ListenableFuture<Void> sourcePagesFinished)
         {
             checkState(!closed, "Factory is already closed");
-            return new HashSemiJoinOperator(operatorContext, sourcePages, setSupplier, probeJoinChannel);
+            SetSupplier setSupplier = setSupplierManager.getJoinBridge();
+            setSupplierManager.probeOperatorCreated();
+            return new HashSemiJoinOperator(operatorContext, sourcePages, setSupplier, probeJoinChannel, setSupplierManager::probeOperatorClosed);
         }
 
         @Override
@@ -102,35 +106,47 @@ public class HashSemiJoinOperator
         @Override
         public void close()
         {
+            checkState(!closed, "Factory is already closed");
             closed = true;
+            setSupplierManager.probeOperatorFactoryClosed();
         }
 
         @Override
         public Factory duplicate()
         {
-            return new Factory(operatorId, planNodeId, setSupplier, probeTypes, probeJoinChannel);
+            return new Factory(operatorId, planNodeId, setSupplierManager, probeTypes, probeJoinChannel);
         }
     }
 
     private final WorkProcessor<Page> pages;
+    private final Runnable afterClose;
+    private boolean closed;
 
-    private HashSemiJoinOperator(
-            OperatorContext operatorContext,
-            WorkProcessor<Page> sourcePages,
-            SetSupplier channelSetFuture,
-            int probeJoinChannel)
+    private HashSemiJoinOperator(OperatorContext operatorContext, WorkProcessor<Page> sourcePages, SetSupplier setSupplier, int probeJoinChannel, Runnable afterClose)
     {
         pages = sourcePages
                 .transform(new SemiJoinPages(
-                        channelSetFuture,
+                        setSupplier,
                         probeJoinChannel,
                         operatorContext.aggregateUserMemoryContext()));
+        this.afterClose = requireNonNull(afterClose, "afterClose is null");
     }
 
     @Override
     public WorkProcessor<Page> getOutputPages()
     {
         return pages;
+    }
+
+    @Override
+    public void close()
+    {
+        // release this probe's reference to the set only once, since the set is reference counted
+        if (closed) {
+            return;
+        }
+        closed = true;
+        afterClose.run();
     }
 
     private static class SemiJoinPages

@@ -16,9 +16,9 @@ package io.trino.operator;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.metrics.Metric;
+import jakarta.annotation.Nullable;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -28,18 +28,21 @@ import java.util.Objects;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.math.IntMath.isPowerOfTwo;
+import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 /**
  * Records CPU and wall time usage over the lifetime of an operator as a
- * fixed-size, time-bucketed histogram.
+ * time-bucketed histogram.
  *
  * <p>Samples are accumulated into time buckets of equal width. The initial
- * bucket width is one second. When all buckets are full, adjacent pairs of
- * buckets are merged and the width is doubled, so the fixed bucket array
- * always covers the entire recording period at the coarsest resolution that
- * fits.
+ * bucket width is one second, with the first bucket stored inline so
+ * short-lived operators do not allocate bucket arrays. Once recording spans
+ * beyond the first second, a fixed-size bucket array is allocated; when all
+ * buckets are full, adjacent pairs of buckets are merged and the width is
+ * doubled, so the array always covers the entire recording period at the
+ * coarsest resolution that fits.
  *
  * <p>A point-in-time view of the recorded data is obtained via
  * {@link #snapshot()}. Multiple snapshots produced by independent recorders
@@ -54,10 +57,14 @@ public class ResourceUsageTimeSeriesRecorder
     private static final long ONE_SECOND = 1_000_000_000L;
     private static final int DEFAULT_BUCKET_COUNT = 32;
 
-    private final Ticker ticker;
+    private final int maxBucketCount;
     private final Clock clock;
-    private final long[] cpuNanosBuckets;
-    private final long[] wallNanosBuckets;
+    private long firstBucketCpuNanos;
+    private long firstBucketWallNanos;
+    @Nullable
+    private long[] cpuNanosBuckets;
+    @Nullable
+    private long[] wallNanosBuckets;
     private long startTimeEpochSeconds = -1;
     private long startNanos = -1;
     private long bucketWidthNanos = ONE_SECOND;
@@ -65,41 +72,48 @@ public class ResourceUsageTimeSeriesRecorder
 
     public ResourceUsageTimeSeriesRecorder()
     {
-        this(DEFAULT_BUCKET_COUNT, Ticker.systemTicker(), Clock.systemUTC());
+        this(DEFAULT_BUCKET_COUNT, Clock.systemUTC());
     }
 
     @VisibleForTesting
-    ResourceUsageTimeSeriesRecorder(Ticker ticker)
+    ResourceUsageTimeSeriesRecorder(int bucketCount)
     {
-        this(DEFAULT_BUCKET_COUNT, ticker, Clock.systemUTC());
+        this(bucketCount, Clock.systemUTC());
     }
 
     @VisibleForTesting
-    ResourceUsageTimeSeriesRecorder(int bucketCount, Ticker ticker)
-    {
-        this(bucketCount, ticker, Clock.systemUTC());
-    }
-
-    @VisibleForTesting
-    ResourceUsageTimeSeriesRecorder(int bucketCount, Ticker ticker, Clock clock)
+    ResourceUsageTimeSeriesRecorder(int bucketCount, Clock clock)
     {
         checkArgument(bucketCount > 0, "bucketCount must be positive");
-        this.ticker = requireNonNull(ticker, "ticker is null");
+        this.maxBucketCount = bucketCount;
         this.clock = requireNonNull(clock, "clock is null");
-        this.cpuNanosBuckets = new long[bucketCount];
-        this.wallNanosBuckets = new long[bucketCount];
     }
 
-    public synchronized void record(long wallNanos, long cpuNanos)
+    public synchronized void record(long nowNanos, long wallNanos, long cpuNanos)
     {
-        long nowNanos = ticker.read();
         if (startTimeEpochSeconds < 0) {
             Instant now = clock.instant();
             startTimeEpochSeconds = now.getEpochSecond();
             // Set the startNanos at the beginning of the second to match startTime
             startNanos = nowNanos - now.getNano();
+            firstBucketCpuNanos = cpuNanos;
+            firstBucketWallNanos = wallNanos;
+            size = 1;
+            return;
         }
-        int bucket = (int) ((nowNanos - startNanos) / bucketWidthNanos);
+        // nowNanos is sampled by the caller outside this lock, so clamp elapsed time and only grow size
+        int bucket = (int) (max(0, nowNanos - startNanos) / bucketWidthNanos);
+        if (cpuNanosBuckets == null) {
+            if (bucket == 0) {
+                firstBucketCpuNanos += cpuNanos;
+                firstBucketWallNanos += wallNanos;
+                return;
+            }
+            cpuNanosBuckets = new long[maxBucketCount];
+            wallNanosBuckets = new long[maxBucketCount];
+            cpuNanosBuckets[0] = firstBucketCpuNanos;
+            wallNanosBuckets[0] = firstBucketWallNanos;
+        }
         // The bucket width expansion could be implemented without a loop, but it is unlikely
         // that the loop with have more than 1 iteration and expanding by 2 is both simpler and more efficient.
         while (bucket >= cpuNanosBuckets.length) {
@@ -132,13 +146,20 @@ public class ResourceUsageTimeSeriesRecorder
         }
         cpuNanosBuckets[bucket] += cpuNanos;
         wallNanosBuckets[bucket] += wallNanos;
-        size = bucket + 1;
+        size = max(size, bucket + 1);
     }
 
     public synchronized ResourceUsageTimeSeriesSnapshot snapshot()
     {
         if (size == 0) {
             return ResourceUsageTimeSeriesSnapshot.EMPTY;
+        }
+        if (cpuNanosBuckets == null) {
+            return new ResourceUsageTimeSeriesSnapshot(
+                    startTimeEpochSeconds,
+                    1,
+                    new long[] {firstBucketCpuNanos},
+                    new long[] {firstBucketWallNanos});
         }
         int bucketWidthSeconds = toIntExact(bucketWidthNanos / ONE_SECOND);
         return new ResourceUsageTimeSeriesSnapshot(
@@ -302,8 +323,11 @@ public class ResourceUsageTimeSeriesRecorder
         {
             checkArgument(bucketWidthSeconds >= 1, "bucketWidthSeconds must be >= 1");
             checkArgument(isPowerOfTwo(bucketWidthSeconds), "bucketWidthSeconds must be a power of 2");
-            checkArgument(truncatedTo(startTimeEpochSeconds, bucketWidthSeconds), "startTime must be truncated to bucket width (%ss) but was %s"
-                    .formatted(bucketWidthSeconds, startTimeEpochSeconds));
+            checkArgument(
+                    truncatedTo(startTimeEpochSeconds, bucketWidthSeconds),
+                    "startTime must be truncated to bucket width (%ss) but was %s",
+                    bucketWidthSeconds,
+                    startTimeEpochSeconds);
             this.startTimeEpochSeconds = startTimeEpochSeconds;
             this.bucketWidthSeconds = bucketWidthSeconds;
             this.cpuNanosBuckets = requireNonNull(cpuNanosBuckets, "cpuNanosBuckets is null");
@@ -371,6 +395,9 @@ public class ResourceUsageTimeSeriesRecorder
         @Override
         public ResourceUsageTimeSeriesSnapshot mergeWith(List<ResourceUsageTimeSeriesSnapshot> others)
         {
+            if (others.isEmpty()) {
+                return this;
+            }
             if (!this.isEmpty()) {
                 return merge(ImmutableList.<ResourceUsageTimeSeriesSnapshot>builderWithExpectedSize(others.size() + 1)
                         .add(this)

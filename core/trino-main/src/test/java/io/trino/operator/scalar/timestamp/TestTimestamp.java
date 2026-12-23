@@ -1497,6 +1497,44 @@ public class TestTimestamp
                 .hasMessage("Out of range for timestamp with time zone: 3819379822496000");
         assertThatThrownBy(assertions.expression("CAST(TIMESTAMP '-123001-05-01 12:34:56' AS TIMESTAMP WITH TIME ZONE)")::evaluate)
                 .hasMessage("Out of range for timestamp with time zone: -3943693439888000");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '123001-05-01 12:34:56' AS TIMESTAMP(6) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 3819379822496000");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '-123001-05-01 12:34:56' AS TIMESTAMP(6) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: -3943693439888000");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '123001-05-01 12:34:56.1234567' AS TIMESTAMP(9) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: 3819379822496123");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '-123001-05-01 12:34:56.1234567' AS TIMESTAMP(9) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Out of range for timestamp with time zone: -3943693439887877");
+    }
+
+    @Test
+    public void testCastToTimestampWithTimeZoneAmbiguousLocalTime()
+    {
+        Session warsaw = assertions.sessionBuilder()
+                .setTimeZoneKey(getTimeZoneKey("Europe/Warsaw"))
+                .build();
+        assertThat(assertions.expression("to_unixtime(CAST(TIMESTAMP '2021-10-31 02:30:00.123' AS TIMESTAMP(3) WITH TIME ZONE))", warsaw)).isEqualTo(1635640200.123);
+        assertThat(assertions.expression("CAST(TIMESTAMP '2021-10-31 02:30:00.123' AS TIMESTAMP(3) WITH TIME ZONE)", warsaw)).matches("TIMESTAMP '2021-10-31 02:30:00.123 Europe/Warsaw'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '2021-10-31 02:30:00.123456' AS TIMESTAMP(6) WITH TIME ZONE)", warsaw)).matches("TIMESTAMP '2021-10-31 02:30:00.123456 Europe/Warsaw'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '2021-10-31 02:30:00.123456789' AS TIMESTAMP(9) WITH TIME ZONE)", warsaw)).matches("TIMESTAMP '2021-10-31 02:30:00.123456789 Europe/Warsaw'");
+
+        Session newYork = assertions.sessionBuilder()
+                .setTimeZoneKey(getTimeZoneKey("America/New_York"))
+                .build();
+        assertThat(assertions.expression("CAST(TIMESTAMP '2021-11-07 01:30:00.123' AS TIMESTAMP(3) WITH TIME ZONE)", newYork)).matches("TIMESTAMP '2021-11-07 01:30:00.123 America/New_York'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '2021-11-07 01:30:00.123456' AS TIMESTAMP(6) WITH TIME ZONE)", newYork)).matches("TIMESTAMP '2021-11-07 01:30:00.123456 America/New_York'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '2021-11-07 01:30:00.123456789' AS TIMESTAMP(9) WITH TIME ZONE)", newYork)).matches("TIMESTAMP '2021-11-07 01:30:00.123456789 America/New_York'");
+
+        Session vostok = assertions.sessionBuilder()
+                .setTimeZoneKey(getTimeZoneKey("Antarctica/Vostok"))
+                .build();
+        assertThat(assertions.expression("CAST(TIMESTAMP '1994-01-31 20:00:00.123' AS TIMESTAMP(3) WITH TIME ZONE)", vostok)).matches("TIMESTAMP '1994-01-31 20:00:00.123 Antarctica/Vostok'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '1994-01-31 20:00:00.123456' AS TIMESTAMP(6) WITH TIME ZONE)", vostok)).matches("TIMESTAMP '1994-01-31 20:00:00.123456 Antarctica/Vostok'");
+        assertThat(assertions.expression("CAST(TIMESTAMP '1994-01-31 20:00:00.123456789' AS TIMESTAMP(9) WITH TIME ZONE)", vostok)).matches("TIMESTAMP '1994-01-31 20:00:00.123456789 Antarctica/Vostok'");
     }
 
     @Test
@@ -2428,16 +2466,16 @@ public class TestTimestamp
         assertThat(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807' AS TIMESTAMP(4))")).matches("TIMESTAMP '294247-01-10 04:00:54.7758'");
         assertThat(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807000000' AS TIMESTAMP(4))")).matches("TIMESTAMP '294247-01-10 04:00:54.7758'");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807' AS TIMESTAMP(3))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807000000' AS TIMESTAMP(3))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807500000' AS TIMESTAMP(6))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807999999' AS TIMESTAMP(9))")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
 
         assertThat(assertions.expression("format_datetime(TIMESTAMP '294247-01-10 04:00:54.775807', 'yyyy-MM-dd HH:mm:ss.SSS')")).isEqualTo("294247-01-10 04:00:54.776");
@@ -2447,14 +2485,79 @@ public class TestTimestamp
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807000000' AS TIMESTAMP(3) WITH TIME ZONE)")::evaluate)
                 .hasErrorCode(INVALID_CAST_ARGUMENT);
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807' AS TIMESTAMP(5) WITH TIME ZONE)")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807500000' AS TIMESTAMP(6) WITH TIME ZONE)")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
         assertTrinoExceptionThrownBy(assertions.expression("CAST(TIMESTAMP '294247-01-10 04:00:54.775807999999' AS TIMESTAMP(9) WITH TIME ZONE)")::evaluate)
-                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
                 .hasMessage("Timestamp out of range");
+    }
+
+    @Test
+    public void testLiteralAtRangeBounds()
+    {
+        assertThat(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224192'"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MIN_VALUE, 0));
+        assertThat(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224192000000'"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MIN_VALUE, 0));
+        assertThat(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775807'"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MAX_VALUE, 0));
+        assertThat(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775807999999'"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MAX_VALUE, 999_999));
+
+        assertThatThrownBy(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224191'")::evaluate)
+                .hasMessage("line 1:12: '-290308-12-21 19:59:05.224191' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '-290308-12-21 19:59:05.224191999999'")::evaluate)
+                .hasMessage("line 1:12: '-290308-12-21 19:59:05.224191999999' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775808'")::evaluate)
+                .hasMessage("line 1:12: '294247-01-10 04:00:54.775808' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '294247-01-10 04:00:54.775808000000'")::evaluate)
+                .hasMessage("line 1:12: '294247-01-10 04:00:54.775808000000' is not a valid TIMESTAMP literal");
+        assertThatThrownBy(assertions.expression("TIMESTAMP '300000-01-01 00:00:00'")::evaluate)
+                .hasMessage("line 1:12: '300000-01-01 00:00:00' is not a valid TIMESTAMP literal");
+    }
+
+    @Test
+    public void testCastFromVarcharAtRangeBounds()
+    {
+        assertThat(assertions.expression("CAST('-290308-12-21 19:59:05.224192' AS TIMESTAMP(6))"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MIN_VALUE, 0));
+        assertThat(assertions.expression("CAST('-290308-12-21 19:59:05.224192' AS TIMESTAMP(12))"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MIN_VALUE, 0));
+        assertThat(assertions.expression("CAST('294247-01-10 04:00:54.775807' AS TIMESTAMP(6))"))
+                .isEqualTo(SqlTimestamp.newInstance(6, Long.MAX_VALUE, 0));
+        assertThat(assertions.expression("CAST('294247-01-10 04:00:54.775807999999' AS TIMESTAMP(12))"))
+                .isEqualTo(SqlTimestamp.newInstance(12, Long.MAX_VALUE, 999_999));
+
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('-290308-12-21 19:59:05.224191' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: -290308-12-21 19:59:05.224191");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('-290308-12-21 19:59:05.224191' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: -290308-12-21 19:59:05.224191");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('294247-01-10 04:00:54.775808' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('294247-01-10 04:00:54.775808' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('+294247-01-10 04:00:54.775808' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: +294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('+294247-01-10 04:00:54.775808' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: +294247-01-10 04:00:54.775808");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('294247-01-10 04:00:54.7758075' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 294247-01-10 04:00:54.7758075");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('300000-01-01 00:00:00' AS TIMESTAMP(6))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 300000-01-01 00:00:00");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('300000-01-01 00:00:00' AS TIMESTAMP(12))")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 300000-01-01 00:00:00");
     }
 
     @Test
@@ -2611,6 +2714,18 @@ public class TestTimestamp
         assertThat(assertions.expression("format_datetime(TIMESTAMP '2020-05-10 12:34:56.5555555555', 'yyyy-MM-dd HH:mm:ss.SSS')")).isEqualTo("2020-05-10 12:34:56.556");
         assertThat(assertions.expression("format_datetime(TIMESTAMP '2020-05-10 12:34:56.55555555555', 'yyyy-MM-dd HH:mm:ss.SSS')")).isEqualTo("2020-05-10 12:34:56.556");
         assertThat(assertions.expression("format_datetime(TIMESTAMP '2020-05-10 12:34:56.555555555555', 'yyyy-MM-dd HH:mm:ss.SSS')")).isEqualTo("2020-05-10 12:34:56.556");
+
+        // quoted timezone letters are literal, unquoted ones are rejected
+        assertThat(assertions.expression("format_datetime(TIMESTAMP '2020-05-10 12:34:56', 'yyyy-MM-dd ''Z'' HH:mm:ss ''z''')")).isEqualTo("2020-05-10 Z 12:34:56 z");
+        assertTrinoExceptionThrownBy(assertions.expression("format_datetime(TIMESTAMP '2020-05-10 12:34:56', 'yyyy-MM-dd HH:mm:ss Z')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("format_datetime for TIMESTAMP type, cannot use 'Z' nor 'z' in format, as this type does not contain TZ information");
+        assertTrinoExceptionThrownBy(assertions.expression("format_datetime(TIMESTAMP '2020-05-10 12:34:56', 'yyyy-MM-dd HH:mm:ss z')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("format_datetime for TIMESTAMP type, cannot use 'Z' nor 'z' in format, as this type does not contain TZ information");
+        assertTrinoExceptionThrownBy(assertions.expression("format_datetime(TIMESTAMP '2020-05-10 12:34:56', 'yyyy-MM-dd '''' Z')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("format_datetime for TIMESTAMP type, cannot use 'Z' nor 'z' in format, as this type does not contain TZ information");
     }
 
     @Test
@@ -2666,6 +2781,46 @@ public class TestTimestamp
         assertThat(assertions.expression("with_timezone(TIMESTAMP '2020-05-01 12:34:56.1234567891', 'America/Los_Angeles')")).matches("TIMESTAMP '2020-05-01 12:34:56.1234567891 America/Los_Angeles'");
         assertThat(assertions.expression("with_timezone(TIMESTAMP '2020-05-01 12:34:56.12345678912', 'America/Los_Angeles')")).matches("TIMESTAMP '2020-05-01 12:34:56.12345678912 America/Los_Angeles'");
         assertThat(assertions.expression("with_timezone(TIMESTAMP '2020-05-01 12:34:56.123456789123', 'America/Los_Angeles')")).matches("TIMESTAMP '2020-05-01 12:34:56.123456789123 America/Los_Angeles'");
+    }
+
+    @Test
+    public void testWithTimeZoneAmbiguousLocalTime()
+    {
+        assertThat(assertions.expression("to_unixtime(with_timezone(TIMESTAMP '2021-10-31 02:30:00.123', 'Europe/Warsaw'))")).isEqualTo(1635640200.123);
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-10-31 02:30:00.123', 'Europe/Warsaw')")).matches("TIMESTAMP '2021-10-31 02:30:00.123 Europe/Warsaw'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-10-31 02:30:00.123456', 'Europe/Warsaw')")).matches("TIMESTAMP '2021-10-31 02:30:00.123456 Europe/Warsaw'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-10-31 02:30:00.123456789', 'Europe/Warsaw')")).matches("TIMESTAMP '2021-10-31 02:30:00.123456789 Europe/Warsaw'");
+
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-11-07 01:30:00.123', 'America/New_York')")).matches("TIMESTAMP '2021-11-07 01:30:00.123 America/New_York'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-11-07 01:30:00.123456', 'America/New_York')")).matches("TIMESTAMP '2021-11-07 01:30:00.123456 America/New_York'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '2021-11-07 01:30:00.123456789', 'America/New_York')")).matches("TIMESTAMP '2021-11-07 01:30:00.123456789 America/New_York'");
+
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '1994-01-31 20:00:00.123', 'Antarctica/Vostok')")).matches("TIMESTAMP '1994-01-31 20:00:00.123 Antarctica/Vostok'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '1994-01-31 20:00:00.123456', 'Antarctica/Vostok')")).matches("TIMESTAMP '1994-01-31 20:00:00.123456 Antarctica/Vostok'");
+        assertThat(assertions.expression("with_timezone(TIMESTAMP '1994-01-31 20:00:00.123456789', 'Antarctica/Vostok')")).matches("TIMESTAMP '1994-01-31 20:00:00.123456789 Antarctica/Vostok'");
+    }
+
+    @Test
+    public void testWithTimeZoneOutOfRange()
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '123001-05-01 12:34:56.123', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '-123001-05-01 12:34:56.123', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '123001-05-01 12:34:56.123456', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '-123001-05-01 12:34:56.123456', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '123001-05-01 12:34:56.123456789', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
+        assertTrinoExceptionThrownBy(assertions.expression("with_timezone(TIMESTAMP '-123001-05-01 12:34:56.123456789', 'America/Los_Angeles')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp out of range");
     }
 
     @Test

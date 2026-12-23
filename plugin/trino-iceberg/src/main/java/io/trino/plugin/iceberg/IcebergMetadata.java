@@ -21,7 +21,7 @@ import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Iterables;
+import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Streams;
@@ -363,6 +363,7 @@ import static io.trino.plugin.iceberg.IcebergTableProperties.getTableLocation;
 import static io.trino.plugin.iceberg.IcebergTableProperties.validateCompression;
 import static io.trino.plugin.iceberg.IcebergUtil.buildPath;
 import static io.trino.plugin.iceberg.IcebergUtil.canEnforceColumnConstraintInSpecs;
+import static io.trino.plugin.iceberg.IcebergUtil.checkColumnNameNotReserved;
 import static io.trino.plugin.iceberg.IcebergUtil.checkFormatForProperty;
 import static io.trino.plugin.iceberg.IcebergUtil.commit;
 import static io.trino.plugin.iceberg.IcebergUtil.createColumnHandle;
@@ -450,6 +451,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.containsTimestampWithTimeZone;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Boolean.parseBoolean;
@@ -1049,48 +1051,58 @@ public class IcebergMetadata
             Map<Integer, IcebergColumnHandle> columns = getProjectedColumns(icebergTable.schema(), typeManager, partitionSourceIds).stream()
                     .collect(toImmutableMap(IcebergColumnHandle::getId, identity()));
 
-            Supplier<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>> lazyUniquePartitions = Suppliers.memoize(() -> {
+            // Empty when any data file in scope has delete files, since partitions may have no live rows
+            Supplier<Optional<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>>> lazyUniquePartitions = Suppliers.memoize(() -> {
+                long snapshotId = table.getSnapshotId().orElseThrow();
                 TableScan tableScan = icebergTable.newScan()
-                        .useSnapshot(table.getSnapshotId().orElseThrow())
-                        .filter(toIcebergExpression(enforcedPredicate))
+                        .useSnapshot(snapshotId)
+                        .filter(toIcebergExpression(enforcedPredicate, schemaFor(icebergTable, snapshotId)))
                         .planWith(icebergPlanningExecutor);
 
                 Map<Integer, PartitionSpec> specsById = icebergTable.specs();
                 try (CloseableIterable<FileScanTask> fileScanTasks = tableScan.planFiles()) {
                     Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec> partitions = new HashMap<>();
                     for (FileScanTask fileScanTask : fileScanTasks) {
+                        if (!fileScanTask.deletes().isEmpty()) {
+                            return Optional.empty();
+                        }
                         PartitionSpec spec = getFileScanPartitionSpec(fileScanTask, specsById);
                         StructLikeWrapperWithFieldIdToIndex structLikeWrapperWithFieldIdToIndex = createStructLikeWrapper(spec, fileScanTask.file().partition());
                         partitions.putIfAbsent(structLikeWrapperWithFieldIdToIndex, spec);
                     }
-                    return partitions;
+                    return Optional.of(partitions);
                 }
                 catch (IOException e) {
                     throw new UncheckedIOException(e);
                 }
             });
 
-            Iterable<TupleDomain<ColumnHandle>> discreteTupleDomain = Iterables.transform(
-                    () -> lazyUniquePartitions.get().entrySet().iterator(),
-                    entry -> {
-                        // Extract partition values
-                        Map<Integer, Optional<String>> partitionColumnValueStrings = getPartitionKeys(entry.getKey().getStructLikeWrapper().get(), entry.getValue());
-                        Map<ColumnHandle, NullableValue> partitionValues = partitionSourceIds.stream()
-                                .filter(partitionColumnValueStrings::containsKey)
-                                .collect(toImmutableMap(
-                                        columns::get,
-                                        columnId -> {
-                                            IcebergColumnHandle column = columns.get(columnId);
-                                            Object partitionValue = deserializePartitionValue(
-                                                    column.getType(),
-                                                    partitionColumnValueStrings.get(columnId).orElse(null),
-                                                    column.getName());
+            Iterable<TupleDomain<ColumnHandle>> discreteTupleDomain = () -> {
+                Optional<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>> uniquePartitions = lazyUniquePartitions.get();
+                if (uniquePartitions.isEmpty()) {
+                    // Unconstrained domain makes MetadataQueryOptimizer keep the table scan
+                    return Iterators.singletonIterator(TupleDomain.<ColumnHandle>all());
+                }
+                return Iterators.transform(uniquePartitions.get().entrySet().iterator(), entry -> {
+                    // Extract partition values
+                    Map<Integer, Optional<String>> partitionColumnValueStrings = getPartitionKeys(entry.getKey().getStructLikeWrapper().get(), entry.getValue());
+                    Map<ColumnHandle, NullableValue> partitionValues = partitionSourceIds.stream()
+                            .filter(partitionColumnValueStrings::containsKey)
+                            .collect(toImmutableMap(
+                                    columns::get,
+                                    columnId -> {
+                                        IcebergColumnHandle column = columns.get(columnId);
+                                        Object partitionValue = deserializePartitionValue(
+                                                column.getType(),
+                                                partitionColumnValueStrings.get(columnId).orElse(null),
+                                                column.getName());
 
-                                            return new NullableValue(column.getType(), partitionValue);
-                                        }));
+                                        return new NullableValue(column.getType(), partitionValue);
+                                    }));
 
-                        return TupleDomain.fromFixedValues(partitionValues);
-                    });
+                    return TupleDomain.fromFixedValues(partitionValues);
+                });
+            };
 
             discretePredicates = new DiscretePredicates(
                     columns.values().stream()
@@ -1578,7 +1590,10 @@ public class IcebergMetadata
         }
 
         int formatVersion = getFormatVersion(tableMetadata.getProperties());
-        tableMetadata.getColumns().forEach(column -> checkDefaultValueCompatibility(formatVersion, column));
+        for (ColumnMetadata column : tableMetadata.getColumns()) {
+            checkColumnNameNotReserved(formatVersion, column.getName());
+            checkDefaultValueCompatibility(formatVersion, column);
+        }
 
         String tableLocation = null;
         Transaction transaction = null;
@@ -2826,8 +2841,10 @@ public class IcebergMetadata
         }
 
         if (properties.containsKey(FORMAT_VERSION_PROPERTY)) {
-            // UpdateProperties#commit will trigger any necessary metadata updates required for the new spec version
             int formatVersion = getProperty(properties, FORMAT_VERSION_PROPERTY);
+            // A table must not be upgraded to format version 3 with a column that collides with row lineage
+            icebergTable.schema().columns().forEach(column -> checkColumnNameNotReserved(formatVersion, column.name()));
+            // UpdateProperties#commit will trigger any necessary metadata updates required for the new spec version
             updateProperties.set(FORMAT_VERSION, Integer.toString(formatVersion));
         }
 
@@ -3011,7 +3028,9 @@ public class IcebergMetadata
             throw new TrinoException(NOT_SUPPORTED, "This connector does not support adding not null columns");
         }
         Table icebergTable = catalog.loadTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
-        checkDefaultValueCompatibility(formatVersion(icebergTable), column);
+        int tableFormatVersion = formatVersion(icebergTable);
+        checkColumnNameNotReserved(tableFormatVersion, column.getName());
+        checkDefaultValueCompatibility(tableFormatVersion, column);
         // Start explicitly with highestFieldId + 2 to account for existing columns and the new one being
         // added - instead of relying on addColumn in iceberg library to assign Ids
         AtomicInteger nextFieldId = new AtomicInteger(icebergTable.schema().highestFieldId() + 2);
@@ -3178,6 +3197,7 @@ public class IcebergMetadata
     {
         IcebergColumnHandle columnHandle = (IcebergColumnHandle) source;
         Table icebergTable = catalog.loadTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
+        checkColumnNameNotReserved(formatVersion(icebergTable), target);
         try {
             icebergTable.updateSchema()
                     .renameColumn(columnHandle.getName(), target)
@@ -3439,8 +3459,7 @@ public class IcebergMetadata
                 .filter(column -> {
                     io.trino.spi.type.Type type = column.getType();
                     // Geometry and Geography are excluded because Iceberg doesn't support geospatial statistics
-                    return !(type instanceof MapType || type instanceof ArrayType || type instanceof RowType
-                            || isGeospatialType(type));
+                    return !(isStructural(type) || isGeospatialType(type));
                 })
                 .filter(column -> column.getType() != VARIANT) // variant does not support NDV statistics
                 .map(ColumnMetadata::getName)
@@ -3723,7 +3742,7 @@ public class IcebergMetadata
         effectivePredicate = effectivePredicate.filter((_, domain) -> isConvertibleToIcebergExpression(domain));
 
         if (!effectivePredicate.isAll()) {
-            rowDelta.conflictDetectionFilter(toIcebergExpression(effectivePredicate));
+            rowDelta.conflictDetectionFilter(toIcebergExpression(effectivePredicate, icebergTable.schema()));
         }
 
         // dropped (fully-deleted) files must be excluded below: Iceberg rejects removing a data file
@@ -3888,7 +3907,7 @@ public class IcebergMetadata
         Table icebergTable = catalog.loadTable(session, handle.getSchemaTableName());
 
         DeleteFiles deleteFiles = icebergTable.newDelete()
-                .deleteFromRowFilter(toIcebergExpression(handle.getEnforcedPredicate()))
+                .deleteFromRowFilter(toIcebergExpression(handle.getEnforcedPredicate(), icebergTable.schema()))
                 .scanManifestsWith(icebergScanExecutor);
         commitUpdate(deleteFiles, session, "delete");
 

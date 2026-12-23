@@ -57,6 +57,7 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingSession;
+import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.testing.sql.TestTable;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -65,13 +66,13 @@ import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -135,10 +136,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
 import static org.assertj.core.util.Files.fileNamesIn;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestDeltaLakeBasic
         extends AbstractTestQueryFramework
 {
@@ -2071,7 +2071,7 @@ public class TestDeltaLakeBasic
                         entry("delta.identity.step", 1),
                         entry("delta.identity.allowExplicitInsert", false));
 
-        // Verify a column operation preserves delta.identity.* column properties
+        // Verify metadata operations preserve delta.identity.* column properties
         assertUpdate("COMMENT ON COLUMN " + tableName + ".b IS 'test column comment'");
 
         List<DeltaLakeTransactionLogEntry> transactionLogAfterComment = getEntriesFromJson(1, tableLocation.resolve("_delta_log").toString());
@@ -2083,6 +2083,169 @@ public class TestDeltaLakeBasic
                         entry("delta.identity.start", 1),
                         entry("delta.identity.step", 1),
                         entry("delta.identity.allowExplicitInsert", false));
+
+        assertUpdate("COMMENT ON TABLE " + tableName + " IS 'test table comment'");
+        assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c INT");
+
+        MetadataEntry addColumnMetadataEntry = loadMetadataEntry(3, tableLocation);
+        assertThat(addColumnMetadataEntry.getDescription()).isEqualTo("test table comment");
+        assertThat(getColumnsMetadata(addColumnMetadataEntry).get("b"))
+                .containsExactly(
+                        entry("comment", "test column comment"),
+                        entry("delta.identity.start", 1),
+                        entry("delta.identity.step", 1),
+                        entry("delta.identity.allowExplicitInsert", false));
+        // The fixture table has no data files; this only verifies vacuum accepts the identity-column protocol version
+        assertUpdate("CALL system.vacuum(CURRENT_SCHEMA, '%s', '7d')".formatted(tableName));
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testDropAndRenameColumnReferencedByCheckConstraint()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_check_constraint_column_dependency_",
+                "(a INT, b INT, c INT, \"e.f\" INT, \"g`h\" INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            appendCheckConstraints(
+                    tableName,
+                    ImmutableMap.of(
+                            "delta.constraints.bispositive", "B > 0",
+                            "delta.constraints.specialcharacters", "`e.f` > 0 AND `g``h` > 0"));
+
+            assertQueryFails("ALTER TABLE " + tableName + " DROP COLUMN b", "Cannot drop column 'b' referenced by CHECK constraint 'bispositive'");
+            assertQueryFails("ALTER TABLE " + tableName + " RENAME COLUMN b TO renamed", "Cannot rename column 'b' referenced by CHECK constraint 'bispositive'");
+            assertQueryFails("ALTER TABLE " + tableName + " DROP COLUMN \"e.f\"", "Cannot drop column 'e.f' referenced by CHECK constraint 'specialcharacters'");
+            assertQueryFails("ALTER TABLE " + tableName + " RENAME COLUMN \"g`h\" TO renamed", "Cannot rename column 'g`h' referenced by CHECK constraint 'specialcharacters'");
+
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " RENAME COLUMN a TO renamed");
+        }
+    }
+
+    @Test
+    public void testUnsupportedCheckConstraintDmlAndDdl()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_unsupported_check_constraint_dml_",
+                "(a INT, b INT, c INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, -1, 10), (2, -2, 20)", 2);
+            appendCheckConstraints(tableName, ImmutableMap.of("delta.constraints.abs_check", "a = abs(b)"));
+
+            assertQueryFails("INSERT INTO " + tableName + " VALUES (3, -3, 30)", "Failed to convert Delta check constraints to Trino expression");
+            assertQueryFails("UPDATE " + tableName + " SET c = 99 WHERE a = 1", "Failed to convert Delta check constraints to Trino expression");
+            assertQueryFails(
+                    "MERGE INTO " + tableName + " t USING (VALUES (1, -1, 99)) s(a, b, c) ON t.a = s.a WHEN MATCHED THEN UPDATE SET c = s.c",
+                    "Failed to convert Delta check constraints to Trino expression");
+
+            // DELETE, ADD COLUMN, and COMMENT statements remain supported
+            assertUpdate("DELETE FROM " + tableName + " WHERE a = 1", 1);
+            assertQuery("SELECT * FROM " + tableName, "VALUES (2, -2, 20)");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN d INT");
+            assertUpdate("COMMENT ON COLUMN " + tableName + ".c IS 'column comment'");
+            assertUpdate("COMMENT ON TABLE " + tableName + " IS 'table comment'");
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                    .contains("c integer COMMENT 'column comment'")
+                    .contains("COMMENT 'table comment'");
+            assertQueryFails("INSERT INTO " + tableName + " VALUES (3, -3, 30, 40)", "Failed to convert Delta check constraints to Trino expression");
+        }
+
+        try (TestTable table = newTrinoTable(
+                "test_unsupported_check_constraint_ddl_",
+                "(a INT, b VARCHAR, c INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            appendCheckConstraints(tableName, ImmutableMap.of("delta.constraints.test_constraint", "b RLIKE '^[a-z]+$'"));
+
+            assertQueryFails(
+                    "ALTER TABLE " + tableName + " DROP COLUMN c",
+                    "Cannot drop column 'c' because the columns referenced by CHECK constraint 'test_constraint' cannot be determined");
+            assertQueryFails(
+                    "ALTER TABLE " + tableName + " RENAME COLUMN c TO renamed",
+                    "Cannot rename column 'c' because the columns referenced by CHECK constraint 'test_constraint' cannot be determined");
+        }
+    }
+
+    @Test
+    public void testCommentOnUppercaseNotNullColumnPreservesNotNull()
+            throws Exception
+    {
+        String tableName = "test_comment_uppercase_not_null_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/case_sensitive").toURI()).toPath(), tableLocation);
+
+        // Make only the uppercase physical column non-nullable in the transaction log
+        Path transactionLog = tableLocation.resolve("_delta_log/00000000000000000000.json");
+        String originalLog = Files.readString(transactionLog);
+        String nonNullableLog = originalLog.replace(
+                "\\\"name\\\":\\\"UPPER_CASE\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":true",
+                "\\\"name\\\":\\\"UPPER_CASE\\\",\\\"type\\\":\\\"integer\\\",\\\"nullable\\\":false");
+        assertThat(nonNullableLog).isNotEqualTo(originalLog);
+        Files.writeString(transactionLog, nonNullableLog);
+
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+        try {
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                    .contains("upper_case integer NOT NULL");
+
+            assertUpdate("COMMENT ON COLUMN %s.upper_case IS 'uppercase column comment'".formatted(tableName));
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + tableName))
+                    .contains("upper_case integer NOT NULL COMMENT 'uppercase column comment'");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    private void appendCheckConstraints(String tableName, Map<String, String> constraints)
+            throws IOException
+    {
+        // Callers must create tables with column_mapping_mode = 'name' so the protocol writer version already supports CHECK constraints
+        Path tableLocation = Path.of(getTableLocation(tableName).replace("file://", ""));
+        Path deltaLogDir = tableLocation.resolve("_delta_log");
+        long latestVersion = -1;
+        try (var stream = Files.list(deltaLogDir)) {
+            for (Path file : stream.toList()) {
+                String name = file.getFileName().toString();
+                if (name.endsWith(".json")) {
+                    latestVersion = Math.max(latestVersion, Long.parseLong(name.substring(0, name.length() - ".json".length())));
+                }
+            }
+        }
+        MetadataEntry metadataEntry = loadLatestMetadataEntry(latestVersion, tableLocation);
+        Map<String, String> configuration = ImmutableMap.<String, String>builder()
+                .putAll(metadataEntry.getConfiguration())
+                .putAll(constraints)
+                .buildOrThrow();
+        Map<String, Object> metadataJson = ImmutableMap.<String, Object>builder()
+                .put("id", metadataEntry.getId())
+                .put("format", ImmutableMap.of("provider", "parquet", "options", ImmutableMap.of()))
+                .put("schemaString", metadataEntry.getSchemaString())
+                .put("partitionColumns", metadataEntry.getOriginalPartitionColumns())
+                .put("configuration", configuration)
+                .put("createdTime", metadataEntry.getCreatedTime())
+                .buildOrThrow();
+        Path nextLog = deltaLogDir.resolve("%020d.json".formatted(latestVersion + 1));
+        Files.writeString(nextLog, JSON_MAPPER.writeValueAsString(ImmutableMap.of("metaData", metadataJson)) + "\n");
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(tableName));
+    }
+
+    private static MetadataEntry loadLatestMetadataEntry(long latestVersion, Path tableLocation)
+            throws IOException
+    {
+        for (long version = latestVersion; version >= 0; version--) {
+            List<MetadataEntry> metadataEntries = getEntriesFromJson(version, tableLocation.resolve("_delta_log").toString()).stream()
+                    .map(DeltaLakeTransactionLogEntry::getMetaData)
+                    .filter(Objects::nonNull)
+                    .toList();
+            if (!metadataEntries.isEmpty()) {
+                return metadataEntries.getLast();
+            }
+        }
+        throw new AssertionError("No metaData entry found up to version " + latestVersion + " in " + tableLocation);
     }
 
     /**
@@ -2213,6 +2376,32 @@ public class TestDeltaLakeBasic
         // TODO (https://github.com/trinodb/trino/issues/22413) Add support for allowColumnDefaults writer feature
         assertQueryFails("INSERT INTO allow_column_defaults VALUES (2, 32)", "\\QUnsupported writer features: [allowColumnDefaults]");
         assertQueryFails("INSERT INTO allow_column_defaults (a) VALUES (2)", "\\QUnsupported writer features: [allowColumnDefaults]");
+    }
+
+    @Test // regression test for https://github.com/trinodb/trino/issues/32756
+    void testDeletionVectorsWithAddedColumn()
+    {
+        for (ColumnMappingMode mode : List.of(ColumnMappingMode.ID, ColumnMappingMode.NAME, ColumnMappingMode.NONE)) {
+            testDeletionVectorsWithAddedColumn(mode);
+        }
+    }
+
+    private void testDeletionVectorsWithAddedColumn(ColumnMappingMode mode)
+    {
+        try (TestTable table = newTrinoTable(
+                "test_deletion_vectors_added_column",
+                "(id int, v int) WITH (deletion_vectors_enabled = true, column_mapping_mode = '" + mode + "')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 10), (2, 20), (3, 30)", 3);
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE id = 2", 1);
+
+            // The existing data file does not contain the added column
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN c varchar");
+
+            assertThat(query("SELECT id, c, v FROM " + table.getName()))
+                    .matches("VALUES (1, CAST(NULL AS varchar), 10), (3, NULL, 30)");
+            assertThat(query("SELECT c FROM " + table.getName()))
+                    .matches("VALUES CAST(NULL AS varchar), NULL");
+        }
     }
 
     @Test
@@ -2948,11 +3137,95 @@ public class TestDeltaLakeBasic
         }
     }
 
+    @Test
+    public void testVacuumSkipsHiddenPaths()
+            throws Exception
+    {
+        Session sessionWithShortRetentionUnlocked = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "vacuum_min_retention", "0s")
+                .build();
+
+        try (TestTable table = newTrinoTable("test_vacuum_hidden_paths", "(x int, _part int) WITH (partitioned_by = ARRAY['_part'])")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 1)", 1);
+
+            Path tablePath = Path.of(new URI(getTableLocation(table.getName())));
+            Instant expired = Instant.now().minus(1, HOURS);
+            Path streamingCheckpoint = createFile(tablePath.resolve("_checkpoints/offsets"), "0", expired);
+            Path hiddenFile = createFile(tablePath, ".hidden", expired);
+            Path hiddenFileInPartition = createFile(tablePath.resolve("_part=1"), ".hidden", expired);
+            Path changeDataFile = createFile(tablePath.resolve("_change_data"), "cdc.parquet", expired);
+            Path indexFile = createFile(tablePath.resolve("_delta_index"), "index.parquet", expired);
+            Path unreferencedFileInPartition = createFile(tablePath.resolve("_part=1"), "unreferenced.parquet", expired);
+            assertUpdate(sessionWithShortRetentionUnlocked, "CALL system.vacuum(CURRENT_SCHEMA, '" + table.getName() + "', '10m')");
+
+            assertThat(streamingCheckpoint).exists();
+            assertThat(hiddenFile).exists();
+            assertThat(hiddenFileInPartition).exists();
+            assertThat(changeDataFile).doesNotExist();
+            assertThat(indexFile).doesNotExist();
+            assertThat(unreferencedFileInPartition).doesNotExist();
+            assertThat(query("SELECT * FROM " + table.getName())).matches("VALUES (1, 1)");
+        }
+    }
+
+    @Test
+    public void testVacuumEscapedPartitionColumn()
+            throws Exception
+    {
+        Session sessionWithShortRetentionUnlocked = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "vacuum_min_retention", "0s")
+                .build();
+
+        try (TestTable table = newTrinoTable("test_vacuum_escaped_partition", "(x int, \"_p:q\" int) WITH (partitioned_by = ARRAY['_p:q'])")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 1)", 1);
+
+            Path tablePath = Path.of(new URI(getTableLocation(table.getName())));
+            Path unreferencedFile = createFile(tablePath.resolve("_p%3Aq=1"), "unreferenced.parquet", Instant.now().minus(1, HOURS));
+            assertUpdate(sessionWithShortRetentionUnlocked, "CALL system.vacuum(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "', retention => '10m')");
+
+            assertThat(unreferencedFile).doesNotExist();
+            assertThat(query("SELECT * FROM " + table.getName())).matches("VALUES (1, 1)");
+        }
+    }
+
+    @Test
+    public void testVacuumHonorsTableDeletedFileRetention()
+            throws Exception
+    {
+        Session sessionWithShortRetentionUnlocked = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "vacuum_min_retention", "0s")
+                .build();
+
+        String tableName = "test_vacuum_table_retention_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("databricks122/deletion_vectors").toURI()).toPath(), tableLocation);
+        Path firstCommit = tableLocation.resolve("_delta_log/00000000000000000000.json");
+        String configuration = "\"configuration\":{\"delta.enableDeletionVectors\":\"true\"";
+        assertThat(Files.readString(firstCommit)).contains(configuration);
+        Files.writeString(firstCommit, Files.readString(firstCommit).replace(configuration, configuration + ",\"delta.deletedFileRetentionDuration\":\"interval 30 days\""));
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertQueryFails(
+                sessionWithShortRetentionUnlocked,
+                "CALL system.vacuum(CURRENT_SCHEMA, '" + tableName + "', '7d')",
+                "\\QRetention specified (7.00d) is shorter than the table's delta.deletedFileRetentionDuration property (30.00d)");
+        assertUpdate(sessionWithShortRetentionUnlocked, "CALL system.vacuum(CURRENT_SCHEMA, '" + tableName + "', '30d')");
+        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 11)");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
     private static Path createDeletionVectorFile(Path directory, Instant lastModified)
             throws IOException
     {
+        return createFile(directory, "deletion_vector_" + randomUUID() + ".bin", lastModified);
+    }
+
+    private static Path createFile(Path directory, String name, Instant lastModified)
+            throws IOException
+    {
         Files.createDirectories(directory);
-        Path file = directory.resolve("deletion_vector_" + randomUUID() + ".bin");
+        Path file = directory.resolve(name);
         Files.write(file, new byte[0]);
         Files.setLastModifiedTime(file, FileTime.from(lastModified));
         return file;
@@ -3019,6 +3292,30 @@ public class TestDeltaLakeBasic
         assertQueryFails("CREATE OR REPLACE TABLE liquid_clustering (data varchar, year int, month int)", "Unsupported writer features: .*");
         assertQueryFails("CREATE OR REPLACE TABLE liquid_clustering AS SELECT 'test 3' data, 2024 year, 3 month", "Unsupported writer features: .*");
         assertQuery("SELECT * FROM liquid_clustering", "VALUES ('test 1', 2024, 1), ('test 2', 2024, 2)");
+    }
+
+    @Test
+    public void testAnalyzeWithUnsupportedWriterFeatures()
+            throws Exception
+    {
+        String tableName = "test_analyze_unsupported_writer_features_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/liquid_clustering").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        // All files have statistics, so ANALYZE does not commit to the transaction log, and succeeds
+        assertUpdate("ANALYZE " + tableName, 2);
+
+        String missingStatsTableName = "test_analyze_unsupported_writer_features_missing_stats_" + randomNameSuffix();
+        Path missingStatsTableLocation = catalogDir.resolve(missingStatsTableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/liquid_clustering").toURI()).toPath(), missingStatsTableLocation);
+        Path lastCommit = missingStatsTableLocation.resolve("_delta_log/00000000000000000003.json");
+        // Strip stats of last commit so ANALYZE will fail
+        Files.writeString(lastCommit, Files.readString(lastCommit).replaceFirst("\"stats\":\"\\{.*?\\}\",", ""));
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(missingStatsTableName, missingStatsTableLocation.toUri()));
+
+        assertQueryFails("ANALYZE " + missingStatsTableName, "Unsupported writer features: .*");
+        assertThat(missingStatsTableLocation.resolve("_delta_log/00000000000000000004.json")).doesNotExist();
     }
 
     /**
@@ -3448,6 +3745,122 @@ public class TestDeltaLakeBasic
         assertThat(query(viennaSession, "SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '2023-10-16 08:53:14.248'")).matches("VALUES 1, 2, 3, 4, 5, 6");
         assertThat(query(losAngelesSession, "SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '2023-10-15 23:53:14.247'")).matches("VALUES 1, 2, 3, 4, 5");
         assertThat(query(losAngelesSession, "SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '2023-10-15 23:53:14.248'")).matches("VALUES 1, 2, 3, 4, 5, 6");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testReadVersionedAndLatestTableInSameQuery()
+    {
+        try (TestTable table = newTrinoTable("test_read_versioned_and_latest_same_query", "AS SELECT 1 id")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 2", 1);
+
+            assertReadVersionedAndLatestTableInSameQuery(table.getName(), "FOR VERSION AS OF 0", "VALUES 1", "VALUES 1, 2");
+        }
+    }
+
+    /**
+     * @see deltalake.multipart_checkpoint
+     */
+    @Test
+    void testReadTemporalVersionedAndLatestTableInSameQuery()
+            throws Exception
+    {
+        String tableName = "test_read_temporal_versioned_and_latest_same_query_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/multipart_checkpoint").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertReadVersionedAndLatestTableInSameQuery(
+                tableName,
+                "FOR TIMESTAMP AS OF TIMESTAMP '2023-10-16 06:53:09.907 UTC'",
+                "VALUES 1, 2, 3, 4, 5",
+                "VALUES 1, 2, 3, 4, 5, 6, 7");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    /**
+     * @see deltalake.checksum
+     */
+    @Test
+    void testReadVersionedAndLatestTableInSameQueryWithChecksumFile()
+            throws Exception
+    {
+        String tableName = "test_read_versioned_and_latest_same_query_checksum_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/checksum").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertReadVersionedAndLatestTableInSameQuery(tableName, "FOR VERSION AS OF 0", "SELECT 1 WHERE false", "VALUES 1");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    private void assertReadVersionedAndLatestTableInSameQuery(String tableName, String versionClause, @Language("SQL") String expectedVersionedRows, @Language("SQL") String expectedLatestRows)
+    {
+        String versionedTable = "(SELECT * FROM " + tableName + " " + versionClause + ")";
+        String latestTable = "(SELECT * FROM " + tableName + ")";
+        String expectedVersionedTable = "(" + expectedVersionedRows + ")";
+        String expectedLatestTable = "(" + expectedLatestRows + ")";
+
+        assertThat(query("SELECT 'versioned', * FROM " + versionedTable + " UNION ALL SELECT 'latest', * FROM " + latestTable))
+                .matches("SELECT 'versioned', * FROM " + expectedVersionedTable + " UNION ALL SELECT 'latest', * FROM " + expectedLatestTable);
+        assertThat(query("SELECT 'latest', * FROM " + latestTable + " UNION ALL SELECT 'versioned', * FROM " + versionedTable))
+                .matches("SELECT 'latest', * FROM " + expectedLatestTable + " UNION ALL SELECT 'versioned', * FROM " + expectedVersionedTable);
+
+        assertThat(query("SELECT * FROM " + versionedTable + " CROSS JOIN " + latestTable))
+                .matches("SELECT * FROM " + expectedVersionedTable + " CROSS JOIN " + expectedLatestTable);
+        assertThat(query("SELECT * FROM " + latestTable + " CROSS JOIN " + versionedTable))
+                .matches("SELECT * FROM " + expectedLatestTable + " CROSS JOIN " + expectedVersionedTable);
+    }
+
+    @Test
+    void testReadVersionedAndLatestTableInSameTransaction()
+    {
+        try (TestTable table = newTrinoTable("test_read_versioned_and_latest_same_transaction", "AS SELECT 1 id")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 2", 1);
+
+            inTransaction(session -> {
+                assertThat(query(session, "SELECT * FROM " + table.getName() + " FOR VERSION AS OF 0")).matches("VALUES 1");
+                assertThat(query(session, "SELECT * FROM " + table.getName())).matches("VALUES 1, 2");
+            });
+            inTransaction(session -> {
+                assertThat(query(session, "SELECT * FROM " + table.getName())).matches("VALUES 1, 2");
+                assertThat(query(session, "SELECT * FROM " + table.getName() + " FOR VERSION AS OF 0")).matches("VALUES 1");
+                assertThat(query(session, "SELECT * FROM " + table.getName())).matches("VALUES 1, 2");
+            });
+        }
+    }
+
+    /**
+     * @see deltalake.checksum
+     */
+    @Test
+    void testReadLatestTableAfterConcurrentCommitInSameTransactionWithChecksumFile()
+            throws Exception
+    {
+        String tableName = "test_read_latest_after_commit_same_transaction_checksum_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/checksum").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        inTransaction(session -> {
+            // The first read loads the metadata from the checksum file and pins version 1 as the latest
+            assertThat(query(session, "SELECT * FROM " + tableName)).matches("VALUES 1");
+
+            // A concurrent writer commits version 2, which must stay invisible to this transaction
+            try {
+                Files.writeString(tableLocation.resolve("_delta_log/00000000000000000002.json"), "{\"commitInfo\":{\"timestamp\":1771884422000,\"operation\":\"MANUAL UPDATE\",\"isBlindAppend\":true}}\n");
+            }
+            catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+
+            assertThat(query(session, "SELECT * FROM " + tableName)).matches("VALUES 1");
+            assertQueryReturnsEmptyResult(session, "SELECT * FROM " + tableName + " FOR VERSION AS OF 0");
+            assertThat(query(session, "SELECT * FROM " + tableName)).matches("VALUES 1");
+        });
 
         assertUpdate("DROP TABLE " + tableName);
     }

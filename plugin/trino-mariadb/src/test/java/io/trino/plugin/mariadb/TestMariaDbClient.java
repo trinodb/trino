@@ -58,6 +58,7 @@ public class TestMariaDbClient
 
     private static final JdbcClient JDBC_CLIENT = new MariaDbClient(
             new BaseJdbcConfig(),
+            new MariaDbConfig(),
             new JdbcStatisticsConfig(),
             _ -> {
                 throw new UnsupportedOperationException();

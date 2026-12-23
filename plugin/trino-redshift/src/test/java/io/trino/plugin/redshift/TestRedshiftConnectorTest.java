@@ -26,6 +26,8 @@ import io.trino.plugin.jdbc.RemoteDatabaseEvent.Status;
 import io.trino.plugin.jdbc.RemoteLogTracingEvent;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
@@ -50,6 +52,7 @@ import java.util.stream.Stream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
+import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.COMPLEX_JOIN_PUSHDOWN_ENABLED;
 import static io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties.UNSUPPORTED_TYPE_HANDLING;
 import static io.trino.plugin.jdbc.UnsupportedTypeHandling.CONVERT_TO_VARCHAR;
 import static io.trino.plugin.redshift.RedshiftQueryRunner.IAM_ROLE;
@@ -61,6 +64,7 @@ import static io.trino.plugin.redshift.TestingRedshiftServer.TEST_SCHEMA;
 import static io.trino.plugin.redshift.TestingRedshiftServer.executeInRedshift;
 import static io.trino.plugin.redshift.TestingRedshiftServer.executeInRedshiftWithRetry;
 import static io.trino.plugin.redshift.TestingRedshiftServer.executeWithRedshiftWithRetry;
+import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -494,6 +498,47 @@ public class TestRedshiftConnectorTest
             assertThat(query(withPreAggregate, "SELECT count(DISTINCT t_char), count(DISTINCT t_varchar) FROM " + testTable.getName()))
                     .matches("VALUES (BIGINT '6', BIGINT '6')")
                     .isFullyPushedDown();
+        }
+    }
+
+    @Override
+    protected boolean expectCharMinMaxPushdown()
+    {
+        // Redshift compares CHAR values without padding, so CHAR min and max are not pushed down
+        return false;
+    }
+
+    @Test
+    public void testCharOrderingPushdown()
+    {
+        // Redshift compares CHAR values without padding, so it evaluates 'a\t' < 'a' as false, while Trino evaluates it as true
+        try (TestTable table = newTrinoTable("test_char_ordering", "(k integer, v char(3), w char(3))", List.of("1, 'a', 'a'", "2, U&'a\\0009', 'a'", "3, 'b', 'a'"))) {
+            assertThat(query("SELECT k FROM %s WHERE v = CHAR 'a'".formatted(table.getName()))).matches("VALUES 1").isFullyPushedDown();
+            assertThat(query("SELECT k FROM %s WHERE v IN (CHAR 'a', CHAR 'b')".formatted(table.getName()))).matches("VALUES 1, 3").isFullyPushedDown();
+            assertThat(query("SELECT k FROM %s WHERE v <> CHAR 'a'".formatted(table.getName()))).matches("VALUES 2, 3").isFullyPushedDown();
+            assertThat(query("SELECT k FROM %s WHERE v NOT IN (CHAR 'a', CHAR 'b')".formatted(table.getName()))).matches("VALUES 2").isFullyPushedDown();
+            assertThat(query("SELECT k FROM %s WHERE v IS NULL".formatted(table.getName()))).returnsEmptyResult().isFullyPushedDown();
+            assertThat(query("SELECT k FROM %s WHERE v < w".formatted(table.getName()))).matches("VALUES 2").isNotFullyPushedDown(FilterNode.class);
+            // Redshift sorts CHAR values like Trino in ORDER BY, so TopN stays pushed down
+            assertThat(query("SELECT k FROM %s ORDER BY v LIMIT 2".formatted(table.getName()))).ordered().matches("VALUES 2, 1").isFullyPushedDown();
+            assertThat(query("SELECT min(v), max(v) FROM %s".formatted(table.getName())))
+                    .matches("VALUES (CAST(U&'a\\0009' AS char(3)), CAST('b' AS char(3)))")
+                    .isNotFullyPushedDown(AggregationNode.class);
+            assertThat(query("SELECT count(v) FROM %s".formatted(table.getName()))).matches("VALUES BIGINT '3'").isFullyPushedDown();
+
+            // The equality keeps the inequality in the join, so only the char ordering prevents the pushdown
+            String joinQuery = "SELECT l.k, r.k FROM %1$s l JOIN %1$s r ON l.w = r.w AND l.v < r.v".formatted(table.getName());
+            Session joinPushdown = joinPushdownEnabled(getSession());
+            assertThat(query(joinPushdown, joinQuery)).matches("VALUES (2, 1), (2, 3), (1, 3)").joinIsNotFullyPushedDown();
+            Session legacyJoinPushdown = Session.builder(joinPushdown)
+                    .setCatalogSessionProperty(joinPushdown.getCatalog().orElseThrow(), COMPLEX_JOIN_PUSHDOWN_ENABLED, "false")
+                    .build();
+            assertThat(query(legacyJoinPushdown, joinQuery)).matches("VALUES (2, 1), (2, 3), (1, 3)").joinIsNotFullyPushedDown();
+
+            // A char range cannot be pushed down whole, and Redshift has no row-level delete
+            assertQueryFails("DELETE FROM %s WHERE v < CHAR 'b'".formatted(table.getName()), MODIFYING_ROWS_MESSAGE);
+            assertUpdate("DELETE FROM %s WHERE v <> CHAR 'a'".formatted(table.getName()), 2);
+            assertQuery("SELECT k FROM " + table.getName(), "VALUES 1");
         }
     }
 
@@ -1019,5 +1064,11 @@ public class TestRedshiftConnectorTest
                         .list();
             }
         }
+    }
+
+    @Override
+    protected TestTable createCollatedVarcharTable(String namePrefix)
+    {
+        return new TestTable(onRemoteDatabase(), TEST_SCHEMA + "." + namePrefix, "(k integer, v varchar(10) COLLATE case_insensitive)");
     }
 }

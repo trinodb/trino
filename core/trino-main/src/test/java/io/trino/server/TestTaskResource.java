@@ -30,12 +30,15 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Optional;
 
+import static io.airlift.http.client.HttpStatus.NO_CONTENT;
 import static io.airlift.http.client.HttpStatus.OK;
 import static io.airlift.http.client.HttpStatus.PRECONDITION_FAILED;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.http.client.StatusResponseHandler.createStatusResponseHandler;
+import static io.trino.server.InternalHeaders.TRINO_MAX_SIZE_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -116,16 +119,41 @@ final class TestTaskResource
                 .doesNotContain(taskId);
     }
 
+    @Test
+    void testResultsRequestTimeRecorded()
+    {
+        TaskResource taskResource = server.getInstance(Key.get(TaskResource.class));
+        double requestCount = taskResource.getResultsRequestTime().getAllTime().getCount();
+        TaskId taskId = new TaskId(new StageId("results_request_time", 0), 0, 0);
+
+        assertThat(getTaskResults(taskId).getStatusCode()).isEqualTo(NO_CONTENT.code());
+        // the request is recorded once the response is written, which may complete after the client reads it
+        assertEventually(() -> assertThat(taskResource.getResultsRequestTime().getAllTime().getCount()).isGreaterThan(requestCount));
+    }
+
     private StatusResponse getTaskStatus(TaskId taskId, Optional<String> nodeInstanceId)
     {
         return get(taskId, "status", nodeInstanceId);
     }
 
+    private StatusResponse getTaskResults(TaskId taskId)
+    {
+        Request request = prepareTaskGet(taskId, "results/0/0")
+                .setHeader(TRINO_MAX_SIZE_HEADER, "1MB")
+                .build();
+        return httpClient.execute(request, createStatusResponseHandler());
+    }
+
     private StatusResponse get(TaskId taskId, String path, Optional<String> nodeInstanceId)
     {
-        Request.Builder request = prepareGet()
-                .setUri(uriBuilderFrom(server.getBaseUrl()).appendPath("/v1/task").appendPath(taskId.toString()).appendPath(path).build());
+        Request.Builder request = prepareTaskGet(taskId, path);
         nodeInstanceId.ifPresent(instanceId -> request.setHeader(TRINO_NODE_INSTANCE_ID_HEADER, instanceId));
         return httpClient.execute(request.build(), createStatusResponseHandler());
+    }
+
+    private Request.Builder prepareTaskGet(TaskId taskId, String path)
+    {
+        return prepareGet()
+                .setUri(uriBuilderFrom(server.getBaseUrl()).appendPath("/v1/task").appendPath(taskId.toString()).appendPath(path).build());
     }
 }

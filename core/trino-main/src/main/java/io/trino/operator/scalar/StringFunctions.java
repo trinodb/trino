@@ -19,10 +19,15 @@ import io.airlift.slice.InvalidUtf8Exception;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceUtf8;
 import io.airlift.slice.Slices;
+import io.trino.operator.scalar.TrimBlockProjection.Trim;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Constraint;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
@@ -30,10 +35,13 @@ import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.ScalarOperator;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.Chars;
 import io.trino.spi.type.StandardTypes;
+import io.trino.spi.type.Type;
 import io.trino.type.CodePoints;
 import io.trino.type.CodePointsType;
 import io.trino.util.Soundex;
@@ -45,6 +53,7 @@ import java.util.OptionalInt;
 import static com.google.common.math.LongMath.saturatedAdd;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.SliceUtf8.getCodePointAt;
+import static io.airlift.slice.SliceUtf8.isAscii;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePointSafe;
 import static io.airlift.slice.SliceUtf8.offsetOfCodePoint;
@@ -73,6 +82,14 @@ public final class StringFunctions
     public static final String OVERLAY_FUNCTION_NAME = "$overlay";
     public static final String SPACE_TRIMMED_LENGTH_FUNCTION_NAME = "$space_trimmed_length";
 
+    private static final byte[] ASCII_IDENTITY = new byte[128];
+
+    static {
+        for (int i = 0; i < ASCII_IDENTITY.length; i++) {
+            ASCII_IDENTITY[i] = (byte) i;
+        }
+    }
+
     private StringFunctions() {}
 
     @Description("Convert Unicode code point to a string")
@@ -98,6 +115,15 @@ public final class StringFunctions
         return getCodePointAt(slice, 0);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("length")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BIGINT)
+    public static Block lengthColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return LengthBlockProjection.codePointLength(selectedPositions, column);
+    }
+
     @Description("Count of code points of the given string")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
@@ -105,6 +131,16 @@ public final class StringFunctions
     public static long length(@SqlType("varchar(x)") Slice slice)
     {
         return countCodePoints(slice);
+    }
+
+    @ScalarFunction("length")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.BIGINT)
+    public static long length(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock block,
+            @BlockIndex int position)
+    {
+        return countCodePoints(block.getRawSlice(), block.getRawSliceOffset(position), block.getSliceLength(position));
     }
 
     @Description("Count of code points of the given string")
@@ -122,6 +158,25 @@ public final class StringFunctions
     public static long spaceTrimmedLength(@SqlType("varchar") Slice slice)
     {
         return countCodePoints(slice, 0, byteCountWithoutTrailingSpace(slice, 0, slice.length()));
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("replace")
+    @LiteralParameters({"x", "y"})
+    @SqlType("varchar(x)")
+    public static Block replaceColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block search)
+    {
+        return ReplaceBlockProjection.project(selectedPositions, column, search, null);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("replace")
+    @LiteralParameters({"x", "y", "z", "u"})
+    @Constraint(variable = "u", expression = "min(2147483647, x + z * (x + 1))")
+    @SqlType("varchar(u)")
+    public static Block replaceColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block search, @SqlType("varchar(z)") Block replace)
+    {
+        return ReplaceBlockProjection.project(selectedPositions, column, search, replace);
     }
 
     @Description("Greedily removes occurrences of a pattern in a string")
@@ -200,6 +255,15 @@ public final class StringFunctions
         return buffer.slice(0, indexBuffer);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("reverse")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block reverseColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return ReverseBlockProjection.reverseVarchar(selectedPositions, column);
+    }
+
     @Description("Reverse all code points in a given string")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
@@ -224,7 +288,18 @@ public final class StringFunctions
     @SqlType(StandardTypes.BIGINT)
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring)
     {
-        return stringPosition(string, substring, 1);
+        return stringPosition(string, 0, string.length(), substring, 1);
+    }
+
+    @ScalarFunction("strpos")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BIGINT)
+    public static long stringPosition(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock stringBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice substring)
+    {
+        return stringPosition(stringBlock.getRawSlice(), stringBlock.getRawSliceOffset(position), stringBlock.getSliceLength(position), substring, 1);
     }
 
     @Description("Returns index of n-th occurrence of a substring (or 0 if not found)")
@@ -233,53 +308,72 @@ public final class StringFunctions
     @SqlType(StandardTypes.BIGINT)
     public static long stringPosition(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice substring, @SqlType(StandardTypes.BIGINT) long instance)
     {
+        return stringPosition(string, 0, string.length(), substring, instance);
+    }
+
+    @ScalarFunction("strpos")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BIGINT)
+    public static long stringPosition(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock stringBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice substring,
+            @SqlType(StandardTypes.BIGINT) long instance)
+    {
+        return stringPosition(stringBlock.getRawSlice(), stringBlock.getRawSliceOffset(position), stringBlock.getSliceLength(position), substring, instance);
+    }
+
+    private static long stringPosition(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
+    {
+        if (instance == 0) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
+        }
+        int substringLength = substring.length();
+        if (substringLength == 0) {
+            return 1;
+        }
+        if (substringLength > stringLength) {
+            return 0;
+        }
+
         if (instance < 0) {
             // Negate, clamping Long.MIN_VALUE, whose negation overflows. No string has Long.MAX_VALUE
             // occurrences of a substring, so the clamp does not change the result.
             long instanceFromEnd = -max(instance, -Long.MAX_VALUE);
-            return stringPositionFromEnd(string, substring, instanceFromEnd);
+            return stringPositionFromEnd(string, stringOffset, stringLength, substring, instanceFromEnd);
         }
-        return stringPositionFromStart(string, substring, instance);
+        return stringPositionFromStart(string, stringOffset, stringLength, substring, instance);
     }
 
-    private static long stringPositionFromStart(Slice string, Slice substring, long instance)
+    private static long stringPositionFromStart(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
     {
-        if (instance <= 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
-        }
-        if (substring.length() == 0) {
-            return 1;
-        }
-
+        int stringEnd = stringOffset + stringLength;
         int foundInstances = 0;
-        int index = -1;
-        do {
-            // step forwards through string
-            index = string.indexOf(substring, index + 1);
+        int searchStart = stringOffset;
+        while (true) {
+            int index = string.indexOf(substring, searchStart, stringEnd - searchStart);
             if (index < 0) {
                 return 0;
             }
             foundInstances++;
+            if (foundInstances == instance) {
+                return countCodePoints(string, stringOffset, index - stringOffset) + 1;
+            }
+            searchStart = index + 1;
         }
-        while (foundInstances < instance);
-
-        return countCodePoints(string, 0, index) + 1;
     }
 
-    private static long stringPositionFromEnd(Slice string, Slice substring, long instance)
+    private static long stringPositionFromEnd(Slice string, int stringOffset, int stringLength, Slice substring, long instance)
     {
-        if (instance <= 0) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "'instance' must be a positive or negative number.");
-        }
-        if (substring.length() == 0) {
-            return 1;
-        }
-
+        // Slice.lastIndexOf has no range-bounded overload; bound the row slice to keep word-at-a-time search without scanning past the row
+        Slice searchSlice = stringOffset == 0 && stringLength == string.length()
+                ? string
+                : string.slice(stringOffset, stringLength);
         int foundInstances = 0;
-        int index = string.length();
+        int index = stringLength;
         do {
             // step backwards through string
-            index = string.lastIndexOf(substring, index - 1);
+            index = searchSlice.lastIndexOf(substring, index - 1);
             if (index < 0) {
                 return 0;
             }
@@ -287,7 +381,25 @@ public final class StringFunctions
         }
         while (foundInstances < instance);
 
-        return countCodePoints(string, 0, index + 1);
+        return countCodePoints(searchSlice, 0, index) + 1;
+    }
+
+    @ColumnarScalar
+    @ScalarFunction(value = "substring", alias = "substr")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block substringColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(StandardTypes.BIGINT) Block start)
+    {
+        return SubstringBlockProjection.project(selectedPositions, column, start, null);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction(value = "substring", alias = "substr")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block substringColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(StandardTypes.BIGINT) Block start, @SqlType(StandardTypes.BIGINT) Block length)
+    {
+        return SubstringBlockProjection.project(selectedPositions, column, start, length);
     }
 
     @Description("Suffix starting at given index")
@@ -395,6 +507,26 @@ public final class StringFunctions
         return substring(padSpaces(utf8, x), start, length);
     }
 
+    @ColumnarScalar
+    @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
+    @LiteralParameters({"x", "y", "u"})
+    @Constraint(variable = "u", expression = "min(2147483647, x + y)")
+    @SqlType("varchar(u)")
+    public static Block overlayColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block source, @SqlType("varchar(y)") Block replacement, @SqlType(StandardTypes.BIGINT) Block start)
+    {
+        return OverlayBlockProjection.project(selectedPositions, source, replacement, start, null);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
+    @LiteralParameters({"x", "y", "u"})
+    @Constraint(variable = "u", expression = "min(2147483647, x + y)")
+    @SqlType("varchar(u)")
+    public static Block overlayColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block source, @SqlType("varchar(y)") Block replacement, @SqlType(StandardTypes.BIGINT) Block start, @SqlType(StandardTypes.BIGINT) Block length)
+    {
+        return OverlayBlockProjection.project(selectedPositions, source, replacement, start, length);
+    }
+
     @ScalarFunction(value = OVERLAY_FUNCTION_NAME, hidden = true)
     @LiteralParameters({"x", "y", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + y)")
@@ -410,10 +542,7 @@ public final class StringFunctions
     @SqlType("varchar(u)")
     public static Slice overlay(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice replacement, @SqlType(StandardTypes.BIGINT) long start, @SqlType(StandardTypes.BIGINT) long length)
     {
-        // SQL OVERLAY is defined as: SUBSTRING(source FROM 1 FOR start - 1) || replacement || SUBSTRING(source FROM start + length).
-        // The prefix SUBSTRING(source FROM 1 FOR start - 1) ends at position E = start, and the standard raises a substring error
-        // when E < S (here S = 1), i.e. when start < 1. Reject that case rather than silently clamping it to a valid position.
-        checkCondition(start >= 1, INVALID_FUNCTION_ARGUMENT, "OVERLAY start position must be greater than 0, got: %s", start);
+        validateOverlayStart(start);
 
         // Positions are 1-based; reuse substring() so out-of-range positions are clamped consistently with it. A non-positive
         // length removes nothing, so the replacement is inserted at start (matching PostgreSQL).
@@ -425,6 +554,41 @@ public final class StringFunctions
         result.setBytes(prefix.length(), replacement);
         result.setBytes(prefix.length() + replacement.length(), suffix);
         return result;
+    }
+
+    static void validateOverlayStart(long start)
+    {
+        // SQL OVERLAY is defined as: SUBSTRING(source FROM 1 FOR start - 1) || replacement || SUBSTRING(source FROM start + length).
+        // The prefix SUBSTRING(source FROM 1 FOR start - 1) ends at position E = start, and the standard raises a substring error
+        // when E < S (here S = 1), i.e. when start < 1. Reject that case rather than silently clamping it to a valid position.
+        checkCondition(start >= 1, INVALID_FUNCTION_ARGUMENT, "OVERLAY start position must be greater than 0, got: %s", start);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("split")
+    @LiteralParameters({"x", "y"})
+    @SqlType("array(varchar(x))")
+    public static Block splitColumnar(
+            @TypeParameter("array(varchar(x))") Type returnType,
+            SelectedPositions selectedPositions,
+            @SqlType("varchar(x)") Block column,
+            @SqlType("varchar(y)") Block delimiter)
+    {
+        return SplitBlockProjection.project(returnType, selectedPositions, column, delimiter, null);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("split")
+    @LiteralParameters({"x", "y"})
+    @SqlType("array(varchar(x))")
+    public static Block splitColumnar(
+            @TypeParameter("array(varchar(x))") Type returnType,
+            SelectedPositions selectedPositions,
+            @SqlType("varchar(x)") Block column,
+            @SqlType("varchar(y)") Block delimiter,
+            @SqlType(StandardTypes.BIGINT) Block limit)
+    {
+        return SplitBlockProjection.project(returnType, selectedPositions, column, delimiter, limit);
     }
 
     @ScalarFunction
@@ -440,9 +604,7 @@ public final class StringFunctions
     @SqlType("array(varchar(x))")
     public static Block split(@SqlType("varchar(x)") Slice string, @SqlType("varchar(y)") Slice delimiter, @SqlType(StandardTypes.BIGINT) long limit)
     {
-        checkCondition(limit > 0, INVALID_FUNCTION_ARGUMENT, "Limit must be positive");
-        checkCondition(limit <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "Limit is too large");
-        checkCondition(delimiter.length() > 0, INVALID_FUNCTION_ARGUMENT, "The delimiter may not be the empty string");
+        validateSplitArguments(limit, delimiter);
         int expectedEntries = 1;
         int index = 0;
         while (expectedEntries < limit && index < string.length()) {
@@ -467,6 +629,22 @@ public final class StringFunctions
         return parts.build();
     }
 
+    static void validateSplitArguments(long limit, Slice delimiter)
+    {
+        checkCondition(limit > 0, INVALID_FUNCTION_ARGUMENT, "Limit must be positive");
+        checkCondition(limit <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "Limit is too large");
+        checkCondition(delimiter.length() > 0, INVALID_FUNCTION_ARGUMENT, "The delimiter may not be the empty string");
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("split_part")
+    @LiteralParameters({"x", "y"})
+    @SqlType("varchar(x)")
+    public static Block splitPartColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block delimiter, @SqlType(StandardTypes.BIGINT) Block index)
+    {
+        return SplitPartBlockProjection.project(selectedPositions, column, delimiter, index);
+    }
+
     @SqlNullable
     @Description("Splits a string by a delimiter and returns the specified field (counting from one)")
     @ScalarFunction
@@ -477,6 +655,10 @@ public final class StringFunctions
         checkCondition(index > 0, INVALID_FUNCTION_ARGUMENT, "Index must be greater than zero");
         // Empty delimiter? Then every character will be a split
         if (delimiter.length() == 0) {
+            if (index > string.length()) {
+                // the byte length is an upper bound on the code point count, so this also keeps toIntExact below in range
+                return null;
+            }
             int startCodePoint = toIntExact(index);
 
             int indexStart = offsetOfCodePoint(string, startCodePoint - 1);
@@ -517,6 +699,15 @@ public final class StringFunctions
         return null;
     }
 
+    @ColumnarScalar
+    @ScalarFunction("ltrim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block leftTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, Trim.LEFT);
+    }
+
     @Description("Removes whitespace from the beginning of a string")
     @ScalarFunction(value = "ltrim", neverFails = true)
     @LiteralParameters("x")
@@ -534,6 +725,15 @@ public final class StringFunctions
     public static Slice charLeftTrim(@SqlType("char(x)") Slice slice)
     {
         return SliceUtf8.leftTrim(slice);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("rtrim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block rightTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, Trim.RIGHT);
     }
 
     @Description("Removes whitespace from the end of a string")
@@ -555,6 +755,15 @@ public final class StringFunctions
         return rightTrim(slice);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("trim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block trimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, Trim.BOTH);
+    }
+
     @Description("Removes whitespace from the beginning and end of a string")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
@@ -572,6 +781,15 @@ public final class StringFunctions
     public static Slice charTrim(@SqlType("char(x)") Slice slice)
     {
         return trim(slice);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("ltrim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block leftTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(CodePointsType.NAME) Block codePointsToTrim)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, codePointsToTrim, Trim.LEFT);
     }
 
     @Description("Remove the longest string containing only given characters from the beginning of a string")
@@ -593,6 +811,15 @@ public final class StringFunctions
         return leftTrim(slice, codePointsToTrim);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("rtrim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block rightTrimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(CodePointsType.NAME) Block codePointsToTrim)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, codePointsToTrim, Trim.RIGHT);
+    }
+
     @Description("Remove the longest string containing only given characters from the end of a string")
     @ScalarFunction(value = "rtrim", neverFails = true)
     @LiteralParameters("x")
@@ -610,6 +837,15 @@ public final class StringFunctions
     public static Slice charRightTrim(@SqlType("char(x)") Slice slice, @SqlType(CodePointsType.NAME) CodePoints codePointsToTrim)
     {
         return rightTrim(slice, codePointsToTrim);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("trim")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block trimColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType(CodePointsType.NAME) Block codePointsToTrim)
+    {
+        return TrimBlockProjection.project(selectedPositions, column, codePointsToTrim, Trim.BOTH);
     }
 
     @Description("Remove the longest string containing only given characters from the beginning and end of a string")
@@ -647,7 +883,7 @@ public final class StringFunctions
         return new CodePoints(castToCodePoints(padSpaces(slice, x)));
     }
 
-    private static int[] castToCodePoints(Slice slice)
+    static int[] castToCodePoints(Slice slice)
     {
         int[] codePoints = new int[safeCountCodePoints(slice)];
         int position = 0;
@@ -672,6 +908,15 @@ public final class StringFunctions
         return codePoints;
     }
 
+    @ColumnarScalar
+    @ScalarFunction("lower")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block lowerColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return CaseConversionBlockProjection.toLowerCase(selectedPositions, column);
+    }
+
     @Description("Converts the string to lower case")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
@@ -690,6 +935,15 @@ public final class StringFunctions
         return lower(slice);
     }
 
+    @ColumnarScalar
+    @ScalarFunction("upper")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block upperColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return CaseConversionBlockProjection.toUpperCase(selectedPositions, column);
+    }
+
     @Description("Converts the string to upper case")
     @ScalarFunction(neverFails = true)
     @LiteralParameters("x")
@@ -706,6 +960,15 @@ public final class StringFunctions
     public static Slice charUpper(@SqlType("char(x)") Slice slice)
     {
         return upper(slice);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("title_case")
+    @LiteralParameters("x")
+    @SqlType("varchar(x)")
+    public static Block titleCaseColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return CaseConversionBlockProjection.toTitleCase(selectedPositions, column);
     }
 
     @Description("Converts the string to title case")
@@ -728,11 +991,7 @@ public final class StringFunctions
 
     private static Slice pad(Slice text, long targetLength, Slice padString, int paddingOffset)
     {
-        checkCondition(
-                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
-                INVALID_FUNCTION_ARGUMENT,
-                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
-        checkCondition(padString.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding string must not be empty");
+        validatePadArguments(targetLength, padString);
 
         int textLength = countCodePoints(text);
         int resultLength = (int) targetLength;
@@ -789,6 +1048,24 @@ public final class StringFunctions
         return leftPad(text, targetLength, padString);
     }
 
+    static void validatePadArguments(long targetLength, Slice padString)
+    {
+        checkCondition(
+                0 <= targetLength && targetLength <= Integer.MAX_VALUE,
+                INVALID_FUNCTION_ARGUMENT,
+                "Target length must be in the range [0.." + Integer.MAX_VALUE + "]");
+        checkCondition(padString.length() > 0, INVALID_FUNCTION_ARGUMENT, "Padding string must not be empty");
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("lpad")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block leftPadColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block text, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varchar(y)") Block padString)
+    {
+        return PadBlockProjection.lpadVarchar(selectedPositions, text, targetLength, padString);
+    }
+
     @Description("Pads a string on the left")
     @ScalarFunction("lpad")
     @LiteralParameters({"x", "y"})
@@ -796,6 +1073,15 @@ public final class StringFunctions
     public static Slice leftPad(@SqlType("varchar(x)") Slice text, @SqlType(StandardTypes.BIGINT) long targetLength, @SqlType("varchar(y)") Slice padString)
     {
         return pad(text, targetLength, padString, 0);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("rpad")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block rightPadColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block text, @SqlType(StandardTypes.BIGINT) Block targetLength, @SqlType("varchar(y)") Block padString)
+    {
+        return PadBlockProjection.rpadVarchar(selectedPositions, text, targetLength, padString);
     }
 
     @Description("Pads a string on the right")
@@ -891,20 +1177,58 @@ public final class StringFunctions
         return distance;
     }
 
+    @ColumnarScalar
+    @ScalarFunction("normalize")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block normalizeColumnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column, @SqlType("varchar(y)") Block form)
+    {
+        return NormalizeBlockProjection.project(selectedPositions, column, form);
+    }
+
     @Description("Transforms the string to normalized form")
     @ScalarFunction
     @LiteralParameters({"x", "y"})
     @SqlType(StandardTypes.VARCHAR)
     public static Slice normalize(@SqlType("varchar(x)") Slice slice, @SqlType("varchar(y)") Slice form)
     {
-        Normalizer.Form targetForm;
+        Normalizer.Form targetForm = parseNormalizationForm(form);
+        return utf8Slice(Normalizer.normalize(slice.toStringUtf8(), targetForm));
+    }
+
+    static Normalizer.Form parseNormalizationForm(Slice form)
+    {
         try {
-            targetForm = Normalizer.Form.valueOf(form.toStringUtf8());
+            return Normalizer.Form.valueOf(form.toStringUtf8());
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Normalization form must be one of [NFD, NFC, NFKD, NFKC]");
         }
-        return utf8Slice(Normalizer.normalize(slice.toStringUtf8(), targetForm));
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_utf8")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block fromUtf8Columnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column)
+    {
+        return FromUtf8BlockProjection.project(selectedPositions, column);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_utf8")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block fromUtf8Columnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType("varchar(x)") Block replacementCharacter)
+    {
+        return FromUtf8BlockProjection.projectWithStringReplacement(selectedPositions, column, replacementCharacter);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("from_utf8")
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block fromUtf8CodePointColumnar(SelectedPositions selectedPositions, @SqlType(StandardTypes.VARBINARY) Block column, @SqlType(StandardTypes.BIGINT) Block replacementCodePoint)
+    {
+        return FromUtf8BlockProjection.projectWithCodePointReplacement(selectedPositions, column, replacementCodePoint);
     }
 
     @Description("Decodes the UTF-8 encoded string")
@@ -921,24 +1245,24 @@ public final class StringFunctions
     @SqlType(StandardTypes.VARCHAR)
     public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType("varchar(x)") Slice replacementCharacter)
     {
+        return SliceUtf8.fixInvalidUtf8(slice, parseFromUtf8StringReplacement(replacementCharacter));
+    }
+
+    static OptionalInt parseFromUtf8StringReplacement(Slice replacementCharacter)
+    {
         int count = countCodePoints(replacementCharacter);
         if (count > 1) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Replacement character string must empty or a single character");
         }
-
-        OptionalInt replacementCodePoint;
         if (count == 1) {
             try {
-                replacementCodePoint = OptionalInt.of(getCodePointAt(replacementCharacter, 0));
+                return OptionalInt.of(getCodePointAt(replacementCharacter, 0));
             }
             catch (InvalidUtf8Exception e) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid replacement character");
             }
         }
-        else {
-            replacementCodePoint = OptionalInt.empty();
-        }
-        return SliceUtf8.fixInvalidUtf8(slice, replacementCodePoint);
+        return OptionalInt.empty();
     }
 
     @Description("Decodes the UTF-8 encoded string")
@@ -946,10 +1270,24 @@ public final class StringFunctions
     @SqlType(StandardTypes.VARCHAR)
     public static Slice fromUtf8(@SqlType(StandardTypes.VARBINARY) Slice slice, @SqlType(StandardTypes.BIGINT) long replacementCodePoint)
     {
-        if (replacementCodePoint > MAX_CODE_POINT || Character.getType((int) replacementCodePoint) == SURROGATE) {
+        return SliceUtf8.fixInvalidUtf8(slice, parseFromUtf8CodePointReplacement(replacementCodePoint));
+    }
+
+    static OptionalInt parseFromUtf8CodePointReplacement(long replacementCodePoint)
+    {
+        if (replacementCodePoint < 0 || replacementCodePoint > MAX_CODE_POINT || Character.getType((int) replacementCodePoint) == SURROGATE) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid replacement character");
         }
-        return SliceUtf8.fixInvalidUtf8(slice, OptionalInt.of((int) replacementCodePoint));
+        return OptionalInt.of((int) replacementCodePoint);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("to_utf8")
+    @LiteralParameters("x")
+    @SqlType(StandardTypes.VARBINARY)
+    public static Block toUtf8Columnar(SelectedPositions selectedPositions, @SqlType("varchar(x)") Block column)
+    {
+        return selectedPositions.select(column);
     }
 
     @Description("Encodes the string to UTF-8")
@@ -999,10 +1337,24 @@ public final class StringFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean startsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice prefix)
     {
-        if (source.length() < prefix.length()) {
-            return false;
-        }
-        return source.compareTo(0, prefix.length(), prefix, 0, prefix.length()) == 0;
+        return startsWith(source, 0, source.length(), prefix);
+    }
+
+    @ScalarFunction("starts_with")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean startsWith(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock sourceBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice prefix)
+    {
+        return startsWith(sourceBlock.getRawSlice(), sourceBlock.getRawSliceOffset(position), sourceBlock.getSliceLength(position), prefix);
+    }
+
+    private static boolean startsWith(Slice source, int sourceOffset, int sourceLength, Slice prefix)
+    {
+        int prefixLength = prefix.length();
+        return sourceLength >= prefixLength && source.equals(sourceOffset, prefixLength, prefix, 0, prefixLength);
     }
 
     @Description("Determine whether source ends with suffix or not")
@@ -1011,10 +1363,37 @@ public final class StringFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean endsWith(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice suffix)
     {
-        if (source.length() < suffix.length()) {
-            return false;
-        }
-        return source.compareTo(source.length() - suffix.length(), suffix.length(), suffix, 0, suffix.length()) == 0;
+        return endsWith(source, 0, source.length(), suffix);
+    }
+
+    @ScalarFunction("ends_with")
+    @LiteralParameters({"x", "y"})
+    @SqlType(StandardTypes.BOOLEAN)
+    public static boolean endsWith(
+            @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock sourceBlock,
+            @BlockIndex int position,
+            @SqlType("varchar(y)") Slice suffix)
+    {
+        return endsWith(sourceBlock.getRawSlice(), sourceBlock.getRawSliceOffset(position), sourceBlock.getSliceLength(position), suffix);
+    }
+
+    private static boolean endsWith(Slice source, int sourceOffset, int sourceLength, Slice suffix)
+    {
+        int suffixLength = suffix.length();
+        return sourceLength >= suffixLength && source.equals(sourceOffset + sourceLength - suffixLength, suffixLength, suffix, 0, suffixLength);
+    }
+
+    @ColumnarScalar
+    @ScalarFunction("translate")
+    @LiteralParameters({"x", "y", "z"})
+    @SqlType(StandardTypes.VARCHAR)
+    public static Block translateColumnar(
+            SelectedPositions selectedPositions,
+            @SqlType("varchar(x)") Block source,
+            @SqlType("varchar(y)") Block from,
+            @SqlType("varchar(z)") Block to)
+    {
+        return TranslateBlockProjection.project(selectedPositions, source, from, to);
     }
 
     @Description("Translate characters from the source string based on original and translations strings")
@@ -1023,26 +1402,39 @@ public final class StringFunctions
     @SqlType(StandardTypes.VARCHAR)
     public static Slice translate(@SqlType("varchar(x)") Slice source, @SqlType("varchar(y)") Slice from, @SqlType("varchar(z)") Slice to)
     {
+        if (isAscii(from) && isAscii(to) && isAscii(source)) {
+            return translateAscii(source, from, to);
+        }
+
         int[] fromCodePoints = castToCodePoints(from);
         int[] toCodePoints = castToCodePoints(to);
 
         Int2IntOpenHashMap map = new Int2IntOpenHashMap(fromCodePoints.length);
+        map.defaultReturnValue(TRANSLATE_UNCHANGED);
         for (int index = 0; index < fromCodePoints.length; index++) {
             int fromCodePoint = fromCodePoints[index];
-            map.putIfAbsent(fromCodePoint, index < toCodePoints.length ? toCodePoints[index] : -1);
+            map.putIfAbsent(fromCodePoint, index < toCodePoints.length ? toCodePoints[index] : TRANSLATE_DELETED);
         }
 
+        return translateWithMap(source, map);
+    }
+
+    static final int TRANSLATE_UNCHANGED = -2;
+    static final int TRANSLATE_DELETED = -1;
+
+    static Slice translateWithMap(Slice source, Int2IntOpenHashMap map)
+    {
         int[] sourceCodePoints = castToCodePoints(source);
         int[] targetCodePoints = new int[sourceCodePoints.length];
         int targetPositions = 0;
         int targetBytes = 0;
         for (int index = 0; index < sourceCodePoints.length; index++) {
             int codePoint = sourceCodePoints[index];
-            if (map.containsKey(codePoint)) {
-                int translatedCodePoint = map.get(codePoint);
-                if (translatedCodePoint == -1) {
-                    continue;
-                }
+            int translatedCodePoint = map.get(codePoint);
+            if (translatedCodePoint == TRANSLATE_DELETED) {
+                continue;
+            }
+            if (translatedCodePoint != TRANSLATE_UNCHANGED) {
                 codePoint = translatedCodePoint;
             }
             targetCodePoints[targetPositions++] = codePoint;
@@ -1056,6 +1448,28 @@ public final class StringFunctions
         }
 
         return target;
+    }
+
+    private static Slice translateAscii(Slice source, Slice from, Slice to)
+    {
+        // the translation of each ASCII character, or -1 to delete it
+        byte[] translations = ASCII_IDENTITY.clone();
+        // go backwards, so that the first occurrence of a character in from wins
+        for (int index = from.length() - 1; index >= 0; index--) {
+            translations[from.getByte(index)] = index < to.length() ? to.getByte(index) : -1;
+        }
+
+        byte[] sourceBytes = source.byteArray();
+        int sourceOffset = source.byteArrayOffset();
+        byte[] target = new byte[source.length()];
+        int targetLength = 0;
+        for (int index = 0; index < source.length(); index++) {
+            byte translation = translations[sourceBytes[sourceOffset + index]];
+            if (translation >= 0) {
+                target[targetLength++] = translation;
+            }
+        }
+        return Slices.wrappedBuffer(target, 0, targetLength);
     }
 
     @Description("Encodes a string into a Soundex value")

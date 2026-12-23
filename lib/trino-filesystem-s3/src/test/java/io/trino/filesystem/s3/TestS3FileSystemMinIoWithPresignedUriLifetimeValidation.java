@@ -13,10 +13,13 @@
  */
 package io.trino.filesystem.s3;
 
+import org.junit.jupiter.api.parallel.ResourceLock;
+
 /**
  * Runs the file system tests against MinIO with {@code s3.presigned-uri.lifetime-validation.enabled}, so that
  * presigned URIs are created by {@link S3PresignedUriGenerator} and not by the AWS SDK presigner directly.
  */
+@ResourceLock("s3-minio") // shares container when TESTCONTAINERS_REUSE_ENABLE is set
 public class TestS3FileSystemMinIoWithPresignedUriLifetimeValidation
         extends TestS3FileSystemMinIo
 {

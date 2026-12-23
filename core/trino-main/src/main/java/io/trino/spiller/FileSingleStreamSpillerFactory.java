@@ -95,7 +95,7 @@ public class FileSingleStreamSpillerFactory
                 spillerStats,
                 featuresConfig.getSpillerSpillPaths(),
                 Math.min(featuresConfig.getSpillerThreads(), taskManagerConfig.getTaskConcurrency()),
-                featuresConfig.getSpillMaxUsedSpaceThreshold(),
+                featuresConfig.getSpillMaxUsedSpaceThreshold().toDouble(),
                 nodeSpillConfig.getSpillCompressionCodec(),
                 nodeSpillConfig.isSpillEncryptionEnabled());
     }

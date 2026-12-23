@@ -19,18 +19,36 @@ import mockwebserver3.junit5.StartStop;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.UnrecoverableKeyException;
+import java.util.Optional;
 
 import static com.google.common.net.HttpHeaders.AUTHORIZATION;
+import static io.trino.client.OkHttpUtil.basicAuth;
 import static io.trino.client.OkHttpUtil.excludeCredentials;
+import static io.trino.client.OkHttpUtil.setupSsl;
 import static io.trino.client.OkHttpUtil.tokenAuth;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestOkHttpUtil
 {
     @StartStop
     private final MockWebServer server = new MockWebServer();
+
+    @Test
+    void testBasicAuthRejectsColonInUsername()
+    {
+        assertThatThrownBy(() -> basicAuth("UserWith:Colon", "secret"))
+                .isInstanceOf(ClientException.class)
+                .hasMessage("Illegal character ':' found in username");
+    }
 
     @Test
     void testTokenAuthSkipsRequestsWithoutCredentials()
@@ -48,5 +66,44 @@ final class TestOkHttpUtil
 
         assertThat(server.takeRequest().getHeaders().get(AUTHORIZATION)).isEqualTo("Bearer access_t0ken");
         assertThat(server.takeRequest().getHeaders().get(AUTHORIZATION)).isNull();
+    }
+
+    @Test
+    void testTrustStoreWrongPasswordFails(@TempDir Path tempDir)
+            throws Exception
+    {
+        Path trustStorePath = tempDir.resolve("truststore.jks");
+        KeyStore keyStore = KeyStore.getInstance("JKS");
+        keyStore.load(null, null);
+        try (OutputStream out = Files.newOutputStream(trustStorePath)) {
+            keyStore.store(out, "secret".toCharArray());
+        }
+
+        setupSsl(
+                new OkHttpClient.Builder(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                false,
+                Optional.of(trustStorePath.toString()),
+                Optional.of("secret"),
+                Optional.of("JKS"),
+                false);
+
+        assertThatThrownBy(() -> setupSsl(
+                new OkHttpClient.Builder(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                false,
+                Optional.of(trustStorePath.toString()),
+                Optional.of("wrong-password"),
+                Optional.of("JKS"),
+                false))
+                .isInstanceOf(ClientException.class)
+                .hasMessageContaining("Error setting up SSL")
+                .rootCause()
+                .isInstanceOf(UnrecoverableKeyException.class)
+                .hasMessageContaining("Password verification failed");
     }
 }

@@ -16,6 +16,9 @@ package io.trino.execution;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.operator.RetryPolicy;
 import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
@@ -27,6 +30,7 @@ import static io.airlift.configuration.testing.ConfigAssertions.assertFullMappin
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -65,7 +69,8 @@ public class TestQueryManagerConfig
                 .setMinHashPartitionCountForWrite(50)
                 .setQueryManagerExecutorPoolSize("5")
                 .setQueryExecutorPoolSize("1000")
-                .setMaxStateMachineCallbackThreads("5")
+                .setQueryExecutorVirtualThreadsEnabled(true)
+                .setMaxStateMachineCallbackThreads("1")
                 .setMaxSplitManagerCallbackThreads("100")
                 .setRemoteTaskMaxErrorDuration(new Duration(1, MINUTES))
                 .setRemoteTaskMaxCallbackThreads("1000")
@@ -103,9 +108,9 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeMin(DataSize.of(4, GIGABYTE))
                 .setFaultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeMax(DataSize.of(50, GIGABYTE))
                 .setFaultTolerantExecutionHashDistributionComputeTaskTargetSize(DataSize.of(512, MEGABYTE))
-                .setFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(2.0)
+                .setFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(Ratio.of(2.0))
                 .setFaultTolerantExecutionHashDistributionWriteTaskTargetSize(DataSize.of(4, GIGABYTE))
-                .setFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(2.0)
+                .setFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(Ratio.of(2.0))
                 .setFaultTolerantExecutionHashDistributionWriteTaskTargetMaxCount(2000)
                 .setFaultTolerantExecutionStandardSplitSize(DataSize.of(64, MEGABYTE))
                 .setFaultTolerantExecutionMaxTaskSplitCount(2048)
@@ -118,7 +123,7 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionRuntimeAdaptivePartitioningEnabled(false)
                 .setFaultTolerantExecutionRuntimeAdaptivePartitioningMaxTaskSize(DataSize.of(12, GIGABYTE))
                 .setFaultTolerantExecutionRuntimeAdaptivePartitioningPartitionCount(FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT_LIMIT)
-                .setFaultTolerantExecutionMinSourceStageProgress(0.2)
+                .setFaultTolerantExecutionMinSourceStageProgress(Ratio.of(0.2))
                 .setFaultTolerantExecutionSmallStageEstimationEnabled(true)
                 .setFaultTolerantExecutionSmallStageEstimationThreshold(DataSize.of(20, GIGABYTE))
                 .setFaultTolerantExecutionSmallStageSourceSizeMultiplier(1.2)
@@ -127,7 +132,7 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionAdaptiveQueryPlanningEnabled(true)
                 .setFaultTolerantExecutionAdaptiveJoinReorderingEnabled(false)
                 .setFaultTolerantExecutionAdaptiveJoinReorderingMinSizeThreshold(DataSize.of(5, GIGABYTE))
-                .setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(1.5)
+                .setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(Ratio.of(1.5))
                 .setMaxWriterTaskCount(100)
                 .setSourcePagesValidationEnabled(true));
     }
@@ -154,6 +159,7 @@ public class TestQueryManagerConfig
                 .put("query.min-hash-partition-count-for-write", "88")
                 .put("query.manager-executor-pool-size", "11")
                 .put("query.executor-pool-size", "111")
+                .put("query.executor-virtual-threads-enabled", "false")
                 .put("query.max-state-machine-callback-threads", "112")
                 .put("query.max-split-manager-callback-threads", "113")
                 .put("query.remote-task.max-error-duration", "37s")
@@ -240,6 +246,7 @@ public class TestQueryManagerConfig
                 .setMinHashPartitionCountForWrite(88)
                 .setQueryManagerExecutorPoolSize("11")
                 .setQueryExecutorPoolSize("111")
+                .setQueryExecutorVirtualThreadsEnabled(false)
                 .setMaxStateMachineCallbackThreads("112")
                 .setMaxSplitManagerCallbackThreads("113")
                 .setRemoteTaskMaxErrorDuration(new Duration(37, SECONDS))
@@ -278,9 +285,9 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeMin(DataSize.of(6, GIGABYTE))
                 .setFaultTolerantExecutionArbitraryDistributionWriteTaskTargetSizeMax(DataSize.of(10, GIGABYTE))
                 .setFaultTolerantExecutionHashDistributionComputeTaskTargetSize(DataSize.of(1, GIGABYTE))
-                .setFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(1.1)
+                .setFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(Ratio.of(1.1))
                 .setFaultTolerantExecutionHashDistributionWriteTaskTargetSize(DataSize.of(7, GIGABYTE))
-                .setFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(1.2)
+                .setFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(Ratio.of(1.2))
                 .setFaultTolerantExecutionHashDistributionWriteTaskTargetMaxCount(5000)
                 .setFaultTolerantExecutionStandardSplitSize(DataSize.of(33, MEGABYTE))
                 .setFaultTolerantExecutionMaxTaskSplitCount(22)
@@ -293,7 +300,7 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionRuntimeAdaptivePartitioningEnabled(true)
                 .setFaultTolerantExecutionRuntimeAdaptivePartitioningPartitionCount(888)
                 .setFaultTolerantExecutionRuntimeAdaptivePartitioningMaxTaskSize(DataSize.of(18, GIGABYTE))
-                .setFaultTolerantExecutionMinSourceStageProgress(0.3)
+                .setFaultTolerantExecutionMinSourceStageProgress(Ratio.of(0.3))
                 .setFaultTolerantExecutionSmallStageEstimationEnabled(false)
                 .setFaultTolerantExecutionSmallStageEstimationThreshold(DataSize.of(6, GIGABYTE))
                 .setFaultTolerantExecutionSmallStageSourceSizeMultiplier(1.6)
@@ -302,7 +309,7 @@ public class TestQueryManagerConfig
                 .setFaultTolerantExecutionAdaptiveQueryPlanningEnabled(false)
                 .setFaultTolerantExecutionAdaptiveJoinReorderingEnabled(true)
                 .setFaultTolerantExecutionAdaptiveJoinReorderingMinSizeThreshold(DataSize.of(1, GIGABYTE))
-                .setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(2.0)
+                .setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(Ratio.of(2.0))
                 .setMaxWriterTaskCount(101)
                 .setSourcePagesValidationEnabled(false);
 
@@ -319,5 +326,26 @@ public class TestQueryManagerConfig
                 "retryPolicyAllowed",
                 "Selected retry policy not present in retry-policy.allowed list",
                 AssertTrue.class);
+    }
+
+    @Test
+    public void testRatioValidation()
+    {
+        assertValidates(new QueryManagerConfig()
+                .setFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(Ratio.ZERO)
+                .setFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(Ratio.ZERO)
+                .setFaultTolerantExecutionMinSourceStageProgress(Ratio.ONE)
+                .setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(Ratio.ONE));
+
+        assertFailsValidation(
+                new QueryManagerConfig().setFaultTolerantExecutionMinSourceStageProgress(Ratio.of(1.1)),
+                "faultTolerantExecutionMinSourceStageProgress",
+                "must be less than or equal to 1",
+                MaxRatio.class);
+        assertFailsValidation(
+                new QueryManagerConfig().setFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(Ratio.of(0.9)),
+                "faultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio",
+                "must be greater than or equal to 1",
+                MinRatio.class);
     }
 }

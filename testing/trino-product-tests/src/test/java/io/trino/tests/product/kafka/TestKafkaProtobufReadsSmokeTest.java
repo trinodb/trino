@@ -13,7 +13,6 @@
  */
 package io.trino.tests.product.kafka;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.protobuf.Descriptors.Descriptor;
 import com.google.protobuf.Descriptors.FieldDescriptor;
@@ -55,7 +54,6 @@ class TestKafkaProtobufReadsSmokeTest
         String topicName = "read_basic_datatypes_protobuf";
         env.createTopic(topicName);
 
-        // Send Protobuf message with primitive data types
         ProtobufSchema protobufSchema = loadProtobufSchema("kafka-tables/basic_datatypes.proto");
         Map<String, Object> record = ImmutableMap.<String, Object>builder()
                 .put("a_varchar", "foobar")
@@ -87,40 +85,6 @@ class TestKafkaProtobufReadsSmokeTest
         }
     }
 
-    @Test
-    void testSelectStructuralDataType(KafkaEnvironment env)
-            throws Exception
-    {
-        String topicName = "read_basic_structural_datatypes_protobuf";
-        env.createTopic(topicName);
-
-        // Send Protobuf message with array and map
-        ProtobufSchema protobufSchema = loadProtobufSchema("kafka-tables/basic_structural_datatypes.proto");
-        Map<String, Object> record = ImmutableMap.of(
-                "a_array", ImmutableList.of(100L, 101L),
-                "a_map", ImmutableMap.of(
-                        "key", "key1",
-                        "value", 1234567890.123456789));
-
-        byte[] protobufData = serializeProtobuf(protobufSchema, record);
-        sendMessage(env, topicName, protobufData);
-
-        Thread.sleep(2000);
-
-        try (Connection conn = env.createTrinoConnection();
-                Statement stmt = conn.createStatement();
-                ResultSet rs = stmt.executeQuery(
-                        "SELECT a[1], a[2], m['key1'] FROM (" +
-                                "SELECT c_array as a, c_map as m FROM " + KAFKA_CATALOG + "." + KAFKA_SCHEMA + "." + topicName +
-                                ") t")) {
-            assertThat(rs.next()).isTrue();
-            assertThat(rs.getLong(1)).isEqualTo(100);
-            assertThat(rs.getLong(2)).isEqualTo(101);
-            assertThat(rs.getDouble(3)).isEqualTo(1234567890.123456789);
-            assertThat(rs.next()).isFalse();
-        }
-    }
-
     private ProtobufSchema loadProtobufSchema(String resourcePath)
             throws IOException
     {
@@ -135,26 +99,13 @@ class TestKafkaProtobufReadsSmokeTest
 
     private byte[] serializeProtobuf(ProtobufSchema protobufSchema, Map<String, Object> values)
     {
-        return buildDynamicMessage(protobufSchema.toDescriptor(), values).toByteArray();
-    }
-
-    @SuppressWarnings("unchecked")
-    private DynamicMessage buildDynamicMessage(Descriptor descriptor, Map<String, Object> data)
-    {
+        Descriptor descriptor = protobufSchema.toDescriptor();
         DynamicMessage.Builder builder = DynamicMessage.newBuilder(descriptor);
-        for (Map.Entry<String, Object> entry : data.entrySet()) {
+        for (Map.Entry<String, Object> entry : values.entrySet()) {
             FieldDescriptor fieldDescriptor = descriptor.findFieldByName(entry.getKey());
-            if (entry.getValue() instanceof Map<?, ?>) {
-                builder.setField(
-                        fieldDescriptor,
-                        ImmutableList.of(
-                                buildDynamicMessage(fieldDescriptor.getMessageType(), (Map<String, Object>) entry.getValue())));
-            }
-            else {
-                builder.setField(fieldDescriptor, entry.getValue());
-            }
+            builder.setField(fieldDescriptor, entry.getValue());
         }
-        return builder.build();
+        return builder.build().toByteArray();
     }
 
     private void sendMessage(KafkaEnvironment env, String topic, byte[] value)

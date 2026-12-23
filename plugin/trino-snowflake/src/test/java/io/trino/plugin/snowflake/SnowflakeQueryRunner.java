@@ -55,6 +55,13 @@ public final class SnowflakeQueryRunner
         return builder;
     }
 
+    public static Builder builder(TestingFakesnowServer server)
+    {
+        Builder builder = new Builder();
+        server.connectorProperties().forEach(builder::addConnectorProperty);
+        return builder;
+    }
+
     public static final class Builder
             extends DistributedQueryRunner.Builder<Builder>
     {

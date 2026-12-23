@@ -65,13 +65,14 @@ public class CoarseGrainLocalMemoryContext
     @Override
     public synchronized ListenableFuture<Void> setBytes(long bytes)
     {
-        exactBytes = bytes;
         long roundedUpBytes = roundUpToNearest(bytes);
+        ListenableFuture<Void> future = Futures.immediateVoidFuture();
         if (roundedUpBytes != currentBytes) {
+            future = delegate.setBytes(roundedUpBytes);
             currentBytes = roundedUpBytes;
-            return delegate.setBytes(currentBytes);
         }
-        return Futures.immediateVoidFuture();
+        exactBytes = bytes;
+        return future;
     }
 
     @Override

@@ -16,6 +16,7 @@ package io.trino.operator.scalar;
 import com.google.common.base.Splitter;
 import com.google.common.escape.Escaper;
 import com.google.common.net.UrlEscapers;
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
@@ -42,6 +43,18 @@ public final class UrlFunctions
 {
     private static final Splitter QUERY_SPLITTER = Splitter.on('&');
     private static final Splitter ARG_SPLITTER = Splitter.on('=').limit(2);
+    // Safe bytes of UrlEscapers.urlFormParameterEscaper() (PercentEscaper("-_.*", true))
+    private static final ByteSet URL_ENCODE_SAFE = ByteSet.builder()
+            .addRange('0', '9')
+            .addRange('A', 'Z')
+            .addRange('a', 'z')
+            .addAscii("-_.*")
+            .build();
+    // Non-ASCII bytes take the slow path so malformed UTF-8 still goes through toStringUtf8(), which replaces it.
+    private static final ByteSet URL_DECODE_SPECIAL_OR_NON_ASCII = ByteSet.builder()
+            .addAscii("%+")
+            .addRange(0x80, 0xFF)
+            .build();
 
     private UrlFunctions() {}
 
@@ -151,6 +164,9 @@ public final class UrlFunctions
     @SqlType("varchar(y)")
     public static Slice urlEncode(@SqlType("varchar(x)") Slice value)
     {
+        if (value.indexOfAnyByteExcept(URL_ENCODE_SAFE) < 0) {
+            return value;
+        }
         Escaper escaper = UrlEscapers.urlFormParameterEscaper();
         return slice(escaper.escape(value.toStringUtf8()));
     }
@@ -161,6 +177,9 @@ public final class UrlFunctions
     @SqlType("varchar(x)")
     public static Slice urlDecode(@SqlType("varchar(x)") Slice value)
     {
+        if (value.indexOfAnyByte(URL_DECODE_SPECIAL_OR_NON_ASCII) < 0) {
+            return value;
+        }
         return decodeUrl(value.toStringUtf8());
     }
 

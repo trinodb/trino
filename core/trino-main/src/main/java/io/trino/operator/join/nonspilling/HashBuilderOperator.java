@@ -25,8 +25,10 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.join.JoinBridgeManager;
+import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.LookupSourceSupplier;
 import io.trino.spi.Page;
+import io.trino.spi.PageBuilder;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
@@ -34,6 +36,7 @@ import jakarta.annotation.Nullable;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -108,11 +111,10 @@ public class HashBuilderOperator
 
             PartitionedLookupSourceFactory lookupSourceFactory = this.lookupSourceFactoryManager.getJoinBridge();
             verify(partitionIndex < lookupSourceFactory.partitions());
-            partitionIndex++;
             return new HashBuilderOperator(
                     operatorContext,
                     lookupSourceFactory,
-                    partitionIndex - 1,
+                    partitionIndex++,
                     outputChannels,
                     hashChannels,
                     filterFunctionFactory,
@@ -155,6 +157,8 @@ public class HashBuilderOperator
         CLOSED,
     }
 
+    private static final Supplier<LookupSource> EMPTY_LOOKUP_SOURCE_SUPPLIER = () -> EmptyLookupSource.INSTANCE;
+
     private final OperatorContext operatorContext;
     private final CoarseGrainLocalMemoryContext localUserMemoryContext;
     private final PartitionedLookupSourceFactory lookupSourceFactory;
@@ -166,6 +170,8 @@ public class HashBuilderOperator
     private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
     private final OptionalInt sortChannel;
     private final List<JoinFilterFunctionFactory> searchFunctionFactories;
+    private final int expectedPositions;
+    private final PagesIndex.Factory pagesIndexFactory;
     private final HashArraySizeSupplier hashArraySizeSupplier;
 
     private State state = State.CONSUMING_INPUT;
@@ -206,7 +212,8 @@ public class HashBuilderOperator
             HashArraySizeSupplier hashArraySizeSupplier,
             long memorySyncThreshold)
     {
-        requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
+        this.expectedPositions = expectedPositions;
+        this.pagesIndexFactory = requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
 
         this.operatorContext = operatorContext;
         this.partitionIndex = partitionIndex;
@@ -215,7 +222,6 @@ public class HashBuilderOperator
         this.searchFunctionFactories = searchFunctionFactories;
         this.localUserMemoryContext = new CoarseGrainLocalMemoryContext(operatorContext.localUserMemoryContext(), memorySyncThreshold);
 
-        this.index = pagesIndexFactory.newPagesIndex(lookupSourceFactory.getTypes(), expectedPositions);
         this.lookupSourceFactory = lookupSourceFactory;
         lookupSourceFactoryDestroyed = lookupSourceFactory.isDestroyed();
 
@@ -229,6 +235,12 @@ public class HashBuilderOperator
     public OperatorContext getOperatorContext()
     {
         return operatorContext;
+    }
+
+    @Override
+    public ListenableFuture<Void> stateChange()
+    {
+        return lookupSourceFactoryDestroyed;
     }
 
     @Override
@@ -265,7 +277,12 @@ public class HashBuilderOperator
 
     private void updateIndex(Page page)
     {
-        checkState(index != null, "index is null");
+        if (page.getPositionCount() == 0) {
+            return;
+        }
+        if (index == null) {
+            index = pagesIndexFactory.newPagesIndex(lookupSourceFactory.getTypes(), expectedPositions);
+        }
 
         index.addPage(page);
 
@@ -316,7 +333,13 @@ public class HashBuilderOperator
             return;
         }
 
-        checkState(index != null, "index is null");
+        if (index == null) {
+            lookupSourceNotNeeded = Optional.of(lookupSourceFactory.lendPartitionLookupSource(partitionIndex, EMPTY_LOOKUP_SOURCE_SUPPLIER));
+
+            state = State.LOOKUP_SOURCE_BUILT;
+            return;
+        }
+
         long outerPositionTrackerSizeInBytes = lookupSourceFactory.getOuterPositionTrackerSizeInBytes(index.getPositionCount());
         ListenableFuture<Void> reserved = localUserMemoryContext.setBytes(index.getEstimatedMemoryRequiredToCreateLookupSource(
                 hashArraySizeSupplier,
@@ -384,5 +407,76 @@ public class HashBuilderOperator
     State getState()
     {
         return state;
+    }
+
+    private static final class EmptyLookupSource
+            implements LookupSource
+    {
+        private static final EmptyLookupSource INSTANCE = new EmptyLookupSource();
+
+        @Override
+        public long getInMemorySizeInBytes()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getJoinPositionCount()
+        {
+            return 0;
+        }
+
+        @Override
+        public long joinPositionWithinPartition(long joinPosition)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void getJoinPosition(int[] positions, Page hashChannelsPage, Page allChannelsPage, long[] rawHashes, long[] result)
+        {
+            for (int position : positions) {
+                result[position] = -1;
+            }
+        }
+
+        @Override
+        public long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage, long rawHash)
+        {
+            return -1;
+        }
+
+        @Override
+        public long getJoinPosition(int position, Page hashChannelsPage, Page allChannelsPage)
+        {
+            return -1;
+        }
+
+        @Override
+        public long getNextJoinPosition(long currentJoinPosition, int probePosition, Page allProbeChannelsPage)
+        {
+            return -1;
+        }
+
+        @Override
+        public void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean isJoinPositionEligible(long currentJoinPosition, int probePosition, Page allProbeChannelsPage)
+        {
+            return true;
+        }
+
+        @Override
+        public boolean isEmpty()
+        {
+            return true;
+        }
+
+        @Override
+        public void close() {}
     }
 }

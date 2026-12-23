@@ -24,6 +24,8 @@ import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.Timestamps;
+import org.joda.time.DateTimeZone;
 
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -44,6 +46,7 @@ import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
@@ -55,6 +58,7 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.Timestamps.roundDiv;
+import static java.lang.Math.addExact;
 import static java.lang.Math.floorMod;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
@@ -68,7 +72,6 @@ public final class DateTimes
                     "( (?:(?<hour>\\d{1,2}):(?<minute>\\d{1,2})(?::(?<second>\\d{1,2})(?:\\.(?<fraction>\\d+))?)?)?" +
                     "\\s*(?<timezone>.+)?)?");
     private static final String TIMESTAMP_FORMATTER_PATTERN = "uuuu-MM-dd HH:mm:ss";
-    private static final DateTimeFormatter TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern(TIMESTAMP_FORMATTER_PATTERN);
 
     /**
      * The fields of a date and time with no time zone, read straight from the bytes.
@@ -404,7 +407,8 @@ public final class DateTimes
      */
     public static String formatTimestamp(int precision, long epochMicros, int picosOfMicro, ZoneId zoneId)
     {
-        return formatTimestamp(precision, epochMicros, picosOfMicro, zoneId, TIMESTAMP_FORMATTER);
+        checkArgument(picosOfMicro >= 0 && picosOfMicro < PICOSECONDS_PER_MICROSECOND, "picosOfMicro is out of range [0, 1_000_000]");
+        return Timestamps.formatTimestampInZone(precision, epochMicros, picosOfMicro, zoneId);
     }
 
     /**
@@ -426,14 +430,7 @@ public final class DateTimes
 
     public static String formatTimestampWithTimeZone(int precision, long epochMillis, int picosOfMilli, ZoneId zoneId)
     {
-        Instant instant = Instant.ofEpochMilli(epochMillis);
-        LocalDateTime dateTime = LocalDateTime.ofInstant(instant, zoneId);
-        long picoFraction = ((long) getMillisOfSecond(epochMillis)) * PICOSECONDS_PER_MILLISECOND + picosOfMilli;
-
-        String zoneIdString = zoneId.getId();
-        StringBuilder builder = new StringBuilder(estimateTimestampFormatLength(precision) + zoneIdString.length() + 1);
-        formatTimestampIntoBuilder(builder, precision, dateTime, picoFraction, TIMESTAMP_FORMATTER);
-        return builder.append(' ').append(zoneIdString).toString();
+        return Timestamps.formatTimestampWithTimeZone(precision, epochMillis, picosOfMilli, zoneId);
     }
 
     private static int estimateTimestampFormatLength(int precision)
@@ -514,7 +511,7 @@ public final class DateTimes
         }
 
         // scale to micros
-        return multiplyExact(epochSecond, MICROSECONDS_PER_SECOND) + rescale(fractionValue, precision, 6);
+        return toEpochMicros(epochSecond, rescale(fractionValue, precision, 6));
     }
 
     private static LongTimestamp parseLongTimestamp(String value)
@@ -752,10 +749,20 @@ public final class DateTimes
         return longTimestamp(dateTime.toEpochSecond(ZoneOffset.UTC), dateTime.getNano() * (long) PICOSECONDS_PER_NANOSECOND);
     }
 
+    /// `epochSecond * MICROSECONDS_PER_SECOND + microsOfSecond`, failing only when the sum overflows.
+    /// In the earliest representable second the product alone is below `Long.MIN_VALUE`.
+    public static long toEpochMicros(long epochSecond, long microsOfSecond)
+    {
+        if (epochSecond < 0) {
+            return addExact(multiplyExact(epochSecond + 1, MICROSECONDS_PER_SECOND), microsOfSecond - MICROSECONDS_PER_SECOND);
+        }
+        return addExact(multiplyExact(epochSecond, MICROSECONDS_PER_SECOND), microsOfSecond);
+    }
+
     public static LongTimestamp longTimestamp(long epochSecond, long fractionInPicos)
     {
         return new LongTimestamp(
-                multiplyExact(epochSecond, MICROSECONDS_PER_SECOND) + fractionInPicos / PICOSECONDS_PER_MICROSECOND,
+                toEpochMicros(epochSecond, fractionInPicos / PICOSECONDS_PER_MICROSECOND),
                 (int) (fractionInPicos % PICOSECONDS_PER_MICROSECOND));
     }
 
@@ -801,6 +808,27 @@ public final class DateTimes
                 .getRules()
                 .getOffset(instant)
                 .getTotalSeconds() / 60;
+    }
+
+    /// Returns the instant at which the wall clock in `zone` shows `localMillis`.
+    /// An ambiguous local time resolves to the earlier instant, like in a `TIMESTAMP WITH TIME ZONE` literal.
+    /// A local time in a gap is shifted forward by the gap length.
+    public static long localMillisToUtc(DateTimeZone zone, long localMillis)
+    {
+        // Similar to DateTimeZone#adjustOffset(instant, false), which detects only overlaps
+        // within 3 hours of the instant. This checks for an offset drop over the past two days,
+        // assuming no zone raises its offset within two days before a drop (see TestDateTimes).
+        long instant = zone.convertLocalToUTC(localMillis, false);
+        if (zone.getOffset(instant - 2 * MILLISECONDS_PER_DAY) <= zone.getOffset(instant)) {
+            return instant;
+        }
+        // previousTransition returns the last millisecond before the transition
+        long transition = zone.previousTransition(instant + 1) + 1;
+        long earlierInstant = localMillis - zone.getOffset(transition - 1);
+        if (earlierInstant < transition) {
+            return earlierInstant;
+        }
+        return instant;
     }
 
     public static boolean isValidOffset(int hour, int minute)

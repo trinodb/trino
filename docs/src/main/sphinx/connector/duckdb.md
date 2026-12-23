@@ -51,6 +51,55 @@ https://duckdb.org/docs/operations_manual/securing_duckdb/overview). Note that
 Trino connects to the database using the JDBC driver and does not use the DuckDB
 CLI.
 
+The connector opens the database with `enable_external_access=false`,
+`allow_community_extensions=false`, `allow_unsigned_extensions=false`,
+`autoload_known_extensions=false`, `autoinstall_known_extensions=false`, and
+`lock_configuration=true`. DuckDB SQL run by the connector therefore cannot
+read or write files on the Trino nodes, attach other databases from files,
+access the network, install or load extensions, or change any DuckDB setting,
+including `threads` and `memory_limit`.
+
+DuckDB options in `connection-url`, such as `;enable_external_access=true`,
+override these settings, and some, such as `temp_directory`, grant access to
+files. `connection-url` can therefore only set the DuckDB options
+`access_mode` and `duckdb.read_only`, which make the connection read-only, and
+`threads` and `memory_limit`, which limit the resources DuckDB uses:
+
+```none
+connection-url=jdbc:duckdb:/data/example.duckdb;access_mode=READ_ONLY;memory_limit=8GB
+```
+
+To allow other DuckDB options in `connection-url`, list them, separated by
+commas, in the `duckdb.connection-url.additional-allowed-options` catalog
+property:
+
+```none
+connection-url=jdbc:duckdb:/data/example.duckdb;preserve_insertion_order=false
+duckdb.connection-url.additional-allowed-options=preserve_insertion_order
+```
+
+:::{warning}
+Only allow options that you have checked. Some DuckDB options let DuckDB SQL
+read or write files on the Trino nodes despite the settings above. For example,
+`temp_directory` makes the files in that directory readable.
+:::
+
+(duckdb-query-passthrough)=
+### Query pass-through
+
+The [`system.execute` procedure](duckdb-procedures) and the [`query` table
+function](duckdb-query-function) pass SQL text directly to DuckDB. All users of
+a catalog share a single DuckDB instance, so this SQL is not isolated between
+users. Both are disabled by default. Set `duckdb.query-passthrough.enabled`
+to `true` in the catalog properties file to enable them:
+
+```none
+duckdb.query-passthrough.enabled=true
+```
+
+When this property is not set, the `query` table function is not registered
+and calls to `system.execute` are denied.
+
 ### Multiple DuckDB servers
 
 The DuckDB connector can only access a single database within
@@ -185,12 +234,16 @@ statements, the connector supports the following features:
 - {doc}`/sql/create-schema`
 - {doc}`/sql/drop-schema`
 
+(duckdb-procedures)=
 ### Procedures
 
 ```{include} jdbc-procedures-flush.fragment
 ```
 ```{include} procedures-execute.fragment
 ```
+
+The `execute` procedure is only available when [query
+pass-through](duckdb-query-passthrough) is enabled.
 
 ### Table functions
 
@@ -205,6 +258,11 @@ requires syntax native to DuckDB, because the full query is pushed down and
 processed in DuckDB. This can be useful for accessing native features which
 are not available in Trino or for improving query performance in situations
 where running a query natively may be faster.
+
+The `query` function is only available when [query
+pass-through](duckdb-query-passthrough) is enabled. The query must be a single
+`SELECT` statement. Statements that DuckDB cannot serialize, such as `PIVOT`
+without an explicit `IN` list, are rejected.
 
 Find details about the SQL support of DuckDB that you can use in the query in
 the [DuckDB SQL Command

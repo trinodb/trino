@@ -63,8 +63,6 @@ import static org.ietf.jgss.GSSName.NT_USER_NAME;
  *   <li>Trino server with Kerberos authentication and constrained delegation support</li>
  *   <li>Pre-configured keytabs and principals for testing</li>
  * </ul>
- * <p>
- * The environment uses a short ticket lifetime (80s) to allow testing of expired credentials.
  */
 public class JdbcKerberosEnvironment
         extends ProductTestEnvironment
@@ -183,11 +181,6 @@ public class JdbcKerberosEnvironment
                 "/etc/trino/catalog/tpch.properties");
 
         container.withCopyToContainer(
-                Transferable.of("connector.name=memory\n"),
-                "/etc/trino/catalog/memory.properties");
-
-        // krb5.conf with short ticket lifetime (80s) for testing expired tickets
-        container.withCopyToContainer(
                 Transferable.of(createInternalKrb5Conf()),
                 "/etc/krb5.conf");
     }
@@ -240,7 +233,6 @@ public class JdbcKerberosEnvironment
                 udp_preference_limit = 1
                 forwardable = true
                 allow_weak_crypto = true
-                ticket_lifetime = 80s
 
                [realms]
                 %s = {
@@ -273,7 +265,6 @@ public class JdbcKerberosEnvironment
                  udp_preference_limit = 1
                  forwardable = true
                  allow_weak_crypto = true
-                 ticket_lifetime = 80s
 
                 [realms]
                  %s = {
@@ -468,15 +459,5 @@ public class JdbcKerberosEnvironment
                 // Ignore cleanup errors
             }
         }
-    }
-
-    public String getKerberosPrincipal()
-    {
-        return KERBEROS_PRINCIPAL;
-    }
-
-    public String getKeytabPath()
-    {
-        return keytabPath != null ? keytabPath.toAbsolutePath().toString() : null;
     }
 }

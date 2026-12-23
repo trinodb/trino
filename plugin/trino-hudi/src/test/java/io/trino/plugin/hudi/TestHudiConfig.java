@@ -16,6 +16,9 @@ package io.trino.plugin.hudi;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -23,6 +26,8 @@ import java.util.Map;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 
 public class TestHudiConfig
@@ -35,7 +40,7 @@ public class TestHudiConfig
                 .setUseParquetColumnNames(true)
                 .setSizeBasedSplitWeightsEnabled(true)
                 .setStandardSplitWeightSize(DataSize.of(128, MEGABYTE))
-                .setMinimumAssignedSplitWeight(0.05)
+                .setMinimumAssignedSplitWeight(Ratio.of(0.05))
                 .setMaxSplitsPerSecond(Integer.MAX_VALUE)
                 .setMaxOutstandingSplits(1000)
                 .setSplitLoaderParallelism(4)
@@ -70,7 +75,7 @@ public class TestHudiConfig
                 .setUseParquetColumnNames(false)
                 .setSizeBasedSplitWeightsEnabled(false)
                 .setStandardSplitWeightSize(DataSize.of(64, MEGABYTE))
-                .setMinimumAssignedSplitWeight(0.1)
+                .setMinimumAssignedSplitWeight(Ratio.of(0.1))
                 .setMaxSplitsPerSecond(100)
                 .setMaxOutstandingSplits(100)
                 .setSplitLoaderParallelism(16)
@@ -81,5 +86,21 @@ public class TestHudiConfig
                 .setMaxSplitSize(DataSize.of(128, MEGABYTE));
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testMinimumAssignedSplitWeightValidation()
+    {
+        assertValidates(new HudiConfig().setMinimumAssignedSplitWeight(Ratio.ONE));
+        assertFailsValidation(
+                new HudiConfig().setMinimumAssignedSplitWeight(Ratio.ZERO),
+                "minimumAssignedSplitWeight",
+                "must be greater than 0",
+                MinRatio.class);
+        assertFailsValidation(
+                new HudiConfig().setMinimumAssignedSplitWeight(Ratio.of(1.1)),
+                "minimumAssignedSplitWeight",
+                "must be less than or equal to 1",
+                MaxRatio.class);
     }
 }

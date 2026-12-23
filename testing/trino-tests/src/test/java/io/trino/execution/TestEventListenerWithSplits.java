@@ -31,10 +31,10 @@ import io.trino.spi.resourcegroups.QueryType;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Optional;
 
@@ -42,9 +42,8 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.execution.TestQueues.createResourceGroupId;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD) // EventsAwaitingQueries is shared mutable state
+@SequentialMethods // EventsAwaitingQueries is shared mutable state
 public class TestEventListenerWithSplits
         extends AbstractTestQueryFramework
 {
@@ -168,6 +167,7 @@ public class TestEventListenerWithSplits
         assertThat(statistics.getCpuTimeDistribution().size() > 0).isTrue();
         assertThat(statistics.getOperatorSummaries().size() > 0).isTrue();
         assertThat(statistics.getOutputBufferUtilization().size() > 0).isTrue();
+        assertThat(statistics.getOutputBufferMetrics()).isNotEmpty().allSatisfy(stage -> assertThat(stage.metrics().getMetrics()).containsKeys("outputBufferFullTime", "outputBufferMemoryBlockedTime"));
     }
 
     @Test

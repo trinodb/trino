@@ -17,12 +17,6 @@ import io.airlift.log.Logger;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
-import it.unimi.dsi.fastutil.ints.Int2IntMap;
-import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
-import it.unimi.dsi.fastutil.longs.Long2IntMap;
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.bytes.BytesUtils;
 import org.apache.parquet.column.Encoding;
@@ -34,9 +28,6 @@ import java.util.Arrays;
 import java.util.function.IntConsumer;
 
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.airlift.slice.SizeOf.sizeOfIntArray;
-import static io.airlift.slice.SizeOf.sizeOfLongArray;
-import static it.unimi.dsi.fastutil.Hash.DEFAULT_LOAD_FACTOR;
 import static it.unimi.dsi.fastutil.HashCommon.arraySize;
 import static it.unimi.dsi.fastutil.HashCommon.mix;
 import static java.lang.Math.toIntExact;
@@ -52,6 +43,7 @@ public abstract class DictionaryValuesWriter
         extends ValuesWriter
 {
     private static final Logger LOG = Logger.get(DictionaryValuesWriter.class);
+    private static final float FILL_RATIO = 0.75f;
 
     /* max entries allowed for the dictionary will fail over to plain encoding if reached */
     private static final int MAX_DICTIONARY_ENTRIES = Integer.MAX_VALUE - 1;
@@ -251,6 +243,15 @@ public abstract class DictionaryValuesWriter
                 prefix);
     }
 
+    private static int calculateMaxFill(int hashSize)
+    {
+        int maxFill = (int) Math.ceil(hashSize * FILL_RATIO);
+        if (maxFill == hashSize) {
+            maxFill--;
+        }
+        return maxFill;
+    }
+
     private static final class RunLengthEncodingConsumer
             implements DictionaryIndexBuffer.SegmentConsumer
     {
@@ -298,7 +299,6 @@ public abstract class DictionaryValuesWriter
     public static class PlainBinaryDictionaryValuesWriter
             extends DictionaryValuesWriter
     {
-        private static final float FILL_RATIO = 0.75f;
         // storage is allocated lazily on the first written value; unused writers hold only object headers
         private static final int INITIAL_ENTRIES = 1024;
         private static final int INITIAL_DICTIONARY_BYTES = 64;
@@ -492,15 +492,6 @@ public abstract class DictionaryValuesWriter
             // fall back to plain encoding using the id-ordered dictionary values
             forEachEncodedValue(id -> writer.writeBytes(entry(id)));
         }
-
-        private static int calculateMaxFill(int hashSize)
-        {
-            int maxFill = (int) Math.ceil(hashSize * FILL_RATIO);
-            if (maxFill == hashSize) {
-                maxFill--;
-            }
-            return maxFill;
-        }
     }
 
     public static class PlainFixedLenArrayDictionaryValuesWriter
@@ -536,125 +527,264 @@ public abstract class DictionaryValuesWriter
         }
     }
 
-    public static class PlainLongDictionaryValuesWriter
+    private abstract static class LongBitsDictionaryValuesWriter
             extends DictionaryValuesWriter
     {
-        /* type specific dictionary content */
-        private Long2IntMap longDictionaryContent = new Long2IntOpenHashMap();
-        // dictionary values in id order, id equals list index
-        private LongArrayList dictionaryValues = new LongArrayList();
+        // storage is allocated lazily on the first written value; unused writers hold only object headers
+        private static final int INITIAL_ENTRIES = 16;
 
+        // distinct 64-bit values in id order; null until the first value is written
+        protected long[] dictionaryValues;
+        // open-addressing table; each occupied slot stores id + 1, and 0 marks an empty slot
+        private int[] table;
+        private int hashMask;
+        private int maxFill;
+        private int dictionarySize;
+
+        protected LongBitsDictionaryValuesWriter(
+                int maxDictionaryByteSize,
+                Encoding encodingForDataPage,
+                Encoding encodingForDictionaryPage)
+        {
+            super(maxDictionaryByteSize, encodingForDataPage, encodingForDictionaryPage);
+        }
+
+        protected final void writeLongBitsValue(long value)
+        {
+            addEncodedValue(putIfAbsent(value));
+        }
+
+        private int putIfAbsent(long value)
+        {
+            if (table == null) {
+                allocateStorage();
+            }
+            int[] table = this.table;
+            long[] dictionaryValues = this.dictionaryValues;
+            int hashMask = this.hashMask;
+            int slot = (int) mix(value) & hashMask;
+            while (true) {
+                int entry = table[slot];
+                if (entry == 0) {
+                    int id = dictionarySize;
+                    dictionaryValues[id] = value;
+                    table[slot] = id + 1;
+                    dictionarySize = id + 1;
+                    dictionaryByteSize = (long) dictionarySize * Long.BYTES;
+                    if (dictionarySize >= maxFill) {
+                        // -1 so arraySize rounds to the next power of two, doubling the table rather than quadrupling it
+                        rehash(maxFill * 2 - 1);
+                    }
+                    return id;
+                }
+                if (dictionaryValues[entry - 1] == value) {
+                    return entry - 1;
+                }
+                slot = (slot + 1) & hashMask;
+            }
+        }
+
+        private void allocateStorage()
+        {
+            int hashSize = arraySize(INITIAL_ENTRIES, FILL_RATIO);
+            this.hashMask = hashSize - 1;
+            this.maxFill = calculateMaxFill(hashSize);
+            this.table = new int[hashSize];
+            this.dictionaryValues = new long[maxFill];
+        }
+
+        private void rehash(int newSize)
+        {
+            int newHashSize = arraySize(newSize + 1, FILL_RATIO);
+            hashMask = newHashSize - 1;
+            maxFill = calculateMaxFill(newHashSize);
+            dictionaryValues = Arrays.copyOf(dictionaryValues, maxFill);
+            int[] newTable = new int[newHashSize];
+            for (int id = 0; id < dictionarySize; id++) {
+                int slot = (int) mix(dictionaryValues[id]) & hashMask;
+                while (newTable[slot] != 0) {
+                    slot = (slot + 1) & hashMask;
+                }
+                newTable[slot] = id + 1;
+            }
+            table = newTable;
+        }
+
+        @Override
+        public DictionaryPage toDictPageAndClose()
+        {
+            if (lastUsedDictionarySize > 0) {
+                // return a dictionary only if we actually used it (for doubles, PLAIN encoding is raw little-endian bits)
+                DynamicSliceOutput dictionaryOutput = new DynamicSliceOutput(lastUsedDictionaryByteSize);
+                dictionaryOutput.writeLongs(dictionaryValues, 0, lastUsedDictionarySize);
+                return dictPage(toBytesInput(dictionaryOutput.slice()));
+            }
+            return null;
+        }
+
+        @Override
+        public int getDictionarySize()
+        {
+            return dictionarySize;
+        }
+
+        @Override
+        protected long getDictionaryAllocatedSize()
+        {
+            return sizeOf(table) + sizeOf(dictionaryValues);
+        }
+
+        @Override
+        protected void clearDictionaryContent()
+        {
+            // release grown buffers; allocateStorage reallocates lazily on the next written value
+            table = null;
+            dictionaryValues = null;
+            dictionarySize = 0;
+        }
+    }
+
+    public static class PlainLongDictionaryValuesWriter
+            extends LongBitsDictionaryValuesWriter
+    {
         public PlainLongDictionaryValuesWriter(
                 int maxDictionaryByteSize,
                 Encoding encodingForDataPage,
                 Encoding encodingForDictionaryPage)
         {
             super(maxDictionaryByteSize, encodingForDataPage, encodingForDictionaryPage);
-            longDictionaryContent.defaultReturnValue(-1);
         }
 
         @Override
         public void writeLong(long v)
         {
-            int id = longDictionaryContent.get(v);
-            if (id == -1) {
-                id = dictionaryValues.size();
-                longDictionaryContent.put(v, id);
-                dictionaryValues.add(v);
-                dictionaryByteSize += 8;
-            }
-            addEncodedValue(id);
-        }
-
-        @Override
-        public DictionaryPage toDictPageAndClose()
-        {
-            if (lastUsedDictionarySize > 0) {
-                // return a dictionary only if we actually used it
-                PlainValuesWriter dictionaryEncoder = new PlainValuesWriter(lastUsedDictionaryByteSize);
-                // write only the part of the dict that we used
-                for (int i = 0; i < lastUsedDictionarySize; i++) {
-                    dictionaryEncoder.writeLong(dictionaryValues.getLong(i));
-                }
-                return dictPage(dictionaryEncoder.getBytes());
-            }
-            return null;
-        }
-
-        @Override
-        public int getDictionarySize()
-        {
-            return longDictionaryContent.size();
-        }
-
-        @Override
-        protected long getDictionaryAllocatedSize()
-        {
-            // estimated open-hash map key/value arrays plus the id-ordered value list backing
-            int slots = arraySize(longDictionaryContent.size(), DEFAULT_LOAD_FACTOR) + 1;
-            return sizeOfLongArray(slots) + sizeOfIntArray(slots) + sizeOf(dictionaryValues.elements());
-        }
-
-        @Override
-        protected void clearDictionaryContent()
-        {
-            // recreate rather than clear so the grown key/value arrays are released, not retained
-            longDictionaryContent = new Long2IntOpenHashMap();
-            longDictionaryContent.defaultReturnValue(-1);
-            dictionaryValues = new LongArrayList();
+            writeLongBitsValue(v);
         }
 
         @Override
         public void fallBackDictionaryEncodedData(ValuesWriter writer)
         {
             // fall back to plain encoding using the id-ordered dictionary values
-            forEachEncodedValue(id -> writer.writeLong(dictionaryValues.getLong(id)));
+            forEachEncodedValue(id -> writer.writeLong(dictionaryValues[id]));
         }
     }
 
     public static class PlainDoubleDictionaryValuesWriter
-            extends DictionaryValuesWriter
+            extends LongBitsDictionaryValuesWriter
     {
-        /* type specific dictionary content */
-        private Long2IntMap doubleDictionaryContent = new Long2IntOpenHashMap();
-        // dictionary values (raw long bits) in id order, id equals list index
-        private LongArrayList dictionaryValues = new LongArrayList();
-
         public PlainDoubleDictionaryValuesWriter(
                 int maxDictionaryByteSize,
                 Encoding encodingForDataPage,
                 Encoding encodingForDictionaryPage)
         {
             super(maxDictionaryByteSize, encodingForDataPage, encodingForDictionaryPage);
-            doubleDictionaryContent.defaultReturnValue(-1);
         }
 
         @Override
         public void writeDouble(double v)
         {
-            long bits = Double.doubleToRawLongBits(v);
-            int id = doubleDictionaryContent.get(bits);
-            if (id == -1) {
-                id = dictionaryValues.size();
-                doubleDictionaryContent.put(bits, id);
-                dictionaryValues.add(bits);
-                dictionaryByteSize += 8;
+            writeLongBitsValue(Double.doubleToRawLongBits(v));
+        }
+
+        @Override
+        public void fallBackDictionaryEncodedData(ValuesWriter writer)
+        {
+            // fall back to plain encoding using the id-ordered dictionary values
+            forEachEncodedValue(id -> writer.writeDouble(Double.longBitsToDouble(dictionaryValues[id])));
+        }
+    }
+
+    private abstract static class IntBitsDictionaryValuesWriter
+            extends DictionaryValuesWriter
+    {
+        // storage is allocated lazily on the first written value; unused writers hold only object headers
+        private static final int INITIAL_ENTRIES = 16;
+
+        // distinct 32-bit values in id order; null until the first value is written
+        protected int[] dictionaryValues;
+        // open-addressing table; each occupied slot stores id + 1, and 0 marks an empty slot
+        private int[] table;
+        private int hashMask;
+        private int maxFill;
+        private int dictionarySize;
+
+        protected IntBitsDictionaryValuesWriter(
+                int maxDictionaryByteSize,
+                Encoding encodingForDataPage,
+                Encoding encodingForDictionaryPage)
+        {
+            super(maxDictionaryByteSize, encodingForDataPage, encodingForDictionaryPage);
+        }
+
+        protected final void writeIntBitsValue(int value)
+        {
+            addEncodedValue(putIfAbsent(value));
+        }
+
+        private int putIfAbsent(int value)
+        {
+            if (table == null) {
+                allocateStorage();
             }
-            addEncodedValue(id);
+            int[] table = this.table;
+            int[] dictionaryValues = this.dictionaryValues;
+            int hashMask = this.hashMask;
+            int slot = mix(value) & hashMask;
+            while (true) {
+                int entry = table[slot];
+                if (entry == 0) {
+                    int id = dictionarySize;
+                    dictionaryValues[id] = value;
+                    table[slot] = id + 1;
+                    dictionarySize = id + 1;
+                    dictionaryByteSize = (long) dictionarySize * Integer.BYTES;
+                    if (dictionarySize >= maxFill) {
+                        // -1 so arraySize rounds to the next power of two, doubling the table rather than quadrupling it
+                        rehash(maxFill * 2 - 1);
+                    }
+                    return id;
+                }
+                if (dictionaryValues[entry - 1] == value) {
+                    return entry - 1;
+                }
+                slot = (slot + 1) & hashMask;
+            }
+        }
+
+        private void allocateStorage()
+        {
+            int hashSize = arraySize(INITIAL_ENTRIES, FILL_RATIO);
+            this.hashMask = hashSize - 1;
+            this.maxFill = calculateMaxFill(hashSize);
+            this.table = new int[hashSize];
+            this.dictionaryValues = new int[maxFill];
+        }
+
+        private void rehash(int newSize)
+        {
+            int newHashSize = arraySize(newSize + 1, FILL_RATIO);
+            hashMask = newHashSize - 1;
+            maxFill = calculateMaxFill(newHashSize);
+            dictionaryValues = Arrays.copyOf(dictionaryValues, maxFill);
+            int[] newTable = new int[newHashSize];
+            for (int id = 0; id < dictionarySize; id++) {
+                int slot = mix(dictionaryValues[id]) & hashMask;
+                while (newTable[slot] != 0) {
+                    slot = (slot + 1) & hashMask;
+                }
+                newTable[slot] = id + 1;
+            }
+            table = newTable;
         }
 
         @Override
         public DictionaryPage toDictPageAndClose()
         {
             if (lastUsedDictionarySize > 0) {
-                // return a dictionary only if we actually used it
-                PlainValuesWriter dictionaryEncoder = new PlainValuesWriter(lastUsedDictionaryByteSize);
-                // write only the part of the dict that we used
-                for (int i = 0; i < lastUsedDictionarySize; i++) {
-                    // PLAIN encoding of a double is its raw little-endian bits
-                    dictionaryEncoder.writeLong(dictionaryValues.getLong(i));
-                }
-                return dictPage(dictionaryEncoder.getBytes());
+                // return a dictionary only if we actually used it (for floats, PLAIN encoding is raw little-endian bits)
+                DynamicSliceOutput dictionaryOutput = new DynamicSliceOutput(lastUsedDictionaryByteSize);
+                dictionaryOutput.writeInts(dictionaryValues, 0, lastUsedDictionarySize);
+                return dictPage(toBytesInput(dictionaryOutput.slice()));
             }
             return null;
         }
@@ -662,185 +792,72 @@ public abstract class DictionaryValuesWriter
         @Override
         public int getDictionarySize()
         {
-            return doubleDictionaryContent.size();
+            return dictionarySize;
         }
 
         @Override
         protected long getDictionaryAllocatedSize()
         {
-            // estimated open-hash map key/value arrays plus the id-ordered value list backing
-            int slots = arraySize(doubleDictionaryContent.size(), DEFAULT_LOAD_FACTOR) + 1;
-            return sizeOfLongArray(slots) + sizeOfIntArray(slots) + sizeOf(dictionaryValues.elements());
+            return sizeOf(table) + sizeOf(dictionaryValues);
         }
 
         @Override
         protected void clearDictionaryContent()
         {
-            // recreate rather than clear so the grown key/value arrays are released, not retained
-            doubleDictionaryContent = new Long2IntOpenHashMap();
-            doubleDictionaryContent.defaultReturnValue(-1);
-            dictionaryValues = new LongArrayList();
-        }
-
-        @Override
-        public void fallBackDictionaryEncodedData(ValuesWriter writer)
-        {
-            // fall back to plain encoding using the id-ordered dictionary values
-            forEachEncodedValue(id -> writer.writeDouble(Double.longBitsToDouble(dictionaryValues.getLong(id))));
+            // release grown buffers; allocateStorage reallocates lazily on the next written value
+            table = null;
+            dictionaryValues = null;
+            dictionarySize = 0;
         }
     }
 
     public static class PlainIntegerDictionaryValuesWriter
-            extends DictionaryValuesWriter
+            extends IntBitsDictionaryValuesWriter
     {
-        /* type specific dictionary content */
-        private Int2IntMap intDictionaryContent = new Int2IntOpenHashMap();
-        // dictionary values in id order, id equals list index
-        private IntArrayList dictionaryValues = new IntArrayList();
-
         public PlainIntegerDictionaryValuesWriter(
                 int maxDictionaryByteSize,
                 Encoding encodingForDataPage,
                 Encoding encodingForDictionaryPage)
         {
             super(maxDictionaryByteSize, encodingForDataPage, encodingForDictionaryPage);
-            intDictionaryContent.defaultReturnValue(-1);
         }
 
         @Override
         public void writeInteger(int v)
         {
-            int id = intDictionaryContent.get(v);
-            if (id == -1) {
-                id = dictionaryValues.size();
-                intDictionaryContent.put(v, id);
-                dictionaryValues.add(v);
-                dictionaryByteSize += 4;
-            }
-            addEncodedValue(id);
-        }
-
-        @Override
-        public DictionaryPage toDictPageAndClose()
-        {
-            if (lastUsedDictionarySize > 0) {
-                // return a dictionary only if we actually used it
-                PlainValuesWriter dictionaryEncoder = new PlainValuesWriter(lastUsedDictionaryByteSize);
-                // write only the part of the dict that we used
-                for (int i = 0; i < lastUsedDictionarySize; i++) {
-                    dictionaryEncoder.writeInteger(dictionaryValues.getInt(i));
-                }
-                return dictPage(dictionaryEncoder.getBytes());
-            }
-            return null;
-        }
-
-        @Override
-        public int getDictionarySize()
-        {
-            return intDictionaryContent.size();
-        }
-
-        @Override
-        protected long getDictionaryAllocatedSize()
-        {
-            // estimated open-hash map key/value arrays plus the id-ordered value list backing
-            int slots = arraySize(intDictionaryContent.size(), DEFAULT_LOAD_FACTOR) + 1;
-            return sizeOfIntArray(slots) * 2L + sizeOf(dictionaryValues.elements());
-        }
-
-        @Override
-        protected void clearDictionaryContent()
-        {
-            // recreate rather than clear so the grown key/value arrays are released, not retained
-            intDictionaryContent = new Int2IntOpenHashMap();
-            intDictionaryContent.defaultReturnValue(-1);
-            dictionaryValues = new IntArrayList();
+            writeIntBitsValue(v);
         }
 
         @Override
         public void fallBackDictionaryEncodedData(ValuesWriter writer)
         {
             // fall back to plain encoding using the id-ordered dictionary values
-            forEachEncodedValue(id -> writer.writeInteger(dictionaryValues.getInt(id)));
+            forEachEncodedValue(id -> writer.writeInteger(dictionaryValues[id]));
         }
     }
 
     public static class PlainFloatDictionaryValuesWriter
-            extends DictionaryValuesWriter
+            extends IntBitsDictionaryValuesWriter
     {
-        /* type specific dictionary content */
-        private Int2IntMap floatDictionaryContent = new Int2IntOpenHashMap();
-        // dictionary values (raw int bits) in id order, id equals list index
-        private IntArrayList dictionaryValues = new IntArrayList();
-
         public PlainFloatDictionaryValuesWriter(
                 int maxDictionaryByteSize,
                 Encoding encodingForDataPage,
                 Encoding encodingForDictionaryPage)
         {
             super(maxDictionaryByteSize, encodingForDataPage, encodingForDictionaryPage);
-            floatDictionaryContent.defaultReturnValue(-1);
         }
 
         @Override
         public void writeFloat(float v)
         {
-            int bits = Float.floatToRawIntBits(v);
-            int id = floatDictionaryContent.get(bits);
-            if (id == -1) {
-                id = dictionaryValues.size();
-                floatDictionaryContent.put(bits, id);
-                dictionaryValues.add(bits);
-                dictionaryByteSize += 4;
-            }
-            addEncodedValue(id);
-        }
-
-        @Override
-        public DictionaryPage toDictPageAndClose()
-        {
-            if (lastUsedDictionarySize > 0) {
-                // return a dictionary only if we actually used it
-                PlainValuesWriter dictionaryEncoder = new PlainValuesWriter(lastUsedDictionaryByteSize);
-                // write only the part of the dict that we used
-                for (int i = 0; i < lastUsedDictionarySize; i++) {
-                    // PLAIN encoding of a float is its raw little-endian bits
-                    dictionaryEncoder.writeInteger(dictionaryValues.getInt(i));
-                }
-                return dictPage(dictionaryEncoder.getBytes());
-            }
-            return null;
-        }
-
-        @Override
-        public int getDictionarySize()
-        {
-            return floatDictionaryContent.size();
-        }
-
-        @Override
-        protected long getDictionaryAllocatedSize()
-        {
-            // estimated open-hash map key/value arrays plus the id-ordered value list backing
-            int slots = arraySize(floatDictionaryContent.size(), DEFAULT_LOAD_FACTOR) + 1;
-            return sizeOfIntArray(slots) * 2L + sizeOf(dictionaryValues.elements());
-        }
-
-        @Override
-        protected void clearDictionaryContent()
-        {
-            // recreate rather than clear so the grown key/value arrays are released, not retained
-            floatDictionaryContent = new Int2IntOpenHashMap();
-            floatDictionaryContent.defaultReturnValue(-1);
-            dictionaryValues = new IntArrayList();
+            writeIntBitsValue(Float.floatToRawIntBits(v));
         }
 
         @Override
         public void fallBackDictionaryEncodedData(ValuesWriter writer)
         {
             // fall back to plain encoding using the id-ordered dictionary values
-            forEachEncodedValue(id -> writer.writeFloat(Float.intBitsToFloat(dictionaryValues.getInt(id))));
+            forEachEncodedValue(id -> writer.writeFloat(Float.intBitsToFloat(dictionaryValues[id])));
         }
     }
 }

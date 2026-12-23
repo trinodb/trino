@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestOperatorStats
 {
     private static final TableFinishInfo NON_MERGEABLE_INFO = new TableFinishInfo(Optional.empty(), new Duration(1, SECONDS), new Duration(1, SECONDS));
-    private static final PartitionedOutputInfo MERGEABLE_INFO = new PartitionedOutputInfo(1024);
+    private static final PartitionedOutputInfo MERGEABLE_INFO = new PartitionedOutputInfo(1024, 256, 512);
 
     public static final OperatorStats EXPECTED = new OperatorStats(
             0,
@@ -141,6 +141,11 @@ public class TestOperatorStats
         OperatorStats actual = codec.fromJson(json);
 
         assertExpectedOperatorStats(actual);
+
+        PartitionedOutputInfo mergeableInfo = (PartitionedOutputInfo) codec.fromJson(codec.toJson(MERGEABLE)).getInfo();
+        assertThat(mergeableInfo.getOutputBufferPeakMemoryUsage()).isEqualTo(MERGEABLE_INFO.getOutputBufferPeakMemoryUsage());
+        assertThat(mergeableInfo.getPagePartitionersMemoryUsage()).isEqualTo(MERGEABLE_INFO.getPagePartitionersMemoryUsage());
+        assertThat(mergeableInfo.getPagePartitionersPeakMemoryUsage()).isEqualTo(MERGEABLE_INFO.getPagePartitionersPeakMemoryUsage());
     }
 
     public static void assertExpectedOperatorStats(OperatorStats actual)
@@ -241,7 +246,7 @@ public class TestOperatorStats
     @Test
     public void testAddMergeable()
     {
-        OperatorStats actual = MERGEABLE.add(ImmutableList.of(MERGEABLE, MERGEABLE));
+        OperatorStats actual = MERGEABLE.add(ImmutableList.of(MERGEABLE, MERGEABLE.withInfo(new PartitionedOutputInfo(2048, 256, 4096))));
 
         assertThat(actual.getStageId()).isEqualTo(0);
         assertThat(actual.getOperatorId()).isEqualTo(41);
@@ -284,6 +289,10 @@ public class TestOperatorStats
         assertThat(actual.getPeakRevocableMemoryReservation()).isEqualTo(DataSize.ofBytes(24));
         assertThat(actual.getSpilledDataSize()).isEqualTo(DataSize.ofBytes(3 * 26));
         assertThat(actual.getInfo().getClass()).isEqualTo(PartitionedOutputInfo.class);
-        assertThat(((PartitionedOutputInfo) actual.getInfo()).getOutputBufferPeakMemoryUsage()).isEqualTo(MERGEABLE_INFO.getOutputBufferPeakMemoryUsage());
+        PartitionedOutputInfo info = (PartitionedOutputInfo) actual.getInfo();
+        assertThat(info.getOutputBufferPeakMemoryUsage()).isEqualTo(2048);
+        // the tasks use their page partitioners at the same time, but reach their peaks at different times
+        assertThat(info.getPagePartitionersMemoryUsage()).isEqualTo(3 * 256);
+        assertThat(info.getPagePartitionersPeakMemoryUsage()).isEqualTo(4096);
     }
 }

@@ -72,7 +72,8 @@ final class CastPreimages
         }
     }
 
-    /// An exact ordered preimage, possibly empty. An absent projection instead means unsupported.
+    /// The input range for one boundary, possibly empty. An absent projection instead means unsupported.
+    /// [#orderedRanges] labels the result exact, so a caller whose ranges are supersets relabels it.
     record RangeProjection(Optional<Range> range)
     {
         static RangeProjection of(Range range)

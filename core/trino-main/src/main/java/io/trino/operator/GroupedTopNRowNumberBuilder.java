@@ -34,7 +34,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
 
 /**
- * This class finds the top N rows defined by {@param comparator} for each group specified by {@param groupByHash}.
+ * This class finds the top N rows defined by {@code ordering} for each group specified by {@code groupByHash}.
  */
 public class GroupedTopNRowNumberBuilder
         implements GroupedTopNBuilder
@@ -42,30 +42,34 @@ public class GroupedTopNRowNumberBuilder
     private static final long INSTANCE_SIZE = instanceSize(GroupedTopNRowNumberBuilder.class);
 
     private final List<Type> sourceTypes;
+    private final PageWithPositionComparator comparator;
     private final boolean produceRowNumber;
     private final int[] groupByChannels;
     @Nullable
     private GroupByHash groupByHash; // null after output starts
     private final RowReferencePageManager pageManager = new RowReferencePageManager();
     private final GroupedTopNRowNumberAccumulator groupedTopNRowNumberAccumulator;
-    private final PageWithPositionComparator comparator;
+    private final PageSortKeyPrefixBuffer prefixBuffer;
+    private long outputBufferSize;
 
     public GroupedTopNRowNumberBuilder(
             List<Type> sourceTypes,
-            PageWithPositionComparator comparator,
+            PageOrdering ordering,
             int topN,
             boolean produceRowNumber,
             int[] groupByChannels,
             GroupByHash groupByHash)
     {
         this.sourceTypes = requireNonNull(sourceTypes, "sourceTypes is null");
+        requireNonNull(ordering, "ordering is null");
+        this.comparator = ordering.getComparator();
         checkArgument(topN > 0, "topN must be > 0");
         this.produceRowNumber = produceRowNumber;
         this.groupByChannels = groupByChannels;
         this.groupByHash = requireNonNull(groupByHash, "groupByHash is null");
+        this.prefixBuffer = new PageSortKeyPrefixBuffer(ordering);
 
-        this.comparator = requireNonNull(comparator, "comparator is null");
-        groupedTopNRowNumberAccumulator = new GroupedTopNRowNumberAccumulator(
+        this.groupedTopNRowNumberAccumulator = new GroupedTopNRowNumberAccumulator(
                 (leftRowId, rightRowId) -> {
                     Page leftPage = pageManager.getPage(leftRowId);
                     int leftPosition = pageManager.getPosition(leftRowId);
@@ -74,7 +78,9 @@ public class GroupedTopNRowNumberBuilder
                     return comparator.compareTo(leftPage, leftPosition, rightPage, rightPosition);
                 },
                 topN,
-                pageManager::dereference);
+                pageManager::dereference,
+                prefixBuffer.isEnabled(),
+                ordering.sortKeyPrefixDecidesTies());
     }
 
     @Override
@@ -108,12 +114,16 @@ public class GroupedTopNRowNumberBuilder
         return INSTANCE_SIZE
                 + (groupByHash == null ? 0L : groupByHash.getEstimatedSize())
                 + pageManager.sizeOf()
+                + prefixBuffer.sizeOf()
+                + outputBufferSize
                 + groupedTopNRowNumberAccumulator.sizeOf();
     }
 
     private void processPage(Page newPage, int groupCount, int[] groupIds)
     {
-        int firstPositionToAdd = groupedTopNRowNumberAccumulator.findFirstPositionToAdd(newPage, groupCount, groupIds, comparator, pageManager);
+        long[] prefixes = prefixBuffer.fill(newPage, groupedTopNRowNumberAccumulator::disableSortKeyPrefixes);
+
+        int firstPositionToAdd = groupedTopNRowNumberAccumulator.findFirstPositionToAdd(newPage, groupCount, groupIds, comparator, pageManager, prefixes);
         if (firstPositionToAdd < 0) {
             return;
         }
@@ -122,7 +132,7 @@ public class GroupedTopNRowNumberBuilder
             for (int position = firstPositionToAdd; position < newPage.getPositionCount(); position++) {
                 int groupId = groupIds[position];
                 loadCursor.advance();
-                groupedTopNRowNumberAccumulator.add(groupId, loadCursor);
+                groupedTopNRowNumberAccumulator.add(groupId, loadCursor, prefixes == null ? 0 : prefixes[position]);
             }
             verify(!loadCursor.advance());
         }
@@ -155,19 +165,21 @@ public class GroupedTopNRowNumberBuilder
                 sourceTypesBuilders.add(BIGINT);
             }
             pageBuilder = new PageBuilder(sourceTypesBuilders.build());
+            outputBufferSize = bufferSize();
+        }
+
+        private long bufferSize()
+        {
+            return pageBuilder.getRetainedSizeInBytes() + rowIdOutput.sizeOf();
         }
 
         @Override
         protected Page computeNext()
         {
-            pageBuilder.reset();
             while (!pageBuilder.isFull()) {
                 while (currentIndexInGroup >= currentGroupSize) {
                     if (currentGroupId + 1 >= groupIdCount) {
-                        if (pageBuilder.isEmpty()) {
-                            return endOfData();
-                        }
-                        return pageBuilder.build();
+                        return buildPage();
                     }
                     currentGroupId++;
                     currentGroupSize = groupedTopNRowNumberAccumulator.drainTo(currentGroupId, rowIdOutput);
@@ -191,10 +203,20 @@ public class GroupedTopNRowNumberBuilder
                 pageManager.dereference(rowId);
             }
 
+            return buildPage();
+        }
+
+        private Page buildPage()
+        {
             if (pageBuilder.isEmpty()) {
+                outputBufferSize = 0;
                 return endOfData();
             }
-            return pageBuilder.build();
+            Page page = pageBuilder.build();
+            // Reset before measuring so the estimate does not count the page the caller now owns
+            pageBuilder.reset();
+            outputBufferSize = bufferSize();
+            return page;
         }
     }
 }

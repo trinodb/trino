@@ -30,6 +30,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -48,7 +49,6 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
@@ -76,14 +76,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.joda.time.DateTimeZone.UTC;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 /**
  * Unit‑tests exercising Trino’s PME path.
  */
 // ExampleParquetWriter is not thread-safe
 @TestInstance(PER_CLASS)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public final class TestParquetEncryption
 {
     private static final ColumnPath AGE_PATH = ColumnPath.fromDotString("age");
@@ -927,7 +926,7 @@ public final class TestParquetEncryption
                 newSimpleAggregatedMemoryContext(),
                 ParquetReaderOptions.builder().build(),
                 RuntimeException::new,
-                Optional.of(predicate),
+                ImmutableList.of(predicate),
                 Optional.empty(),
                 metadata.getDecryptionContext())) {
             List<Integer> out = new ArrayList<>();
@@ -1010,7 +1009,7 @@ public final class TestParquetEncryption
                 newSimpleAggregatedMemoryContext(),
                 ParquetReaderOptions.builder().build(),
                 RuntimeException::new,
-                Optional.of(predicate),
+                ImmutableList.of(predicate),
                 Optional.empty(),
                 metadata.getDecryptionContext())) {
             List<Integer> ages = new ArrayList<>();

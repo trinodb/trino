@@ -23,10 +23,7 @@ import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorPlugin;
-import io.trino.cost.StatsAndCosts;
 import io.trino.execution.QueryInfo;
-import io.trino.metadata.FunctionManager;
-import io.trino.metadata.Metadata;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.plugin.base.metrics.DistributionSnapshot;
 import io.trino.plugin.base.metrics.LongCount;
@@ -36,7 +33,6 @@ import io.trino.spi.connector.MaterializedViewFreshness;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.security.Identity;
 import io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
-import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.FilterNode;
@@ -64,6 +60,7 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -87,9 +84,11 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.trino.SystemSessionProperties.IGNORE_STATS_CALCULATOR_FAILURES;
+import static io.trino.SystemSessionProperties.ITERATIVE_OPTIMIZER_TIMEOUT;
 import static io.trino.SystemSessionProperties.LEGACY_VARCHAR_TO_CHAR_COERCION;
 import static io.trino.connector.informationschema.InformationSchemaTable.INFORMATION_SCHEMA;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
@@ -104,8 +103,6 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
-import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
-import static io.trino.sql.planner.planprinter.PlanPrinter.textLogicalPlan;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.QueryAssertions.assertContains;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
@@ -146,6 +143,7 @@ import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_DROP_FIELD_IN_A
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_DROP_NOT_NULL_CONSTRAINT;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_DROP_SCHEMA_CASCADE;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_INSERT;
+import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_JOIN_PUSHDOWN;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_LIMIT_PUSHDOWN;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_MAP_TYPE;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_MATERIALIZED_VIEW_FRESHNESS_FROM_BASE_TABLES;
@@ -428,6 +426,26 @@ public abstract class BaseConnectorTest
             assertQuery(
                     "SELECT k, v FROM " + table.getName() + " WHERE v = CAST('x ' AS char(2))",
                     "VALUES (4, 'x')");
+        }
+    }
+
+    @Test
+    public void testDerivedConstraintAboveCompactionThreshold()
+    {
+        skipTestUnless(hasBehavior(SUPPORTS_CREATE_TABLE) && hasBehavior(SUPPORTS_INSERT));
+
+        String evenValues = IntStream.rangeClosed(1, 1001)
+                .mapToObj(value -> String.valueOf(2 * value))
+                .collect(joining(", "));
+        Session session = Session.builder(getSession())
+                .setSystemProperty(ITERATIVE_OPTIMIZER_TIMEOUT, "10s")
+                .build();
+        try (TestTable table = newTrinoTable("test_derived_constraint_compaction", "(a integer)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1), (2), (5), (10)", 4);
+            assertQuery(
+                    session,
+                    "SELECT a FROM (SELECT a, CAST(a AS bigint) AS e FROM " + table.getName() + " WHERE a IN (" + evenValues + ")) WHERE e = 2 OR e BETWEEN 4 AND 2002",
+                    "VALUES 2, 10");
         }
     }
 
@@ -5576,6 +5594,7 @@ public abstract class BaseConnectorTest
     public void testVarcharPushdownCorrectness()
     {
         assertSelectPushdownCorrectness(
+                getSession(),
                 () -> newTrinoTable("test_varchar_pushdown_correctness", "(k integer, v varchar(10))"),
                 "varchar(10)",
                 varcharPushdownValues(),
@@ -5586,6 +5605,7 @@ public abstract class BaseConnectorTest
     public void testCharPushdownCorrectness()
     {
         assertSelectPushdownCorrectness(
+                getSession(),
                 () -> newTrinoTable("test_char_pushdown_correctness", "(k integer, v char(10))"),
                 "char(10)",
                 charPushdownValues(),
@@ -5596,6 +5616,7 @@ public abstract class BaseConnectorTest
     public void testDeleteWithVarcharPushdownCorrectness()
     {
         assertDeletePushdownCorrectness(
+                getSession(),
                 () -> createTestTableForWrites("test_delete_varchar_pushdown_correctness", "(k integer, v varchar(10))", "k"),
                 varcharPushdownValues(),
                 varcharPushdownPredicates());
@@ -5605,81 +5626,134 @@ public abstract class BaseConnectorTest
     public void testDeleteWithCharPushdownCorrectness()
     {
         assertDeletePushdownCorrectness(
+                getSession(),
                 () -> createTestTableForWrites("test_delete_char_pushdown_correctness", "(k integer, v char(10))", "k"),
                 charPushdownValues(),
                 charPushdownPredicates());
     }
 
-    private void assertSelectPushdownCorrectness(Supplier<TestTable> tableFactory, String type, List<String> values, List<String> predicates)
+    protected void assertSelectPushdownCorrectness(Session session, Supplier<TestTable> tableFactory, String type, List<String> values, List<String> predicates)
     {
         skipTestUnless(hasBehavior(SUPPORTS_CREATE_TABLE) && hasBehavior(SUPPORTS_INSERT));
 
         try (TestTable table = tableFactory.get()) {
-            insertMissingRows(table.getName(), values);
+            insertAllRows(table.getName(), values);
+            String countIfProjections = predicates.stream()
+                    .map("count_if(%s)"::formatted)
+                    .collect(joining(", "));
+            MaterializedRow counts = getOnlyElement(computeActual("SELECT %s FROM (SELECT CAST(v AS %s) v FROM (VALUES %s) t(v))"
+                    .formatted(countIfProjections, type, String.join(", ", values)))
+                    .getMaterializedRows());
             SoftAssertions softly = new SoftAssertions();
-            for (String predicate : predicates) {
-                softly.assertThat((long) computeScalar("SELECT count_if(%s) FROM (SELECT CAST(v AS %s) v FROM (VALUES %s) t(v))".formatted(predicate, type, String.join(", ", values))))
+            for (int i = 0; i < predicates.size(); i++) {
+                String predicate = predicates.get(i);
+                softly.assertThat((long) counts.getField(i))
                         .as("Rows matching %s", predicate)
                         .isBetween(1L, values.size() - 1L);
-                assertCorrectness(softly, predicate, () -> assertThat(query("SELECT k FROM %s WHERE %s".formatted(table.getName(), predicate))).hasCorrectResultsRegardlessOfPushdown());
+                assertCorrectness(softly, predicate, () -> assertThat(query(session, "SELECT k FROM %s WHERE %s".formatted(table.getName(), predicate))).hasCorrectResultsRegardlessOfPushdown());
             }
-            assertQueryCorrectness(softly, table.getName(), "SELECT v, count(*) FROM %s GROUP BY v");
-            assertQueryCorrectness(softly, table.getName(), "SELECT DISTINCT v FROM %s");
-            assertQueryCorrectness(softly, table.getName(), "SELECT count(DISTINCT v) FROM %s");
-            assertQueryCorrectness(softly, table.getName(), "SELECT min(v), max(v) FROM %s");
-            assertOrderedQueryCorrectness(softly, table.getName(), "SELECT v FROM %s ORDER BY v LIMIT 7");
-            assertOrderedQueryCorrectness(softly, table.getName(), "SELECT v FROM %s ORDER BY v DESC LIMIT 7");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT v, count(*) FROM %s GROUP BY v");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT DISTINCT v FROM %s");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT count(DISTINCT v) FROM %s");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT min(v), max(v) FROM %s");
+            assertOrderedQueryCorrectness(softly, session, table.getName(), "SELECT v FROM %s ORDER BY v LIMIT 7");
+            assertOrderedQueryCorrectness(softly, session, table.getName(), "SELECT v FROM %s ORDER BY v DESC LIMIT 7");
             softly.assertAll();
         }
     }
 
-    private void assertQueryCorrectness(SoftAssertions softly, String tableName, @Language("SQL") String queryTemplate)
+    protected void assertJoinPushdownCorrectness(Session session, Supplier<TestTable> tableFactory, List<String> values)
     {
-        assertCorrectness(softly, queryTemplate, () -> assertThat(query(queryTemplate.formatted(tableName))).hasCorrectResultsRegardlessOfPushdown());
+        skipTestUnless(hasBehavior(SUPPORTS_CREATE_TABLE) && hasBehavior(SUPPORTS_INSERT) && hasBehavior(SUPPORTS_JOIN_PUSHDOWN));
+
+        try (TestTable table = tableFactory.get()) {
+            insertAllRows(table.getName(), values);
+            SoftAssertions softly = new SoftAssertions();
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l JOIN %1$s r ON l.v = r.v");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v <> r.v");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v < r.v");
+            assertQueryCorrectness(softly, session, table.getName(), "SELECT l.k, r.k FROM %1$s l LEFT JOIN %1$s r ON l.v IS NOT DISTINCT FROM r.v");
+            softly.assertAll();
+        }
     }
 
-    private void assertOrderedQueryCorrectness(SoftAssertions softly, String tableName, @Language("SQL") String queryTemplate)
+    private void assertQueryCorrectness(SoftAssertions softly, Session session, String tableName, @Language("SQL") String queryTemplate)
     {
-        assertCorrectness(softly, queryTemplate, () -> assertThat(query(queryTemplate.formatted(tableName))).ordered().hasCorrectResultsRegardlessOfPushdown());
+        assertCorrectness(softly, queryTemplate, () -> assertThat(query(session, queryTemplate.formatted(tableName))).hasCorrectResultsRegardlessOfPushdown());
     }
 
-    private void assertDeletePushdownCorrectness(Supplier<TestTable> tableFactory, List<String> values, List<String> predicates)
+    private void assertOrderedQueryCorrectness(SoftAssertions softly, Session session, String tableName, @Language("SQL") String queryTemplate)
+    {
+        assertCorrectness(softly, queryTemplate, () -> assertThat(query(session, queryTemplate.formatted(tableName))).ordered().hasCorrectResultsRegardlessOfPushdown());
+    }
+
+    protected void assertDeletePushdownCorrectness(Session session, Supplier<TestTable> tableFactory, List<String> values, List<String> predicates)
     {
         skipTestUnless(hasBehavior(SUPPORTS_CREATE_TABLE) && hasBehavior(SUPPORTS_INSERT) && hasBehavior(SUPPORTS_DELETE));
 
-        Session withoutPushdown = Session.builder(getSession())
+        Session withoutPushdown = Session.builder(session)
                 .setSystemProperty("allow_pushdown_into_connectors", "false")
                 .build();
         try (TestTable table = tableFactory.get()) {
-            insertMissingRows(table.getName(), values);
-            Set<Object> keysBeforeDelete = computeActual("SELECT k FROM " + table.getName()).getOnlyColumnAsSet();
+            insertAllRows(table.getName(), values);
+
+            String predicateProjections = predicates.stream()
+                    .map("COALESCE((%s), false)"::formatted)
+                    .collect(joining(", "));
+            MaterializedResult matchResults = computeActual(withoutPushdown, "SELECT k, %s FROM %s".formatted(predicateProjections, table.getName()));
+
+            Set<Object> keysBeforeDelete = new HashSet<>();
+            List<Set<Object>> keysMatchingPredicates = IntStream.range(0, predicates.size())
+                    .<Set<Object>>mapToObj(_ -> new HashSet<>())
+                    .toList();
+            for (MaterializedRow row : matchResults) {
+                Object key = row.getField(0);
+                keysBeforeDelete.add(key);
+                for (int i = 0; i < predicates.size(); i++) {
+                    if (Boolean.TRUE.equals(row.getField(i + 1))) {
+                        keysMatchingPredicates.get(i).add(key);
+                    }
+                }
+            }
+
             SoftAssertions softly = new SoftAssertions();
-            for (String predicate : predicates) {
-                Set<Object> keysMatchingPredicate = computeActual(withoutPushdown, "SELECT k FROM %s WHERE %s".formatted(table.getName(), predicate)).getOnlyColumnAsSet();
-                Set<Object> expectedKeysAfterDelete = Sets.difference(keysBeforeDelete, keysMatchingPredicate);
-                assertCorrectness(softly, predicate, () -> assertDeleteMatchesNonPushdownResult(table.getName(), predicate, expectedKeysAfterDelete));
-                insertMissingRows(table.getName(), values);
+            for (int i = 0; i < predicates.size(); i++) {
+                String predicate = predicates.get(i);
+                Set<Object> expectedKeysAfterDelete = Sets.difference(keysBeforeDelete, keysMatchingPredicates.get(i));
+                Optional<Set<Object>> actualKeysAfterDelete = assertDeleteMatchesNonPushdownResult(softly, session, table.getName(), predicate, expectedKeysAfterDelete);
+                if (actualKeysAfterDelete.isPresent()) {
+                    Set<Integer> missingKeys = Sets.difference(keysBeforeDelete, actualKeysAfterDelete.get()).stream()
+                            .map(key -> ((Number) key).intValue())
+                            .collect(toImmutableSet());
+                    if (!missingKeys.isEmpty()) {
+                        insertRows(table.getName(), values, missingKeys);
+                    }
+                }
             }
             softly.assertAll();
         }
     }
 
-    private void assertDeleteMatchesNonPushdownResult(String tableName, String predicate, Set<Object> expectedKeysAfterDelete)
+    private Optional<Set<Object>> assertDeleteMatchesNonPushdownResult(SoftAssertions softly, Session session, String tableName, String predicate, Set<Object> expectedKeysAfterDelete)
     {
         try {
-            getQueryRunner().execute(getSession(), "DELETE FROM %s WHERE %s".formatted(tableName, predicate));
+            getQueryRunner().execute(session, "DELETE FROM %s WHERE %s".formatted(tableName, predicate));
         }
         catch (RuntimeException e) {
             try {
                 assertThatTrinoException(e).hasErrorCode(NOT_SUPPORTED);
+                return Optional.empty();
             }
             catch (AssertionError _) {
-                throw e;
+                softly.assertThat(e).as("Incorrect results for %s", predicate).isNull();
+                return Optional.of(computeActual("SELECT k FROM " + tableName).getOnlyColumnAsSet());
             }
-            return;
         }
-        assertThat(computeActual("SELECT k FROM " + tableName).getOnlyColumnAsSet())
+        Set<Object> actualKeysAfterDelete = computeActual("SELECT k FROM " + tableName).getOnlyColumnAsSet();
+        softly.assertThat(actualKeysAfterDelete)
+                .as("Incorrect results for %s", predicate)
                 .isEqualTo(expectedKeysAfterDelete);
+        return Optional.of(actualKeysAfterDelete);
     }
 
     private static void assertCorrectness(SoftAssertions softly, String check, ThrowingCallable assertion)
@@ -5687,15 +5761,21 @@ public abstract class BaseConnectorTest
         softly.assertThat(catchThrowable(assertion)).as("Incorrect results for %s", check).isNull();
     }
 
-    private void insertMissingRows(String tableName, List<String> values)
+    private void insertAllRows(String tableName, List<String> values)
     {
-        String rows = IntStream.range(0, values.size())
-                .mapToObj(index -> "(%s, %s)".formatted(index + 1, values.get(index)))
-                .collect(joining(", "));
-        getQueryRunner().execute(getSession(), "INSERT INTO %s SELECT * FROM (VALUES %s) t(k, v) WHERE k NOT IN (SELECT k FROM %s)".formatted(tableName, rows, tableName));
+        insertRows(tableName, values, IntStream.rangeClosed(1, values.size()).boxed().collect(toImmutableSet()));
     }
 
-    private static List<String> varcharPushdownValues()
+    private void insertRows(String tableName, List<String> values, Set<Integer> keysToInsert)
+    {
+        String rows = keysToInsert.stream()
+                .sorted()
+                .map(key -> "(%d, %s)".formatted(key, values.get(key - 1)))
+                .collect(joining(", "));
+        getQueryRunner().execute(getSession(), "INSERT INTO %s VALUES %s".formatted(tableName, rows));
+    }
+
+    protected static List<String> varcharPushdownValues()
     {
         return ImmutableList.<String>builder()
                 .addAll(stringPushdownValues())
@@ -5703,7 +5783,7 @@ public abstract class BaseConnectorTest
                 .build();
     }
 
-    private static List<String> charPushdownValues()
+    protected static List<String> charPushdownValues()
     {
         return ImmutableList.<String>builder()
                 .addAll(stringPushdownValues())
@@ -5734,7 +5814,7 @@ public abstract class BaseConnectorTest
                 .build();
     }
 
-    private static List<String> varcharPushdownPredicates()
+    protected static List<String> varcharPushdownPredicates()
     {
         return ImmutableList.<String>builder()
                 .add("v = 'a'")
@@ -5763,7 +5843,7 @@ public abstract class BaseConnectorTest
                 .build();
     }
 
-    private static List<String> charPushdownPredicates()
+    protected static List<String> charPushdownPredicates()
     {
         return ImmutableList.<String>builder()
                 .add("v = CHAR 'a'")
@@ -6925,10 +7005,12 @@ public abstract class BaseConnectorTest
         setup.run();
 
         // without pushdown, i.e. test read data mapping
-        assertQuery("SELECT row_id FROM " + tableName + " WHERE rand() = 42 OR value IS NULL", "VALUES 'null value'");
-        assertQuery("SELECT row_id FROM " + tableName + " WHERE rand() = 42 OR value IS NOT NULL", "VALUES 'sample value', 'high value'");
-        assertQuery("SELECT row_id FROM " + tableName + " WHERE rand() = 42 OR value = " + sampleValueLiteral, "VALUES 'sample value'");
-        assertQuery("SELECT row_id FROM " + tableName + " WHERE rand() = 42 OR value = " + highValueLiteral, "VALUES 'high value'");
+        assertThat(query("SELECT row_id, value IS NULL, value IS NOT NULL, value = " + sampleValueLiteral + ", value = " + highValueLiteral + " FROM " + tableName))
+                .skippingTypesCheck()
+                .matches("VALUES " +
+                        "('null value', true, false, CAST(NULL AS boolean), CAST(NULL AS boolean)), " +
+                        "('sample value', false, true, true, false), " +
+                        "('high value', false, true, false, true)");
 
         assertQuery("SELECT row_id FROM " + tableName + " WHERE value IS NULL", "VALUES 'null value'");
         assertQuery("SELECT row_id FROM " + tableName + " WHERE value IS NOT NULL", "VALUES 'sample value', 'high value'");
@@ -8273,26 +8355,6 @@ public abstract class BaseConnectorTest
         if (!requirement) {
             abort("requirement not met");
         }
-    }
-
-    protected Consumer<Plan> assertPartialLimitWithPreSortedInputsCount(Session session, int expectedCount)
-    {
-        return plan -> {
-            int actualCount = searchFrom(plan.getRoot())
-                    .where(node -> node instanceof LimitNode limitNode && limitNode.isPartial() && limitNode.requiresPreSortedInputs())
-                    .findAll()
-                    .size();
-            if (actualCount != expectedCount) {
-                Metadata metadata = getDistributedQueryRunner().getPlannerContext().getMetadata();
-                FunctionManager functionManager = getDistributedQueryRunner().getPlannerContext().getFunctionManager();
-                String formattedPlan = textLogicalPlan(plan.getRoot(), metadata, functionManager, StatsAndCosts.empty(), session, 0, false);
-                throw new AssertionError(format(
-                        "Expected [\n%s\n] partial limit but found [\n%s\n] partial limit. Actual plan is [\n\n%s\n]",
-                        expectedCount,
-                        actualCount,
-                        formattedPlan));
-            }
-        };
     }
 
     protected Map<String, Metrics> getCatalogMetadataMetrics(QueryId queryId)

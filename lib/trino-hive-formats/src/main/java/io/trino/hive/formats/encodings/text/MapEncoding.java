@@ -13,6 +13,7 @@
  */
 package io.trino.hive.formats.encodings.text;
 
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.trino.hive.formats.DistinctMapKeys;
@@ -33,6 +34,8 @@ public class MapEncoding
     private final MapType mapType;
     private final byte elementSeparator;
     private final byte keyValueSeparator;
+    private final ByteSet keyDelimiters;
+    private final ByteSet valueDelimiters;
 
     private final DistinctMapKeys distinctMapKeys;
     private BlockBuilder keyBlockBuilder;
@@ -46,10 +49,12 @@ public class MapEncoding
             TextColumnEncoding keyEncoding,
             TextColumnEncoding valueEncoding)
     {
-        super(mapType, nullSequence, escapeByte);
+        super(mapType, nullSequence);
         this.mapType = mapType;
         this.elementSeparator = elementSeparator;
         this.keyValueSeparator = keyValueSeparator;
+        this.keyDelimiters = escapeByte == null ? ByteSet.of(elementSeparator, keyValueSeparator) : ByteSet.of(elementSeparator, keyValueSeparator, escapeByte);
+        this.valueDelimiters = escapeByte == null ? ByteSet.of(elementSeparator) : ByteSet.of(elementSeparator, escapeByte);
         this.keyEncoding = keyEncoding;
         this.valueEncoding = valueEncoding;
         this.distinctMapKeys = new DistinctMapKeys(mapType, false);
@@ -113,23 +118,31 @@ public class MapEncoding
         if (length > 0) {
             int elementOffset = offset;
             int keyValueSeparatorPosition = -1;
+            ByteSet delimiters = keyDelimiters;
             while (offset < end) {
-                byte currentByte = slice.getByte(offset);
+                int match = slice.indexOfAnyByte(delimiters, offset, end - offset);
+                if (match < 0) {
+                    break;
+                }
+                byte currentByte = slice.getByte(match);
                 if (currentByte == elementSeparator) {
-                    entryDecoder.decodeEntry(slice, elementOffset, offset, keyValueSeparatorPosition);
-                    elementOffset = offset + 1;
+                    entryDecoder.decodeEntry(slice, elementOffset, match, keyValueSeparatorPosition);
+                    elementOffset = match + 1;
                     keyValueSeparatorPosition = -1;
+                    delimiters = keyDelimiters;
+                    offset = match + 1;
                 }
                 else if (currentByte == keyValueSeparator && keyValueSeparatorPosition == -1) {
-                    keyValueSeparatorPosition = offset;
+                    keyValueSeparatorPosition = match;
+                    delimiters = valueDelimiters;
+                    offset = match + 1;
                 }
-                else if (isEscapeByte(currentByte) && offset + 1 < length) {
+                else {
                     // ignore the char after escape_char
-                    offset++;
+                    offset = match + 2;
                 }
-                offset++;
             }
-            entryDecoder.decodeEntry(slice, elementOffset, offset, keyValueSeparatorPosition);
+            entryDecoder.decodeEntry(slice, elementOffset, end, keyValueSeparatorPosition);
         }
     }
 

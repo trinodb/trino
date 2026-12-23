@@ -2186,16 +2186,23 @@ public class TestDomainTranslator
                 greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("abcdefg"))),
                 tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("abcde"))), false)));
 
-        // The last character of a lower bound must decrement within ASCII, which rules out a '!', an empty bound and
-        // a non-ASCII character
-        assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab!"))));
+        // A lower bound ending in a '!' or a non-ASCII character drops that character, and an empty bound is unsupported
+        assertPredicateDerives(
+                greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab!"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("ab"))), false)));
+        assertPredicateDerives(
+                greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab\u0105"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("ab"))), false)));
         assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("   "))));
-        assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("ab\u0105"))));
 
-        // A constant containing a character below the space is not usable as a bound: char(5) 'a' sorts above
-        // char(5) 'a' + U+0001 while their varchar forms compare the other way around
-        assertUnsupportedPredicate(lessThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))));
-        assertUnsupportedPredicate(greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))));
+        // A bound stops before a character below the space: char(5) 'a' sorts above char(5) 'a' + U+0001 while their
+        // varchar forms compare the other way around
+        assertPredicateDerives(
+                lessThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(charType, utf8Slice("a"))), false)));
+        assertPredicateDerives(
+                greaterThan(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("a\u0001b"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.greaterThan(charType, utf8Slice("`"))), false)));
 
         // A cast to a varchar shorter than the char length truncates
         Type shortCastType = createVarcharType(3);
@@ -2205,6 +2212,17 @@ public class TestDomainTranslator
         assertPredicateDerives(
                 lessThan(cast(C_CHAR_5, VARCHAR), new Constant(VARCHAR, utf8Slice("abc"))),
                 tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.lessThan(charType, utf8Slice("abc"))), false)));
+
+        // A two-sided range intersects the bounds of each side, and a side without a usable bound is dropped
+        assertPredicateDerives(
+                between(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("abc")), new Constant(castType, utf8Slice("abd"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.range(charType, utf8Slice("abb"), false, utf8Slice("abd"), true)), false)));
+        assertPredicateDerives(
+                between(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("abc")), new Constant(castType, utf8Slice("b\u0001"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.range(charType, utf8Slice("abb"), false, utf8Slice("b"), true)), false)));
+        assertPredicateDerives(
+                between(cast(C_CHAR_5, castType), new Constant(castType, utf8Slice("!")), new Constant(castType, utf8Slice("b\u0001"))),
+                tupleDomain(C_CHAR_5, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(charType, utf8Slice("b"))), false)));
     }
 
     @Test
@@ -2268,23 +2286,42 @@ public class TestDomainTranslator
     public void testCastVarcharToCharComparison()
     {
         // CAST(varchar AS char) truncates and trims trailing spaces, so every value it maps to the constant starts
-        // with the constant. The domain is a superset, hence the comparison is also retained.
+        // with the constant followed by spaces. The domain is a superset, hence the comparison is also retained.
         Type castType = createCharType(5);
-        Domain prefixOfAbc = Domain.create(ValueSet.ofRanges(Range.range(createVarcharType(10), utf8Slice("abc"), true, utf8Slice("abd"), false)), false);
-        assertPredicateDerives(equal(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc"))), tupleDomain(C_VARCHAR_10, prefixOfAbc));
+        Domain castsToAbc = Domain.create(ValueSet.ofRanges(Range.range(createVarcharType(10), utf8Slice("abc"), true, utf8Slice("abc !"), false)), false);
+        assertPredicateDerives(equal(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc"))), tupleDomain(C_VARCHAR_10, castsToAbc));
         assertPredicateDerives(
                 LEGACY_CHAR_VARCHAR_COERCION_SESSION,
                 equal(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc"))),
-                tupleDomain(C_VARCHAR_10, prefixOfAbc));
+                tupleDomain(C_VARCHAR_10, castsToAbc));
         // Trailing spaces are trimmed, so 'abc  ' also casts to 'abc' even when the source fits in the char
         assertPredicateDerives(
                 equal(cast(C_VARCHAR_5, castType), new Constant(castType, utf8Slice("abc"))),
-                tupleDomain(C_VARCHAR_5, Domain.create(ValueSet.ofRanges(Range.range(createVarcharType(5), utf8Slice("abc"), true, utf8Slice("abd"), false)), false)));
-        // NOT_EQUAL does not constrain a truncating source, and ordering comparisons are not order-preserving
+                tupleDomain(C_VARCHAR_5, Domain.create(ValueSet.ofRanges(Range.range(createVarcharType(5), utf8Slice("abc"), true, utf8Slice("abc !"), false)), false)));
+        assertPredicateDerives(
+                equal(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("\u00ff"))),
+                tupleDomain(C_VARCHAR_10, Domain.create(ValueSet.ofRanges(Range.range(createVarcharType(10), utf8Slice("\u00ff"), true, utf8Slice("\u00ff   !"), false)), false)));
+        // NOT_EQUAL does not constrain a truncating source
         assertUnsupportedPredicate(notEqual(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc"))));
-        assertUnsupportedPredicate(greaterThan(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc"))));
-        // No range can be derived for an all non-ASCII constant
-        assertUnsupportedPredicate(equal(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("\u00ff"))));
+        // Ordering comparisons bound the source
+        assertPredicateDerives(
+                greaterThan(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc"))),
+                tupleDomain(C_VARCHAR_10, Domain.create(ValueSet.ofRanges(Range.greaterThan(createVarcharType(10), utf8Slice("abc"))), false)));
+        assertPredicateDerives(
+                LEGACY_CHAR_VARCHAR_COERCION_SESSION,
+                between(cast(C_VARCHAR_10, castType), new Constant(castType, utf8Slice("abc")), new Constant(castType, utf8Slice("abcde"))),
+                tupleDomain(C_VARCHAR_10, Domain.create(ValueSet.ofRanges(Range.range(createVarcharType(10), utf8Slice("abc"), true, utf8Slice("abcdf"), false)), false)));
+        assertPredicateDerives(
+                between(cast(C_VARCHAR_5, castType), new Constant(castType, utf8Slice("abc")), new Constant(castType, utf8Slice("abcde"))),
+                tupleDomain(C_VARCHAR_5, Domain.create(ValueSet.ofRanges(Range.range(createVarcharType(5), utf8Slice("abc"), true, utf8Slice("abcde"), true)), false)));
+        // Each IN value contributes its own range
+        Expression inList = in(cast(C_VARCHAR_10, castType), castType, ImmutableList.of(utf8Slice("abc"), utf8Slice("x")));
+        Domain inListPreimage = Domain.create(ValueSet.ofRanges(
+                Range.range(createVarcharType(10), utf8Slice("abc"), true, utf8Slice("abc !"), false),
+                Range.range(createVarcharType(10), utf8Slice("x"), true, utf8Slice("x   !"), false)), false);
+        assertPredicateDerives(inList, tupleDomain(C_VARCHAR_10, inListPreimage));
+        assertPredicateDerives(LEGACY_CHAR_VARCHAR_COERCION_SESSION, inList, tupleDomain(C_VARCHAR_10, inListPreimage));
+        assertUnsupportedPredicate(not(inList));
     }
 
     @Test

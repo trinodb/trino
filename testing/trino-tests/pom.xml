@@ -33,12 +33,6 @@
         </dependency>
 
         <dependency>
-            <groupId>com.h2database</groupId>
-            <artifactId>h2</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
             <groupId>com.squareup.okhttp3</groupId>
             <artifactId>okhttp-jvm</artifactId>
             <scope>test</scope>
@@ -59,12 +53,6 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>configuration</artifactId>
-            <scope>test</scope>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
-            <artifactId>guice</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -131,6 +119,12 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>units</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>zest</artifactId>
             <scope>test</scope>
         </dependency>
 
@@ -405,6 +399,12 @@
         </dependency>
 
         <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-postgresql</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
             <groupId>org.yaml</groupId>
             <artifactId>snakeyaml</artifactId>
             <scope>test</scope>
@@ -464,6 +464,126 @@
                     </ignoredClassPatterns>
                 </configuration>
             </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludes combine.children="append">
+                        <exclude>io/trino/tests/tpc/Test*.java</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <profile>
+            <id>test-core</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-execution-and-joins and test-protocol profiles -->
+                            <excludes combine.children="append">
+                                <exclude>io/trino/server/protocol/**/*.java</exclude>
+                                <exclude>io/trino/execution/**/*.java</exclude>
+                                <exclude>io/trino/sql/planner/**/*.java</exclude>
+                                <exclude>io/trino/tests/Test*Aggregation*.java</exclude>
+                                <exclude>io/trino/tests/Test*JoinQueries*.java</exclude>
+                            </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-execution-and-joins</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
+                                <include>io/trino/execution/**/*.java</include>
+                                <include>io/trino/sql/planner/**/*.java</include>
+                                <include>io/trino/tests/Test*Aggregation*.java</include>
+                                <include>io/trino/tests/Test*JoinQueries*.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-protocol</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
+                                <include>io/trino/server/protocol/**/*.java</include>
+                            </includes>
+                            <excludes combine.children="append">
+                                <exclude>io/trino/server/protocol/retrieval/**/*.java</exclude>
+                                <exclude>io/trino/server/protocol/TestJsonSpooledPartitionedLayoutQueries.java</exclude>
+                            </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-protocol-retrieval</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <includes>
+                                <include>io/trino/server/protocol/retrieval/**/*.java</include>
+                                <include>io/trino/server/protocol/TestJsonSpooledPartitionedLayoutQueries.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-tpc</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Run each sf1 TPC suite in its own JVM and cap query concurrency to stay within CI memory limits -->
+                            <forkCount>1</forkCount>
+                            <reuseForks>false</reuseForks>
+                            <includes>
+                                <include>io/trino/tests/tpc/Test*.java</include>
+                            </includes>
+                            <excludes combine.self="override" />
+                            <systemPropertyVariables>
+                                <junit.jupiter.execution.parallel.config.strategy>fixed</junit.jupiter.execution.parallel.config.strategy>
+                                <junit.jupiter.execution.parallel.config.fixed.parallelism>2</junit.jupiter.execution.parallel.config.fixed.parallelism>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

@@ -73,8 +73,8 @@ public class MemoryRevokingScheduler
         this(localMemoryManager.getMemoryPool(),
                 sqlTaskManager::getAllTasks,
                 taskManagementExecutor.getExecutor(),
-                config.getMemoryRevokingThreshold(),
-                config.getMemoryRevokingTarget());
+                config.getMemoryRevokingThreshold().toDouble(),
+                config.getMemoryRevokingTarget().toDouble());
     }
 
     @VisibleForTesting

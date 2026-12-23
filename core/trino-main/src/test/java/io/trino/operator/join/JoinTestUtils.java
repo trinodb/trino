@@ -95,6 +95,7 @@ public final class JoinTestUtils
     {
         return spillingJoin(
                 innerJoin(outputSingleMatch, false),
+                true,
                 0,
                 new PlanNodeId("test"),
                 lookupSourceFactoryManager,
@@ -224,20 +225,18 @@ public final class JoinTestUtils
     }
 
     /**
-     * Runs Driver in another thread until it is finished
+     * Runs Driver in another thread until it is finished or the thread is interrupted
      */
     public static void runDriverInThread(ExecutorService executor, Driver driver)
     {
         executor.execute(() -> {
-            if (!driver.isFinished()) {
-                try {
-                    driver.processUntilBlocked();
+            try {
+                while (!driver.isFinished() && !Thread.currentThread().isInterrupted()) {
+                    getFutureValue(driver.processUntilBlocked());
                 }
-                catch (TrinoException e) {
-                    driver.getDriverContext().failed(e);
-                    return;
-                }
-                runDriverInThread(executor, driver);
+            }
+            catch (TrinoException e) {
+                driver.getDriverContext().failed(e);
             }
         });
     }

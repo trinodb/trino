@@ -36,6 +36,9 @@ public record OutputBufferInfo(
         Optional<SpoolingOutputStats.Snapshot> spoolingOutputStats,
         Optional<Metrics> metrics)
 {
+    public static final String BUFFER_FULL_TIME_METRIC_NAME = "outputBufferFullTime";
+    public static final String MEMORY_BLOCKED_TIME_METRIC_NAME = "outputBufferMemoryBlockedTime";
+
     public OutputBufferInfo
     {
         pipelinedBufferStates = requireNonNull(pipelinedBufferStates, "pipelinedBufferStates is null").map(ImmutableList::copyOf);

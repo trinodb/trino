@@ -13,13 +13,17 @@
  */
 package io.trino.plugin.hudi;
 
+import io.trino.Session;
 import io.trino.plugin.hudi.testing.TpchHudiTablesInitializer;
 import io.trino.testing.BaseConnectorTest;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static io.trino.plugin.hudi.testing.HudiTestUtils.COLUMNS_TO_HIDE;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestHudiConnectorTest
@@ -87,5 +91,34 @@ public class TestHudiConnectorTest
     {
         assertThat(computeActual("SHOW SCHEMAS").getOnlyColumnAsSet()).doesNotContain("sys");
         assertQueryFails("SHOW TABLES IN hudi.sys", ".*Schema 'sys' does not exist");
+    }
+
+    @Test
+    public void testColumnsToHideSessionProperty()
+    {
+        Session hideOrderPriority = Session.builder(getSession())
+                .setCatalogSessionProperty("hudi", "columns_to_hide", "[\"orderpriority\",\"comment\"]")
+                .build();
+        List<String> expectedColumns = List.of(
+                "_hoodie_commit_time",
+                "_hoodie_commit_seqno",
+                "_hoodie_record_key",
+                "_hoodie_partition_path",
+                "_hoodie_file_name",
+                "orderkey",
+                "custkey",
+                "orderstatus",
+                "totalprice",
+                "orderdate",
+                "clerk",
+                "shippriority",
+                "_uuid");
+        assertEqualsIgnoreOrder(
+                computeActual(hideOrderPriority, "SELECT column_name FROM information_schema.columns WHERE table_schema = CURRENT_SCHEMA AND table_name = 'orders'")
+                        .getOnlyColumnAsSet(),
+                expectedColumns);
+        assertEqualsIgnoreOrder(
+                computeActual(hideOrderPriority, "SELECT * FROM orders LIMIT 1").getColumnNames(),
+                expectedColumns);
     }
 }

@@ -17,15 +17,24 @@ import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import jakarta.annotation.Nullable;
 import jdk.incubator.vector.ByteVector;
+import jdk.incubator.vector.LongVector;
 import jdk.incubator.vector.VectorMask;
 import jdk.incubator.vector.VectorSpecies;
 
+import static io.trino.spi.block.Bitmap.firstUnsetBit;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
+import static io.trino.spi.block.EncoderUtil.checkNonNullPositionCount;
 import static io.trino.spi.block.EncoderUtil.decodeValidityAsLongs;
 import static io.trino.spi.block.EncoderUtil.encodeValidityAsLongs;
+import static io.trino.spi.block.ValidityMasks.ByteLanes.BYTE_LANE_BITS;
+import static io.trino.spi.block.ValidityMasks.ByteLanes.BYTE_LANE_WORD_ELEMENT;
+import static io.trino.spi.block.ValidityMasks.USE_FROM_LONG;
+import static io.trino.spi.block.ValidityMasks.VALIDITY_WORD_SPECIES;
 import static java.lang.Long.bitCount;
+import static java.lang.Math.max;
 import static java.util.Objects.checkFromIndexSize;
+import static jdk.incubator.vector.VectorOperators.NE;
 
 public class ByteArrayBlockEncoding
         implements BlockEncoding
@@ -66,7 +75,7 @@ public class ByteArrayBlockEncoding
         long[] valueIsValid = byteArrayBlock.getRawValueIsValid();
         byte[] rawValues = byteArrayBlock.getRawValues();
 
-        encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
 
         if (valueIsValid == null) {
             sliceOutput.writeBytes(rawValues, rawOffset, positionCount);
@@ -105,7 +114,9 @@ public class ByteArrayBlockEncoding
         int compactedIndex = 0;
         for (; valuesIndex < BYTE_SPECIES.loopBound(length); valuesIndex += BYTE_SPECIES.length()) {
             long validBits = getBits(valueIsValid, offset, valuesIndex, BYTE_SPECIES.length());
-            VectorMask<Byte> mask = VectorMask.fromLong(BYTE_SPECIES, validBits);
+            VectorMask<Byte> mask = USE_FROM_LONG
+                    ? VectorMask.fromLong(BYTE_SPECIES, validBits)
+                    : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsBytes().rearrange(BYTE_LANE_WORD_ELEMENT).and(BYTE_LANE_BITS).compare(NE, 0);
             ByteVector.fromArray(BYTE_SPECIES, values, valuesIndex + offset)
                     .compress(mask)
                     .intoArray(compacted, compactedIndex);
@@ -137,15 +148,19 @@ public class ByteArrayBlockEncoding
     {
         byte[] values = new byte[positionCount];
         int nonNullPositionCount = sliceInput.readInt();
-        byte[] compacted = new byte[nonNullPositionCount];
-        sliceInput.readBytes(compacted, 0, compacted.length);
+        sliceInput.readBytes(values, 0, nonNullPositionCount);
 
-        int compactedIndex = 0;
-        for (int position = 0; position < positionCount; position++) {
-            if (isSet(valueIsValid, 0, position)) {
-                values[position] = compacted[compactedIndex++];
-            }
+        // move the values up to their positions from the end, stopping at the first null because every position before
+        // it already holds its value; null positions keep whatever value passes through them, and the branch-free body
+        // keeps the loop counted. Once every value is placed, compactedIndex drops to -1 and only null positions remain;
+        // clamping it to 0 keeps their read in bounds without a branch, and the value they receive is unspecified
+        int firstNull = firstUnsetBit(valueIsValid, positionCount);
+        int compactedIndex = nonNullPositionCount - 1;
+        for (int position = positionCount - 1; position >= firstNull; position--) {
+            values[position] = values[max(compactedIndex, 0)];
+            compactedIndex -= (int) ((valueIsValid[position >>> 6] >>> position) & 1);
         }
+        checkNonNullPositionCount(compactedIndex, firstNull, nonNullPositionCount);
         return new ByteArrayBlock(0, positionCount, valueIsValid, values);
     }
 
@@ -162,7 +177,9 @@ public class ByteArrayBlockEncoding
         for (; position < nonNullIndex && nonNullIndex + BYTE_SPECIES.length() < values.length; position += BYTE_SPECIES.length()) {
             long validBits = getBits(valueIsValid, 0, position, BYTE_SPECIES.length());
             ByteVector nonNullValues = ByteVector.fromArray(BYTE_SPECIES, values, nonNullIndex);
-            VectorMask<Byte> nonNullMask = VectorMask.fromLong(BYTE_SPECIES, validBits);
+            VectorMask<Byte> nonNullMask = USE_FROM_LONG
+                    ? VectorMask.fromLong(BYTE_SPECIES, validBits)
+                    : LongVector.broadcast(VALIDITY_WORD_SPECIES, validBits).reinterpretAsBytes().rearrange(BYTE_LANE_WORD_ELEMENT).and(BYTE_LANE_BITS).compare(NE, 0);
             nonNullIndex += bitCount(validBits);
             nonNullValues
                     .expand(nonNullMask)

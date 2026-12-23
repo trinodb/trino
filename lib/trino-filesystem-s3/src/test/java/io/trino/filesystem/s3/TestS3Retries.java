@@ -193,6 +193,7 @@ public class TestS3Retries
 
         S3Context context = new S3Context(
                 toIntExact(config.getStreamingPartSize().toBytes()),
+                config.getStreamingMaxConcurrentUploads(),
                 config.isRequesterPays(),
                 S3Context.S3SseContext.of(
                         config.getSseType(),

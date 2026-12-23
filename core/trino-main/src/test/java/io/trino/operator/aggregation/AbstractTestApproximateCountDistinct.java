@@ -24,17 +24,20 @@ import org.apache.commons.math3.stat.descriptive.DescriptiveStatistics;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.block.BlockAssertions.createDoubleRepeatBlock;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public abstract class AbstractTestApproximateCountDistinct
@@ -44,6 +47,7 @@ public abstract class AbstractTestApproximateCountDistinct
     protected abstract Object randomValue();
 
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+    private static final Map<Type, TestingAggregationFunction> AGGREGATION_FUNCTIONS = new ConcurrentHashMap<>();
 
     protected int getUniqueValuesCount()
     {
@@ -67,8 +71,8 @@ public abstract class AbstractTestApproximateCountDistinct
     @Test
     public void testAllPositionsNull()
     {
-        assertCount(Collections.nCopies(100, null), 0.0230, 0);
-        assertCount(Collections.nCopies(100, null), 0.0115, 0);
+        assertCount(nCopies(100, null), 0.0230, 0);
+        assertCount(nCopies(100, null), 0.0115, 0);
     }
 
     @Test
@@ -132,40 +136,49 @@ public abstract class AbstractTestApproximateCountDistinct
         for (int i = 0; i < 100; ++i) {
             int uniques = ThreadLocalRandom.current().nextInt(getUniqueValuesCount()) + 1;
             List<Object> values = createRandomSample(uniques, (int) (uniques * 1.5));
-            assertThat(estimateCountPartial(values, maxStandardError)).isEqualTo(estimateGroupByCount(values, maxStandardError));
+            Page page = createPage(values, maxStandardError);
+            assertThat(estimateCountPartial(page)).isEqualTo(estimateGroupByCount(page));
         }
     }
 
     protected void assertCount(List<?> values, double maxStandardError, long expectedCount)
     {
+        Page page = createPage(values, maxStandardError);
         if (!values.isEmpty()) {
-            assertThat(estimateGroupByCount(values, maxStandardError)).isEqualTo(expectedCount);
+            assertThat(estimateGroupByCount(page)).isEqualTo(expectedCount);
         }
-        assertThat(estimateCount(values, maxStandardError)).isEqualTo(expectedCount);
-        assertThat(estimateCountPartial(values, maxStandardError)).isEqualTo(expectedCount);
+        assertThat(estimateCount(page)).isEqualTo(expectedCount);
+        assertThat(estimateCountPartial(page)).isEqualTo(expectedCount);
     }
 
     private long estimateGroupByCount(List<?> values, double maxStandardError)
     {
-        Object result = AggregationTestUtils.groupedAggregation(getAggregationFunction(), createPage(values, maxStandardError));
+        return estimateGroupByCount(createPage(values, maxStandardError));
+    }
+
+    private long estimateGroupByCount(Page page)
+    {
+        Object result = AggregationTestUtils.groupedAggregation(getAggregationFunction(), page);
         return (long) result;
     }
 
-    private long estimateCount(List<?> values, double maxStandardError)
+    private long estimateCount(Page page)
     {
-        Object result = AggregationTestUtils.aggregation(getAggregationFunction(), createPage(values, maxStandardError));
+        Object result = AggregationTestUtils.aggregation(getAggregationFunction(), page);
         return (long) result;
     }
 
-    private long estimateCountPartial(List<?> values, double maxStandardError)
+    private long estimateCountPartial(Page page)
     {
-        Object result = AggregationTestUtils.partialAggregation(getAggregationFunction(), createPage(values, maxStandardError));
+        Object result = AggregationTestUtils.partialAggregation(getAggregationFunction(), page);
         return (long) result;
     }
 
     private TestingAggregationFunction getAggregationFunction()
     {
-        return FUNCTION_RESOLUTION.getAggregateFunction("approx_distinct", fromTypes(getValueType(), DOUBLE));
+        return AGGREGATION_FUNCTIONS.computeIfAbsent(
+                getValueType(),
+                type -> FUNCTION_RESOLUTION.getAggregateFunction("approx_distinct", fromTypes(type, DOUBLE)));
     }
 
     private Page createPage(List<?> values, double maxStandardError)
@@ -176,7 +189,7 @@ public abstract class AbstractTestApproximateCountDistinct
         return new Page(
                 values.size(),
                 createBlock(getValueType(), values),
-                createBlock(DOUBLE, ImmutableList.copyOf(Collections.nCopies(values.size(), maxStandardError))));
+                createDoubleRepeatBlock(maxStandardError, values.size()));
     }
 
     /**

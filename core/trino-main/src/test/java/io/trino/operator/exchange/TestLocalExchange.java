@@ -39,11 +39,11 @@ import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.testing.TestingTaskContext;
 import io.trino.testing.TestingTransactionHandle;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.Optional;
@@ -82,10 +82,9 @@ import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.stream.IntStream.range;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
 @TestInstance(PER_METHOD)
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestLocalExchange
 {
     private static final List<Type> TYPES = ImmutableList.of(BIGINT);
@@ -1582,6 +1581,52 @@ public class TestLocalExchange
             assertSinkFinished(sinkA);
             assertSinkFinished(sinkB);
             assertThat(memoryPool.getReservedBytes()).isEqualTo(0);
+        });
+    }
+
+    @Test
+    public void testDuplicateSourceCloseDoesNotPrematurelyFinishSinks()
+    {
+        LocalExchange localExchange = new LocalExchange(
+                functionProvider,
+                SESSION,
+                4,
+                FIXED_HASH_DISTRIBUTION,
+                BUCKET_COUNT,
+                ImmutableList.of(0),
+                TYPES,
+                LOCAL_EXCHANGE_MAX_BUFFERED_BYTES,
+                newSimpleAggregatedMemoryContext(),
+                HASH_COMPILER,
+                WRITER_SCALING_MIN_DATA_PROCESSED,
+                TOTAL_MEMORY_USED);
+
+        run(localExchange, exchange -> {
+            LocalExchangeSinkFactory sinkFactory = exchange.createSinkFactory();
+            sinkFactory.noMoreSinkFactories();
+            LocalExchangeSink sink = sinkFactory.createSink();
+            sinkFactory.close();
+
+            LocalExchangeSource sourceA = exchange.getNextSource();
+            LocalExchangeSource sourceB = exchange.getNextSource();
+            LocalExchangeSource sourceC = exchange.getNextSource();
+            LocalExchangeSource sourceD = exchange.getNextSource();
+
+            // Finish and close sourceA multiple times; must only count once toward openSourcesCount
+            sourceA.finish();
+            sourceA.close();
+            sourceA.close();
+            assertSinkCanWrite(sink);
+
+            sourceB.finish();
+            sourceB.close();
+            sourceC.finish();
+            sourceC.close();
+            assertSinkCanWrite(sink);
+
+            sourceD.finish();
+            sourceD.close();
+            assertSinkFinished(sink);
         });
     }
 

@@ -75,7 +75,7 @@ public class BenchmarkResourceUsageTimeSeriesRecorder
         {
             ticker = new TestingTicker();
             ticker.increment(System.currentTimeMillis(), TimeUnit.MILLISECONDS);
-            recorder = new ResourceUsageTimeSeriesRecorder(ticker);
+            recorder = new ResourceUsageTimeSeriesRecorder();
             tickerDelay = new int[OPERATIONS];
             cpuTime = new long[OPERATIONS];
             wallTime = new long[OPERATIONS];
@@ -95,7 +95,7 @@ public class BenchmarkResourceUsageTimeSeriesRecorder
         ResourceUsageTimeSeriesRecorder recorder = data.recorder;
         for (int i = 0; i < OPERATIONS; i++) {
             data.ticker.increment(data.tickerDelay[i], TimeUnit.MILLISECONDS);
-            recorder.record(data.wallTime[i], data.cpuTime[i]);
+            recorder.record(data.ticker.read(), data.wallTime[i], data.cpuTime[i]);
         }
         return recorder;
     }

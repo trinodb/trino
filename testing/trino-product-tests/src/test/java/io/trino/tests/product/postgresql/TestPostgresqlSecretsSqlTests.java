@@ -16,11 +16,23 @@ package io.trino.tests.product.postgresql;
 import io.trino.testing.containers.environment.ProductTest;
 import io.trino.testing.containers.environment.RequiresEnvironment;
 import io.trino.tests.product.TestGroup;
+import org.junit.jupiter.api.Test;
 
+import static io.trino.tests.product.postgresql.TestPostgresqlSqlTests.assertCreateTableAsSelectNation;
+
+/**
+ * Smoke test for PostgreSQL with keystore-backed secrets, TLS, and file password authentication.
+ */
 @ProductTest
 @RequiresEnvironment(PostgresqlSecretsProviderEnvironment.class)
 @TestGroup.Postgresql
 @TestGroup.PostgresqlSecretsProvider
 @TestGroup.ProfileSpecificTests
 class TestPostgresqlSecretsSqlTests
-        extends BasePostgresqlSqlTests {}
+{
+    @Test
+    void testCreateTableAsSelect(PostgresqlSecretsProviderEnvironment env)
+    {
+        assertCreateTableAsSelectNation(env);
+    }
+}

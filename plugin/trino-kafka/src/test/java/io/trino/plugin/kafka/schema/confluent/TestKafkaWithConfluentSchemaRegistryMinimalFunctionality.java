@@ -15,8 +15,13 @@ package io.trino.plugin.kafka.schema.confluent;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.primitives.Ints;
 import dev.failsafe.Failsafe;
 import dev.failsafe.RetryPolicy;
+import io.confluent.kafka.schemaregistry.avro.AvroSchema;
+import io.confluent.kafka.schemaregistry.client.CachedSchemaRegistryClient;
+import io.confluent.kafka.schemaregistry.client.SchemaRegistryClient;
+import io.confluent.kafka.schemaregistry.client.rest.entities.SchemaReference;
 import io.confluent.kafka.serializers.KafkaAvroSerializer;
 import io.confluent.kafka.serializers.json.KafkaJsonSchemaSerializer;
 import io.confluent.kafka.serializers.subject.RecordNameStrategy;
@@ -26,21 +31,28 @@ import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.kafka.TestingKafka;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.apache.avro.AvroRuntimeException;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.GenericRecordBuilder;
+import org.apache.avro.io.BinaryEncoder;
+import org.apache.avro.io.EncoderFactory;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.LongSerializer;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
+import java.io.ByteArrayOutputStream;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import static io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig.SCHEMA_REGISTRY_URL_CONFIG;
 import static io.confluent.kafka.serializers.AbstractKafkaSchemaSerDeConfig.VALUE_SUBJECT_NAME_STRATEGY;
@@ -54,9 +66,8 @@ import static org.apache.kafka.clients.producer.ProducerConfig.KEY_SERIALIZER_CL
 import static org.apache.kafka.clients.producer.ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestKafkaWithConfluentSchemaRegistryMinimalFunctionality
         extends AbstractTestQueryFramework
 {
@@ -100,6 +111,75 @@ public class TestKafkaWithConfluentSchemaRegistryMinimalFunctionality
                         .put(KEY_SERIALIZER_CLASS_CONFIG, LongSerializer.class.getName())
                         .put(VALUE_SERIALIZER_CLASS_CONFIG, KafkaAvroSerializer.class.getName())
                         .buildOrThrow());
+    }
+
+    @Test
+    public void testAvroSchemaWithReferences()
+            throws Exception
+    {
+        String topic = "topic-avro-references-" + randomNameSuffix();
+        String referencedSubject = "referenced-record-" + randomNameSuffix() + "-value";
+        String innerRecordName = "inner_record_" + randomNameSuffix();
+        String outerRecordName = "outer_record_" + randomNameSuffix();
+
+        String innerSchemaJson =
+                """
+                {
+                  "type": "record",
+                  "name": "%s",
+                  "fields": [
+                    {"name": "a_varchar", "type": "string"},
+                    {"name": "a_bigint", "type": "long"}
+                  ]
+                }
+                """.formatted(innerRecordName);
+        String outerSchemaJson =
+                """
+                {
+                  "type": "record",
+                  "name": "%s",
+                  "fields": [
+                    {"name": "reference", "type": "%s"}
+                  ]
+                }
+                """.formatted(outerRecordName, innerRecordName);
+
+        SchemaRegistryClient client = new CachedSchemaRegistryClient(testingKafka.getSchemaRegistryConnectString(), 100);
+        Schema innerSchema = new Schema.Parser().parse(innerSchemaJson);
+        client.register(referencedSubject, new AvroSchema(innerSchema));
+
+        SchemaReference reference = new SchemaReference(innerRecordName, referencedSubject, 1);
+        AvroSchema outerAvroSchema = new AvroSchema(
+                outerSchemaJson,
+                ImmutableList.of(reference),
+                ImmutableMap.of(innerRecordName, innerSchemaJson),
+                null);
+        int schemaId = client.register(topic + "-value", outerAvroSchema);
+
+        GenericRecord innerRecord = new GenericData.Record(innerSchema);
+        innerRecord.put("a_varchar", "foobar");
+        innerRecord.put("a_bigint", 127L);
+
+        GenericRecord outerRecord = new GenericData.Record(outerAvroSchema.rawSchema());
+        outerRecord.put("reference", innerRecord);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write((byte) 0);
+        out.write(Ints.toByteArray(schemaId));
+        BinaryEncoder encoder = EncoderFactory.get().binaryEncoder(out, null);
+        new GenericDatumWriter<GenericRecord>(outerAvroSchema.rawSchema()).write(outerRecord, encoder);
+        encoder.flush();
+
+        testingKafka.sendMessages(
+                Stream.of(new ProducerRecord<>(topic, null, out.toByteArray())),
+                ImmutableMap.of(
+                        KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName(),
+                        VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName()));
+
+        waitUntilTableExists(topic);
+        assertQuery(
+                "SELECT reference.a_varchar, reference.a_bigint FROM " + toDoubleQuoted(topic),
+                "VALUES ('foobar', CAST(127 AS BIGINT))");
     }
 
     @Test

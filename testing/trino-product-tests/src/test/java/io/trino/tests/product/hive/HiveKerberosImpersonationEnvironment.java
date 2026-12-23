@@ -13,19 +13,15 @@
  */
 package io.trino.tests.product.hive;
 
-import io.trino.testing.TestingProperties;
 import io.trino.testing.containers.HadoopContainer;
 import io.trino.testing.containers.TrinoProductTestContainer;
 import io.trino.testing.containers.environment.QueryResult;
 import org.intellij.lang.annotations.Language;
 import org.testcontainers.containers.Container;
-import org.testcontainers.utility.MountableFile;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -53,7 +49,6 @@ import java.util.Map;
 public class HiveKerberosImpersonationEnvironment
         extends HiveKerberosEnvironment
 {
-    private static final String CLI_CONTAINER_PATH = "/docker/trino-cli";
     private static final String DEFAULT_TRINO_USER = "hdfs";
     private static final int HIVE_BEELINE_COMMAND_TIMEOUT_SECONDS = 90;
     private static final int HIVE_BEELINE_MAX_ATTEMPTS = 6;
@@ -68,36 +63,6 @@ public class HiveKerberosImpersonationEnvironment
             throw new RuntimeException("Failed to load Hive JDBC driver. " +
                     "Ensure hive-apache-jdbc dependency is on the classpath.", e);
         }
-    }
-
-    @Override
-    public void start()
-    {
-        super.start();
-        trino.copyFileToContainer(MountableFile.forHostPath(findCliJar(), 0755), CLI_CONTAINER_PATH);
-    }
-
-    public Container.ExecResult executeTrinoCliWithStdin(String stdin)
-            throws IOException, InterruptedException
-    {
-        String command = "java -jar " + CLI_CONTAINER_PATH +
-                " --server http://localhost:8080 --user " + DEFAULT_TRINO_USER +
-                " <<'TRINOSQL'\n" + stdin + "\nTRINOSQL";
-        return trino.execInContainer("bash", "-c", command);
-    }
-
-    private static Path findCliJar()
-    {
-        String version = TestingProperties.getProjectVersion();
-        Path current = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (current != null) {
-            Path cliJar = current.resolve("client/trino-cli/target/trino-cli-" + version + "-executable.jar");
-            if (Files.exists(cliJar)) {
-                return cliJar;
-            }
-            current = current.getParent();
-        }
-        throw new IllegalStateException("CLI executable jar not found; run 'mvn package -pl client/trino-cli -am -DskipTests'");
     }
 
     @Override

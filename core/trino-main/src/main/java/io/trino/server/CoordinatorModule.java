@@ -152,6 +152,7 @@ import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static io.airlift.bootstrap.ClosingBinder.closingBinder;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.concurrent.Threads.threadsNamed;
+import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
@@ -161,6 +162,7 @@ import static io.trino.util.Executors.decorateWithVersion;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
+import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
@@ -406,9 +408,11 @@ public class CoordinatorModule
                 .toInstance(newSingleThreadScheduledExecutor(threadsNamed("stage-scheduler")));
 
         // query execution
-        binder.bind(QueryExecutionMBean.class).in(Scopes.SINGLETON);
-        newExporter(binder).export(QueryExecutionMBean.class)
-                .as(generator -> generator.generatedNameOf(QueryExecution.class));
+        if (!buildConfigObject(QueryManagerConfig.class).isQueryExecutorVirtualThreadsEnabled()) {
+            binder.bind(QueryExecutionMBean.class).in(Scopes.SINGLETON);
+            newExporter(binder).export(QueryExecutionMBean.class)
+                    .as(generator -> generator.generatedNameOf(QueryExecution.class));
+        }
 
         binder.bind(SplitSourceFactory.class).in(Scopes.SINGLETON);
         binder.bind(SplitSchedulerStats.class).in(Scopes.SINGLETON);
@@ -471,6 +475,9 @@ public class CoordinatorModule
     @QueryExecutorInternal
     public static ExecutorService createQueryExecutor(QueryManagerConfig queryManagerConfig)
     {
+        if (queryManagerConfig.isQueryExecutorVirtualThreadsEnabled()) {
+            return newThreadPerTaskExecutor(virtualThreadsNamed("query-execution#v%s"));
+        }
         ThreadPoolExecutor queryExecutor = new ThreadPoolExecutor(
                 queryManagerConfig.getQueryExecutorPoolSize(),
                 queryManagerConfig.getQueryExecutorPoolSize(),

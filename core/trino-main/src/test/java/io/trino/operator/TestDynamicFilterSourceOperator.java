@@ -333,7 +333,7 @@ public class TestDynamicFilterSourceOperator
 
         assertThat(partitions.build()).isEqualTo(ImmutableList.of(
                 TupleDomain.withColumnDomains(ImmutableMap.of(
-                        new DynamicFilterId("0"), Domain.create(ValueSet.of(INTEGER, 1L, 2L, 3L, 4L, 5L), false)))));
+                        new DynamicFilterId("0"), Domain.create(ValueSet.of(INTEGER, 1L, 2L, 3L, 4L, 5L), true)))));
     }
 
     @Test
@@ -604,7 +604,11 @@ public class TestDynamicFilterSourceOperator
                 maxDistinctValues,
                 ImmutableList.of(BIGINT, BIGINT),
                 ImmutableList.of(largePage),
-                ImmutableList.of(TupleDomain.none()));
+                ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
+                        new DynamicFilterId("0"), Domain.onlyNull(BIGINT),
+                        new DynamicFilterId("1"), Domain.create(
+                                ValueSet.ofRanges(range(BIGINT, 200L, true, 300L, true)),
+                                false)))));
     }
 
     @Test
@@ -648,7 +652,7 @@ public class TestDynamicFilterSourceOperator
             assertThat(partitions.build()).isEqualTo(ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
                     new DynamicFilterId("0"), Domain.create(
                             ValueSet.ofRanges(range(VARCHAR, utf8Slice("A"), true, utf8Slice(largeText), true)),
-                            false)))));
+                            true)))));
         }
     }
 
@@ -709,7 +713,7 @@ public class TestDynamicFilterSourceOperator
                 ImmutableList.of(BIGINT),
                 ImmutableList.of(largePage, nullsPage),
                 ImmutableList.of(TupleDomain.withColumnDomains(ImmutableMap.of(
-                        new DynamicFilterId("0"), Domain.create(ValueSet.of(BIGINT, 7L), false)))));
+                        new DynamicFilterId("0"), Domain.create(ValueSet.of(BIGINT, 7L), true)))));
     }
 
     @Test
@@ -748,9 +752,17 @@ public class TestDynamicFilterSourceOperator
     {
         OperatorFactory operatorFactory = createOperatorFactory(channel(0, BIGINT), channel(1, BIGINT));
         try (Operator operator = createOperator(operatorFactory)) {
-            final long initialMemoryUsage = operator.getOperatorContext().getOperatorMemoryContext().getUserMemory();
+            assertMemory(operator).isZero();
 
+            // Builders are allocated on first input, so measure initial memory after one page
             List<Page> inputPages = ImmutableList.of(new Page(
+                    createLongsBlock(51),
+                    createLongsBlock(200)));
+            toPagesPartial(operator, inputPages.iterator());
+            final long initialMemoryUsage = operator.getOperatorContext().getOperatorMemoryContext().getUserMemory();
+            assertThat(initialMemoryUsage).isPositive();
+
+            inputPages = ImmutableList.of(new Page(
                     createLongSequenceBlock(51, 151),
                     createLongRepeatBlock(200, 100)));
             toPagesPartial(operator, inputPages.iterator());
@@ -809,7 +821,7 @@ public class TestDynamicFilterSourceOperator
             assertThat(stopsOnFinish.getOutput()).isNotNull();
             assertMemory(stopsOnFinish).isPositive();
             assertMemory(stopsOnInput).isPositive();
-            assertMemory(stopsOnFirstInput).isPositive();
+            assertMemory(stopsOnFirstInput).isZero();
 
             consumerCollectionComplete = true;
             Page firstInputPage = new Page(createLongsBlock(3, 4), createLongsBlock(13, 14));

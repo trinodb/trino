@@ -14,16 +14,32 @@
 package io.trino.operator.scalar;
 
 import io.trino.spi.block.Block;
+import io.trino.spi.function.ColumnarScalar;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
+
+import static io.trino.operator.scalar.BlockProjectionUtil.permuteArrayElements;
 
 @ScalarFunction(value = "reverse", neverFails = true)
 @Description("Returns an array which has the reversed order of the given array.")
 public final class ArrayReverseFunction
 {
     private ArrayReverseFunction() {}
+
+    @ColumnarScalar
+    @TypeParameter("E")
+    @SqlType("array(E)")
+    public static Block reverseColumnar(SelectedPositions selectedPositions, @SqlType("array(E)") Block arrayColumn)
+    {
+        return permuteArrayElements(selectedPositions, arrayColumn, (ids, outputOffset, sourceOffset, length) -> {
+            for (int element = 0; element < length; element++) {
+                ids[outputOffset + element] = sourceOffset + length - 1 - element;
+            }
+        });
+    }
 
     @TypeParameter("E")
     @SqlType("array(E)")

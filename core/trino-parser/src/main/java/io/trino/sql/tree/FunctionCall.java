@@ -189,7 +189,12 @@ public final class FunctionCall
 
         FunctionCall otherFunction = (FunctionCall) other;
 
+        // getChildren() flattens the optional parts into one list, so their presence must
+        // match for the children to line up
         return name.equals(otherFunction.name) &&
+                window.isPresent() == otherFunction.window.isPresent() &&
+                filter.isPresent() == otherFunction.filter.isPresent() &&
+                orderBy.isPresent() == otherFunction.orderBy.isPresent() &&
                 distinct == otherFunction.distinct &&
                 nullTreatment.equals(otherFunction.nullTreatment) &&
                 processingMode.equals(otherFunction.processingMode);

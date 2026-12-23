@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.jdbc;
 
+import com.google.common.collect.ImmutableMap;
 import io.trino.plugin.jdbc.JdbcProcedureHandle.ProcedureQuery;
 import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.spi.TrinoException;
@@ -270,6 +271,14 @@ public interface JdbcClient
     String quoted(RemoteTableName remoteTableName);
 
     Map<String, Object> getTableProperties(ConnectorSession session, JdbcTableHandle tableHandle);
+
+    /**
+     * Returns the properties of the given columns, keyed by Trino column name. Columns without properties may be omitted.
+     */
+    default Map<String, Map<String, Object>> getColumnProperties(ConnectorSession session, JdbcTableHandle tableHandle, List<JdbcColumnHandle> columns)
+    {
+        return ImmutableMap.of();
+    }
 
     default Optional<TableScanRedirectApplicationResult> getTableScanRedirection(ConnectorSession session, JdbcTableHandle tableHandle)
     {

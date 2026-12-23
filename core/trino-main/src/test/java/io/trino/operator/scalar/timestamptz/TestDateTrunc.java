@@ -20,6 +20,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -203,5 +207,68 @@ public class TestDateTrunc
         assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '2020-05-10 12:34:56.1234567890 Asia/Kathmandu')")).matches("TIMESTAMP '2020-05-10 12:34:56.1230000000 Asia/Kathmandu'");
         assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '2020-05-10 12:34:56.12345678901 Asia/Kathmandu')")).matches("TIMESTAMP '2020-05-10 12:34:56.12300000000 Asia/Kathmandu'");
         assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '2020-05-10 12:34:56.123456789012 Asia/Kathmandu')")).matches("TIMESTAMP '2020-05-10 12:34:56.123000000000 Asia/Kathmandu'");
+    }
+
+    @Test
+    public void testDateTruncAmbiguousMidnight()
+    {
+        // TODO https://github.com/trinodb/trino/issues/32621 should be the first midnight: TIMESTAMP '2025-11-02 04:00 UTC' AT TIME ZONE 'America/Havana'
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 10:00 America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00 UTC' AT TIME ZONE 'America/Havana'");
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 10:00:00.123456 America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00:00.000000 UTC' AT TIME ZONE 'America/Havana'");
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 05:30 UTC' AT TIME ZONE 'America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00 UTC' AT TIME ZONE 'America/Havana'");
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-11-02 05:30:00.123456 UTC' AT TIME ZONE 'America/Havana')")).matches("TIMESTAMP '2025-11-02 05:00:00.000000 UTC' AT TIME ZONE 'America/Havana'");
+    }
+
+    @Test
+    public void testDateTruncRepeatedHour()
+    {
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-11-02 05:30 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 05:00 UTC' AT TIME ZONE 'America/New_York'");
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-11-02 06:30 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 06:00 UTC' AT TIME ZONE 'America/New_York'");
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-11-02 06:30:15.123456 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 06:00:00.000000 UTC' AT TIME ZONE 'America/New_York'");
+        assertThat(assertions.expression("date_trunc('minute', TIMESTAMP '2025-11-02 06:30:15 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 06:30:00 UTC' AT TIME ZONE 'America/New_York'");
+        assertThat(assertions.expression("date_trunc('minute', TIMESTAMP '2025-11-02 06:30:15.123456 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 06:30:00.000000 UTC' AT TIME ZONE 'America/New_York'");
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '2025-11-02 06:30:15.123 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 06:30:15.000 UTC' AT TIME ZONE 'America/New_York'");
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '2025-11-02 06:30:15.123456 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 06:30:15.000000 UTC' AT TIME ZONE 'America/New_York'");
+        assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '2025-11-02 06:30:15.123456 UTC' AT TIME ZONE 'America/New_York')")).matches("TIMESTAMP '2025-11-02 06:30:15.123000 UTC' AT TIME ZONE 'America/New_York'");
+
+        assertThat(assertions.expression("date_trunc('millisecond', ts) = ts")
+                .binding("ts", "TIMESTAMP '2025-11-02 06:30:15.123000 UTC' AT TIME ZONE 'America/New_York'"))
+                .matches("true");
+    }
+
+    @Test
+    public void testDateTruncHourAcrossHalfHourOffsetChange()
+    {
+        // TODO https://github.com/trinodb/trino/issues/32621 should be a whole hour: TIMESTAMP '2025-04-05 14:00 UTC' AT TIME ZONE 'Australia/Lord_Howe'
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-04-05 15:15 UTC' AT TIME ZONE 'Australia/Lord_Howe')")).matches("TIMESTAMP '2025-04-05 14:30 UTC' AT TIME ZONE 'Australia/Lord_Howe'");
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-04-05 15:15:00.123456 UTC' AT TIME ZONE 'Australia/Lord_Howe')")).matches("TIMESTAMP '2025-04-05 14:30:00.000000 UTC' AT TIME ZONE 'Australia/Lord_Howe'");
+
+        // TODO https://github.com/trinodb/trino/issues/32621 should be TIMESTAMP '2025-10-05 02:30 Australia/Lord_Howe'
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-10-05 02:45 Australia/Lord_Howe')")).matches("TIMESTAMP '2025-10-05 01:30 Australia/Lord_Howe'");
+        assertThat(assertions.expression("date_trunc('hour', TIMESTAMP '2025-10-05 02:45:00.123456 Australia/Lord_Howe')")).matches("TIMESTAMP '2025-10-05 01:30:00.000000 Australia/Lord_Howe'");
+    }
+
+    @Test
+    public void testDateTruncSkippedMidnight()
+    {
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-03-09 10:00 America/Havana')")).matches("TIMESTAMP '2025-03-09 01:00 America/Havana'");
+        assertThat(assertions.expression("date_trunc('day', TIMESTAMP '2025-03-09 10:00:00.123456 America/Havana')")).matches("TIMESTAMP '2025-03-09 01:00:00.000000 America/Havana'");
+    }
+
+    @Test
+    public void testDateTruncBelowMinimumTimestamp()
+    {
+        assertThat(assertions.expression("date_trunc('millisecond', TIMESTAMP '-69387-04-22 03:45:15.123 UTC')")).matches("TIMESTAMP '-69387-04-22 03:45:15.123 UTC'");
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '-69387-04-22 03:45:15.123 UTC')")).matches("TIMESTAMP '-69387-04-22 03:45:15.000 UTC'");
+        assertThat(assertions.expression("date_trunc('second', TIMESTAMP '-69387-04-22 03:45:15.123456 UTC')")).matches("TIMESTAMP '-69387-04-22 03:45:15.000000 UTC'");
+
+        for (String unit : List.of("minute", "hour", "day", "week", "month", "quarter", "year")) {
+            assertTrinoExceptionThrownBy(assertions.expression("date_trunc('%s', TIMESTAMP '-69387-04-22 03:45:15.123 UTC')".formatted(unit))::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+            assertTrinoExceptionThrownBy(assertions.expression("date_trunc('%s', TIMESTAMP '-69387-04-22 03:45:15.123456 UTC')".formatted(unit))::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Timestamp out of range");
+        }
     }
 }

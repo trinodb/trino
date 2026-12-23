@@ -30,6 +30,7 @@ import java.io.OutputStream;
 import java.net.URL;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.ToIntFunction;
 
 import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -148,20 +149,22 @@ public class TestParquetPageSkipping
     {
         String tableName = "test_page_skipping_" + randomNameSuffix();
         buildSortedTables(tableName, sortByColumn, sortByColumnType);
+        // Hive writes timestamps as INT96, which does not define an ordering for page bounds.
+        ToIntFunction<String> verifyRange = sortByColumnType.equals("timestamp") ? this::assertColumnIndexResults : this::verifyFilteringWithColumnIndex;
         for (Object[] values : valuesArray) {
             Object lowValue = values[0];
             Object middleLowValue = values[1];
             Object middleHighValue = values[2];
             Object highValue = values[3];
             assertColumnIndexResults(format("SELECT %s FROM %s WHERE %s = %s", sortByColumn, tableName, sortByColumn, middleLowValue));
-            assertThat(assertColumnIndexResults(format("SELECT %s FROM %s WHERE %s < %s", sortByColumn, tableName, sortByColumn, lowValue))).isGreaterThan(0);
-            assertThat(assertColumnIndexResults(format("SELECT %s FROM %s WHERE %s > %s", sortByColumn, tableName, sortByColumn, highValue))).isGreaterThan(0);
-            assertThat(assertColumnIndexResults(format("SELECT %s FROM %s WHERE %s BETWEEN %s AND %s", sortByColumn, tableName, sortByColumn, middleLowValue, middleHighValue))).isGreaterThan(0);
+            assertThat(verifyRange.applyAsInt(format("SELECT %s FROM %s WHERE %s < %s", sortByColumn, tableName, sortByColumn, lowValue))).isGreaterThan(0);
+            assertThat(verifyRange.applyAsInt(format("SELECT %s FROM %s WHERE %s > %s", sortByColumn, tableName, sortByColumn, highValue))).isGreaterThan(0);
+            assertThat(verifyRange.applyAsInt(format("SELECT %s FROM %s WHERE %s BETWEEN %s AND %s", sortByColumn, tableName, sortByColumn, middleLowValue, middleHighValue))).isGreaterThan(0);
             // Tests synchronization of reading values across columns
             assertColumnIndexResults(format("SELECT * FROM %s WHERE %s = %s", tableName, sortByColumn, middleLowValue));
-            assertThat(assertColumnIndexResults(format("SELECT * FROM %s WHERE %s < %s", tableName, sortByColumn, lowValue))).isGreaterThan(0);
-            assertThat(assertColumnIndexResults(format("SELECT * FROM %s WHERE %s > %s", tableName, sortByColumn, highValue))).isGreaterThan(0);
-            assertThat(assertColumnIndexResults(format("SELECT * FROM %s WHERE %s BETWEEN %s AND %s", tableName, sortByColumn, middleLowValue, middleHighValue))).isGreaterThan(0);
+            assertThat(verifyRange.applyAsInt(format("SELECT * FROM %s WHERE %s < %s", tableName, sortByColumn, lowValue))).isGreaterThan(0);
+            assertThat(verifyRange.applyAsInt(format("SELECT * FROM %s WHERE %s > %s", tableName, sortByColumn, highValue))).isGreaterThan(0);
+            assertThat(verifyRange.applyAsInt(format("SELECT * FROM %s WHERE %s BETWEEN %s AND %s", tableName, sortByColumn, middleLowValue, middleHighValue))).isGreaterThan(0);
             // Nested data
             assertColumnIndexResults(format("SELECT rvalues FROM %s WHERE %s IN (%s, %s, %s, %s)", tableName, sortByColumn, lowValue, middleLowValue, middleHighValue, highValue));
             // Without nested data
@@ -201,6 +204,8 @@ public class TestParquetPageSkipping
         assertUpdate(
                 Session.builder(getSession())
                         .setCatalogSessionProperty(catalog, "parquet_writer_page_size", "10000B")
+                        .setCatalogSessionProperty(catalog, "parquet_writer_batch_size", "100")
+                        .setCatalogSessionProperty(catalog, "parquet_writer_page_value_count", "1000")
                         .setCatalogSessionProperty(catalog, "parquet_writer_row_group_size", "2GB")
                         .build(),
                 format("INSERT INTO %s SELECT *, ARRAY[rand(), rand(), rand()] FROM tpch.tiny.orders", tableName),

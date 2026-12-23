@@ -88,18 +88,31 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 2.5)", ImmutableList.of(1));
         // point at the corner of three partitions
         assertSpatialPartitions(kdbTreeJson, "POINT (4.5 2.5)", ImmutableList.of(4));
-        // points outside
-        assertSpatialPartitions(kdbTreeJson, "POINT (2 6)", ImmutableList.of());
-        assertSpatialPartitions(kdbTreeJson, "POINT (3 -1)", ImmutableList.of());
-        assertSpatialPartitions(kdbTreeJson, "POINT (10 3)", ImmutableList.of());
+        // points on the right and upper sides of the tree extent
+        assertSpatialPartitions(kdbTreeJson, "POINT (9 2)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (2 4)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (9 4)", ImmutableList.of(5));
+        // points outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "POINT (2 6)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (3 -1)", ImmutableList.of(2));
+        assertSpatialPartitions(kdbTreeJson, "POINT (10 3)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (-5 -5)", ImmutableList.of(0));
+        assertSpatialPartitions(kdbTreeJson, "POINT (20 20)", ImmutableList.of(5));
+        // points with an infinite ordinate on the border between two partitions
+        assertSpatialPartitions(kdbTreeJson, "POINT (-Infinity 2.5)", ImmutableList.of(1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (4.5 Infinity)", ImmutableList.of(4));
 
         // geometry within a partition
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", ImmutableList.of(3));
         // geometries spanning multiple partitions
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 5.5 3, 6 2)", ImmutableList.of(3, 4));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (3 2, 8 3)", ImmutableList.of(2, 3, 4, 5));
-        // geometry outside
-        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", ImmutableList.of());
+        // geometries outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", ImmutableList.of(1, 2));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (10 5, 11 6)", ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (10 1, 11 3)", ImmutableList.of(5));
+        // geometry partly outside the tree extent
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (7 3, 12 6)", ImmutableList.of(4, 5));
 
         // with distance
         assertSpatialPartitions(kdbTreeJson, "POINT EMPTY", 1.2, null);
@@ -107,7 +120,22 @@ public class TestGeoFunctions
         assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", 2.3, ImmutableList.of(0, 1, 2));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 0.2, ImmutableList.of(3));
         assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (5 0.1, 6 2)", 1.2, ImmutableList.of(2, 3, 4));
-        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", 1.2, ImmutableList.of(1, 2));
+        assertSpatialPartitions(kdbTreeJson, "POINT (12 2)", 1.2, ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (Infinity 1)", 1.2, ImmutableList.of(5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (-Infinity 1)", 1.2, ImmutableList.of(0));
+        // zero distance on the border between partitions
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 2.5)", 0, ImmutableList.of(0, 1));
+        assertSpatialPartitions(kdbTreeJson, "POINT (4.5 2.5)", 0, ImmutableList.of(2, 3, 4));
+
+        // distance that matches no geometry
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "nan()", ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", -1.2, ImmutableList.of());
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "-infinity()", ImmutableList.of());
+        // distance that matches every geometry
+        assertSpatialPartitions(kdbTreeJson, "POINT (1 1)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
+        assertSpatialPartitions(kdbTreeJson, "MULTIPOINT (2 6, 3 7)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
+        assertSpatialPartitions(kdbTreeJson, "POINT (Infinity 1)", "infinity()", ImmutableList.of(0, 1, 2, 3, 4, 5));
     }
 
     @Test
@@ -144,7 +172,12 @@ public class TestGeoFunctions
 
     private void assertSpatialPartitions(String kdbTreeJson, String wkt, double distance, List<Integer> expectedPartitions)
     {
-        assertThat(assertions.function("spatial_partitions", "cast('%s' as KdbTree)".formatted(kdbTreeJson), "ST_GeometryFromText('%s')".formatted(wkt), Double.toString(distance)))
+        assertSpatialPartitions(kdbTreeJson, wkt, Double.toString(distance), expectedPartitions);
+    }
+
+    private void assertSpatialPartitions(String kdbTreeJson, String wkt, String distance, List<Integer> expectedPartitions)
+    {
+        assertThat(assertions.function("spatial_partitions", "cast('%s' as KdbTree)".formatted(kdbTreeJson), "ST_GeometryFromText('%s')".formatted(wkt), distance))
                 .hasType(new ArrayType(INTEGER))
                 .isEqualTo(expectedPartitions);
     }
@@ -1353,6 +1386,18 @@ public class TestGeoFunctions
                 assertions,
                 "ST_Envelope(ST_GeometryFromText('GEOMETRYCOLLECTION (POINT (5 1), LINESTRING (3 4, 4 4))'))",
                 "POLYGON ((3 1, 5 1, 5 4, 3 4, 3 1))");
+
+        assertThat(assertions.function("ST_AsText", "ST_Envelope(ST_GeometryFromText('LINESTRING (NaN 0, 12 0, 18 1)'))"))
+                .hasType(VARCHAR)
+                .isEqualTo("LINESTRING (NaN 0, NaN 1)");
+
+        assertThat(assertions.function("ST_AsText", "ST_Envelope(ST_GeometryFromText('LINESTRING (0 NaN, 12 0, 18 1)'))"))
+                .hasType(VARCHAR)
+                .isEqualTo("LINESTRING (0 NaN, 18 NaN)");
+
+        assertThat(assertions.function("ST_AsText", "ST_Envelope(ST_GeometryFromText('LINESTRING (NaN NaN, 12 0, 18 1)'))"))
+                .hasType(VARCHAR)
+                .isEqualTo("LINESTRING (NaN NaN, NaN NaN)");
     }
 
     @Test
@@ -1909,6 +1954,31 @@ public class TestGeoFunctions
 
         assertThat(assertions.function("ST_Equals", "ST_GeometryFromText('MULTIPOLYGON (((1 1, 1 3, 3 3, 3 1, 1 1)), ((0 0, 0 2, 2 2, 2 0, 0 0)))')", "ST_GeometryFromText('POLYGON ((0 1, 3 1, 3 3, 0 3, 0 1))')"))
                 .isEqualTo(false);
+    }
+
+    @Test
+    public void testRelateNegativeZero()
+    {
+        assertThat(assertions.function("ST_Intersects", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Equals", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Contains", "ST_GeometryFromText('MULTIPOINT ((0 1), (3 3))')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Contains", "ST_GeometryFromText('LINESTRING (0 1, 5 5)')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(false);
+        assertThat(assertions.function("ST_Touches", "ST_GeometryFromText('LINESTRING (0 1, 5 5)')", "ST_Point(-DOUBLE '0', 1)"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Relate", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)", "'0FFFFFFF2'"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Disjoint", "ST_Point(-DOUBLE '0', 1)", "ST_Point(0, 1)"))
+                .isEqualTo(false);
+        assertThat(assertions.function("ST_Within", "ST_Point(-DOUBLE '0', 1)", "ST_GeometryFromText('MULTIPOINT ((0 1), (3 3))')"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Crosses", "ST_GeometryFromText('MULTIPOINT ((-0.0 1), (9 9))')", "ST_GeometryFromText('LINESTRING (0 0, 0 2)')"))
+                .isEqualTo(true);
+        assertThat(assertions.function("ST_Overlaps", "ST_GeometryFromText('MULTIPOINT ((-0.0 1), (9 9))')", "ST_GeometryFromText('MULTIPOINT ((0 1), (5 5))')"))
+                .isEqualTo(true);
     }
 
     @Test
@@ -3049,6 +3119,12 @@ public class TestGeoFunctions
         assertThat((Double) assertions.function("ST_Y", "ST_Transform(ST_SetSRID(ST_Point(-7913502.22541039, 5215164.63048419), 3857), 4326)").evaluate().value())
                 .isCloseTo(42.3607, within(1e-9));
 
+        assertThat((Double) assertions.function("ST_X", "ST_Transform(ST_SetSRID(ST_Point(-0.7838991186923067, 44.634393397764455), 4326), 2154)").evaluate().value())
+                .isCloseTo(400000, within(1e-3));
+
+        assertThat((Double) assertions.function("ST_Y", "ST_Transform(ST_SetSRID(ST_Point(-0.7838991186923067, 44.634393397764455), 4326), 2154)").evaluate().value())
+                .isCloseTo(6400000, within(1e-3));
+
         assertThat(assertions.function("ST_SRID", "ST_TransformXY(ST_SetSRID(ST_Point(-71.0882, 42.3607, DOUBLE '9'), 4326), 3857)"))
                 .hasType(INTEGER)
                 .isEqualTo(3857);
@@ -3158,6 +3234,14 @@ public class TestGeoFunctions
     }
 
     @Test
+    public void testAsTextEmptyMemberWithDimensionTag()
+    {
+        assertThat(assertions.function("ST_AsText", "ST_GeometryFromText('GEOMETRYCOLLECTION Z (POINT Z EMPTY, POINT Z (1 2 3))')"))
+                .hasType(VARCHAR)
+                .isEqualTo("GEOMETRYCOLLECTION Z (POINT Z EMPTY, POINT Z (1 2 3))");
+    }
+
+    @Test
     public void testGeometryDimensionalEditors()
     {
         assertThat(assertions.function("ST_AsEWKT", "ST_Force2D(ST_SetSRID(ST_GeometryFromText('POINT Z (1 2 3)'), 4326))"))
@@ -3180,11 +3264,52 @@ public class TestGeoFunctions
                 .hasType(VARCHAR)
                 .isEqualTo("POINT Z (1 2 3)");
 
+        // two-dimensional geometries read from binary have coordinates without a Z slot
+        assertForce3D("POINT (1 2)", "POINT Z (1 2 7)");
+        assertForce3D("LINESTRING (0 0, 1 1)", "LINESTRING Z (0 0 7, 1 1 7)");
+        assertForce3D(
+                "POLYGON ((0 0, 0 4, 4 4, 4 0, 0 0), (1 1, 2 1, 2 2, 1 1))",
+                "POLYGON Z ((0 0 7, 0 4 7, 4 4 7, 4 0 7, 0 0 7), (1 1 7, 2 1 7, 2 2 7, 1 1 7))");
+        assertForce3D("MULTIPOINT ((1 2), (3 4))", "MULTIPOINT Z ((1 2 7), (3 4 7))");
+        assertForce3D("MULTILINESTRING ((0 0, 1 1), (2 2, 3 3))", "MULTILINESTRING Z ((0 0 7, 1 1 7), (2 2 7, 3 3 7))");
+        assertForce3D(
+                "MULTIPOLYGON (((0 0, 0 1, 1 1, 0 0)), ((2 2, 2 3, 3 3, 2 2)))",
+                "MULTIPOLYGON Z (((0 0 7, 0 1 7, 1 1 7, 0 0 7)), ((2 2 7, 2 3 7, 3 3 7, 2 2 7)))");
+        assertForce3D(
+                "GEOMETRYCOLLECTION (POINT (1 2), GEOMETRYCOLLECTION (LINESTRING (0 0, 1 1)))",
+                "GEOMETRYCOLLECTION Z (POINT Z (1 2 7), GEOMETRYCOLLECTION Z (LINESTRING Z (0 0 7, 1 1 7)))");
+
+        assertForce3D(
+                "GEOMETRYCOLLECTION (POINT Z (1 2 3), POINT (4 5))",
+                "GEOMETRYCOLLECTION Z (POINT Z (1 2 3), POINT Z (4 5 7))");
+        // empty geometries and members must survive the rebuild
+        assertForce3D("GEOMETRYCOLLECTION (POINT EMPTY, POINT (1 2))", "GEOMETRYCOLLECTION Z (POINT Z EMPTY, POINT Z (1 2 7))");
+        assertForce3D("POINT EMPTY", "POINT EMPTY");
+        assertForce3D("POLYGON EMPTY", "POLYGON EMPTY");
+        assertForce3D("GEOMETRYCOLLECTION EMPTY", "GEOMETRYCOLLECTION EMPTY");
+        // the case reported in https://github.com/trinodb/trino/issues/32331
+        assertThat(assertions.function("ST_AsEWKT", "ST_Force3D(ST_Collect(ARRAY[ST_SetSRID(ST_Point(1, 2), 4326), ST_SetSRID(ST_Point(3, 4), 4326)]), 7.0)"))
+                .hasType(VARCHAR)
+                .isEqualTo("SRID=4326;MULTIPOINT Z ((1 2 7), (3 4 7))");
+
         assertTrinoExceptionThrownBy(assertions.function("ST_Force3D", "ST_Point(1, 2)", "nan()")::evaluate)
                 .hasMessage("z is NaN");
 
         assertTrinoExceptionThrownBy(assertions.function("ST_Force3D", "ST_Point(1, 2)", "infinity()")::evaluate)
                 .hasMessage("z is infinite");
+
+        // geometries with measures cannot be serialized, so they are built inside the expression
+        for (String wkt : new String[] {"'POINT M (1 2 3)'", "'POINT ZM (1 2 3 4)'"}) {
+            assertTrinoExceptionThrownBy(assertions.expression("ST_Force3D(ST_GeometryFromText(wkt))").binding("wkt", wkt)::evaluate)
+                    .hasMessage("Geospatial values with measure coordinates are not supported");
+        }
+    }
+
+    private void assertForce3D(String wkt, String expected)
+    {
+        assertThat(assertions.function("ST_AsEWKT", "ST_Force3D(ST_GeomFromBinary(ST_AsBinary(ST_GeometryFromText('%s'))), 7.0)".formatted(wkt)))
+                .hasType(VARCHAR)
+                .isEqualTo(expected);
     }
 
     @Test

@@ -24,16 +24,14 @@ import software.amazon.awssdk.services.glue.model.ConcurrentModificationExceptio
 
 import java.sql.SQLException;
 import java.time.temporal.ChronoUnit;
-import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
-
-import static com.google.common.collect.MoreCollectors.onlyElement;
 
 public final class DeltaLakeDatabricksUtilsJunit
 {
     private static final Logger log = Logger.get(DeltaLakeDatabricksUtilsJunit.class);
 
+    public static final String GLUE_METASTORE_RESOURCE = "delta-lake-databricks-glue-metastore";
     public static final String DATABRICKS_COMMUNICATION_FAILURE_ISSUE = "https://github.com/trinodb/trino/issues/14391, https://github.com/trinodb/trino/issues/27642";
     @Language("RegExp")
     public static final String DATABRICKS_COMMUNICATION_FAILURE_MATCH =
@@ -64,8 +62,11 @@ public final class DeltaLakeDatabricksUtilsJunit
             .build();
 
     private static final RetryPolicy<QueryResult> CONCURRENT_MODIFICATION_EXCEPTION_RETRY_POLICY = RetryPolicy.<QueryResult>builder()
-            .handleIf(throwable -> Throwables.getRootCause(throwable) instanceof ConcurrentModificationException)
-            .handleIf(throwable -> throwable.getMessage() != null && throwable.getMessage().contains("Table being modified concurrently"))
+            .handleIf(throwable -> Throwables.getCausalChain(throwable).stream().anyMatch(cause ->
+                    cause instanceof ConcurrentModificationException ||
+                            (cause.getMessage() != null &&
+                                    (cause.getMessage().contains("Table being modified concurrently") ||
+                                            cause.getMessage().contains("ConcurrentModificationException")))))
             .withBackoff(1, 10, ChronoUnit.SECONDS)
             .withMaxRetries(3)
             .onRetry(event -> log.warn(event.getLastException(), "Query failed on attempt %d, will retry.", event.getAttemptCount()))
@@ -85,47 +86,9 @@ public final class DeltaLakeDatabricksUtilsJunit
         return Optional.of(DatabricksVersion.parse(version));
     }
 
-    public static List<String> getColumnNamesOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)
-    {
-        QueryResult result = Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("SHOW COLUMNS IN " + schemaName + "." + tableName));
-        return result.column(1).stream()
-                .map(String.class::cast)
-                .toList();
-    }
-
-    public static String getColumnCommentOnTrino(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName, String columnName)
-    {
-        return (String) env.executeTrinoSql("SELECT comment FROM delta.information_schema.columns WHERE table_schema = '" + schemaName + "' AND table_name = '" + tableName + "' AND column_name = '" + columnName + "'")
-                .getOnlyValue();
-    }
-
-    public static String getColumnCommentOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName, String columnName)
-    {
-        QueryResult result = Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("DESCRIBE " + schemaName + "." + tableName + " " + columnName));
-        return (String) result.rows().get(2).get(1);
-    }
-
-    public static String getTableCommentOnTrino(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)
-    {
-        return (String) env.executeTrinoSql("SELECT comment FROM system.metadata.table_comments WHERE catalog_name = 'delta' AND schema_name = '" + schemaName + "' AND table_name = '" + tableName + "'")
-                .getOnlyValue();
-    }
-
-    public static String getTableCommentOnDatabricks(DeltaLakeDatabricksEnvironment env, String schemaName, String tableName)
-    {
-        QueryResult result = Failsafe.with(DATABRICKS_COMMUNICATION_FAILURE_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("DESCRIBE EXTENDED " + schemaName + "." + tableName));
-        return (String) result.rows().stream()
-                .filter(row -> "Comment".equals(row.get(0)))
-                .map(row -> row.get(1))
-                .collect(onlyElement());
-    }
-
     public static QueryResult dropDeltaTableWithRetry(DeltaLakeDatabricksEnvironment env, String tableName)
     {
         return Failsafe.with(CONCURRENT_MODIFICATION_EXCEPTION_RETRY_POLICY)
-                .get(() -> env.executeDatabricksSql("DROP TABLE IF EXISTS " + tableName));
+                .get(() -> env.executeTrinoSql("DROP TABLE IF EXISTS delta." + tableName));
     }
 }

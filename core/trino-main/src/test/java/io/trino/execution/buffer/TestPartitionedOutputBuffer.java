@@ -56,6 +56,8 @@ import static io.trino.execution.buffer.BufferTestUtils.getBufferResult;
 import static io.trino.execution.buffer.BufferTestUtils.getFuture;
 import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
+import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_BLOCKED_TIME_METRIC_NAME;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -418,6 +420,9 @@ public class TestPartitionedOutputBuffer
         // writer should not be blocked
         assertFutureIsDone(future);
         assertQueueState(buffer, SECOND, 1, 0);
+
+        // the blocked time metrics are reported with the buffer info
+        assertThat(buffer.getInfo().metrics().orElseThrow().getMetrics()).containsOnlyKeys(BUFFER_FULL_TIME_METRIC_NAME, MEMORY_BLOCKED_TIME_METRIC_NAME);
     }
 
     @Test

@@ -47,6 +47,7 @@ import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
 import io.trino.metadata.LanguageFunctionProvider;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.scalar.JoniRegexpFunctions;
 import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
@@ -123,7 +124,7 @@ public class SqlTaskManager
     private final ThreadPoolExecutorMBean taskNotificationExecutorMBean;
 
     private final ScheduledExecutorService taskManagementExecutor;
-    private final ScheduledExecutorService driverYieldExecutor;
+    private final DriverYieldScanner driverYieldScanner;
     private final ScheduledExecutorService driverTimeoutExecutor;
 
     private final Duration infoCacheTime;
@@ -141,7 +142,6 @@ public class SqlTaskManager
     private final CounterStat createdTasks = new CounterStat();
     private final CounterStat failedTasks = new CounterStat();
     private final Optional<StuckSplitTasksInterrupter> stuckSplitTasksInterrupter;
-    private final LanguageFunctionProvider languageFunctionProvider;
 
     @Inject
     public SqlTaskManager(
@@ -202,7 +202,7 @@ public class SqlTaskManager
             Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
     {
         this.connectorServicesProvider = requireNonNull(connectorServicesProvider, "connectorServicesProvider is null");
-        this.languageFunctionProvider = languageFunctionProvider;
+        requireNonNull(languageFunctionProvider, "languageFunctionProvider is null");
 
         requireNonNull(nodeInfo, "nodeInfo is null");
         infoCacheTime = config.getInfoMaxAge();
@@ -216,7 +216,7 @@ public class SqlTaskManager
         taskNotificationExecutorMBean = new ThreadPoolExecutorMBean((ThreadPoolExecutor) taskNotificationExecutor);
 
         this.taskManagementExecutor = taskManagementExecutor.getExecutor();
-        this.driverYieldExecutor = newScheduledThreadPool(config.getTaskYieldThreads(), threadsNamed("task-yield-%s"));
+        this.driverYieldScanner = new DriverYieldScanner();
         this.driverTimeoutExecutor = newScheduledThreadPool(config.getDriverTimeoutThreads(), threadsNamed("task-driver-timeout-%s"));
 
         SqlTaskExecutionFactory sqlTaskExecutionFactory = new SqlTaskExecutionFactory(taskNotificationExecutor, taskExecutor, planner, tracer, config);
@@ -240,6 +240,7 @@ public class SqlTaskManager
                             tracer,
                             sqlTaskExecutionFactory,
                             taskNotificationExecutor,
+                            fragment -> languageFunctionProvider.registerTask(taskId, fragment.getLanguageFunctions()),
                             sqlTask -> {
                                 languageFunctionProvider.unregisterTask(taskId);
                                 finishedTaskTotals.accumulateAndGet(sqlTask.getIoTotals(), SqlTaskIoTotals::add);
@@ -273,7 +274,7 @@ public class SqlTaskManager
                 localMemoryManager.getMemoryPool(),
                 gcMonitor,
                 taskNotificationExecutor,
-                driverYieldExecutor,
+                driverYieldScanner,
                 driverTimeoutExecutor,
                 maxQuerySpillPerNode,
                 localSpillManager.getSpillSpaceTracker());
@@ -342,7 +343,7 @@ public class SqlTaskManager
             }
         }
         taskNotificationExecutor.shutdownNow();
-        driverYieldExecutor.shutdownNow();
+        driverYieldScanner.close();
         driverTimeoutExecutor.shutdownNow();
     }
 
@@ -561,9 +562,6 @@ public class SqlTaskManager
                         sqlTask.setCatalogsLoaded();
                     }
                 });
-
-        fragment.map(PlanFragment::getLanguageFunctions)
-                .ifPresent(languageFunctions -> languageFunctionProvider.registerTask(taskId, languageFunctions));
 
         sqlTask.recordHeartbeat();
         return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative);

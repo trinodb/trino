@@ -131,7 +131,7 @@ public class RedshiftPageSourceProvider
                 newSimpleAggregatedMemoryContext(),
                 options,
                 RedshiftParquetPageSource::handleException,
-                Optional.empty(),
+                ImmutableList.of(),
                 Optional.empty(),
                 Optional.empty());
     }

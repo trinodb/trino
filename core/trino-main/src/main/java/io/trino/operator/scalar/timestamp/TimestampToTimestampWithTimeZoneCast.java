@@ -23,20 +23,21 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import org.joda.time.DateTimeZone;
 
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
-import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.type.DateTimes.getMicrosOfMilli;
+import static io.trino.type.DateTimes.localMillisToUtc;
 import static io.trino.type.DateTimes.rescale;
 import static io.trino.type.DateTimes.roundToNearest;
 import static io.trino.type.DateTimes.scaleEpochMicrosToMillis;
 import static io.trino.type.DateTimes.scaleFactor;
-import static io.trino.util.DateTimeZoneIndex.getChronology;
+import static io.trino.util.DateTimeZoneIndex.getDateTimeZone;
 import static java.lang.Math.incrementExact;
 
 @FunctionPreimage(TimestampWithTimeZoneCastPreimage.class)
@@ -80,7 +81,7 @@ public final class TimestampToTimestampWithTimeZoneCast
                 epochMicros = round(epochMicros, (int) (6 - targetPrecision));
             }
             catch (ArithmeticException e) {
-                throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+                throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
             }
         }
 
@@ -122,7 +123,7 @@ public final class TimestampToTimestampWithTimeZoneCast
             }
         }
         catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Timestamp out of range", e);
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
         }
 
         return toLong(session, epochMicros, picosOfMicro);
@@ -132,9 +133,8 @@ public final class TimestampToTimestampWithTimeZoneCast
     {
         // This cast does treat TIMESTAMP as wall time in session TZ. This means that in order to get
         // its UTC representation we need to shift the value by the offset of TZ.
-        epochMillis = getChronology(session.getTimeZoneKey())
-                .getZone()
-                .convertLocalToUTC(epochMillis, false);
+        DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
+        epochMillis = localMillisToUtc(zone, epochMillis);
 
         try {
             return packDateTimeWithZone(epochMillis, session.getTimeZoneKey());
@@ -148,11 +148,15 @@ public final class TimestampToTimestampWithTimeZoneCast
     {
         // This cast does treat TIMESTAMP as wall time in session TZ. This means that in order to get
         // its UTC representation we need to shift the value by the offset of TZ.
-        long epochMillis = getChronology(session.getTimeZoneKey())
-                .getZone()
-                .convertLocalToUTC(scaleEpochMicrosToMillis(epochMicros), false);
+        DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
+        long epochMillis = localMillisToUtc(zone, scaleEpochMicrosToMillis(epochMicros));
 
         int picoOfMilliFraction = getMicrosOfMilli(epochMicros) * PICOSECONDS_PER_MICROSECOND + picoOfMicroFraction;
-        return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, picoOfMilliFraction, session.getTimeZoneKey());
+        try {
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, picoOfMilliFraction, session.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Out of range for timestamp with time zone: " + epochMillis, e);
+        }
     }
 }

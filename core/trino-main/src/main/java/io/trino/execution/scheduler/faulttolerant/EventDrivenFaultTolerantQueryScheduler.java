@@ -797,6 +797,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         private final List<Event> eventBuffer = new ArrayList<>(EVENT_BUFFER_CAPACITY);
         private final Stopwatch noEventsStopwatch = Stopwatch.createUnstarted();
         private final Stopwatch debugInfoStopwatch = Stopwatch.createUnstarted();
+        private long sliceStartNanos;
         private final Optional<EventDebugInfos> eventDebugInfos;
         private final Queue<Entry<TaskId, RuntimeException>> taskFailures = new ArrayDeque<>(TASK_FAILURES_LOG_SIZE);
 
@@ -914,16 +915,15 @@ public class EventDrivenFaultTolerantQueryScheduler
 
             Optional<Throwable> failure = Optional.empty();
             try {
+                sliceStartNanos = System.nanoTime();
                 // schedule() is the main logic, but expensive, so we do not want to call it after every event.
                 // Process events for some time (measured by schedulingDelayer) before invoking schedule() next time.
                 if (schedule()) {
                     while (processEvents()) {
-                        if (schedulingDelayer.getRemainingDelayInMillis() > 0) {
-                            continue;
-                        }
-                        if (!schedule()) {
+                        if (schedulingDelayer.getRemainingDelayInMillis() == 0 && !schedule()) {
                             break;
                         }
+                        yieldIfTimeSliceExpired();
                     }
                 }
             }
@@ -945,6 +945,15 @@ public class EventDrivenFaultTolerantQueryScheduler
                 schedulerSpan.addEvent("scheduler_failure", Attributes.of(FAILURE_MESSAGE, fail.getMessage()));
             });
             schedulerSpan.end();
+        }
+
+        private void yieldIfTimeSliceExpired()
+        {
+            // Virtual threads are not preempted, so yield after a slice of continuous work
+            if (System.nanoTime() - sliceStartNanos >= MILLISECONDS.toNanos(10)) {
+                Thread.yield();
+                sliceStartNanos = System.nanoTime();
+            }
         }
 
         private Optional<Throwable> closeAndAddSuppressed(Optional<Throwable> existingFailure, Closeable closeable)
@@ -969,7 +978,11 @@ public class EventDrivenFaultTolerantQueryScheduler
         private boolean processEvents()
         {
             try {
-                Event event = eventQueue.poll(EVENT_PROCESSING_ENFORCED_FREQUENCY_MILLIS, MILLISECONDS);
+                Event event = eventQueue.poll();
+                if (event == null) {
+                    event = eventQueue.poll(EVENT_PROCESSING_ENFORCED_FREQUENCY_MILLIS, MILLISECONDS);
+                    sliceStartNanos = System.nanoTime();
+                }
                 if (event != null) {
                     eventBuffer.add(event);
                 }
@@ -1001,6 +1014,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 }
 
                 eventBuffer.clear();
+                yieldIfTimeSliceExpired();
             }
 
             // handle diagnostics logging on query failure
@@ -1540,14 +1554,18 @@ public class EventDrivenFaultTolerantQueryScheduler
                 }
 
                 Map<PlanFragmentId, Exchange> sourceExchanges = sourceExchangesBuilder.buildOrThrow();
+                Map<PlanNodeId, OutputDataSizeEstimate> sourceSizes = outputDataSizeEstimates.buildOrThrow();
+                FaultTolerantPartitioningScheme sourcePartitioningScheme = partitioningSchemeFactory.get(fragment.getPartitioning(), fragment.getPartitionCount());
+                TaskSizing taskSizing = taskSourceFactory.taskSizing(session, fragment.getPartitioning());
                 EventDrivenTaskSource taskSource = closer.register(taskSourceFactory.create(
                         session,
                         stage.getStageSpan(),
                         fragment,
                         sourceExchanges,
-                        partitioningSchemeFactory.get(fragment.getPartitioning(), fragment.getPartitionCount()),
+                        sourcePartitioningScheme,
                         stage::recordSplitSourceMetrics,
-                        outputDataSizeEstimates.buildOrThrow()));
+                        sourceSizes,
+                        taskSizing));
 
                 FaultTolerantPartitioningScheme sinkPartitioningScheme = partitioningSchemeFactory.get(
                         fragment.getOutputPartitioningScheme().getPartitioning().getHandle(),
@@ -1737,7 +1755,7 @@ public class EventDrivenFaultTolerantQueryScheduler
         public Void onSinkInstanceHandleAcquired(SinkInstanceHandleAcquiredEvent sinkInstanceHandleAcquiredEvent)
         {
             ScheduledTask scheduledTask = new ScheduledTask(sinkInstanceHandleAcquiredEvent.getStageId(), sinkInstanceHandleAcquiredEvent.getPartitionId());
-            PreSchedulingTaskContext context = preSchedulingTaskContexts.removeContext(scheduledTask);
+            PreSchedulingTaskContext context = preSchedulingTaskContexts.getContext(scheduledTask);
             verify(context != null, "expected %s in preSchedulingTaskContexts", scheduledTask);
             verify(context.getNodeLease().getNode().isDone(), "expected node set for %s", scheduledTask);
             verify(context.isWaitingForSinkInstanceHandle(), "expected isWaitingForSinkInstanceHandle set for %s", scheduledTask);
@@ -1749,6 +1767,8 @@ public class EventDrivenFaultTolerantQueryScheduler
             StageExecution stageExecution = getStageExecution(stageId);
 
             Optional<RemoteTask> remoteTask = stageExecution.schedule(partitionId, sinkInstanceHandle, attempt, nodeLease, context.getExecutionClass().isSpeculative());
+            // The context stays registered while schedule() runs, so that scheduler cleanup releases the node lease when it throws.
+            preSchedulingTaskContexts.removeContext(scheduledTask);
             remoteTask.ifPresent(task -> {
                 task.addStateChangeListener(createExchangeSinkInstanceHandleUpdateRequiredListener());
                 task.addStateChangeListener(taskStatus -> {

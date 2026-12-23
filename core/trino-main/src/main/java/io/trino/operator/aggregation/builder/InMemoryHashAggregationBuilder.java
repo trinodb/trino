@@ -19,6 +19,7 @@ import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.array.IntBigArray;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.AggregationMetrics;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHash;
@@ -59,6 +60,7 @@ public class InMemoryHashAggregationBuilder
     private final boolean partial;
     private final OptionalLong maxPartialMemory;
     private final UpdateMemory updateMemory;
+    private final LocalMemoryContext compactionMemory;
     private final AggregationMetrics aggregationMetrics;
 
     private boolean full;
@@ -132,10 +134,14 @@ public class InMemoryHashAggregationBuilder
         }
         groupedAggregators = builder.build();
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
+        compactionMemory = operatorContext.newLocalUserMemoryContext(InMemoryHashAggregationBuilder.class.getSimpleName());
     }
 
     @Override
-    public void close() {}
+    public void close()
+    {
+        compactionMemory.close();
+    }
 
     @Override
     public Work<?> processPage(Page page)
@@ -143,6 +149,12 @@ public class InMemoryHashAggregationBuilder
         if (groupedAggregators.isEmpty()) {
             return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByChannels)), aggregationMetrics);
         }
+
+        // The previous page's state is still charged while each aggregation reserves its temporary space.
+        for (GroupedAggregator aggregator : groupedAggregators) {
+            aggregator.compactIfNecessary(compactionMemory);
+        }
+
         return new TransformWork<>(
                 new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByChannels)), aggregationMetrics),
                 groupByIdBlock -> {
@@ -186,7 +198,8 @@ public class InMemoryHashAggregationBuilder
             sizeInMemory += groupedAggregator.getEstimatedSize();
         }
 
-        updateIsFull(sizeInMemory);
+        // a flush does not free the dictionary look-back, since the next page with that dictionary rebuilds it
+        updateIsFull(sizeInMemory - groupByHash.getDictionaryLookBackSizeInBytes());
         return sizeInMemory;
     }
 

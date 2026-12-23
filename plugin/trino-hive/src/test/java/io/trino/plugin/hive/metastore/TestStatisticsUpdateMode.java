@@ -269,6 +269,36 @@ class TestStatisticsUpdateMode
     }
 
     @Test
+    void testMergeNullsCountExceedingRowCount()
+    {
+        PartitionStatistics existingStats = new PartitionStatistics(
+                new HiveBasicStatistics(1, 161, 0, 0),
+                ImmutableMap.of("column_name", HiveColumnStatistics.builder()
+                        .setMaxValueSizeInBytes(0)
+                        .setAverageColumnLength(0.0)
+                        .setNullsCount(162)
+                        .setDistinctValuesWithNullCount(1)
+                        .build()));
+        PartitionStatistics insertStats = new PartitionStatistics(
+                new HiveBasicStatistics(1, 1, 0, 0),
+                ImmutableMap.of("column_name", HiveColumnStatistics.builder()
+                        .setMaxValueSizeInBytes(2160)
+                        .setAverageColumnLength(2160.0)
+                        .setNullsCount(0)
+                        .setDistinctValuesWithNullCount(1)
+                        .build()));
+
+        HiveColumnStatistics expected = HiveColumnStatistics.builder()
+                .setMaxValueSizeInBytes(2160)
+                .setAverageColumnLength(2160.0)
+                .setNullsCount(162)
+                .setDistinctValuesWithNullCount(2)
+                .build();
+        assertThat(MERGE_INCREMENTAL.updatePartitionStatistics(existingStats, insertStats).columnStatistics().get("column_name")).isEqualTo(expected);
+        assertThat(MERGE_INCREMENTAL.updatePartitionStatistics(insertStats, existingStats).columnStatistics().get("column_name")).isEqualTo(expected);
+    }
+
+    @Test
     void testMergeGenericColumnStatistics()
     {
         assertMergeIncrementalColumnStatistics(

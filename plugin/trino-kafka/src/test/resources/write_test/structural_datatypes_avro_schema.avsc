@@ -1,0 +1,13 @@
+{
+  "type": "record",
+  "name": "structural_avro_record",
+  "fields": [
+    {
+      "name": "a_array",
+      "type": {
+        "type": "array",
+        "items": "long"
+      }
+    }
+  ]
+}

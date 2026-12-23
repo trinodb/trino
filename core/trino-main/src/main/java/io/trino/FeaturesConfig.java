@@ -21,11 +21,11 @@ import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.MaxDataSize;
+import io.airlift.units.MaxRatio;
+import io.airlift.units.Ratio;
 import io.trino.execution.buffer.CompressionCodec;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.sql.analyzer.RegexLibrary;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
@@ -111,9 +111,9 @@ public class FeaturesConfig
     private DataSize aggregationOperatorUnspillMemoryLimit = DataSize.of(4, MEGABYTE);
     private List<Path> spillerSpillPaths = ImmutableList.of();
     private Integer spillerThreads;
-    private double spillMaxUsedSpaceThreshold = 0.9;
-    private double memoryRevokingTarget = 0.5;
-    private double memoryRevokingThreshold = 0.9;
+    private Ratio spillMaxUsedSpaceThreshold = Ratio.of(0.9);
+    private Ratio memoryRevokingTarget = Ratio.of(0.5);
+    private Ratio memoryRevokingThreshold = Ratio.of(0.9);
 
     private DataSize filterAndProjectMinOutputPageSize = DataSize.of(500, KILOBYTE);
     private int filterAndProjectMinOutputPageRowCount = 256;
@@ -124,8 +124,10 @@ public class FeaturesConfig
 
     private boolean hideInaccessibleColumns;
     private boolean forceSpillingJoin;
+    private boolean joinShortCircuitEnabled = true;
 
     private boolean columnarFilterEvaluationEnabled = true;
+    private boolean columnarProjectionEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
 
     private boolean externalExchangeEncryptionEnabled = true;
@@ -291,43 +293,46 @@ public class FeaturesConfig
         return this;
     }
 
-    @DecimalMin("0.0")
-    @DecimalMax("1.0")
-    public double getMemoryRevokingThreshold()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getMemoryRevokingThreshold()
     {
         return memoryRevokingThreshold;
     }
 
     @Config("memory-revoking-threshold")
     @ConfigDescription("Revoke memory when memory pool is filled over threshold")
-    public FeaturesConfig setMemoryRevokingThreshold(double memoryRevokingThreshold)
+    public FeaturesConfig setMemoryRevokingThreshold(Ratio memoryRevokingThreshold)
     {
         this.memoryRevokingThreshold = memoryRevokingThreshold;
         return this;
     }
 
-    @DecimalMin("0.0")
-    @DecimalMax("1.0")
-    public double getMemoryRevokingTarget()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getMemoryRevokingTarget()
     {
         return memoryRevokingTarget;
     }
 
     @Config("memory-revoking-target")
     @ConfigDescription("When revoking memory, try to revoke so much that pool is filled below target at the end")
-    public FeaturesConfig setMemoryRevokingTarget(double memoryRevokingTarget)
+    public FeaturesConfig setMemoryRevokingTarget(Ratio memoryRevokingTarget)
     {
         this.memoryRevokingTarget = memoryRevokingTarget;
         return this;
     }
 
-    public double getSpillMaxUsedSpaceThreshold()
+    @NotNull
+    @MaxRatio("1")
+    public Ratio getSpillMaxUsedSpaceThreshold()
     {
         return spillMaxUsedSpaceThreshold;
     }
 
     @Config("spiller-max-used-space-threshold")
-    public FeaturesConfig setSpillMaxUsedSpaceThreshold(double spillMaxUsedSpaceThreshold)
+    @ConfigDescription("If disk space usage ratio of a given spill path is above this threshold, this spill path is not eligible for spilling")
+    public FeaturesConfig setSpillMaxUsedSpaceThreshold(Ratio spillMaxUsedSpaceThreshold)
     {
         this.spillMaxUsedSpaceThreshold = spillMaxUsedSpaceThreshold;
         return this;
@@ -509,6 +514,19 @@ public class FeaturesConfig
         return this;
     }
 
+    public boolean isJoinShortCircuitEnabled()
+    {
+        return joinShortCircuitEnabled;
+    }
+
+    @Config("join-short-circuit-enabled")
+    @ConfigDescription("Stop reading one side of a join once the other side turns out to be empty")
+    public FeaturesConfig setJoinShortCircuitEnabled(boolean joinShortCircuitEnabled)
+    {
+        this.joinShortCircuitEnabled = joinShortCircuitEnabled;
+        return this;
+    }
+
     public boolean isColumnarFilterEvaluationEnabled()
     {
         return columnarFilterEvaluationEnabled;
@@ -519,6 +537,19 @@ public class FeaturesConfig
     public FeaturesConfig setColumnarFilterEvaluationEnabled(boolean columnarFilterEvaluationEnabled)
     {
         this.columnarFilterEvaluationEnabled = columnarFilterEvaluationEnabled;
+        return this;
+    }
+
+    public boolean isColumnarProjectionEnabled()
+    {
+        return columnarProjectionEnabled;
+    }
+
+    @Config("experimental.columnar-projection.enabled")
+    @ConfigDescription("Enables columnar evaluation of projections")
+    public FeaturesConfig setColumnarProjectionEnabled(boolean columnarProjectionEnabled)
+    {
+        this.columnarProjectionEnabled = columnarProjectionEnabled;
         return this;
     }
 

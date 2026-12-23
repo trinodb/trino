@@ -29,10 +29,10 @@ import io.trino.parquet.reader.PageReader;
 import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.flat.DictionaryDecoder.DictionaryDecoderProvider;
-import io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.DefinitionLevelDecoderProvider;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
+import org.apache.parquet.io.ParquetDecodingException;
 
 import java.util.Arrays;
 import java.util.Optional;
@@ -41,6 +41,7 @@ import java.util.OptionalLong;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.parquet.ParquetEncoding.RLE;
+import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
@@ -58,11 +59,12 @@ public class FlatColumnReader<BufferType>
     private static final int[] EMPTY_REPETITION_LEVELS = new int[0];
     private static final int MAX_PAGE_LOOKAHEAD = 8;
 
-    private final DefinitionLevelDecoderProvider definitionLevelDecoderProvider;
     private final LocalMemoryContext memoryContext;
 
     private int remainingPageValueCount;
     private int deferredPageValueCount;
+    // The number of values in the page of the deferred values according to the offset index, or -1 if the page was read to count them
+    private int deferredPageIndexedValueCount = -1;
     private FlatDefinitionLevelDecoder definitionLevelDecoder;
     private ValueDecoder<BufferType> valueDecoder;
     private int readOffset;
@@ -73,13 +75,11 @@ public class FlatColumnReader<BufferType>
     public FlatColumnReader(
             PrimitiveField field,
             ValueDecodersProvider<BufferType> decodersProvider,
-            DefinitionLevelDecoderProvider definitionLevelDecoderProvider,
             DictionaryDecoderProvider<BufferType> dictionaryDecoderProvider,
             ColumnAdapter<BufferType> columnAdapter,
             LocalMemoryContext memoryContext)
     {
         super(field, decodersProvider, dictionaryDecoderProvider, columnAdapter);
-        this.definitionLevelDecoderProvider = requireNonNull(definitionLevelDecoderProvider, "definitionLevelDecoderProvider is null");
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
     }
 
@@ -158,6 +158,9 @@ public class FlatColumnReader<BufferType>
         long skippedPageBytes = 0;
         boolean firstPage = true;
         for (DataPage page : pageReader.getNextDataPages(valuesToConsume - pageStart + deferredPageValueCount, MAX_PAGE_LOOKAHEAD, maxBufferedBytes)) {
+            if (firstPage && deferredPageValueCount > 0) {
+                checkDeferredValueCount(page);
+            }
             int pageValueCount = page.getValueCount() - (firstPage ? deferredPageValueCount : 0);
             firstPage = false;
             int pageEnd = pageStart + pageValueCount;
@@ -482,6 +485,7 @@ public class FlatColumnReader<BufferType>
         DataPage page = readPage();
         rowRanges.resetForNewPage(page.getFirstRowIndex());
         if (deferredPageValueCount > 0) {
+            checkDeferredValueCount(page);
             int skipCount = deferredPageValueCount;
             deferredPageValueCount = 0;
             int nonNullCount = isNonNull() ? skipCount : definitionLevelDecoder.skip(skipCount);
@@ -491,16 +495,37 @@ public class FlatColumnReader<BufferType>
         return true;
     }
 
+    // The values to skip in a page were counted from the offset index, so the page must have at least that many
+    private void checkDeferredValueCount(DataPage page)
+    {
+        if (deferredPageValueCount > page.getValueCount()) {
+            throw new ParquetDecodingException("Offset index of column %s has %s values to skip in a page of %s values".formatted(field.getDescriptor(), deferredPageValueCount, page.getValueCount()));
+        }
+        // The page the skipped rows ended in was not read to count its values, so the count from the offset index is checked now
+        if (deferredPageIndexedValueCount >= 0) {
+            pageReader.verifyValueCount(page, deferredPageIndexedValueCount);
+        }
+    }
+
     // When a large enough number of rows are skipped due to `seek` operation,
     // it is possible to skip decompressing and decoding parquet pages entirely.
     private int seekToNextPage(int remainingInBatch)
     {
         while (remainingInBatch > 0 && pageReader.hasNext()) {
-            DataPage page = pageReader.getNextPage();
             if (rowRanges == ALL_ROW_RANGES_ITERATOR) {
-                int remainingPageValues = page.getValueCount() - deferredPageValueCount;
+                // A flat column has a value per row, so the row count from the offset index allows to skip the page without reading it
+                OptionalLong pageRowCount = pageReader.getNextPageValueCountOfFlatColumn();
+                int pageValueCount;
+                if (pageRowCount.isPresent()) {
+                    pageValueCount = toIntExact(pageRowCount.orElseThrow());
+                }
+                else {
+                    pageValueCount = pageReader.getNextPage().getValueCount();
+                }
+                int remainingPageValues = pageValueCount - deferredPageValueCount;
                 if (remainingInBatch < remainingPageValues) {
                     deferredPageValueCount += remainingInBatch;
+                    deferredPageIndexedValueCount = pageRowCount.isPresent() ? pageValueCount : -1;
                     return 0;
                 }
                 remainingInBatch -= remainingPageValues;
@@ -509,6 +534,7 @@ public class FlatColumnReader<BufferType>
                 pageReader.skipNextPage();
                 continue;
             }
+            DataPage page = pageReader.getNextPage();
             rowRanges.resetForNewPage(page.getFirstRowIndex());
             if (remainingInBatch < page.getValueCount() || !rowRanges.isPageFullyConsumed(page.getValueCount())) {
                 readPage();
@@ -533,6 +559,8 @@ public class FlatColumnReader<BufferType>
             readFlatPageV2(dataPageV2);
         }
         updateMemoryUsage();
+        // The page must be charged before its column chunk input can be released
+        pageReader.releaseInputIfExhausted();
 
         remainingPageValueCount = page.getValueCount();
         return page;
@@ -561,7 +589,7 @@ public class FlatColumnReader<BufferType>
             // This can happen for non-null (required) fields or nullable fields where all values are null.
             // See org.apache.parquet.column.Encoding.RLE.getValuesReader for reference.
             int maxDefinitionLevel = field.getDescriptor().getMaxDefinitionLevel();
-            definitionLevelDecoder = definitionLevelDecoderProvider.create(maxDefinitionLevel);
+            definitionLevelDecoder = getFlatDefinitionLevelDecoder(maxDefinitionLevel);
             if (maxDefinitionLevel > 0) {
                 int bufferSize = buffer.getInt(0); //  We need to read the size even if nulls are absent
                 definitionLevelDecoder.init(buffer.slice(Integer.BYTES, bufferSize));
@@ -574,7 +602,7 @@ public class FlatColumnReader<BufferType>
 
     private void readFlatPageV2(DataPageV2 page)
     {
-        definitionLevelDecoder = definitionLevelDecoderProvider.create(field.getDescriptor().getMaxDefinitionLevel());
+        definitionLevelDecoder = getFlatDefinitionLevelDecoder(field.getDescriptor().getMaxDefinitionLevel());
         definitionLevelDecoder.init(page.getDefinitionLevels());
         valueDecoder = createValueDecoder(decodersProvider, page.getDataEncoding(), page.getSlice());
     }

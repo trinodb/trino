@@ -48,11 +48,6 @@
 
         <dependency>
             <groupId>io.airlift</groupId>
-            <artifactId>guice</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
             <artifactId>json</artifactId>
         </dependency>
 
@@ -69,6 +64,11 @@
         <dependency>
             <groupId>io.airlift</groupId>
             <artifactId>units</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>zest</artifactId>
         </dependency>
 
         <dependency>
@@ -523,28 +523,60 @@
                 <groupId>org.antlr</groupId>
                 <artifactId>antlr4-maven-plugin</artifactId>
             </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <excludes combine.children="append">
+                        <exclude>**/TestDeltaLakeAdlsStorage.java</exclude>
+                        <exclude>**/TestDeltaLakeAdlsConnectorSmokeTest.java</exclude>
+                        <exclude>**/TestDeltaLakeS3AndGlueAws.java</exclude>
+                        <exclude>**/TestDeltaLakeCleanUpGlueMetastore.java</exclude>
+                        <exclude>**/Test*FailureRecoveryTest.java</exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
         </plugins>
     </build>
 
     <profiles>
         <profile>
-            <id>default</id>
-            <activation>
-                <activeByDefault>true</activeByDefault>
-            </activation>
+            <id>test-core</id>
             <build>
                 <plugins>
                     <plugin>
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
+                            <!-- Keep in sync with the test-smoke-and-metastore profile -->
                             <excludes combine.children="append">
-                                <exclude>**/TestDeltaLakeAdlsStorage.java</exclude>
-                                <exclude>**/TestDeltaLakeAdlsConnectorSmokeTest.java</exclude>
-                                <exclude>**/TestDeltaLakeS3AndGlueAws.java</exclude>
-                                <exclude>**/TestDeltaLakeCleanUpGlueMetastore.java</exclude>
-                                <exclude>**/Test*FailureRecoveryTest.java</exclude>
+                                <exclude>**/Test*SmokeTest.java</exclude>
+                                <exclude>io/trino/plugin/deltalake/metastore/**/*.java</exclude>
+                                <exclude>**/Test*Metastore*.java</exclude>
+                                <exclude>**/Test*Compatibility.java</exclude>
                             </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-smoke-and-metastore</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core profile -->
+                            <includes>
+                                <include>**/Test*SmokeTest.java</include>
+                                <include>io/trino/plugin/deltalake/metastore/**/*.java</include>
+                                <include>**/Test*Metastore*.java</include>
+                                <include>**/Test*Compatibility.java</include>
+                            </includes>
                         </configuration>
                     </plugin>
                 </plugins>
@@ -564,6 +596,7 @@
                                 <include>**/TestDeltaLakeAdlsStorage.java</include>
                                 <include>**/TestDeltaLakeAdlsConnectorSmokeTest.java</include>
                             </includes>
+                            <excludes combine.self="override" />
                         </configuration>
                     </plugin>
                 </plugins>
@@ -581,6 +614,12 @@
                             <includes>
                                 <include>**/Test*FailureRecoveryTest.java</include>
                             </includes>
+                            <excludes combine.self="override" />
+                            <systemPropertyVariables>
+                                <junit.jupiter.execution.parallel.config.strategy>fixed</junit.jupiter.execution.parallel.config.strategy>
+                                <!-- Failure recovery tests spend most of the time waiting for injected request timeouts -->
+                                <junit.jupiter.execution.parallel.config.fixed.parallelism>12</junit.jupiter.execution.parallel.config.fixed.parallelism>
+                            </systemPropertyVariables>
                         </configuration>
                     </plugin>
                 </plugins>

@@ -34,6 +34,7 @@ import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.DriverContext;
+import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.TaskContext;
@@ -280,6 +281,7 @@ public class TestMemoryRevokingScheduler
                 sqlTaskExecutionFactory,
                 executor,
                 _ -> {},
+                _ -> {},
                 DataSize.of(32, MEGABYTE),
                 DataSize.of(200, MEGABYTE),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
@@ -294,7 +296,7 @@ public class TestMemoryRevokingScheduler
                 memoryPool,
                 new TestingGcMonitor(),
                 executor,
-                scheduledExecutor,
+                DriverYieldScanner.NOOP,
                 scheduledExecutor,
                 DataSize.of(1, GIGABYTE),
                 spillSpaceTracker));

@@ -20,6 +20,7 @@ import io.airlift.bytecode.DynamicClassLoader;
 import io.airlift.bytecode.FieldDefinition;
 import io.airlift.bytecode.MethodDefinition;
 import io.airlift.bytecode.Parameter;
+import io.airlift.json.JsonCodec;
 import io.airlift.slice.Slice;
 import io.trino.json.JsonItems;
 import io.trino.metadata.InternalFunctionBundle;
@@ -27,8 +28,16 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TestingSourcePage;
+import io.trino.operator.project.CoalescePageProjection;
+import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
+import io.trino.operator.project.ConstantPageProjection;
+import io.trino.operator.project.GeneratedPageProjection;
+import io.trino.operator.project.InputPageProjection;
+import io.trino.operator.project.IsNullPageProjection;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.RowConstructorPageProjection;
+import io.trino.operator.project.RowFieldPageProjection;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction;
 import io.trino.operator.scalar.JsonPath;
@@ -39,6 +48,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.MapBlockBuilder;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
@@ -57,14 +67,18 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
@@ -81,6 +95,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.bytecode.Access.FINAL;
@@ -92,8 +107,11 @@ import static io.airlift.bytecode.Parameter.arg;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.slice.Slices.allocate;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
+import static io.trino.block.BlockAssertions.createStringArraysBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
@@ -102,14 +120,22 @@ import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.RowConstructorCodeGenerator.MEGAMORPHIC_FIELD_COUNT;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrExpressions.call;
+import static io.trino.sql.ir.IrExpressions.cast;
+import static io.trino.sql.ir.IrExpressions.constantNull;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingConnectorSession.SESSION;
@@ -120,10 +146,12 @@ import static io.trino.type.CodePointsType.CODE_POINTS;
 import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.JsonPathType.JSON_PATH;
 import static io.trino.type.JsonType.JSON;
+import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.CompilerUtils.makeClassName;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static io.trino.util.Reflection.field;
 import static io.trino.util.Reflection.methodHandle;
+import static io.trino.util.StructuralTestUtil.arrayBlockOf;
 import static java.lang.invoke.MethodHandles.insertArguments;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
@@ -133,11 +161,365 @@ public class TestPageFunctionCompiler
 {
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(FUNCTION_RESOLUTION);
     private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
     private static final Call ADD_10_EXPRESSION = call(
             FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
             new Reference(BIGINT, "$col_0"),
             new Constant(BIGINT, 10L));
+
+    @Test
+    public void testColumnarMapProjection()
+    {
+        MapType mapType = new MapType(BIGINT, BIGINT, TYPE_OPERATORS);
+        ArrayType arrayType = new ArrayType(BIGINT);
+        ResolvedFunction mapKeys = FUNCTION_RESOLUTION.resolveFunction("map_keys", fromTypes(mapType));
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        call(mapKeys, new Reference(mapType, "map")),
+                        ImmutableMap.of(new Symbol(mapType, "map"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        assertThat(projection).isInstanceOf(ColumnarScalarFunctionPageProjection.class);
+
+        PageProjection nestedProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        call(mapKeys, call(FUNCTION_RESOLUTION.getCoercion(mapType, mapType), new Reference(mapType, "map"))),
+                        ImmutableMap.of(new Symbol(mapType, "map"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nestedProjection).isInstanceOf(GeneratedPageProjection.class);
+
+        MapBlockBuilder builder = mapType.createBlockBuilder(null, 4);
+        builder.buildEntry((keyBuilder, valueBuilder) -> {
+            BIGINT.writeLong(keyBuilder, 11);
+            BIGINT.writeLong(valueBuilder, 101);
+            BIGINT.writeLong(keyBuilder, 12);
+            BIGINT.writeLong(valueBuilder, 102);
+        });
+        builder.appendNull();
+        builder.buildEntry((_, _) -> {});
+        builder.buildEntry((keyBuilder, valueBuilder) -> {
+            BIGINT.writeLong(keyBuilder, 41);
+            BIGINT.writeLong(valueBuilder, 401);
+        });
+        Page page = new Page(builder.build());
+
+        Block result = project(projection, page, SelectedPositions.positionsRange(0, 4));
+        assertThat(arrayType.getObjectValue(result, 0)).isEqualTo(ImmutableList.of(11L, 12L));
+        assertThat(result.isNull(1)).isTrue();
+        assertThat(arrayType.getObjectValue(result, 2)).isEqualTo(ImmutableList.of());
+        assertThat(arrayType.getObjectValue(result, 3)).isEqualTo(ImmutableList.of(41L));
+
+        result = project(projection, page, SelectedPositions.positionsList(new int[] {3, 0}, 0, 2));
+        assertThat(arrayType.getObjectValue(result, 0)).isEqualTo(ImmutableList.of(41L));
+        assertThat(arrayType.getObjectValue(result, 1)).isEqualTo(ImmutableList.of(11L, 12L));
+    }
+
+    @Test
+    public void testColumnarRowProjections()
+    {
+        RowType inputRowType = RowType.anonymous(ImmutableList.of(BIGINT));
+        BlockBuilder fieldBuilder = BIGINT.createFixedSizeBlockBuilder(3);
+        BIGINT.writeLong(fieldBuilder, 11);
+        fieldBuilder.appendNull();
+        BIGINT.writeLong(fieldBuilder, 31);
+        Block rowBlock = RowBlock.fromNotNullSuppressedFieldBlocks(3, Optional.of(new long[] {0b101}), new Block[] {fieldBuilder.build()});
+
+        FieldReference fieldReference = new FieldReference(new Reference(inputRowType, "row"), 0);
+        PageProjection fieldProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(fieldReference, ImmutableMap.of(new Symbol(inputRowType, "row"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(fieldProjection).isInstanceOf(RowFieldPageProjection.class);
+
+        Block fieldResult = project(fieldProjection, new Page(rowBlock), SelectedPositions.positionsRange(0, 3));
+        assertThat(BIGINT.getLong(fieldResult, 0)).isEqualTo(11);
+        assertThat(fieldResult.isNull(1)).isTrue();
+        assertThat(BIGINT.getLong(fieldResult, 2)).isEqualTo(31);
+
+        fieldResult = project(fieldProjection, new Page(rowBlock), SelectedPositions.positionsList(new int[] {2, 0}, 0, 2));
+        assertThat(fieldResult).isInstanceOf(DictionaryBlock.class);
+        assertThat(BIGINT.getLong(fieldResult, 0)).isEqualTo(31);
+        assertThat(BIGINT.getLong(fieldResult, 1)).isEqualTo(11);
+
+        Row row = new Row(ImmutableList.of(new Reference(BIGINT, "value"), new Constant(BIGINT, 7L)));
+        PageProjection rowProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(row, ImmutableMap.of(new Symbol(BIGINT, "value"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(rowProjection).isInstanceOf(RowConstructorPageProjection.class);
+
+        Block rowResult = project(rowProjection, createLongBlockPage(10, 20, 30), SelectedPositions.positionsList(new int[] {2, 0}, 0, 2));
+        assertThat(row.type().getObjectValue(rowResult, 0)).isEqualTo(ImmutableList.of(30L, 7L));
+        assertThat(row.type().getObjectValue(rowResult, 1)).isEqualTo(ImmutableList.of(10L, 7L));
+    }
+
+    @Test
+    public void testColumnarCoalesceProjection()
+    {
+        Block a = createLongsBlock(null, 1L, null, 3L, null, null, 6L, 7L);
+        Block b = createLongsBlock(10L, 20L, null, null, 40L, null, 60L, 70L);
+        Block nonNull = createLongsBlock(100L, 200L, 300L, 400L, 500L, 600L, 700L, 800L);
+        Block allNull = createLongsBlock(null, null, null, null, null, null, null, null);
+
+        Coalesce twoArgs = new Coalesce(new Reference(BIGINT, "a"), new Constant(BIGINT, -1L));
+        PageProjection twoArgsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(twoArgs, ImmutableMap.of(new Symbol(BIGINT, "a"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(twoArgsProjection).isInstanceOf(CoalescePageProjection.class);
+
+        // Zero-copy fast path returns the input block directly when the first input has no nulls
+        assertThat(project(twoArgsProjection, new Page(nonNull), SelectedPositions.positionsRange(0, nonNull.getPositionCount())))
+                .isSameAs(nonNull);
+
+        // Mixed nulls with constant fallback
+        COLUMNAR.assertEquivalent(twoArgs, new Input("a", BIGINT, a));
+        // First input has no nulls
+        COLUMNAR.assertEquivalent(twoArgs, new Input("a", BIGINT, nonNull));
+        // All-null first input falls through to the constant
+        COLUMNAR.assertEquivalent(twoArgs, new Input("a", BIGINT, allNull));
+
+        // Leading null constant is skipped
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Constant(BIGINT, null), new Reference(BIGINT, "a"), new Reference(BIGINT, "b")),
+                new Input("a", BIGINT, a),
+                new Input("b", BIGINT, b));
+        // Trailing constant fills rows null in both inputs
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b"), new Constant(BIGINT, 999L)),
+                new Input("a", BIGINT, a),
+                new Input("b", BIGINT, b));
+
+        // Later operand with no nulls
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "nonNull")),
+                new Input("a", BIGINT, a),
+                new Input("nonNull", BIGINT, nonNull));
+        // Later operand wrapped in a dictionary
+        Block dictionaryB = DictionaryBlock.create(8, b, new int[] {7, 6, 5, 4, 3, 2, 1, 0});
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b")),
+                new Input("a", BIGINT, a),
+                new Input("b", BIGINT, dictionaryB));
+        // Null RLE operand after the first operand is skipped
+        Block nullRun = RunLengthEncodedBlock.create(BIGINT.createNullBlock(), 8);
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "nullRun"), new Reference(BIGINT, "b")),
+                new Input("a", BIGINT, a),
+                new Input("nullRun", BIGINT, nullRun),
+                new Input("b", BIGINT, b));
+
+        // Variable-width strings
+        Block s1 = createStringsBlock("first", null, "third", null, null, "sixth");
+        Block s2 = createStringsBlock("x", "second", null, null, "fifth", "y");
+        COLUMNAR.assertEquivalent(
+                new Coalesce(new Reference(VARCHAR, "s1"), new Reference(VARCHAR, "s2"), new Constant(VARCHAR, utf8Slice("fallback"))),
+                new Input("s1", VARCHAR, s1),
+                new Input("s2", VARCHAR, s2));
+
+        // Trailing operand is not loaded when earlier operands cover every selected row
+        Coalesce threeArgs = new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b"), new Reference(BIGINT, "c"));
+        PageProjection threeArgsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        threeArgs,
+                        ImmutableMap.of(
+                                new Symbol(BIGINT, "a"), 0,
+                                new Symbol(BIGINT, "b"), 1,
+                                new Symbol(BIGINT, "c"), 2),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        TestingSourcePage coveredByFirstTwo = new TestingSourcePage(
+                2,
+                createLongsBlock(1L, null),
+                createLongsBlock(null, 2L),
+                createLongsBlock(3L, 4L));
+        Block coveredResult = threeArgsProjection.project(
+                SESSION,
+                threeArgsProjection.getInputChannels().getInputChannels(coveredByFirstTwo),
+                SelectedPositions.positionsRange(0, 2));
+        assertBlockValues(coveredResult, 1L, 2L);
+        assertThat(coveredByFirstTwo.wasLoaded(0)).isTrue();
+        assertThat(coveredByFirstTwo.wasLoaded(1)).isTrue();
+        assertThat(coveredByFirstTwo.wasLoaded(2)).isFalse();
+
+        TestingSourcePage needsThird = new TestingSourcePage(
+                2,
+                createLongsBlock(1L, null),
+                createLongsBlock(null, null),
+                createLongsBlock(3L, 4L));
+        Block thirdResult = threeArgsProjection.project(
+                SESSION,
+                threeArgsProjection.getInputChannels().getInputChannels(needsThird),
+                SelectedPositions.positionsRange(0, 2));
+        assertBlockValues(thirdResult, 1L, 4L);
+        assertThat(needsThird.wasLoaded(2)).isTrue();
+    }
+
+    @Test
+    public void testColumnarArrayProjections()
+    {
+        ArrayType arrayType = new ArrayType(BIGINT);
+        ArrayType nestedArrayType = new ArrayType(arrayType);
+
+        assertColumnarProjection(
+                call(FUNCTION_RESOLUTION.resolveFunction("reverse", fromTypes(arrayType)), new Reference(arrayType, "array")),
+                new Symbol(arrayType, "array"));
+        assertColumnarProjection(
+                call(FUNCTION_RESOLUTION.resolveFunction("trim_array", fromTypes(arrayType, BIGINT)), new Reference(arrayType, "array"), new Constant(BIGINT, 1L)),
+                new Symbol(arrayType, "array"));
+        assertColumnarProjection(
+                call(FUNCTION_RESOLUTION.resolveFunction("slice", fromTypes(arrayType, BIGINT, BIGINT)), new Reference(arrayType, "array"), new Constant(BIGINT, 1L), new Constant(BIGINT, 2L)),
+                new Symbol(arrayType, "array"));
+        assertColumnarProjection(
+                call(FUNCTION_RESOLUTION.resolveFunction("flatten", fromTypes(nestedArrayType)), new Reference(nestedArrayType, "array")),
+                new Symbol(nestedArrayType, "array"));
+    }
+
+    private static void assertColumnarProjection(Expression expression, Symbol input)
+    {
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, ImmutableMap.of(input, 0), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(projection).isInstanceOf(ColumnarScalarFunctionPageProjection.class);
+    }
+
+    @Test
+    public void testColumnarIsNullProjection()
+    {
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+        IsNull isNull = new IsNull(new Reference(BIGINT, "a"));
+        PageProjection projection = compiler.compileProjection(isNull, ImmutableMap.of(new Symbol(BIGINT, "a"), 0), SQL_STANDARD, Optional.empty()).get();
+        assertThat(projection).isInstanceOf(IsNullPageProjection.class);
+
+        // Constant inputs compile to ConstantPageProjection
+        PageProjection nullConstantProjection = compiler.compileProjection(
+                        new IsNull(constantNull(BIGINT)),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nullConstantProjection).isInstanceOf(ConstantPageProjection.class);
+        assertBlockEquals(
+                BOOLEAN,
+                project(nullConstantProjection, new Page(3), SelectedPositions.positionsRange(0, 3)),
+                createBooleansBlock(true, true, true));
+
+        PageProjection nonNullConstantProjection = compiler.compileProjection(
+                        new IsNull(new Constant(BIGINT, 1L)),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nonNullConstantProjection).isInstanceOf(ConstantPageProjection.class);
+        assertBlockEquals(
+                BOOLEAN,
+                project(nonNullConstantProjection, new Page(3), SelectedPositions.positionsRange(0, 3)),
+                createBooleansBlock(false, false, false));
+
+        // Mixed nulls (covers >64 positions to exercise multiple bitmap words) and a region with a non-zero bitmap offset
+        Block mixed = longBlock(150, position -> position % 3 == 0 || position == 64 || position == 127, position -> position * 10L);
+        Block nonNull = longBlock(100, position -> position);
+        Block allNull = createLongsBlock(new Long[100]);
+
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, mixed));
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, region(BIGINT, mixed)));
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, nonNull));
+        COLUMNAR.assertEquivalent(isNull, new Input("a", BIGINT, allNull));
+
+        // Low-cardinality dictionary over nullable values
+        Block dictionaryValues = createStringsBlock("a", null, "b", null);
+        int[] ids = new int[100];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = i % dictionaryValues.getPositionCount();
+        }
+        COLUMNAR.assertEquivalent(
+                new IsNull(new Reference(VARCHAR, "s")),
+                new Input("s", VARCHAR, DictionaryBlock.create(ids.length, dictionaryValues, ids)));
+
+        // Direct evaluation over wrapped blocks (without DictionaryAwarePageProjection)
+        Block dictionaryBlock = DictionaryBlock.create(4, createLongsBlock(1L, null, 3L), new int[] {1, 0, 1, 2});
+        assertBlockEquals(
+                BOOLEAN,
+                project(projection, new Page(dictionaryBlock), SelectedPositions.positionsRange(0, 4)),
+                createBooleansBlock(true, false, true, false));
+        assertBlockEquals(
+                BOOLEAN,
+                project(projection, new Page(dictionaryBlock), SelectedPositions.positionsList(new int[] {0, 2, 3}, 0, 3)),
+                createBooleansBlock(true, true, false));
+        Block rleNullBlock = RunLengthEncodedBlock.create(createLongsBlock((Long) null), 3);
+        assertBlockEquals(
+                BOOLEAN,
+                project(projection, new Page(rleNullBlock), SelectedPositions.positionsRange(0, 3)),
+                createBooleansBlock(true, true, true));
+    }
+
+    @Test
+    public void testColumnarProjectionDisabled()
+    {
+        ArrayType arrayType = new ArrayType(BIGINT);
+        RowType rowType = RowType.anonymous(ImmutableList.of(BIGINT));
+
+        assertGeneratedProjectionWhenColumnarProjectionDisabled(
+                call(FUNCTION_RESOLUTION.resolveFunction("reverse", fromTypes(arrayType)), new Reference(arrayType, "array")),
+                new Symbol(arrayType, "array"));
+        assertGeneratedProjectionWhenColumnarProjectionDisabled(
+                new FieldReference(new Reference(rowType, "row"), 0),
+                new Symbol(rowType, "row"));
+        assertGeneratedProjectionWhenColumnarProjectionDisabled(
+                new Row(ImmutableList.of(new Reference(BIGINT, "value"), new Constant(BIGINT, 7L))),
+                new Symbol(BIGINT, "value"));
+        assertGeneratedProjectionWhenColumnarProjectionDisabled(
+                new IsNull(new Reference(BIGINT, "value")),
+                new Symbol(BIGINT, "value"));
+    }
+
+    private static void assertGeneratedProjectionWhenColumnarProjectionDisabled(Expression expression, Symbol input)
+    {
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+        assertThat(compiler.compileProjection(expression, ImmutableMap.of(input, 0), SQL_STANDARD, Optional.empty(), true).get())
+                .isNotInstanceOf(GeneratedPageProjection.class);
+        assertThat(compiler.compileProjection(expression, ImmutableMap.of(input, 0), SQL_STANDARD, Optional.empty(), false).get())
+                .isInstanceOf(GeneratedPageProjection.class);
+    }
+
+    @Test
+    public void testColumnarArrayElementProjectionIsLimitedToNestedTypes()
+    {
+        ArrayType primitiveArrayType = new ArrayType(BIGINT);
+        ResolvedFunction primitiveArrayFirst = FUNCTION_RESOLUTION.resolveFunction("array_first", fromTypes(primitiveArrayType));
+        PageProjection primitiveProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        call(primitiveArrayFirst, new Reference(primitiveArrayType, "array")),
+                        ImmutableMap.of(new Symbol(primitiveArrayType, "array"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(primitiveProjection).isInstanceOf(GeneratedPageProjection.class);
+
+        ArrayType nestedArrayType = new ArrayType(primitiveArrayType);
+        ResolvedFunction nestedArrayFirst = FUNCTION_RESOLUTION.resolveFunction("array_first", fromTypes(nestedArrayType));
+        PageProjection nestedProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        call(nestedArrayFirst, new Reference(nestedArrayType, "array")),
+                        ImmutableMap.of(new Symbol(nestedArrayType, "array"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nestedProjection).isInstanceOf(ColumnarScalarFunctionPageProjection.class);
+
+        ResolvedFunction nestedSubscript = FUNCTION_RESOLUTION.resolveOperator(SUBSCRIPT, ImmutableList.of(nestedArrayType, BIGINT));
+        PageProjection subscriptProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        call(nestedSubscript, new Reference(nestedArrayType, "array"), new Constant(BIGINT, 1L)),
+                        ImmutableMap.of(new Symbol(nestedArrayType, "array"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(subscriptProjection).isInstanceOf(ColumnarScalarFunctionPageProjection.class);
+    }
 
     @Test
     public void testFailureDoesNotCorruptFutureResults()
@@ -172,7 +554,8 @@ public class TestPageFunctionCompiler
                         new Coalesce(new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 42L)),
                         LAYOUT,
                         SQL_STANDARD,
-                        Optional.empty())
+                        Optional.empty(),
+                        false)
                 .get();
 
         // dictionary block with nulls, read out of order and with repeats
@@ -521,6 +904,71 @@ public class TestPageFunctionCompiler
     }
 
     @Test
+    public void testDuplicateLambdaDistinctLiteralsProjection()
+    {
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
+        ArrayType arrayType = new ArrayType(VARCHAR);
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(arrayType, "left"), 0,
+                new Symbol(arrayType, "right"), 1,
+                new Symbol(VARCHAR, "s"), 2);
+
+        Page page = new Page(
+                createStringArraysBlock(ImmutableList.of(ImmutableList.of("z"))),
+                createStringArraysBlock(ImmutableList.of(ImmutableList.of("b"))),
+                createStringsBlock("z"));
+
+        // equal lambdas with distinct literal objects must bind separate constants
+        Slice firstA = utf8Slice("a");
+        Slice secondA = utf8Slice("a");
+        assertThat(firstA).isNotSameAs(secondA);
+
+        PageProjection aaProjection = compiler.compileProjection(
+                duplicateStartsWithLambdaExpression(firstA, secondA),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        Block aaResult = project(aaProjection, page, SelectedPositions.positionsRange(0, 1));
+        assertBlockEquals(BOOLEAN, aaResult, createBooleansBlock(false));
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+
+        PageProjection abProjection = compiler.compileProjection(
+                duplicateStartsWithLambdaExpression(utf8Slice("a"), utf8Slice("b")),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        Block abResult = project(abProjection, page, SelectedPositions.positionsRange(0, 1));
+        assertBlockEquals(BOOLEAN, abResult, createBooleansBlock(true));
+        assertThat(compiler.getProjectionTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getProjectionTemplateCache().getHitRate()).isEqualTo(0.5);
+        assertThat(compiler.getProjectionTemplateCache().size()).isEqualTo(1);
+    }
+
+    private static Expression duplicateStartsWithLambdaExpression(Slice leftPrefix, Slice rightPrefix)
+    {
+        ArrayType arrayType = new ArrayType(VARCHAR);
+        ResolvedFunction anyMatch = FUNCTION_RESOLUTION.resolveFunction("any_match", fromTypes(arrayType, new FunctionType(ImmutableList.of(VARCHAR), BOOLEAN)));
+        ResolvedFunction startsWith = FUNCTION_RESOLUTION.resolveFunction("starts_with", fromTypes(VARCHAR, VARCHAR));
+        Symbol element = new Symbol(VARCHAR, "x");
+        return new Logical(
+                Logical.Operator.OR,
+                ImmutableList.of(
+                        call(
+                                anyMatch,
+                                new Reference(arrayType, "left"),
+                                new Lambda(
+                                        ImmutableList.of(element),
+                                        call(startsWith, new Reference(VARCHAR, "x"), new Constant(VARCHAR, leftPrefix)))),
+                        call(
+                                anyMatch,
+                                new Reference(arrayType, "right"),
+                                new Lambda(
+                                        ImmutableList.of(element),
+                                        call(startsWith, new Reference(VARCHAR, "x"), new Constant(VARCHAR, rightPrefix)))),
+                        call(startsWith, new Reference(VARCHAR, "s"), new Constant(VARCHAR, rightPrefix))));
+    }
+
+    @Test
     public void testNullLiteralThenBoundLiteral()
     {
         PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
@@ -633,12 +1081,14 @@ public class TestPageFunctionCompiler
                 new Coalesce(input, new Constant(JSON, JsonItems.fromText(utf8Slice("1")))),
                 layout,
                 SQL_STANDARD,
-                Optional.empty()).get();
+                Optional.empty(),
+                false).get();
         PageProjection second = compiler.compileProjection(
                 new Coalesce(input, new Constant(JSON, JsonItems.fromText(utf8Slice("1.0")))),
                 layout,
                 SQL_STANDARD,
-                Optional.empty()).get();
+                Optional.empty(),
+                false).get();
         SourcePage page = SourcePage.create(new Page(JSON.createBlockBuilder(null, 1).appendNull().build()));
         Block firstResult = first.project(SESSION, first.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, 1));
         Block secondResult = second.project(SESSION, second.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, 1));
@@ -659,38 +1109,55 @@ public class TestPageFunctionCompiler
         Reference input = new Reference(VARCHAR, "c");
         Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(VARCHAR, "c"), 0);
 
+        // Disable columnar projections because they bypass the generated projection cache under test
         // Separately created JSON paths with the same pattern: cache hit
-        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty());
-        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.a"))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(2);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(1);
 
         // Different JSON path: cache miss
-        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.b"))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(jsonExtractScalar, input, new Constant(JSON_PATH, new JsonPath("$.b"))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(3);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(2);
 
         // Separately created Joni regexps with the same pattern: cache hit
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty());
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("a.*")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(5);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(3);
 
         // Different Joni regexp: cache miss
-        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("b.*")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(joniRegexpLike, input, new Constant(JONI_REGEXP, joniRegexp(utf8Slice("b.*")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(6);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(4);
 
         // Separately created code points with the same content: cache hit
-        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty());
-        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ab")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(8);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(5);
 
         // Different code points: cache miss
-        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ac")))), layout, SQL_STANDARD, Optional.empty());
+        cacheCompiler.compileProjection(call(leftTrim, input, new Constant(CODE_POINTS, castVarcharToCodePoints(utf8Slice("ac")))), layout, SQL_STANDARD, Optional.empty(), false);
         assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(9);
         assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(6);
+
+        // Structural constant round-tripped through JSON: cache hit; different literal: cache miss
+        ArrayType arrayType = new ArrayType(VARCHAR);
+        Map<Symbol, Integer> arrayLayout = ImmutableMap.of(new Symbol(arrayType, "a"), 0);
+        JsonCodec<Expression> expressionCodec = FUNCTION_RESOLUTION.getPlannerContext().getExpressionCodec();
+        Expression arrayProjection = new Coalesce(new Reference(arrayType, "a"), new Constant(arrayType, arrayBlockOf(VARCHAR, "x", "y")));
+        Expression arrayProjectionFromJson = expressionCodec.fromJson(expressionCodec.toJson(arrayProjection));
+        cacheCompiler.compileProjection(arrayProjection, arrayLayout, SQL_STANDARD, Optional.empty(), false);
+        cacheCompiler.compileProjection(arrayProjectionFromJson, arrayLayout, SQL_STANDARD, Optional.empty(), false);
+        assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(11);
+        assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(7);
+
+        Expression differentArrayProjection = new Coalesce(new Reference(arrayType, "a"), new Constant(arrayType, arrayBlockOf(VARCHAR, "x", "z")));
+        cacheCompiler.compileProjection(differentArrayProjection, arrayLayout, SQL_STANDARD, Optional.empty(), false);
+        assertThat(cacheCompiler.getProjectionCache().getRequestCount()).isEqualTo(12);
+        assertThat(cacheCompiler.getProjectionCache().getLoadCount()).isEqualTo(8);
     }
 
     @Test
@@ -951,6 +1418,394 @@ public class TestPageFunctionCompiler
         assertThat(someTaken.wasLoaded(1)).isTrue();
     }
 
+    @Test
+    public void testColumnarCastDispatch()
+    {
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+        Type varchar4 = createVarcharType(4);
+        Type varchar10 = createVarcharType(10);
+
+        // REINTERPRET column cast compiles directly to InputPageProjection
+        Expression reinterpretColumn = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Reference(varchar4, "x"),
+                varchar10);
+        PageProjection reinterpretProjection = compiler.compileProjection(
+                        reinterpretColumn,
+                        ImmutableMap.of(new Symbol(varchar4, "x"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(reinterpretProjection).isInstanceOf(InputPageProjection.class);
+
+        // CAST(NULL AS varchar(4)) compiles to ConstantPageProjection of target type
+        PageProjection nullCastProjection = compiler.compileProjection(
+                        new Cast(constantNull(UNKNOWN), varchar4),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(nullCastProjection).isInstanceOf(ConstantPageProjection.class);
+        Block nullCastResult = nullCastProjection.project(SESSION, SourcePage.create(new Page(2)), SelectedPositions.positionsRange(0, 2));
+        assertThat(nullCastResult.getPositionCount()).isEqualTo(2);
+        assertThat(nullCastResult.isNull(0)).isTrue();
+        assertThat(nullCastResult.isNull(1)).isTrue();
+
+        // REINTERPRET constant cast compiles to ConstantPageProjection of target type
+        Expression reinterpretConstant = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Constant(varchar4, utf8Slice("abc")),
+                varchar10);
+        PageProjection constantProjection = compiler.compileProjection(
+                        reinterpretConstant,
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(constantProjection).isInstanceOf(ConstantPageProjection.class);
+        Block constantResult = constantProjection.project(SESSION, SourcePage.create(new Page(2)), SelectedPositions.positionsRange(0, 2));
+        assertThat(constantResult.getPositionCount()).isEqualTo(2);
+        assertThat(varchar10.getSlice(constantResult, 0)).isEqualTo(utf8Slice("abc"));
+        assertThat(varchar10.getSlice(constantResult, 1)).isEqualTo(utf8Slice("abc"));
+
+        // CONVERT cast with a columnar implementation compiles to ColumnarScalarFunctionPageProjection
+        Expression convertColumn = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Reference(varchar10, "x"),
+                varchar4);
+        PageProjection convertProjection = compiler.compileProjection(
+                        convertColumn,
+                        ImmutableMap.of(new Symbol(varchar10, "x"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(convertProjection).isInstanceOf(ColumnarScalarFunctionPageProjection.class);
+
+        // CONVERT cast without a columnar implementation falls back to GeneratedPageProjection
+        Expression unsupportedConvert = cast(
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                new Reference(VARCHAR, "x"),
+                BIGINT);
+        PageProjection generatedProjection = compiler.compileProjection(
+                        unsupportedConvert,
+                        ImmutableMap.of(new Symbol(VARCHAR, "x"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertThat(generatedProjection).isInstanceOf(GeneratedPageProjection.class);
+    }
+
+    @Test
+    public void testNestedFieldReferenceFilterAndProjection()
+    {
+        RowType innerRowType = RowType.anonymous(ImmutableList.of(VARCHAR, BIGINT, BOOLEAN));
+        RowType middleRowType = RowType.anonymous(ImmutableList.of(BIGINT, innerRowType));
+        RowType outerRowType = RowType.anonymous(ImmutableList.of(VARCHAR, middleRowType));
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(outerRowType, "r"), 0);
+
+        Reference rowReference = new Reference(outerRowType, "r");
+        FieldReference outerString = new FieldReference(rowReference, 0);
+        FieldReference middle = new FieldReference(rowReference, 1);
+        FieldReference inner = new FieldReference(middle, 1);
+        FieldReference leafString = new FieldReference(inner, 0);
+        FieldReference leafNumber = new FieldReference(inner, 1);
+        FieldReference leafFlag = new FieldReference(inner, 2);
+
+        // 8 raw rows (index 0 and 7 are padding so getRegion(1, 6) tests non-zero offsetBase):
+        //   raw 0: padding
+        //   raw 1 (visible 0): ("match", (100, ("match", 20, true)))   -- leafString == outerString
+        //   raw 2 (visible 1): ("other", (150, ("match", 5, false)))   -- both non-null and unequal
+        //   raw 3 (visible 2): ("other", (200, (null, null, false)))   -- null leaf
+        //   raw 4 (visible 3): ("other", (300, null))                  -- null inner row
+        //   raw 5 (visible 4): ("other", null)                         -- null middle row
+        //   raw 6 (visible 5): null                                    -- null outer row
+        //   raw 7: padding
+        Block leafStringBlock = createStringsBlock("pad0", "match", "match", null, null, null, null, "pad7");
+        Block leafNumberBlock = createLongsBlock(0L, 20L, 5L, null, null, null, null, 0L);
+        Block leafFlagBlock = createBooleansBlock(false, true, false, false, null, null, null, false);
+        // inner valid at raw 0, 1, 2, 3, 7 -> 0b10001111
+        RowBlock innerBlock = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10001111}),
+                new Block[] {leafStringBlock, leafNumberBlock, leafFlagBlock});
+
+        Block middleNumberBlock = createLongsBlock(0L, 100L, 150L, 200L, 300L, null, null, 0L);
+        // middle valid at raw 0, 1, 2, 3, 4, 7 -> 0b10011111
+        RowBlock middleBlock = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10011111}),
+                new Block[] {middleNumberBlock, innerBlock});
+
+        Block outerStringBlock = createStringsBlock("pad0", "match", "other", "other", "other", "other", null, "pad7");
+        // outer valid at raw 0, 1, 2, 3, 4, 5, 7 -> 0b10111111
+        RowBlock fullOuterBlock = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10111111}),
+                new Block[] {outerStringBlock, middleBlock});
+
+        RowBlock slicedOuterBlock = fullOuterBlock.getRegion(1, 6);
+
+        // Sliced DictionaryBlock wrapping a RowBlock whose child field blocks are regions with non-zero startOffset
+        RowBlock innerRegion = innerBlock.getRegion(1, 7);
+        // middle valid at 0, 1, 2, 3, 6 -> 0b1001111
+        RowBlock middleWithRegionField = RowBlock.fromNotNullSuppressedFieldBlocks(
+                7,
+                Optional.of(new long[] {0b1001111}),
+                new Block[] {middleNumberBlock.getRegion(1, 7), innerRegion});
+        // outer valid at 0, 1, 2, 3, 4, 6 -> 0b1011111
+        RowBlock outerWithRegionFields = RowBlock.fromNotNullSuppressedFieldBlocks(
+                7,
+                Optional.of(new long[] {0b1011111}),
+                new Block[] {outerStringBlock.getRegion(1, 7), middleWithRegionField});
+        Block slicedDictionaryOuter = DictionaryBlock.create(8, outerWithRegionFields, new int[] {6, 0, 1, 2, 3, 4, 5, 6}).getRegion(1, 6);
+
+        // Encodings below the root: dictionary-encoded middle row over a sliced RowBlock, and dictionary-encoded VARCHAR leaf
+        Block leafStringDictionary = DictionaryBlock.create(
+                8,
+                createStringsBlock("pad0", "match", null, "pad7"),
+                new int[] {0, 1, 1, 2, 2, 2, 2, 3});
+        // inner valid at raw 0, 1, 2, 3, 7 -> 0b10001111
+        RowBlock innerWithDictionaryLeaf = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10001111}),
+                new Block[] {leafStringDictionary, leafNumberBlock, leafFlagBlock});
+        // middle valid at raw 0, 1, 2, 3, 4, 7 -> 0b10011111
+        RowBlock middleWithDictionaryLeaf = RowBlock.fromNotNullSuppressedFieldBlocks(
+                8,
+                Optional.of(new long[] {0b10011111}),
+                new Block[] {middleNumberBlock, innerWithDictionaryLeaf});
+        Block dictionaryMiddleBlock = DictionaryBlock.create(
+                6,
+                middleWithDictionaryLeaf.getRegion(1, 6),
+                new int[] {0, 1, 2, 3, 4, 5});
+        // outer valid at 0, 1, 2, 3, 4 -> 0b011111
+        Block nestedEncodedOuter = RowBlock.fromNotNullSuppressedFieldBlocks(
+                6,
+                Optional.of(new long[] {0b011111}),
+                new Block[] {outerStringBlock.getRegion(1, 6), dictionaryMiddleBlock});
+
+        // Compile expressions once and verify across plain, sliced, and nested dictionary encodings
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
+        PageFilter stringEqualsLiteralFilter = compiler.compileFilter(
+                comparison(EQUAL, leafString, new Constant(VARCHAR, utf8Slice("match"))),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter twoFieldEqualsFilter = compiler.compileFilter(
+                comparison(EQUAL, leafString, outerString),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter compoundFilter = compiler.compileFilter(
+                new Logical(Logical.Operator.AND, ImmutableList.of(
+                        comparison(GREATER_THAN, leafNumber, new Constant(BIGINT, 10L)),
+                        leafFlag)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter leafIsNullFilter = compiler.compileFilter(new IsNull(leafString), layout, SQL_STANDARD, Optional.empty()).get();
+        PageFilter leafIdenticalNullFilter = compiler.compileFilter(
+                comparison(IDENTICAL, leafString, constantNull(VARCHAR)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageFilter innerIsNullFilter = compiler.compileFilter(new IsNull(inner), layout, SQL_STANDARD, Optional.empty()).get();
+        PageFilter outerIsNullFilter = compiler.compileFilter(new IsNull(rowReference), layout, SQL_STANDARD, Optional.empty()).get();
+
+        // REINTERPRET cast at root and in the middle of the dereference chain
+        RowType renamedOuterType = RowType.from(ImmutableList.of(
+                RowType.field("s", VARCHAR),
+                RowType.field("m", middleRowType)));
+        RowType renamedMiddleType = RowType.from(ImmutableList.of(
+                RowType.field("p", BIGINT),
+                RowType.field("i", innerRowType)));
+        Expression reinterpretRootExpression = new FieldReference(
+                new FieldReference(
+                        new FieldReference(
+                                cast(FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(), SQL_STANDARD, rowReference, renamedOuterType),
+                                1),
+                        1),
+                0);
+        PageFilter reinterpretRootFilter = compiler.compileFilter(
+                comparison(EQUAL, reinterpretRootExpression, new Constant(VARCHAR, utf8Slice("match"))),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        Expression reinterpretMiddleExpression = new FieldReference(
+                new FieldReference(
+                        cast(FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(), SQL_STANDARD, middle, renamedMiddleType),
+                        1),
+                1);
+        PageProjection reinterpretMiddleProjection = compiler.compileProjection(
+                call(FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)), reinterpretMiddleExpression, new Constant(BIGINT, 1L)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+
+        PageProjection addProjection = compiler.compileProjection(
+                call(FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)), leafNumber, new Constant(BIGINT, 10L)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageProjection concatProjection = compiler.compileProjection(
+                call(FUNCTION_RESOLUTION.resolveFunction("concat", fromTypes(VARCHAR, VARCHAR)), leafString, new Constant(VARCHAR, utf8Slice("_x"))),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+        PageProjection coalesceInnerRowProjection = compiler.compileProjection(
+                new Coalesce(inner, new Row(ImmutableList.of(new Constant(VARCHAR, utf8Slice("fallback")), new Constant(BIGINT, -1L), new Constant(BOOLEAN, false)), innerRowType)),
+                layout,
+                SQL_STANDARD,
+                Optional.empty()).get();
+
+        Map<String, Block> encodedBlocks = ImmutableMap.of(
+                "plain", slicedOuterBlock.copyRegion(0, 6),
+                "sliced", slicedOuterBlock,
+                "sliced_dictionary", slicedDictionaryOuter,
+                "nested_dictionary_middle_and_leaf", nestedEncodedOuter);
+
+        for (Map.Entry<String, Block> entry : encodedBlocks.entrySet()) {
+            String encoding = entry.getKey();
+            Page page = new Page(entry.getValue());
+
+            assertThat(filterPositions(stringEqualsLiteralFilter, page)).as(encoding).containsExactly(0, 1);
+            assertThat(filterPositions(twoFieldEqualsFilter, page)).as(encoding).containsExactly(0);
+            assertThat(filterPositions(compoundFilter, page)).as(encoding).containsExactly(0);
+            assertThat(filterPositions(reinterpretRootFilter, page)).as(encoding).containsExactly(0, 1);
+            assertThat(filterPositions(leafIsNullFilter, page)).as(encoding).containsExactly(2, 3, 4, 5);
+            assertThat(filterPositions(leafIdenticalNullFilter, page)).as(encoding).containsExactly(2, 3, 4, 5);
+            assertThat(filterPositions(innerIsNullFilter, page)).as(encoding).containsExactly(3, 4, 5);
+            assertThat(filterPositions(outerIsNullFilter, page)).as(encoding).containsExactly(5);
+
+            Block addResult = project(addProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertBlockValues(addResult, 30L, 15L, null, null, null, null);
+
+            Block reinterpretResult = project(reinterpretMiddleProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertBlockValues(reinterpretResult, 21L, 6L, null, null, null, null);
+
+            Block concatResult = project(concatProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertBlockEquals(VARCHAR, concatResult, createStringsBlock("match_x", "match_x", null, null, null, null));
+
+            Block coalesceInnerRowResult = project(coalesceInnerRowProjection, page, SelectedPositions.positionsRange(0, 6));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 0)).as(encoding).isEqualTo(ImmutableList.of("match", 20L, true));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 1)).as(encoding).isEqualTo(ImmutableList.of("match", 5L, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 2)).as(encoding).isEqualTo(Arrays.asList(null, null, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 3)).as(encoding).isEqualTo(ImmutableList.of("fallback", -1L, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 4)).as(encoding).isEqualTo(ImmutableList.of("fallback", -1L, false));
+            assertThat(innerRowType.getObjectValue(coalesceInnerRowResult, 5)).as(encoding).isEqualTo(ImmutableList.of("fallback", -1L, false));
+        }
+
+        // Nested RLE null row as the middle field (e.g. an all-null struct column batch from ORC or Parquet)
+        Block rleNullMiddle = RunLengthEncodedBlock.create(middleRowType, null, 3);
+        Block outerWithRleNullMiddle = RowBlock.fromFieldBlocks(3, new Block[] {createStringsBlock("a", "b", "c"), rleNullMiddle});
+        Page rleNullMiddlePage = new Page(outerWithRleNullMiddle);
+        assertThat(filterPositions(stringEqualsLiteralFilter, rleNullMiddlePage)).isEmpty();
+        assertThat(filterPositions(leafIsNullFilter, rleNullMiddlePage)).containsExactly(0, 1, 2);
+        assertThat(filterPositions(leafIdenticalNullFilter, rleNullMiddlePage)).containsExactly(0, 1, 2);
+        assertBlockValues(project(addProjection, rleNullMiddlePage, SelectedPositions.positionsRange(0, 3)), null, null, null);
+
+        // RunLengthEncodedBlock wrapping non-null and null outer rows
+        Block nonNullRle = RunLengthEncodedBlock.create(slicedOuterBlock.getRegion(0, 1), 3);
+        Block nullRle = RunLengthEncodedBlock.create(slicedOuterBlock.getRegion(5, 1), 3);
+        assertThat(filterPositions(stringEqualsLiteralFilter, new Page(nonNullRle))).containsExactly(0, 1, 2);
+        assertThat(filterPositions(stringEqualsLiteralFilter, new Page(nullRle))).isEmpty();
+        assertThat(filterPositions(leafIsNullFilter, new Page(nonNullRle))).isEmpty();
+        assertThat(filterPositions(leafIsNullFilter, new Page(nullRle))).containsExactly(0, 1, 2);
+        assertThat(filterPositions(leafIdenticalNullFilter, new Page(nonNullRle))).isEmpty();
+        assertThat(filterPositions(leafIdenticalNullFilter, new Page(nullRle))).containsExactly(0, 1, 2);
+        assertBlockValues(project(addProjection, new Page(nonNullRle), SelectedPositions.positionsRange(0, 3)), 30L, 30L, 30L);
+        assertBlockValues(project(addProjection, new Page(nullRle), SelectedPositions.positionsRange(0, 3)), null, null, null);
+    }
+
+    @Test
+    public void testNonInputRootedNestedFieldReference()
+    {
+        RowType innerRowType = RowType.anonymous(ImmutableList.of(VARCHAR, BIGINT));
+        RowType outerRowType = RowType.anonymous(ImmutableList.of(innerRowType));
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(outerRowType, "r1"), 0,
+                new Symbol(outerRowType, "r2"), 1);
+        Reference r1Reference = new Reference(outerRowType, "r1");
+
+        // r1: [(("a", 10)), null, (null)]
+        // r2: [(("b", 20)), (("fallback", 99)), (("unused", 30))]
+        RowBlock inner1 = RowBlock.fromNotNullSuppressedFieldBlocks(
+                3,
+                Optional.of(new long[] {0b001}),
+                new Block[] {createStringsBlock("a", null, null), createLongsBlock(10L, null, null)});
+        RowBlock r1 = RowBlock.fromNotNullSuppressedFieldBlocks(
+                3,
+                Optional.of(new long[] {0b101}),
+                new Block[] {inner1});
+
+        RowBlock inner2 = RowBlock.fromFieldBlocks(
+                3,
+                new Block[] {createStringsBlock("b", "fallback", "unused"), createLongsBlock(20L, 99L, 30L)});
+        RowBlock r2 = RowBlock.fromFieldBlocks(3, new Block[] {inner2});
+
+        // COALESCE(r1, r2).inner.str (non-InputReferenceNode root)
+        Expression coalesceBase = new Coalesce(r1Reference, new Reference(outerRowType, "r2"));
+        Expression coalesceLeafString = new FieldReference(new FieldReference(coalesceBase, 0), 0);
+        PageProjection coalesceProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(coalesceLeafString, layout, SQL_STANDARD, Optional.empty())
+                .get();
+
+        Block coalesceResult = project(coalesceProjection, new Page(r1, r2), SelectedPositions.positionsRange(0, 3));
+        assertBlockEquals(VARCHAR, coalesceResult, createStringsBlock("a", "fallback", null));
+
+        // LET x = r1 IN x.inner.num + 1 (Let-bound SqlRow root)
+        Symbol letSymbol = new Symbol(outerRowType, "x");
+        Reference letVariable = letSymbol.toSymbolReference();
+        Expression letExpression = new Let(
+                letSymbol,
+                r1Reference,
+                call(
+                        FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
+                        new FieldReference(new FieldReference(letVariable, 0), 1),
+                        new Constant(BIGINT, 1L)));
+        PageProjection letProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(letExpression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Block letResult = project(letProjection, new Page(r1), SelectedPositions.positionsRange(0, 3));
+        assertBlockValues(letResult, 11L, null, null);
+    }
+
+    @Test
+    public void testNestedFieldReferenceTemplateReuse()
+    {
+        RowType innerRowType = RowType.anonymous(ImmutableList.of(BIGINT));
+        RowType outerRowType = RowType.anonymous(ImmutableList.of(innerRowType));
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(outerRowType, "r"), 0);
+        FieldReference leafNumber = new FieldReference(new FieldReference(new Reference(outerRowType, "r"), 0), 0);
+
+        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
+        PageFilter greaterThan10 = compiler.compileFilter(comparison(GREATER_THAN, leafNumber, new Constant(BIGINT, 10L)), layout, SQL_STANDARD, Optional.empty()).get();
+        PageFilter greaterThan20 = compiler.compileFilter(comparison(GREATER_THAN, leafNumber, new Constant(BIGINT, 20L)), layout, SQL_STANDARD, Optional.empty()).get();
+
+        RowBlock inner = RowBlock.fromFieldBlocks(3, new Block[] {createLongsBlock(5L, 15L, 25L)});
+        Page page = new Page(RowBlock.fromFieldBlocks(3, new Block[] {inner}));
+        assertThat(filterPositions(greaterThan10, page)).containsExactly(1, 2);
+        assertThat(filterPositions(greaterThan20, page)).containsExactly(2);
+
+        assertThat(compiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+    }
+
+    private static int[] filterPositions(PageFilter filter, Page page)
+    {
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(page));
+        SelectedPositions selected = filter.filter(SESSION, inputPage);
+        if (selected.isList()) {
+            return Arrays.copyOfRange(selected.getPositions(), selected.getOffset(), selected.getOffset() + selected.size());
+        }
+        return IntStream.range(selected.getOffset(), selected.getOffset() + selected.size()).toArray();
+    }
+
     private static Page createLongBlockPage(long... values)
     {
         BlockBuilder builder = BIGINT.createFixedSizeBlockBuilder(values.length);
@@ -1105,12 +1960,6 @@ public class TestPageFunctionCompiler
                 throw new RuntimeException(e);
             }
             valueField = field(javaType, "value");
-        }
-
-        @Override
-        public String getDisplayName()
-        {
-            return TYPE_SIGNATURE.toString();
         }
 
         @Override

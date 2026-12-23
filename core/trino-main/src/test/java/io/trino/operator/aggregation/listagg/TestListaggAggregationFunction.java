@@ -13,6 +13,7 @@
  */
 package io.trino.operator.aggregation.listagg;
 
+import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.TrinoException;
@@ -33,6 +34,7 @@ import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -203,6 +205,33 @@ public class TestListaggAggregationFunction
     }
 
     @Test
+    public void testCopyIsIndependent()
+    {
+        String value = "x".repeat(128);
+        ValueBlock valueBlock = createStringsBlock(value);
+        int maxOutputLength = 16 * 1024;
+
+        // an ordered window copies its empty initial state and replays the frame into the copy
+        var empty = createListaggAggregationState(",", true, "...", false, List.of());
+        long emptySize = empty.getEstimatedSize();
+        var emptyCopy = (SingleListaggAggregationState) empty.copy();
+        emptyCopy.add(valueBlock, 0);
+        assertThat(empty.getEstimatedSize()).isEqualTo(emptySize);
+
+        var original = createListaggAggregationState(",", true, "...", false, List.of(value));
+        long originalSize = original.getEstimatedSize();
+        var copy = (SingleListaggAggregationState) original.copy();
+        // 100 values of 128 bytes overflow the first storage chunk, which is sized for 32 values
+        for (int i = 0; i < 100; i++) {
+            copy.add(valueBlock, 0);
+        }
+
+        assertThat(original.getEstimatedSize()).isEqualTo(originalSize);
+        assertThat(getOutputStateOnlyValue(original, maxOutputLength)).isEqualTo(value);
+        assertThat(getOutputStateOnlyValue(copy, maxOutputLength)).isEqualTo(String.join(",", nCopies(101, value)));
+    }
+
+    @Test
     public void testExecute()
     {
         List<TypeDescriptorProvider> parameterTypes = fromTypes(VARCHAR, VARCHAR, BOOLEAN, VARCHAR, BOOLEAN);
@@ -226,6 +255,34 @@ public class TestListaggAggregationFunction
                 createBooleansBlock(false, false, false),
                 createStringsBlock("", "", ""),
                 createBooleansBlock(false, false, false));
+    }
+
+    @Test
+    public void testOutputBufferMemory()
+    {
+        String largeValue = "x".repeat(100_000);
+        var state = new GroupListaggAggregationState();
+        state.ensureCapacity(2);
+        state.initialize(utf8Slice(","), true, utf8Slice("..."), false);
+        state.setGroupId(0);
+        state.add(createStringsBlock(largeValue), 0);
+        state.setGroupId(1);
+        state.add(createStringsBlock("y"), 0);
+
+        // the buffer that assembles a group's result stays allocated for the next group
+        DynamicSliceOutput expectedBuffer = new DynamicSliceOutput(0);
+        long emptyBufferSize = expectedBuffer.getRetainedSize();
+        expectedBuffer.writeBytes(utf8Slice(largeValue));
+        long sizeBeforeOutput = state.getEstimatedSize();
+        state.setGroupId(0);
+        state.write(VARCHAR.createBlockBuilder(null, 1, largeValue.length()));
+        assertThat(state.getEstimatedSize()).isEqualTo(sizeBeforeOutput + expectedBuffer.getRetainedSize() - emptyBufferSize);
+
+        // a smaller result reuses the buffer, so it is charged once
+        long sizeAfterLargeOutput = state.getEstimatedSize();
+        state.setGroupId(1);
+        state.write(VARCHAR.createBlockBuilder(null, 1, 1));
+        assertThat(state.getEstimatedSize()).isEqualTo(sizeAfterLargeOutput);
     }
 
     private static String getOutputStateOnlyValue(SingleListaggAggregationState state, int maxOutputLengthInBytes)

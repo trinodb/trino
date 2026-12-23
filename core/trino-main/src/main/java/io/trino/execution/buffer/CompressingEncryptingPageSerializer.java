@@ -39,6 +39,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.ESTIMATED_AES_CIPHER_RETAINED_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NAME;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_BLOCK_MASK;
@@ -84,7 +85,7 @@ public class CompressingEncryptingPageSerializer
     @Override
     public Slice serialize(Page page)
     {
-        output.startPage(page.getPositionCount(), toIntExact(page.getSizeInBytes()));
+        output.startPage(page.getPositionCount(), estimateSerializedSizeInBytes(page));
         writeRawPage(page, output, blockEncodingSerde);
         SerializedPage serializedPage = output.closePage();
         inputBytes += serializedPage.uncompressedSize();
@@ -120,6 +121,9 @@ public class CompressingEncryptingPageSerializer
     {
         private static final int INSTANCE_SIZE = instanceSize(SerializedPageOutput.class);
         private static final int ENCRYPTION_KEY_RETAINED_SIZE = toIntExact(instanceSize(SecretKeySpec.class) + sizeOfByteArray(256 / 8));
+        private static final int MAX_INITIAL_BUFFER_SIZE = 16 * 1024 * 1024;
+        // between pages the serializer keeps a page output buffer up to this size, which covers the 2 MB pages PageSplitterUtil targets
+        private static final int MAX_RETAINED_PAGE_BUFFER_SIZE = 4 * 1024 * 1024;
 
         private static final double MINIMUM_COMPRESSION_RATIO = 0.8;
 
@@ -147,9 +151,9 @@ public class CompressingEncryptingPageSerializer
                             + 1 // output buffer
                     ];
             hasBlockBuffer = buffers.length > 1;
-            // compression and encryption buffers grow as pages need them
-            for (int i = 0; i < buffers.length - 1; i++) {
-                buffers[i] = new WriteBuffer(0);
+            // buffers grow as pages need them, and are reused for the next page, apart from an oversized page output buffer
+            for (int i = 0; i < buffers.length; i++) {
+                buffers[i] = new WriteBuffer();
             }
             if (encryptionKey.isPresent()) {
                 try {
@@ -164,18 +168,24 @@ public class CompressingEncryptingPageSerializer
             }
         }
 
-        public void startPage(int positionCount, int sizeInBytes)
+        public void startPage(int positionCount, long estimatedSizeInBytes)
         {
-            WriteBuffer buffer = new WriteBuffer(round(sizeInBytes * 1.2f) + SERIALIZED_PAGE_HEADER_SIZE);
-            buffer.writeInt(positionCount);
-            // leave space for uncompressed and compressed sizes
-            buffer.skip(Integer.BYTES * 2);
-
-            buffers[buffers.length - 1] = buffer;
+            for (WriteBuffer buffer : buffers) {
+                buffer.reset();
+            }
             uncompressedSize = 0;
 
+            int initialSizeInBytes = (int) min(estimatedSizeInBytes, MAX_INITIAL_BUFFER_SIZE);
+            WriteBuffer pageBuffer = buffers[buffers.length - 1];
+            int pageBufferSize = round(initialSizeInBytes * 1.2f) + SERIALIZED_PAGE_HEADER_SIZE;
+            // grow to the presize without doubling past it
+            pageBuffer.growTo(pageBufferSize, pageBufferSize);
+            pageBuffer.writeInt(positionCount);
+            // leave space for uncompressed and compressed sizes
+            pageBuffer.skip(Integer.BYTES * 2);
+
             if (hasBlockBuffer) {
-                buffers[0].growTo(min(blockSizeInBytes, sizeInBytes), blockSizeInBytes);
+                buffers[0].growTo(min(blockSizeInBytes, initialSizeInBytes), blockSizeInBytes);
             }
         }
 
@@ -358,20 +368,20 @@ public class CompressingEncryptingPageSerializer
             slice.setInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET, uncompressedSize);
             slice.setInt(SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET, compressedSize);
 
+            // keep the buffer for the next page and copy the page out, so the page holds no unused buffer space;
+            // drop an oversized buffer instead, handing it out as the page when the page fills at least half of it
+            boolean keepBuffer = slice.length() <= MAX_RETAINED_PAGE_BUFFER_SIZE;
             Slice page;
-            if (serializedPageSize < slice.length() / 2) {
+            if (keepBuffer || serializedPageSize < slice.length() / 2) {
                 page = slice.copy(0, serializedPageSize);
             }
             else {
                 page = slice.slice(0, serializedPageSize);
             }
-            for (WriteBuffer buffer : buffers) {
-                buffer.reset();
+            if (!keepBuffer) {
+                buffers[buffers.length - 1] = new WriteBuffer();
             }
-            buffers[buffers.length - 1] = null;
-            SerializedPage serializedPage = new SerializedPage(uncompressedSize, compressedSize, page);
-            uncompressedSize = 0;
-            return serializedPage;
+            return new SerializedPage(uncompressedSize, compressedSize, page);
         }
 
         private void ensureCapacityFor(int bytes)
@@ -380,15 +390,16 @@ public class CompressingEncryptingPageSerializer
             if (buffer.remainingCapacity() >= bytes) {
                 return;
             }
-            if (hasBlockBuffer) {
-                buffer.growTo(buffer.getPosition() + bytes, blockSizeInBytes);
-                if (buffer.remainingCapacity() >= bytes) {
-                    return;
-                }
+            if (!hasBlockBuffer) {
+                // without block buffers, buffers[0] is the page output buffer
+                buffer.ensureCapacityFor(bytes);
+                return;
             }
-            // expand page output buffer
-            buffers[buffers.length - 1].ensureCapacityFor(bytes);
-
+            buffer.growTo(buffer.getPosition() + bytes, blockSizeInBytes);
+            if (buffer.remainingCapacity() >= bytes) {
+                return;
+            }
+            // flush the full block into the page output buffer
             compress();
             encrypt();
         }
@@ -456,7 +467,7 @@ public class CompressingEncryptingPageSerializer
             WriteBuffer sourceBuffer = buffers[buffers.length - 2];
             WriteBuffer sinkBuffer = buffers[buffers.length - 1];
 
-            int maxEncryptedSize = cipher.getOutputSize(sourceBuffer.getPosition()) + iv.length;
+            int maxEncryptedSize = cipher.getOutputSize(sourceBuffer.getPosition());
             sinkBuffer.ensureCapacityFor(maxEncryptedSize
                     // to store encrypted block length
                     + Integer.BYTES
@@ -508,13 +519,11 @@ public class CompressingEncryptingPageSerializer
         {
             long size = INSTANCE_SIZE;
             size += sizeOf(compressor, compressor -> instanceSize(compressor.getClass())
-                    + compressor.getRetainedSizeInBytes(uncompressedSize));
+                    + compressor.getRetainedSizeInBytes(blockSizeInBytes));
             size += sizeOf(encryptionKey, _ -> ENCRYPTION_KEY_RETAINED_SIZE);
             size += sizeOf(cipher, _ -> ESTIMATED_AES_CIPHER_RETAINED_SIZE);
             for (WriteBuffer buffer : buffers) {
-                if (buffer != null) {
-                    size += buffer.getRetainedSizeInBytes();
-                }
+                size += buffer.getRetainedSizeInBytes();
             }
             return size;
         }
@@ -654,13 +663,8 @@ public class CompressingEncryptingPageSerializer
     {
         private static final int INSTANCE_SIZE = instanceSize(WriteBuffer.class);
 
-        private Slice slice;
+        private Slice slice = Slices.EMPTY_SLICE;
         private int position;
-
-        public WriteBuffer(int initialCapacity)
-        {
-            this.slice = Slices.allocate(initialCapacity);
-        }
 
         public void writeByte(int value)
         {

@@ -17,12 +17,15 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.LongArrayBlockBuilder;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariableWidthBlockBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
+import java.util.List;
 import java.util.Optional;
 import java.util.stream.IntStream;
 
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.PagesIndex.TestingFactory.TYPE_OPERATORS;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
@@ -30,6 +33,8 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestFlatArrayBuilder
@@ -91,5 +96,66 @@ public class TestFlatArrayBuilder
         for (int i = 0; i < size; i++) {
             assertThat(BIGINT.getLong(block, i)).isEqualTo(i);
         }
+    }
+
+    @Test
+    public void testCopyDoesNotShareNextIndexes()
+    {
+        FlatArrayBuilder original = new FlatArrayBuilder(BIGINT, valueReadFlat, valueWriteFlat, true);
+        ValueBlock valueBlock = new LongArrayBlock(1, Optional.empty(), new long[] {7});
+        for (int i = 0; i < 1024; i++) {
+            original.add(valueBlock, 0);
+        }
+        // adding the next record closes the first record group
+        original.add(valueBlock, 0);
+        original.setNextIndex(1, 2);
+
+        FlatArrayBuilder copy = original.copy();
+        long appendedIndex = copy.size();
+        copy.setNextIndex(0, appendedIndex);
+        copy.add(valueBlock, 0);
+
+        assertThat(original.write(0, new LongArrayBlockBuilder(null, 1))).isEqualTo(-1);
+        assertThat(copy.write(0, new LongArrayBlockBuilder(null, 1))).isEqualTo(appendedIndex);
+        assertThat(copy.write(1, new LongArrayBlockBuilder(null, 1))).isEqualTo(2);
+    }
+
+    @Test
+    public void testCopyIsIndependent()
+    {
+        MethodHandle readFlat = TYPE_OPERATORS.getReadValueOperator(VARCHAR, simpleConvention(BLOCK_BUILDER, FLAT));
+        MethodHandle writeFlat = TYPE_OPERATORS.getReadValueOperator(VARCHAR, simpleConvention(FLAT_RETURN, VALUE_BLOCK_POSITION_NOT_NULL));
+        String value = "x".repeat(128);
+        ValueBlock valueBlock = createStringsBlock(value);
+
+        // an ordered window copies its empty initial state and replays the frame into the copy
+        FlatArrayBuilder empty = new FlatArrayBuilder(VARCHAR, readFlat, writeFlat, false);
+        long emptySize = empty.getEstimatedSize();
+        FlatArrayBuilder emptyCopy = empty.copy();
+        emptyCopy.add(valueBlock, 0);
+        assertThat(empty.getEstimatedSize()).isEqualTo(emptySize);
+
+        FlatArrayBuilder original = new FlatArrayBuilder(VARCHAR, readFlat, writeFlat, false);
+        original.add(valueBlock, 0);
+        long originalSize = original.getEstimatedSize();
+        FlatArrayBuilder copy = original.copy();
+        // 100 values of 128 bytes overflow the first storage chunk, which is sized for 32 values
+        for (int i = 0; i < 100; i++) {
+            copy.add(valueBlock, 0);
+        }
+
+        assertThat(original.getEstimatedSize()).isEqualTo(originalSize);
+        assertThat(readStrings(original)).containsExactly(value);
+        assertThat(readStrings(copy)).hasSize(101).containsOnly(value);
+    }
+
+    private static List<String> readStrings(FlatArrayBuilder flatArrayBuilder)
+    {
+        VariableWidthBlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, toIntExact(flatArrayBuilder.size()));
+        flatArrayBuilder.writeAll(blockBuilder);
+        Block block = blockBuilder.build();
+        return IntStream.range(0, block.getPositionCount())
+                .mapToObj(position -> VARCHAR.getSlice(block, position).toStringUtf8())
+                .toList();
     }
 }

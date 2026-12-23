@@ -55,7 +55,7 @@ public final class MinMaxByNStateFactory
             ValueBlock rawKeyValues = keys.getUnderlyingValueBlock();
             ValueBlock rawValueValues = values.getUnderlyingValueBlock();
             for (int i = 0; i < keys.getPositionCount(); i++) {
-                typedKeyValueHeap.add(rawKeyValues, keys.getUnderlyingValuePosition(i), rawValueValues, values.getUnderlyingValuePosition(i));
+                add(rawKeyValues, keys.getUnderlyingValuePosition(i), rawValueValues, values.getUnderlyingValuePosition(i));
             }
         }
 

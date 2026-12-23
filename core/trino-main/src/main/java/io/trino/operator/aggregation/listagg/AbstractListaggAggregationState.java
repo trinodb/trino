@@ -42,6 +42,7 @@ import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -55,7 +56,7 @@ public abstract class AbstractListaggAggregationState
 
     private static final int RECORDS_PER_GROUP_SHIFT = 10;
     protected static final int RECORDS_PER_GROUP = 1 << RECORDS_PER_GROUP_SHIFT;
-    protected static final int RECORDS_PER_GROUP_MASK = RECORDS_PER_GROUP - 1;
+    private static final int RECORDS_PER_GROUP_MASK = RECORDS_PER_GROUP - 1;
 
     private boolean initialized;
     private Slice separator;
@@ -103,9 +104,10 @@ public abstract class AbstractListaggAggregationState
 
         this.recordSize = state.recordSize;
 
-        this.variableWidthData = state.variableWidthData;
+        this.variableWidthData = new VariableWidthData(state.variableWidthData);
         this.capacity = state.capacity;
         this.size = state.size;
+        // only single states are copied, and they never change a closed group
         this.closedRecordGroups.addAll(state.closedRecordGroups);
         // the last open record group must be cloned because it is still being written to
         if (state.openRecordGroup != null) {
@@ -126,6 +128,12 @@ public abstract class AbstractListaggAggregationState
     protected final long size()
     {
         return size;
+    }
+
+    protected final int openRecordGroupSize()
+    {
+        // a full group stays open until the next value is added, so the count cannot come from masking the size
+        return toIntExact(size - ((long) closedRecordGroups.size() * RECORDS_PER_GROUP));
     }
 
     @Override
@@ -181,7 +189,7 @@ public abstract class AbstractListaggAggregationState
     @Override
     public void serialize(RowBlockBuilder rowBlockBuilder)
     {
-        if (size == 0) {
+        if (isEmpty()) {
             rowBlockBuilder.appendNull();
             return;
         }
@@ -191,32 +199,21 @@ public abstract class AbstractListaggAggregationState
             VARCHAR.writeSlice(fieldBuilders.get(2), overflowFiller);
             BOOLEAN.writeBoolean(fieldBuilders.get(3), showOverflowEntryCount);
 
-            ((ArrayBlockBuilder) fieldBuilders.get(4)).buildEntry(elementBuilder -> {
-                VariableWidthBlockBuilder valueBuilder = (VariableWidthBlockBuilder) elementBuilder;
-                for (byte[] records : closedRecordGroups) {
-                    int recordOffset = 0;
-                    for (int recordIndex = 0; recordIndex < RECORDS_PER_GROUP; recordIndex++) {
-                        writeValue(records, recordOffset, valueBuilder);
-                        recordOffset += recordSize;
-                    }
-                }
-                int recordsInOpenGroup = ((int) size) & RECORDS_PER_GROUP_MASK;
-                int recordOffset = 0;
-                for (int recordIndex = 0; recordIndex < recordsInOpenGroup; recordIndex++) {
-                    writeValue(openRecordGroup, recordOffset, valueBuilder);
-                    recordOffset += recordSize;
-                }
-            });
+            ((ArrayBlockBuilder) fieldBuilders.get(4)).buildEntry(elementBuilder -> writeAll((VariableWidthBlockBuilder) elementBuilder));
         });
     }
 
-    private void writeValue(byte[] records, int recordOffset, VariableWidthBlockBuilder elementBuilder)
+    protected abstract boolean isEmpty();
+
+    protected abstract void writeAll(VariableWidthBlockBuilder valueBuilder);
+
+    protected final void writeValue(byte[] records, int recordOffset, VariableWidthBlockBuilder valueBuilder)
     {
         byte[] variableWidthChunk = variableWidthData.getChunk(records, recordOffset);
         int valueOffset = getChunkOffset(records, recordOffset);
         int valueLength = VariableWidthData.getValueLength(records, recordOffset);
 
-        elementBuilder.writeEntry(variableWidthChunk, valueOffset, valueLength);
+        valueBuilder.writeEntry(variableWidthChunk, valueOffset, valueLength);
     }
 
     @Override

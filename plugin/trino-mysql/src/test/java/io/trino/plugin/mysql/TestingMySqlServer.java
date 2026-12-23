@@ -23,6 +23,8 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
 
 import static io.trino.testing.containers.TestContainers.startOrReuse;
 import static java.lang.String.format;
@@ -70,9 +72,18 @@ public class TestingMySqlServer
         MySQLContainer container = new MySQLContainer(dockerImageName);
         container = container.withDatabaseName("tpch");
         container.addEnv("TZ", zoneId.getId());
+        List<String> command = new ArrayList<>(List.of(
+                "--innodb-flush-log-at-trx-commit=0",
+                "--sync-binlog=0",
+                "--innodb-doublewrite=0"));
         if (globalTransactionEnable) {
-            container = container.withCommand("--gtid-mode=ON", "--enforce-gtid-consistency=ON");
+            command.add("--gtid-mode=ON");
+            command.add("--enforce-gtid-consistency=ON");
         }
+        else {
+            command.add("--skip-log-bin");
+        }
+        container = container.withCommand(command.toArray(String[]::new));
         this.container = container;
         configureContainer(container);
         cleanup = startOrReuse(container);

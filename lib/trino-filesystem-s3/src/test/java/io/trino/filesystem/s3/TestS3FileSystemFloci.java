@@ -15,8 +15,7 @@ package io.trino.filesystem.s3;
 
 import io.opentelemetry.api.OpenTelemetry;
 import io.trino.testing.containers.Floci;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
+import org.junit.jupiter.api.AutoClose;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.net.URI;
@@ -25,19 +24,19 @@ import static io.trino.testing.containers.Floci.FLOCI_ACCESS_KEY;
 import static io.trino.testing.containers.Floci.FLOCI_REGION;
 import static io.trino.testing.containers.Floci.FLOCI_SECRET_KEY;
 
-@Testcontainers
 public class TestS3FileSystemFloci
         extends AbstractTestS3FileSystem
 {
-    protected static final String BUCKET = "test-bucket";
+    private static final String BUCKET = "test-bucket";
 
-    @Container
-    private static final Floci FLOCI = new Floci();
+    @AutoClose
+    private final Floci floci = new Floci();
 
     @Override
     protected void initEnvironment()
     {
-        FLOCI.createBucket(BUCKET);
+        floci.start();
+        floci.createBucket(BUCKET);
     }
 
     @Override
@@ -50,7 +49,7 @@ public class TestS3FileSystemFloci
     protected S3Client createS3Client()
     {
         return S3Client.builder()
-                .applyMutation(FLOCI::updateClient)
+                .applyMutation(floci::updateClient)
                 .build();
     }
 
@@ -69,8 +68,8 @@ public class TestS3FileSystemFloci
                 new S3FileSystemStats());
     }
 
-    protected static URI endpoint()
+    protected URI endpoint()
     {
-        return FLOCI.endpoint();
+        return floci.endpoint();
     }
 }

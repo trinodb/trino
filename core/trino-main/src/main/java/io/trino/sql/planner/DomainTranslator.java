@@ -16,6 +16,7 @@ package io.trino.sql.planner;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.ByteSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
@@ -32,10 +33,7 @@ import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
-import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.CharType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.VarcharType;
@@ -97,6 +95,7 @@ import static io.trino.spi.predicate.TupleDomain.strictUnion;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -121,6 +120,8 @@ import static java.util.Objects.requireNonNull;
 
 public final class DomainTranslator
 {
+    private static final ByteSet BYTES_BELOW_SPACE = ByteSet.range(0, ' ' - 1);
+
     private final Metadata metadata;
 
     public DomainTranslator(Metadata metadata)
@@ -178,11 +179,6 @@ public final class DomainTranslator
     {
         // This is a limited type analyzer for the simple expressions used in this method
         return new Visitor(plannerContext, session).process(predicate, false);
-    }
-
-    public static boolean isStructural(Type type)
-    {
-        return type instanceof ArrayType || type instanceof MapType || type instanceof RowType;
     }
 
     /**
@@ -715,12 +711,10 @@ public final class DomainTranslator
             // Both coercions are declared neverFails
             Slice bound = (Slice) functionInvoker.invoke(varcharToChar, session.toConnectorSession(), constant);
             Slice boundAsVarchar = (Slice) functionInvoker.invoke(charToVarchar, session.toConnectorSession(), bound);
-            for (int i = 0; i < bound.length(); i++) {
-                if (Byte.toUnsignedInt(bound.getByte(i)) < ' ') {
-                    // Char comparison pads with spaces, so a character below the space makes a value sort before its
-                    // own prefix as a char and after it as a varchar. Such a bound is not usable.
-                    return Optional.empty();
-                }
+            if (bound.indexOfAnyByte(BYTES_BELOW_SPACE) >= 0) {
+                // Char comparison pads with spaces, so a character below the space makes a value sort before its
+                // own prefix as a char and after it as a varchar. Such a bound is not usable.
+                return Optional.empty();
             }
 
             // The bound is the char value the constant is rounded down to; it satisfies the comparison exactly when

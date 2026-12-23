@@ -269,6 +269,11 @@ public class TestComparisonStatsCalculator
                 .outputRowsCount(0.0)
                 .symbolStats("emptyRange", equalTo(emptyRangeStats));
 
+        // NaN literal
+        assertCalculate(comparison(EQUAL, new Reference(DOUBLE, "x"), new Constant(DOUBLE, NaN)))
+                .outputRowsCount(0.0)
+                .symbolStats("x", equalTo(emptyRangeStats));
+
         // Column with values not representable as double (unknown range)
         assertCalculate(comparison(EQUAL, new Reference(createVarcharType(10), "varchar"), new Constant(createVarcharType(10), Slices.utf8Slice("blah"))))
                 .outputRowsCount(18.0) // all rows minus nulls divided by distinct values count
@@ -354,6 +359,17 @@ public class TestComparisonStatsCalculator
         assertCalculate(comparison(NOT_EQUAL, new Reference(DOUBLE, "emptyRange"), new Constant(DOUBLE, 0.0)))
                 .outputRowsCount(0.0)
                 .symbolStats("emptyRange", equalTo(emptyRangeStats));
+
+        // NaN literal
+        assertCalculate(comparison(NOT_EQUAL, new Reference(DOUBLE, "x"), new Constant(DOUBLE, NaN)))
+                .outputRowsCount(750.0) // all rows minus nulls
+                .symbolStats("x", symbolAssert -> {
+                    symbolAssert.averageRowSize(4.0)
+                            .distinctValuesCount(40.0)
+                            .lowValue(-10.0)
+                            .highValue(10.0)
+                            .nullsFraction(0.0);
+                });
 
         // Column with values not representable as double (unknown range)
         assertCalculate(comparison(NOT_EQUAL, new Reference(createVarcharType(10), "varchar"), new Constant(createVarcharType(10), Slices.utf8Slice("blah"))))
@@ -450,6 +466,14 @@ public class TestComparisonStatsCalculator
         assertCalculate(comparison(LESS_THAN, new Reference(DOUBLE, "emptyRange"), new Constant(DOUBLE, 0.0)))
                 .outputRowsCount(0.0)
                 .symbolStats("emptyRange", equalTo(emptyRangeStats));
+
+        // NaN literal
+        assertCalculate(comparison(LESS_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, NaN)))
+                .outputRowsCount(0.0)
+                .symbolStats("x", equalTo(emptyRangeStats));
+        assertCalculate(comparison(LESS_THAN_OR_EQUAL, new Reference(DOUBLE, "x"), new Constant(DOUBLE, NaN)))
+                .outputRowsCount(0.0)
+                .symbolStats("x", equalTo(emptyRangeStats));
     }
 
     @Test
@@ -535,6 +559,14 @@ public class TestComparisonStatsCalculator
         assertCalculate(comparison(GREATER_THAN, new Reference(DOUBLE, "emptyRange"), new Constant(DOUBLE, 0.0)))
                 .outputRowsCount(0.0)
                 .symbolStats("emptyRange", equalTo(emptyRangeStats));
+
+        // NaN literal
+        assertCalculate(comparison(GREATER_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, NaN)))
+                .outputRowsCount(0.0)
+                .symbolStats("x", equalTo(emptyRangeStats));
+        assertCalculate(comparison(GREATER_THAN_OR_EQUAL, new Reference(DOUBLE, "x"), new Constant(DOUBLE, NaN)))
+                .outputRowsCount(0.0)
+                .symbolStats("x", equalTo(emptyRangeStats));
     }
 
     @Test

@@ -28,6 +28,7 @@ import io.trino.metadata.TableHandle;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
@@ -35,9 +36,14 @@ import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.iterative.Rule.Context;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
+import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.transaction.TestingTransactionManager;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -47,20 +53,26 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.MARK_DISTINCT;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.PRE_AGGREGATE;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.SINGLE_STEP;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.SPLIT_TO_SUBQUERIES;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.sql.planner.iterative.rule.DistinctAggregationStrategyChooser.createDistinctAggregationStrategyChooser;
+import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
+import static io.trino.sql.planner.plan.AggregationNode.groupingSets;
 import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
@@ -337,6 +349,205 @@ public class TestDistinctAggregationStrategyChooser
                 .isTrue();
     }
 
+    @Test
+    public void testMarkDistinctPreferredForHighCardinalityRollup()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1, key2), ImmutableList.of(key1), ImmutableList.of());
+
+        PlanNode source = groupId(groupingSets, groupIdSymbol);
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000),
+                        key2, distinctValuesCount(1_000_000)))),
+                symbolAllocator);
+
+        assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup())).isTrue();
+    }
+
+    @Test
+    public void testMarkDistinctPreferredForLowCardinalityCube()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1, key2), ImmutableList.of(key1), ImmutableList.of(key2), ImmutableList.of());
+
+        PlanNode source = groupId(groupingSets, groupIdSymbol);
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context lowCardinalityContext = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(10),
+                        key2, distinctValuesCount(10)))),
+                symbolAllocator);
+        Context unknownStatisticsContext = context(ImmutableMap.of(), symbolAllocator);
+
+        assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, lowCardinalityContext.getSession(), lowCardinalityContext.getStatsProvider(), lowCardinalityContext.getLookup())).isTrue();
+        assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, unknownStatisticsContext.getSession(), unknownStatisticsContext.getStatsProvider(), unknownStatisticsContext.getLookup())).isTrue();
+    }
+
+    @Test
+    public void testPreAggregatePreferredForHighCardinalityGroupingSetsWithGlobalGroupingSet()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1), ImmutableList.of());
+
+        PlanNode source = groupId(groupingSets, groupIdSymbol);
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000)))),
+                symbolAllocator);
+
+        assertThat(aggregationStrategyChooser.shouldUsePreAggregate(aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup())).isTrue();
+    }
+
+    @Test
+    public void testSingleStepPreferredForHighCardinalityGroupingSets()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1), ImmutableList.of(key2));
+
+        PlanNode source = groupId(groupingSets, groupIdSymbol);
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000),
+                        key2, distinctValuesCount(1_000_000)))),
+                symbolAllocator);
+
+        assertShouldUseSingleStep(aggregationStrategyChooser, aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup());
+    }
+
+    @Test
+    public void testMarkDistinctPreferredForGroupingSetsWithLowCardinalityGroupingSet()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1), ImmutableList.of(key2));
+
+        PlanNode source = groupId(groupingSets, groupIdSymbol);
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000),
+                        key2, distinctValuesCount(10)))),
+                symbolAllocator);
+
+        assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup())).isTrue();
+    }
+
+    @Test
+    public void testMarkDistinctPreferredForGroupingSetsWithUnknownStatisticsGroupingSet()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1), ImmutableList.of(key2));
+
+        PlanNode source = groupId(groupingSets, groupIdSymbol);
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000)))),
+                symbolAllocator);
+
+        assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup())).isTrue();
+    }
+
+    @Test
+    public void testSingleStepPreferredForHighCardinalityGroupingSetsBelowIdentityProjectAndFilter()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1), ImmutableList.of(key2));
+
+        GroupIdNode groupIdNode = groupId(groupingSets, groupIdSymbol);
+        PlanNode source = new FilterNode(
+                new PlanNodeId("filter"),
+                new ProjectNode(new PlanNodeId("project"), groupIdNode, Assignments.identity(groupIdNode.getOutputSymbols())),
+                TRUE);
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000),
+                        key2, distinctValuesCount(1_000_000)))),
+                symbolAllocator);
+
+        assertShouldUseSingleStep(aggregationStrategyChooser, aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup());
+    }
+
+    @Test
+    public void testMarkDistinctPreferredForHighCardinalityGroupingSetsBelowComputingProject()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1), ImmutableList.of(key2));
+
+        GroupIdNode groupIdNode = groupId(groupingSets, groupIdSymbol);
+        PlanNode source = new ProjectNode(
+                new PlanNodeId("project"),
+                groupIdNode,
+                Assignments.builder()
+                        .putIdentities(groupIdNode.getOutputSymbols())
+                        .put(symbolAllocator.newSymbol("one", BIGINT), new Constant(BIGINT, 1L))
+                        .build());
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000),
+                        key2, distinctValuesCount(1_000_000)))),
+                symbolAllocator);
+
+        assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup())).isTrue();
+    }
+
+    @Test
+    public void testMarkDistinctPreferredForHighCardinalityGroupingSetsOverNonGroupIdSource()
+    {
+        DistinctAggregationStrategyChooser aggregationStrategyChooser = createDistinctAggregationStrategyChooser(TASK_COUNT_ESTIMATOR, metadata);
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol key1 = symbolAllocator.newSymbol("key1", BIGINT);
+        Symbol key2 = symbolAllocator.newSymbol("key2", BIGINT);
+        Symbol groupIdSymbol = symbolAllocator.newSymbol("groupId", BIGINT);
+        List<List<Symbol>> groupingSets = ImmutableList.of(ImmutableList.of(key1), ImmutableList.of(key2));
+
+        PlanNode source = tableScan();
+        AggregationNode aggregationNode = groupingSetsAggregationWithTwoDistinctAggregations(groupingSets, groupIdSymbol, source, symbolAllocator);
+        Context context = context(
+                ImmutableMap.of(source, new PlanNodeStatsEstimate(1_000_000, ImmutableMap.of(
+                        key1, distinctValuesCount(1_000_000),
+                        key2, distinctValuesCount(1_000_000)))),
+                symbolAllocator);
+
+        assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, context.getSession(), context.getStatsProvider(), context.getLookup())).isTrue();
+    }
+
     private <T> T inTransaction(Function<Session, T> callback)
     {
         return inTransaction(TEST_SESSION, callback);
@@ -362,6 +573,42 @@ public class TestDistinctAggregationStrategyChooser
                 singleGroupingSet(groupingKeys));
     }
 
+    private static GroupIdNode groupId(List<List<Symbol>> groupingSets, Symbol groupIdSymbol)
+    {
+        Set<Symbol> groupingSetSymbols = groupingSets.stream()
+                .flatMap(List::stream)
+                .collect(toImmutableSet());
+        return new GroupIdNode(
+                new PlanNodeId("groupId"),
+                new ValuesNode(new PlanNodeId("values"), ImmutableList.copyOf(groupingSetSymbols)),
+                groupingSets,
+                groupingSetSymbols.stream().collect(toImmutableMap(Function.identity(), Function.identity())),
+                ImmutableList.of(),
+                groupIdSymbol);
+    }
+
+    private static AggregationNode groupingSetsAggregationWithTwoDistinctAggregations(List<List<Symbol>> groupingSets, Symbol groupIdSymbol, PlanNode source, SymbolAllocator symbolAllocator)
+    {
+        List<Symbol> groupingKeys = ImmutableList.<Symbol>builder()
+                .addAll(groupingSets.stream()
+                        .flatMap(List::stream)
+                        .collect(toImmutableSet()))
+                .add(groupIdSymbol)
+                .build();
+        Set<Integer> globalGroupingSets = IntStream.range(0, groupingSets.size())
+                .filter(index -> groupingSets.get(index).isEmpty())
+                .boxed()
+                .collect(toImmutableSet());
+        return new AggregationNode(
+                new PlanNodeId("aggregation"),
+                source,
+                twoDistinctAggregations(symbolAllocator),
+                groupingSets(groupingKeys, groupingSets.size(), globalGroupingSets),
+                ImmutableList.of(),
+                SINGLE,
+                Optional.of(groupIdSymbol));
+    }
+
     private static Map<Symbol, Aggregation> twoDistinctAggregations(SymbolAllocator symbolAllocator)
     {
         return ImmutableMap.of(
@@ -385,6 +632,11 @@ public class TestDistinctAggregationStrategyChooser
     {
         assertThat(aggregationStrategyChooser.shouldAddMarkDistinct(aggregationNode, session, statsProvider, lookup)).isFalse();
         assertThat(aggregationStrategyChooser.shouldUsePreAggregate(aggregationNode, session, statsProvider, lookup)).isFalse();
+    }
+
+    private static SymbolStatsEstimate distinctValuesCount(double distinctValuesCount)
+    {
+        return SymbolStatsEstimate.builder().setDistinctValuesCount(distinctValuesCount).build();
     }
 
     private static Context context(Map<PlanNode, PlanNodeStatsEstimate> stats, SymbolAllocator symbolAllocator)

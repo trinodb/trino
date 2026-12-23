@@ -34,6 +34,7 @@ import io.trino.spi.block.RowEntryBuilder;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
 import io.trino.sql.ir.Array;
 import io.trino.sql.ir.Bind;
@@ -82,6 +83,7 @@ public class ExpressionBytecodeCompiler
     private final BiFunction<Reference, Scope, BytecodeNode> referenceCompiler;
     private final FunctionManager functionManager;
     private final Metadata metadata;
+    private final TypeOperators typeOperators;
     private final CharVarcharCoercion charVarcharCoercion;
     private final Map<Lambda, CompiledLambda> compiledLambdaMap;
     private final List<Parameter> contextArguments;  // arguments that need to be propagated to generated methods
@@ -104,6 +106,7 @@ public class ExpressionBytecodeCompiler
         this.referenceCompiler = requireNonNull(referenceCompiler, "referenceCompiler is null");
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
         this.metadata = requireNonNull(metadata, "metadata is null");
+        this.typeOperators = requireNonNull(typeManager, "typeManager is null").getTypeOperators();
         this.charVarcharCoercion = requireNonNull(charVarcharCoercion, "charVarcharCoercion is null");
         this.compiledLambdaMap = requireNonNull(compiledLambdaMap, "compiledLambdaMap is null");
         this.contextArguments = ImmutableList.copyOf(requireNonNull(contextArguments, "contextArguments is null"));
@@ -159,13 +162,6 @@ public class ExpressionBytecodeCompiler
                 classDefinition,
                 contextArguments,
                 lets);
-    }
-
-    private static final String TEMP_PREFIX = "$$TEMP$$";
-
-    public static Reference createTempReference(Variable variable, Type type)
-    {
-        return new Reference(type, TEMP_PREFIX + variable.getName());
     }
 
     @VisibleForTesting
@@ -234,9 +230,6 @@ public class ExpressionBytecodeCompiler
                 return new BytecodeBlock()
                         .append(generatorContext(context.scope(), context.lets()).wasNull().set(binding.wasNull()))
                         .append(binding.value());
-            }
-            if (node.name().startsWith(TEMP_PREFIX)) {
-                return context.scope().getTempVariable(node.name().substring(TEMP_PREFIX.length()));
             }
             return referenceCompiler.apply(node, context.scope());
         }
@@ -339,7 +332,7 @@ public class ExpressionBytecodeCompiler
         @Override
         protected BytecodeNode visitFieldReference(FieldReference node, Context context)
         {
-            return new DereferenceCodeGenerator(node).generateExpression(generatorContext(context.scope(), context.lets()));
+            return new DereferenceCodeGenerator(node, typeOperators).generateExpression(generatorContext(context.scope(), context.lets()));
         }
 
         @Override

@@ -28,6 +28,7 @@ public class StageTaskStatistics
 {
     private final int stageId;
     private final int tasks;
+    private final long outOfMemoryTaskCount;
 
     // resource utilization
     private final LongDistribution cpuTimeDistribution;
@@ -91,10 +92,12 @@ public class StageTaskStatistics
             @JsonProperty("terminatingStartTimeScaledDistribution") DoubleSymmetricDistribution terminatingStartTimeScaledDistribution,
             @JsonProperty("lastEndTimeScaledDistribution") DoubleSymmetricDistribution lastEndTimeScaledDistribution,
             @JsonProperty("endTimeScaledDistribution") DoubleSymmetricDistribution endTimeScaledDistribution,
-            @JsonProperty("getSplitDistribution") Map<String, DoubleSymmetricDistribution> getSplitDistribution)
+            @JsonProperty("getSplitDistribution") Map<String, DoubleSymmetricDistribution> getSplitDistribution,
+            @JsonProperty("outOfMemoryTaskCount") long outOfMemoryTaskCount)
     {
         this.stageId = stageId;
         this.tasks = tasks;
+        this.outOfMemoryTaskCount = outOfMemoryTaskCount;
         this.cpuTimeDistribution = requireNonNull(cpuTimeDistribution, "cpuTimeDistribution is null");
         this.scheduledTimeDistribution = requireNonNull(scheduledTimeDistribution, "scheduledTimeDistribution is null");
         this.peakMemoryReservationDistribution = requireNonNull(peakMemoryReservationDistribution, "peakMemoryReservationDistribution is null");
@@ -131,6 +134,15 @@ public class StageTaskStatistics
     public int getTasks()
     {
         return tasks;
+    }
+
+    /**
+     * Number of task attempts in this stage that failed with an out-of-memory error.
+     */
+    @JsonProperty
+    public long getOutOfMemoryTaskCount()
+    {
+        return outOfMemoryTaskCount;
     }
 
     @JsonProperty

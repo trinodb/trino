@@ -42,6 +42,8 @@ public class ParquetWriterConfig
     public static final String PARQUET_WRITER_MAX_ROW_GROUP_SIZE = "2GB";
     public static final String PARQUET_WRITER_MIN_PAGE_SIZE = "8kB";
     public static final String PARQUET_WRITER_MAX_PAGE_SIZE = "8MB";
+    public static final String PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE = "8kB";
+    public static final String PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE = "100MB";
     public static final int PARQUET_WRITER_MIN_PAGE_VALUE_COUNT = 1000;
     public static final int PARQUET_WRITER_MAX_PAGE_VALUE_COUNT = 200_000;
     public static final int PARQUET_WRITER_MIN_ROW_GROUP_ROW_COUNT = PARQUET_WRITER_MIN_PAGE_VALUE_COUNT;
@@ -49,7 +51,9 @@ public class ParquetWriterConfig
     private DataSize rowGroupSize = DataSize.of(128, MEGABYTE);
     private int rowGroupMaxRowCount = ParquetWriterOptions.DEFAULT_MAX_ROW_GROUP_ROW_COUNT;
     private DataSize pageSize = DataSize.ofBytes(ParquetProperties.DEFAULT_PAGE_SIZE);
+    private DataSize dictionaryPageSize = ParquetWriterOptions.DEFAULT_MAX_DICTIONARY_PAGE_SIZE;
     private int pageValueCount = ParquetWriterOptions.DEFAULT_MAX_PAGE_VALUE_COUNT;
+    private boolean pageIndexEnabled = true;
     private int batchSize = ParquetWriterOptions.DEFAULT_BATCH_SIZE;
     private double validationPercentage = 5;
     private boolean deltaLengthByteArrayEncodingEnabled = true;
@@ -96,6 +100,21 @@ public class ParquetWriterConfig
         return this;
     }
 
+    @MinDataSize(PARQUET_WRITER_MIN_DICTIONARY_PAGE_SIZE)
+    @MaxDataSize(PARQUET_WRITER_MAX_DICTIONARY_PAGE_SIZE)
+    public DataSize getDictionaryPageSize()
+    {
+        return dictionaryPageSize;
+    }
+
+    @Config("parquet.writer.dictionary-page-size")
+    @ConfigDescription("Maximum dictionary page size created by the Parquet writer")
+    public ParquetWriterConfig setDictionaryPageSize(DataSize dictionaryPageSize)
+    {
+        this.dictionaryPageSize = dictionaryPageSize;
+        return this;
+    }
+
     @Min(PARQUET_WRITER_MIN_PAGE_VALUE_COUNT)
     @Max(PARQUET_WRITER_MAX_PAGE_VALUE_COUNT)
     public int getPageValueCount()
@@ -107,6 +126,19 @@ public class ParquetWriterConfig
     public ParquetWriterConfig setPageValueCount(int pageValueCount)
     {
         this.pageValueCount = pageValueCount;
+        return this;
+    }
+
+    public boolean isPageIndexEnabled()
+    {
+        return pageIndexEnabled;
+    }
+
+    @Config("parquet.writer.page-index-enabled")
+    @ConfigDescription("Write Parquet column and offset indexes for data pages")
+    public ParquetWriterConfig setPageIndexEnabled(boolean pageIndexEnabled)
+    {
+        this.pageIndexEnabled = pageIndexEnabled;
         return this;
     }
 

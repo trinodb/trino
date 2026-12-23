@@ -54,7 +54,6 @@ import static java.lang.Math.max;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
-import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Contains information about {@link Operator} execution.
@@ -63,6 +62,17 @@ import static java.util.concurrent.TimeUnit.SECONDS;
  */
 public class OperatorContext
 {
+    @VisibleForTesting
+    static final String INPUT_ROWS_DISTRIBUTION_METRIC = "Input rows distribution";
+    @VisibleForTesting
+    static final String CPU_TIME_DISTRIBUTION_METRIC = "CPU time distribution (s)";
+    @VisibleForTesting
+    static final String SCHEDULED_TIME_DISTRIBUTION_METRIC = "Scheduled time distribution (s)";
+    @VisibleForTesting
+    static final String RESOURCE_USAGE_TIME_SERIES_METRIC = "CPU and scheduled time usage over time";
+
+    private static final SettableFuture<Void> COMPLETED_MEMORY_FUTURE = createCompletedMemoryFuture();
+
     private final int operatorId;
     private final PlanNodeId planNodeId;
     private final Optional<PlanNodeId> sourceId;
@@ -96,7 +106,6 @@ public class OperatorContext
     private final AtomicReference<SettableFuture<Void>> memoryFuture;
     private final AtomicReference<SettableFuture<Void>> revocableMemoryFuture;
     private final AtomicReference<BlockedMonitor> blockedMonitor = new AtomicReference<>();
-    private final AtomicReference<ListenableFuture<Void>> finishedFuture = new AtomicReference<>();
     private final AtomicLong blockedWallNanos = new AtomicLong();
 
     private final OperationTiming finishTiming = new OperationTiming(cpuTimeSeriesRecorder);
@@ -137,10 +146,8 @@ public class OperatorContext
         this.driverContext = requireNonNull(driverContext, "driverContext is null");
         this.spillContext = new OperatorSpillContext(this.driverContext);
         this.executor = requireNonNull(executor, "executor is null");
-        this.memoryFuture = new AtomicReference<>(SettableFuture.create());
-        this.memoryFuture.get().set(null);
-        this.revocableMemoryFuture = new AtomicReference<>(SettableFuture.create());
-        this.revocableMemoryFuture.get().set(null);
+        this.memoryFuture = new AtomicReference<>(COMPLETED_MEMORY_FUTURE);
+        this.revocableMemoryFuture = new AtomicReference<>(COMPLETED_MEMORY_FUTURE);
         this.operatorMemoryContext = requireNonNull(operatorMemoryContext, "operatorMemoryContext is null");
         this.aggregateUserMemoryContext = new InternalAggregatedMemoryContext(operatorMemoryContext.aggregateUserMemoryContext(), memoryFuture, this::updatePeakMemoryReservations, false);
         this.aggregateRevocableMemoryContext = new InternalAggregatedMemoryContext(operatorMemoryContext.aggregateRevocableMemoryContext(), revocableMemoryFuture, this::updatePeakMemoryReservations, false);
@@ -252,19 +259,24 @@ public class OperatorContext
         this.connectorMetrics.set(metrics);
     }
 
-    public void setPipelineOperatorMetrics(Metrics metrics)
+    /**
+     * Sets the supplier of the metrics of state shared by all instances of this operator in the pipeline. Only the
+     * first supplier registered for the operator in the pipeline is kept. The pipeline pulls the metrics whenever its
+     * stats are collected, so they are visible while the operators run.
+     */
+    public void setPipelineOperatorMetricsSupplier(Supplier<Metrics> metricsSupplier)
     {
-        getDriverContext().getPipelineContext().setPipelineOperatorMetrics(operatorId, metrics);
+        driverContext.getPipelineContext().setPipelineOperatorMetricsSupplier(operatorId, metricsSupplier);
     }
 
-    Optional<ListenableFuture<Void>> getFinishedFuture()
+    /**
+     * Sets the supplier of the info of state shared by all instances of this operator in the pipeline. Only the first
+     * supplier registered for the operator in the pipeline is kept, and the info it supplies replaces the info merged
+     * from the drivers.
+     */
+    public void setPipelineOperatorInfoSupplier(Supplier<? extends OperatorInfo> infoSupplier)
     {
-        return Optional.ofNullable(finishedFuture.get());
-    }
-
-    public void setFinishedFuture(ListenableFuture<Void> finishedFuture)
-    {
-        checkState(this.finishedFuture.getAndSet(requireNonNull(finishedFuture, "finishedFuture is null")) == null, "finishedFuture already set");
+        driverContext.getPipelineContext().setPipelineOperatorInfoSupplier(operatorId, infoSupplier);
     }
 
     public void recordWriterInputDataSize(long sizeInBytes)
@@ -507,6 +519,87 @@ public class OperatorContext
         return physicalWrittenDataSize.get();
     }
 
+    long getPhysicalInputDataSize()
+    {
+        return physicalInputDataSize.get();
+    }
+
+    long getPhysicalInputPositions()
+    {
+        return physicalInputPositions.get();
+    }
+
+    long getPhysicalInputReadTimeNanos()
+    {
+        return physicalInputReadTimeNanos.get();
+    }
+
+    long getInternalNetworkInputDataSize()
+    {
+        return internalNetworkInputDataSize.get();
+    }
+
+    long getInternalNetworkPositions()
+    {
+        return internalNetworkPositions.get();
+    }
+
+    long getBlockedWallNanos()
+    {
+        return blockedWallNanos.get();
+    }
+
+    long getSpilledBytes()
+    {
+        return spillContext.getSpilledBytes();
+    }
+
+    OperatorStatsSummary createStatsSummary(int stageId, int pipelineId)
+    {
+        return new OperatorStatsSummary(stageId, pipelineId, operatorId, planNodeId, sourceId, operatorType);
+    }
+
+    void addStatsTo(OperatorStatsSummary summary, long blockedWallNanos)
+    {
+        Supplier<? extends OperatorInfo> infoSupplier = this.infoSupplier.get();
+        OperatorInfo info = infoSupplier != null ? infoSupplier.get() : null;
+        ResourceUsageTimeSeriesSnapshot timeSeriesSnapshot = cpuTimeSeriesRecorder.snapshot();
+
+        summary.add(
+                operatorType,
+                addInputTiming.getCalls(),
+                addInputTiming.getWallNanos(),
+                addInputTiming.getCpuNanos(),
+                physicalInputDataSize.get(),
+                physicalInputPositions.get(),
+                physicalInputReadTimeNanos.get(),
+                internalNetworkInputDataSize.get(),
+                internalNetworkPositions.get(),
+                inputDataSize.get(),
+                inputPositions.get(),
+                getOutputTiming.getCalls(),
+                getOutputTiming.getWallNanos(),
+                getOutputTiming.getCpuNanos(),
+                outputDataSize.get(),
+                outputPositions.get(),
+                dynamicFilterSplitsProcessed.get(),
+                metrics.get(),
+                connectorMetrics.get(),
+                timeSeriesSnapshot,
+                physicalWrittenDataSize.get(),
+                blockedWallNanos,
+                finishTiming.getCalls(),
+                finishTiming.getWallNanos(),
+                finishTiming.getCpuNanos(),
+                operatorMemoryContext.getUserMemory(),
+                getReservedRevocableBytes(),
+                peakUserMemoryReservation.get(),
+                peakRevocableMemoryReservation.get(),
+                spillContext.getSpilledBytes(),
+                memoryFuture.get().isDone() ? Optional.empty() : Optional.of(WAITING_FOR_MEMORY),
+                info);
+    }
+
     @Override
     public String toString()
     {
@@ -521,9 +614,15 @@ public class OperatorContext
     public OperatorStats getOperatorStats()
     {
         Supplier<? extends OperatorInfo> infoSupplier = this.infoSupplier.get();
-        OperatorInfo info = Optional.ofNullable(infoSupplier).map(Supplier::get).orElse(null);
+        OperatorInfo info = infoSupplier != null ? infoSupplier.get() : null;
 
         long inputPositionsCount = inputPositions.get();
+        long addInputWallNanos = addInputTiming.getWallNanos();
+        long addInputCpuNanos = addInputTiming.getCpuNanos();
+        long getOutputWallNanos = getOutputTiming.getWallNanos();
+        long getOutputCpuNanos = getOutputTiming.getCpuNanos();
+        long finishWallNanos = finishTiming.getWallNanos();
+        long finishCpuNanos = finishTiming.getCpuNanos();
 
         return new OperatorStats(
                 driverContext.getTaskId().stageId().id(),
@@ -536,8 +635,8 @@ public class OperatorContext
                 1,
 
                 addInputTiming.getCalls(),
-                new Duration(addInputTiming.getWallNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                new Duration(addInputTiming.getCpuNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(addInputWallNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(addInputCpuNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
                 DataSize.ofBytes(physicalInputDataSize.get()),
                 physicalInputPositions.get(),
                 new Duration(physicalInputReadTimeNanos.get(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
@@ -548,16 +647,17 @@ public class OperatorContext
                 (double) inputPositionsCount * inputPositionsCount,
 
                 getOutputTiming.getCalls(),
-                new Duration(getOutputTiming.getWallNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                new Duration(getOutputTiming.getCpuNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(getOutputWallNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(getOutputCpuNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
                 DataSize.ofBytes(outputDataSize.get()),
                 outputPositions.get(),
 
                 dynamicFilterSplitsProcessed.get(),
-                getOperatorMetrics(
-                        inputPositionsCount,
-                        new Duration(addInputTiming.getCpuNanos() + getOutputTiming.getCpuNanos() + finishTiming.getCpuNanos(), NANOSECONDS).convertTo(SECONDS).getValue(),
-                        new Duration(addInputTiming.getWallNanos() + getOutputTiming.getWallNanos() + finishTiming.getWallNanos(), NANOSECONDS).convertTo(SECONDS).getValue(),
+                mergeWithStandardMetrics(
+                        metrics.get(),
+                        TDigestHistogram.fromValue(inputPositionsCount),
+                        TDigestHistogram.fromValue((addInputCpuNanos + getOutputCpuNanos + finishCpuNanos) / OperatorStatsSummary.NANOS_PER_SECOND),
+                        TDigestHistogram.fromValue((addInputWallNanos + getOutputWallNanos + finishWallNanos) / OperatorStatsSummary.NANOS_PER_SECOND),
                         cpuTimeSeriesRecorder.snapshot()),
                 connectorMetrics.get(),
                 Metrics.EMPTY, // will be filled in when aggregating at pipeline level
@@ -567,8 +667,8 @@ public class OperatorContext
                 new Duration(blockedWallNanos.get(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
 
                 finishTiming.getCalls(),
-                new Duration(finishTiming.getWallNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                new Duration(finishTiming.getCpuNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(finishWallNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(finishCpuNanos, NANOSECONDS).convertToMostSuccinctTimeUnit(),
 
                 DataSize.ofBytes(operatorMemoryContext.getUserMemory()),
                 DataSize.ofBytes(getReservedRevocableBytes()),
@@ -582,17 +682,29 @@ public class OperatorContext
                 info);
     }
 
-    private Metrics getOperatorMetrics(
-            long inputPositions,
-            double cpuTimeSeconds,
-            double wallTimeSeconds,
+    static Metrics mergeWithStandardMetrics(
+            Metrics customMetrics,
+            TDigestHistogram inputRowsDistribution,
+            TDigestHistogram cpuTimeDistribution,
+            TDigestHistogram scheduledTimeDistribution,
             ResourceUsageTimeSeriesSnapshot resourceUsageTimeSeries)
     {
-        return metrics.get().mergeWith(new Metrics(ImmutableMap.of(
-                "Input rows distribution", TDigestHistogram.fromValue(inputPositions),
-                "CPU time distribution (s)", TDigestHistogram.fromValue(cpuTimeSeconds),
-                "Scheduled time distribution (s)", TDigestHistogram.fromValue(wallTimeSeconds),
-                "CPU and scheduled time usage over time", resourceUsageTimeSeries)));
+        Metrics standardMetrics = new Metrics(ImmutableMap.of(
+                INPUT_ROWS_DISTRIBUTION_METRIC, inputRowsDistribution,
+                CPU_TIME_DISTRIBUTION_METRIC, cpuTimeDistribution,
+                SCHEDULED_TIME_DISTRIBUTION_METRIC, scheduledTimeDistribution,
+                RESOURCE_USAGE_TIME_SERIES_METRIC, resourceUsageTimeSeries));
+        if (customMetrics.getMetrics().isEmpty()) {
+            return standardMetrics;
+        }
+        return customMetrics.mergeWith(standardMetrics);
+    }
+
+    private static SettableFuture<Void> createCompletedMemoryFuture()
+    {
+        SettableFuture<Void> future = SettableFuture.create();
+        future.set(null);
+        return future;
     }
 
     private static long nanosBetween(long start, long end)

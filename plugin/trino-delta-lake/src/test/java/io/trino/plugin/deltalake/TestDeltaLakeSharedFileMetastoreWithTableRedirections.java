@@ -24,6 +24,7 @@ import org.junit.jupiter.api.TestInstance;
 import java.nio.file.Path;
 import java.util.Map;
 
+import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.plugin.deltalake.DeltaLakeConnectorFactory.CONNECTOR_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
@@ -33,7 +34,7 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
         extends BaseDeltaLakeSharedMetastoreWithTableRedirectionsTest
 {
-    private Path dataDirectory;
+    private static final String SHARED_CATALOG_DIR = "local:///shared";
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -45,36 +46,40 @@ public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
                 .build();
 
         QueryRunner queryRunner = DistributedQueryRunner.builder(deltaLakeSession).build();
-        dataDirectory = queryRunner.getCoordinator().getBaseDataDir().resolve("data");
+        try {
+            Path dataDirectory = queryRunner.getCoordinator().getBaseDataDir().resolve("data");
 
-        queryRunner.installPlugin(new TestingDeltaLakePlugin(dataDirectory));
-        Map<String, String> deltaLakeProperties = ImmutableMap.<String, String>builder()
-                .put("hive.metastore", "file")
-                .put("hive.metastore.catalog.dir", dataDirectory.toString())
-                .put("delta.enable-non-concurrent-writes", "true")
-                .put("delta.hive-catalog-name", "hive_with_redirections")
-                .put("fs.hadoop.enabled", "true")
-                .buildOrThrow();
+            queryRunner.installPlugin(new TestingDeltaLakePlugin(dataDirectory));
+            Map<String, String> deltaLakeProperties = ImmutableMap.<String, String>builder()
+                    .put("hive.metastore", "file")
+                    .put("hive.metastore.catalog.dir", SHARED_CATALOG_DIR)
+                    .put("delta.enable-non-concurrent-writes", "true")
+                    .put("delta.hive-catalog-name", "hive_with_redirections")
+                    .buildOrThrow();
 
-        queryRunner.createCatalog("delta_with_redirections", CONNECTOR_NAME, deltaLakeProperties);
-        queryRunner.execute("CREATE SCHEMA " + schema);
+            queryRunner.createCatalog("delta_with_redirections", CONNECTOR_NAME, deltaLakeProperties);
+            queryRunner.execute("CREATE SCHEMA " + schema);
 
-        queryRunner.installPlugin(new TestingHivePlugin(dataDirectory));
+            queryRunner.installPlugin(new TestingHivePlugin(dataDirectory));
 
-        queryRunner.createCatalog(
-                "hive_with_redirections",
-                "hive",
-                ImmutableMap.<String, String>builder()
-                        .put("hive.metastore", "file")
-                        .put("hive.metastore.catalog.dir", dataDirectory.toString())
-                        .put("hive.delta-lake-catalog-name", "delta_with_redirections")
-                        .put("fs.hadoop.enabled", "true")
-                        .buildOrThrow());
+            queryRunner.createCatalog(
+                    "hive_with_redirections",
+                    "hive",
+                    ImmutableMap.<String, String>builder()
+                            .put("hive.metastore", "file")
+                            .put("hive.metastore.catalog.dir", SHARED_CATALOG_DIR)
+                            .put("hive.delta-lake-catalog-name", "delta_with_redirections")
+                            .buildOrThrow());
 
-        queryRunner.execute("CREATE TABLE hive_with_redirections." + schema + ".hive_table (a_integer) WITH (format='PARQUET') AS VALUES 1, 2, 3");
-        queryRunner.execute("CREATE TABLE delta_with_redirections." + schema + ".delta_table (a_varchar) AS VALUES 'a', 'b', 'c'");
+            queryRunner.execute("CREATE TABLE hive_with_redirections." + schema + ".hive_table (a_integer) WITH (format='PARQUET') AS VALUES 1, 2, 3");
+            queryRunner.execute("CREATE TABLE delta_with_redirections." + schema + ".delta_table (a_varchar) AS VALUES 'a', 'b', 'c'");
 
-        return queryRunner;
+            return queryRunner;
+        }
+        catch (Throwable e) {
+            closeAllSuppress(e, queryRunner);
+            throw e;
+        }
     }
 
     @AfterAll
@@ -95,7 +100,7 @@ public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
                    location = '%s/%s'
                 )\
                 """;
-        return format(expectedHiveCreateSchema, catalogName, schema, dataDirectory, schema);
+        return format(expectedHiveCreateSchema, catalogName, schema, SHARED_CATALOG_DIR, schema);
     }
 
     @Override
@@ -108,6 +113,6 @@ public class TestDeltaLakeSharedFileMetastoreWithTableRedirections
                    location = '%s/%s'
                 )\
                 """;
-        return format(expectedDeltaLakeCreateSchema, catalogName, schema, dataDirectory, schema);
+        return format(expectedDeltaLakeCreateSchema, catalogName, schema, SHARED_CATALOG_DIR, schema);
     }
 }

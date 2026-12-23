@@ -17,18 +17,27 @@ import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
+import io.airlift.slice.Slices;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.trino.Session;
 import io.trino.filesystem.Location;
+import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
+import io.trino.testing.sql.TestTable;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
-import org.junit.jupiter.api.parallel.ExecutionMode;
 
+import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -40,8 +49,9 @@ import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.stream.Collectors.toCollection;
+import static org.assertj.core.api.Assertions.assertThat;
 
-@Execution(ExecutionMode.SAME_THREAD)
+@SequentialMethods
 public class TestHiveFileOperations
         extends AbstractTestQueryFramework
 {
@@ -64,6 +74,43 @@ public class TestHiveFileOperations
                 .addHiveProperty("fs.hadoop.enabled", "true")
                 .setWorkerCount(1)
                 .build();
+    }
+
+    @Test
+    public void testPageIndexWriterDisabled()
+            throws IOException
+    {
+        Session writeSession = Session.builder(getSession())
+                .setCatalogSessionProperty(HIVE_CATALOG, "parquet_writer_page_index_enabled", "false")
+                .build();
+        try (TestTable table = new TestTable(
+                sql -> getQueryRunner().execute(writeSession, sql),
+                "test_page_index_writer_disabled",
+                "WITH (format = 'PARQUET') AS SELECT (x * 7919) % 10000 AS key, x AS data FROM UNNEST(sequence(1, 10000)) t(x)")) {
+            String dataFile = (String) computeScalar("SELECT DISTINCT \"$path\" FROM " + table.getName());
+            byte[] fileBytes = Files.readAllBytes(Path.of(URI.create(dataFile)));
+            ParquetMetadata metadata = MetadataReader.parseFooter(new ParquetDataSourceId(dataFile), fileBytes.length, Slices.wrappedBuffer(fileBytes), Optional.empty(), Optional.empty());
+            assertThat(metadata.getBlocks())
+                    .isNotEmpty()
+                    .allSatisfy(block -> assertThat(block.columns())
+                            .isNotEmpty()
+                            .allSatisfy(column -> {
+                                assertThat(column.getColumnIndexReference()).isNull();
+                                assertThat(column.getOffsetIndexReference()).isNull();
+                            }));
+            Session readSession = Session.builder(getSession())
+                    .setCatalogSessionProperty(HIVE_CATALOG, "parquet_small_file_threshold", "0B")
+                    .setCatalogSessionProperty(HIVE_CATALOG, "parquet_use_column_index", "true")
+                    .build();
+            var result = getDistributedQueryRunner().executeWithPlan(readSession, "SELECT data FROM " + table.getName() + " WHERE key = 5000");
+            assertThat(result.result().getOnlyValue()).isEqualTo(5000L);
+            List<String> reads = getDistributedQueryRunner().getSpans().stream()
+                    .filter(span -> span.getName().startsWith("Input."))
+                    .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
+                    .map(SpanData::getName)
+                    .toList();
+            assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
+        }
     }
 
     @Test
@@ -176,6 +223,31 @@ public class TestHiveFileOperations
 
         assertUpdate("DROP TABLE test_directory_listing_partitioned_a");
         assertUpdate("DROP TABLE test_directory_listing_unpartitioned");
+    }
+
+    @Test
+    public void testSplitLoaderSpansInQueryTrace()
+    {
+        assertUpdate("CREATE TABLE test_split_loader_tracing (a bigint)");
+        assertUpdate("INSERT INTO test_split_loader_tracing VALUES 1", 1);
+
+        getQueryRunner().execute("SELECT count(*) FROM test_split_loader_tracing");
+        List<SpanData> spans = getQueryRunner().getSpans();
+        String queryTraceId = spans.stream()
+                .filter(span -> span.getName().equals("Metadata.beginQuery"))
+                .findFirst()
+                .orElseThrow()
+                .getTraceId();
+        List<SpanData> listingSpans = spans.stream()
+                .filter(span -> span.getName().equals("FileSystem.listFiles"))
+                .toList();
+        assertThat(listingSpans).isNotEmpty();
+        assertThat(listingSpans.stream()
+                .filter(span -> !span.getTraceId().equals(queryTraceId))
+                .map(SpanData::getName))
+                .isEmpty();
+
+        assertUpdate("DROP TABLE test_split_loader_tracing");
     }
 
     private void assertFileSystemAccesses(@Language("SQL") String query, Multiset<FileOperation> expectedAccesses)

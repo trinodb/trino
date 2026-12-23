@@ -79,7 +79,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
     private final TransactionLogReaderFactory transactionLogReaderFactory;
     private final TransactionLogAccess transactionLogAccess;
     private final CachingExtendedStatisticsAccess statistics;
-    private final DeltaLakeTableStatisticsProvider tableStatisticsProvider;
+    private final FileBasedTableStatisticsProvider tableStatisticsProvider;
 
     public TestDeltaLakeFileBasedTableStatisticsProvider()
     {
@@ -101,7 +101,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
                 newDirectExecutorService(),
                 transactionLogReaderFactory);
 
-        statistics = new CachingExtendedStatisticsAccess(new MetaDirStatisticsAccess(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()), new JsonCodecFactory().jsonCodec(ExtendedStatistics.class)));
+        statistics = new CachingExtendedStatisticsAccess(new MetaDirStatisticsAccess(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()), new JsonCodecFactory().jsonCodec(ExtendedStatistics.class)), new DeltaLakeConfig());
         tableStatisticsProvider = new FileBasedTableStatisticsProvider(
                 typeManager,
                 transactionLogAccess,
@@ -513,7 +513,7 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
         catch (IOException e) {
             throw new RuntimeException(e);
         }
-        return tableStatisticsProvider.getTableStatistics(session, tableHandle, tableSnapshot, Optional.empty());
+        return tableStatisticsProvider.withExtendedStatistics(session, tableHandle, Optional.empty(), tableStatisticsProvider.getFileStatistics(session, tableHandle, tableSnapshot, Optional.empty()));
     }
 
     private Optional<ExtendedStatistics> readExtendedStatisticsFromTableResource(String tableLocationResourceName)

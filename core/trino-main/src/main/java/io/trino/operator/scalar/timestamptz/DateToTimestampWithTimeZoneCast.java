@@ -14,6 +14,7 @@
 package io.trino.operator.scalar.timestamptz;
 
 import io.trino.operator.scalar.preimage.TimestampWithTimeZoneCastPreimage;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.FunctionPreimage;
 import io.trino.spi.function.LiteralParameters;
@@ -21,13 +22,15 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.StandardTypes;
-import org.joda.time.chrono.ISOChronology;
+import org.joda.time.DateTimeZone;
 
 import java.util.concurrent.TimeUnit;
 
+import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
-import static io.trino.util.DateTimeZoneIndex.getChronology;
+import static io.trino.type.DateTimes.localMillisToUtc;
+import static io.trino.util.DateTimeZoneIndex.getDateTimeZone;
 
 @FunctionPreimage(TimestampWithTimeZoneCastPreimage.class)
 @ScalarOperator(CAST)
@@ -39,14 +42,24 @@ public final class DateToTimestampWithTimeZoneCast
     @SqlType("timestamp(p) with time zone")
     public static long castToShort(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
     {
-        return packDateTimeWithZone(toEpochMillis(session, date), session.getTimeZoneKey());
+        try {
+            return packDateTimeWithZone(toEpochMillis(session, date), session.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Date cannot be represented as timestamp with time zone: " + date, e);
+        }
     }
 
     @LiteralParameters("p")
     @SqlType("timestamp(p) with time zone")
     public static LongTimestampWithTimeZone castToLong(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
     {
-        return LongTimestampWithTimeZone.fromEpochMillisAndFraction(toEpochMillis(session, date), 0, session.getTimeZoneKey());
+        try {
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(toEpochMillis(session, date), 0, session.getTimeZoneKey());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Date cannot be represented as timestamp with time zone: " + date, e);
+        }
     }
 
     private static long toEpochMillis(ConnectorSession session, @SqlType(StandardTypes.DATE) long date)
@@ -55,7 +68,7 @@ public final class DateToTimestampWithTimeZoneCast
 
         // date is encoded as milliseconds at midnight in UTC
         // convert to midnight in the session timezone
-        ISOChronology chronology = getChronology(session.getTimeZoneKey());
-        return epochMillis - chronology.getZone().getOffset(epochMillis);
+        DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
+        return localMillisToUtc(zone, epochMillis);
     }
 }

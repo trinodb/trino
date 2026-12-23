@@ -467,6 +467,8 @@ public class BenchmarkParquetSelectedPositions
                                 columnMetadata,
                                 parquetMetadata.getFileMetaData().getSchema().getColumns().get(channel),
                                 null,
+                                null,
+                                0,
                                 Optional.ofNullable(parquetMetadata.getFileMetaData().getCreatedBy()),
                                 Optional.empty(),
                                 readerOptions.getMaxPageReadSize().toBytes());

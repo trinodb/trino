@@ -38,6 +38,7 @@ import static io.trino.spi.block.Int128ArrayBlock.INT128_BYTES;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
+import static io.trino.spi.function.OperatorType.SORT_KEY_PREFIX_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.Decimals.overflows;
 import static io.trino.spi.type.Int128Math.add;
@@ -275,6 +276,27 @@ final class LongDecimalType
     private static long xxHash64(long high, long low)
     {
         return XxHash64.hash(high) ^ XxHash64.hash(low);
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(Int128 value)
+    {
+        return sortKeyPrefix(value.getHigh(), value.getLow());
+    }
+
+    @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
+    private static long sortKeyPrefixOperator(@BlockPosition Int128ArrayBlock block, @BlockIndex int position)
+    {
+        return sortKeyPrefix(block.getInt128High(position), block.getInt128Low(position));
+    }
+
+    private static long sortKeyPrefix(long high, long low)
+    {
+        // Clamp values outside signed 64-bit range to the extreme keys so realistic decimals get distinct keys
+        if (high == (low >> 63)) {
+            return low ^ Long.MIN_VALUE;
+        }
+        return high < 0 ? 0L : -1L;
     }
 
     @ScalarOperator(COMPARISON_UNORDERED_LAST)

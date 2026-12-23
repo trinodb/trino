@@ -15,6 +15,7 @@ package io.trino.parquet.reader.decoders;
 
 import io.airlift.slice.Slices;
 import io.trino.parquet.reader.SimpleSliceInputStream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -24,6 +25,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static io.trino.parquet.reader.decoders.IntBitUnpackers.getIntBitUnpacker;
+import static io.trino.parquet.reader.decoders.Vector128IntBitUnpackers.getVector128IntBitUnpacker;
 import static io.trino.parquet.reader.decoders.VectorIntBitUnpackers.getVectorIntBitUnpacker;
 import static io.trino.testing.DataProviders.cartesianProduct;
 import static io.trino.testing.DataProviders.toDataProvider;
@@ -32,76 +34,54 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestBitUnpackers
 {
     @ParameterizedTest
-    @MethodSource("deltaLength")
-    public void testByteDeltaUnpack(int length)
-    {
-        for (int bitWidth = 0; bitWidth <= 9; bitWidth++) {
-            Random random = new Random(123L * length * bitWidth);
-            byte[] buffer = new byte[(bitWidth * length) / Byte.SIZE + 1];
-            random.nextBytes(buffer);
-
-            byte[] parquetUnpackerOutput = new byte[length + 1];
-            byte[] optimizedUnpackerOutput = new byte[length + 1];
-            byte firstValue = (byte) random.nextInt();
-            parquetUnpackerOutput[0] = firstValue;
-            optimizedUnpackerOutput[0] = firstValue;
-            ApacheParquetByteUnpacker parquetUnpacker = new ApacheParquetByteUnpacker(bitWidth);
-            parquetUnpacker.unpackDelta(parquetUnpackerOutput, 1, asSliceStream(buffer), length);
-            DeltaPackingUtils.unpackDelta(optimizedUnpackerOutput, 1, length, asSliceStream(buffer), 0, (byte) bitWidth);
-
-            assertThat(optimizedUnpackerOutput)
-                    .as("Error at bit width %d", bitWidth)
-                    .isEqualTo(parquetUnpackerOutput);
-        }
-    }
-
-    @ParameterizedTest
-    @MethodSource("deltaLength")
-    public void testShortDeltaUnpack(int length)
-    {
-        for (int bitWidth = 0; bitWidth <= 17; bitWidth++) {
-            Random random = new Random(123L * bitWidth * length);
-            byte[] buffer = new byte[(bitWidth * length) / Byte.SIZE + 1];
-            random.nextBytes(buffer);
-
-            short[] parquetUnpackerOutput = new short[length + 1];
-            short[] optimizedUnpackerOutput = new short[length + 1];
-            short firstValue = (short) random.nextInt();
-            parquetUnpackerOutput[0] = firstValue;
-            optimizedUnpackerOutput[0] = firstValue;
-            ApacheParquetShortUnpacker parquetUnpacker = new ApacheParquetShortUnpacker(bitWidth);
-            parquetUnpacker.unpackDelta(parquetUnpackerOutput, 1, asSliceStream(buffer), length);
-            DeltaPackingUtils.unpackDelta(optimizedUnpackerOutput, 1, length, asSliceStream(buffer), 0, (byte) bitWidth);
-
-            assertThat(optimizedUnpackerOutput)
-                    .as("Error at bit width %d", bitWidth)
-                    .isEqualTo(parquetUnpackerOutput);
-        }
-    }
-
-    @ParameterizedTest
     @MethodSource("length")
-    public void testIntUnpackersUnpack(int length, boolean vectorized)
+    public void testIntUnpackersUnpack(int length, IntUnpackerFamily family)
     {
         for (int i = 0; i < 500; i++) {
             long seed = (long) i * length;
             Random random = new Random(seed);
             for (int bitWidth = 0; bitWidth <= 32; bitWidth++) {
                 ApacheParquetIntUnpacker parquetUnpacker = new ApacheParquetIntUnpacker(bitWidth);
-                IntBitUnpacker optimizedUnpacker = vectorized ? getVectorIntBitUnpacker(bitWidth) : getIntBitUnpacker(bitWidth);
+                IntBitUnpacker optimizedUnpacker = family.create(bitWidth);
 
-                byte[] buffer = new byte[(bitWidth * length) / Byte.SIZE + 1];
+                // Every other buffer is a slice in the middle of a larger array, which unpackers may read past
+                int padding = (i % 2) * 32;
+                int dataSize = (bitWidth * length) / Byte.SIZE + 1;
+                byte[] buffer = new byte[padding + dataSize + padding];
                 random.nextBytes(buffer);
+                // Some iterations unpack into the middle of the output, as the decoders do
+                int outputOffset = (i % 3) * 5;
 
-                int[] parquetUnpackerOutput = new int[length];
-                int[] optimizedUnpackerOutput = new int[length];
-                parquetUnpacker.unpack(parquetUnpackerOutput, 0, asSliceStream(buffer), length);
-                optimizedUnpacker.unpack(optimizedUnpackerOutput, 0, asSliceStream(buffer), length);
+                int[] parquetUnpackerOutput = new int[outputOffset + length];
+                int[] optimizedUnpackerOutput = new int[outputOffset + length];
+                parquetUnpacker.unpack(parquetUnpackerOutput, outputOffset, asSliceStream(buffer, padding, dataSize), length);
+                SimpleSliceInputStream optimizedUnpackerInput = asSliceStream(buffer, padding, dataSize);
+                optimizedUnpacker.unpack(optimizedUnpackerOutput, outputOffset, optimizedUnpackerInput, length);
 
                 assertThat(optimizedUnpackerOutput)
                         .as("Error at bit width %d, random seed %d, buffer %s", bitWidth, seed, Arrays.toString(buffer))
                         .isEqualTo(parquetUnpackerOutput);
+                assertThat(optimizedUnpackerInput.getByteArrayOffset())
+                        .as("Bytes read at bit width %d", bitWidth)
+                        .isEqualTo(padding + bitWidth * length / Byte.SIZE);
             }
+        }
+    }
+
+    @Test
+    public void testVector128UnpackersTruncatedInput()
+    {
+        // On a corrupt run that claims more values than the input holds, the vector unpacker matches the scalar unpacker.
+        // Scalar widths 1, 2, 4, and 8 decode the bytes that follow the input, and the other widths fail.
+        int length = 64;
+        for (int bitWidth = 1; bitWidth <= 32; bitWidth++) {
+            byte[] buffer = new byte[bitWidth * length / Byte.SIZE + 64];
+            new Random(bitWidth).nextBytes(buffer);
+            int truncatedSize = bitWidth * length / Byte.SIZE - 1;
+
+            assertThat(unpackTruncated(getVector128IntBitUnpacker(bitWidth), buffer, truncatedSize, length))
+                    .as("Bit width %d", bitWidth)
+                    .isEqualTo(unpackTruncated(getIntBitUnpacker(bitWidth), buffer, truncatedSize, length));
         }
     }
 
@@ -155,9 +135,9 @@ public class TestBitUnpackers
 
     public static Object[][] length()
     {
-        Object[][] vectorized = Stream.of(true, false)
+        Object[][] families = Stream.of(IntUnpackerFamily.values())
                 .collect(toDataProvider());
-        return cartesianProduct(new Object[][] {{24}, {72}, {168}, {304}, {376}, {8192}}, vectorized);
+        return cartesianProduct(new Object[][] {{8}, {16}, {24}, {72}, {168}, {304}, {376}, {8192}}, families);
     }
 
     public static IntStream deltaLength()
@@ -168,5 +148,50 @@ public class TestBitUnpackers
     private SimpleSliceInputStream asSliceStream(byte[] buffer)
     {
         return new SimpleSliceInputStream(Slices.wrappedBuffer(buffer));
+    }
+
+    private static SimpleSliceInputStream asSliceStream(byte[] buffer, int offset, int length)
+    {
+        return new SimpleSliceInputStream(Slices.wrappedBuffer(buffer, offset, length));
+    }
+
+    /// Returns the unpacked values, or the failure, so unpackers can be compared on truncated input
+    private static String unpackTruncated(IntBitUnpacker unpacker, byte[] buffer, int truncatedSize, int length)
+    {
+        int[] output = new int[length];
+        try {
+            unpacker.unpack(output, 0, asSliceStream(buffer, 0, truncatedSize), length);
+        }
+        catch (IndexOutOfBoundsException e) {
+            return "failed";
+        }
+        return Arrays.toString(output);
+    }
+
+    private enum IntUnpackerFamily
+    {
+        SCALAR {
+            @Override
+            IntBitUnpacker create(int bitWidth)
+            {
+                return getIntBitUnpacker(bitWidth);
+            }
+        },
+        VECTOR_128 {
+            @Override
+            IntBitUnpacker create(int bitWidth)
+            {
+                return getVector128IntBitUnpacker(bitWidth);
+            }
+        },
+        VECTOR_256 {
+            @Override
+            IntBitUnpacker create(int bitWidth)
+            {
+                return getVectorIntBitUnpacker(bitWidth);
+            }
+        };
+
+        abstract IntBitUnpacker create(int bitWidth);
     }
 }

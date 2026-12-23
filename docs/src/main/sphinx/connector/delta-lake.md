@@ -91,6 +91,18 @@ values. Typical usage does not require you to configure them.
     specified in [](prop-type-data-size) values such as `64MB`. Default is
     calculated to 5% of the maximum memory allocated to the JVM.
   - 
+* - `delta.table-statistics.cache-ttl`
+  - Caching duration for table statistics computed from the transaction log
+    and for extended statistics. Statistics are cached for each table version
+    and predicate, so a repeated query with the same predicate on an unchanged
+    version reuses them. Extended statistics written
+    by `ANALYZE` on another cluster are visible after at most this duration.
+    The value `0s` disables both caches.
+  - `1h`
+* - `delta.table-statistics.cache-max-retained-size`
+  - Maximum retained size of table statistics stored in cache. Must be
+    specified in [](prop-type-data-size) values such as `64MB`.
+  - `128MB`
 * - `delta.transaction-log.max-cached-file-size`
   - Maximum size of delta transaction log file that will be cached in memory
     for the table metadata cache.
@@ -237,6 +249,10 @@ The following table describes {ref}`catalog session properties
   - `unlimited`
 * - `parquet_writer_page_size`
   - The maximum page size created by the Parquet writer.
+  - `1MB`
+* - `parquet_writer_dictionary_page_size`
+  - Maximum uncompressed size of a column's dictionary in a row group before
+    the Parquet writer falls back to non-dictionary encoding.
   - `1MB`
 * - `parquet_writer_page_value_count`
   - The maximum value count of pages created by the Parquet writer.

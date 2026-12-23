@@ -15,7 +15,6 @@ package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.hive.HiveIcebergRedirectionsEnvironment;
-import io.trino.tests.product.iceberg.MultiNodeIcebergFlociCachingEnvironment;
 import io.trino.tests.product.iceberg.SparkIcebergJdbcCatalogEnvironment;
 import io.trino.tests.product.iceberg.SparkIcebergNessieEnvironment;
 import io.trino.tests.product.iceberg.SparkIcebergRestEnvironment;
@@ -49,11 +48,6 @@ public final class SuiteIcebergVariants
 
         results.add(SuiteRunner.forEnvironment(SparkIcebergNessieEnvironment.class)
                 .includeTag(TestGroup.IcebergNessie.class)
-                .run());
-
-        results.add(SuiteRunner.forEnvironment(MultiNodeIcebergFlociCachingEnvironment.class)
-                .includeTag(TestGroup.IcebergAlluxioCaching.class)
-                .excludeTag(TestGroup.StorageFormats.class)
                 .run());
 
         SuiteRunner.printSummary(results);

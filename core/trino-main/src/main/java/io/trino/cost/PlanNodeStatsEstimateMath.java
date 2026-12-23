@@ -226,7 +226,7 @@ public final class PlanNodeStatsEstimateMath
         for (int i = 1; i < knownSortedEstimates.size(); i++) {
             PlanNodeStatsEstimate term = knownSortedEstimates.get(i);
             combinedIndependenceFactor *= independenceFactor;
-            combinedSelectivity *= Math.pow(term.getOutputRowCount() / input.getOutputRowCount(), combinedIndependenceFactor);
+            combinedSelectivity *= StrictMath.pow(term.getOutputRowCount() / input.getOutputRowCount(), combinedIndependenceFactor);
         }
         double outputRowCount = input.getOutputRowCount() * combinedSelectivity;
         // TODO use UNKNOWN_FILTER_COEFFICIENT only when default-filter-factor is enabled

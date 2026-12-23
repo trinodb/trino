@@ -54,7 +54,7 @@ public class SpatialPartitioningStateFactory
         private final ObjectBigArray<Rectangle> envelopes = new ObjectBigArray<>();
         private final ObjectBigArray<List<Rectangle>> samples = new ObjectBigArray<>();
         private int envelopeCount;
-        private int samplesCount;
+        private long samplesSizeInBytes;
 
         @Override
         public int getPartitionCount()
@@ -105,16 +105,28 @@ public class SpatialPartitioningStateFactory
         public void setSamples(List<Rectangle> samples)
         {
             List<Rectangle> previousSamples = this.samples.getAndSet(groupId, samples);
-            samplesCount += samples.size();
+            samplesSizeInBytes += (long) ENVELOPE_SIZE * samples.size();
             if (previousSamples != null) {
-                samplesCount -= previousSamples.size();
+                samplesSizeInBytes -= (long) ENVELOPE_SIZE * previousSamples.size();
             }
+        }
+
+        @Override
+        public void addMemoryUsage(long value)
+        {
+            samplesSizeInBytes += value;
         }
 
         @Override
         public long getEstimatedSize()
         {
-            return INSTANCE_SIZE + partitionCounts.sizeOf() + counts.sizeOf() + envelopes.sizeOf() + samples.sizeOf() + (long) ENVELOPE_SIZE * (envelopeCount + samplesCount);
+            return INSTANCE_SIZE +
+                    partitionCounts.sizeOf() +
+                    counts.sizeOf() +
+                    envelopes.sizeOf() +
+                    samples.sizeOf() +
+                    (long) ENVELOPE_SIZE * envelopeCount +
+                    samplesSizeInBytes;
         }
 
         @Override
@@ -189,6 +201,12 @@ public class SpatialPartitioningStateFactory
         public void setSamples(List<Rectangle> samples)
         {
             this.samples = samples;
+        }
+
+        @Override
+        public void addMemoryUsage(long value)
+        {
+            // noop
         }
 
         @Override

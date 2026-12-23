@@ -90,13 +90,14 @@ public class MergingHashAggregationBuilder
     {
         return sortedPages.flatTransform(new Transformation<>()
         {
-            private boolean reset = true;
+            private boolean reset;
             private long memorySize;
 
             @Override
             public TransformationState<WorkProcessor<Page>> process(Page inputPage)
             {
                 if (reset) {
+                    hashAggregationBuilder.close();
                     rebuildHashAggregationBuilder();
                     memorySize = 0;
                     reset = false;

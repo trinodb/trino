@@ -15,6 +15,7 @@ package io.trino.parquet.writer;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
+import io.airlift.units.DataSize;
 import io.trino.parquet.writer.valuewriter.PrimitiveValueWriter;
 import io.trino.parquet.writer.valuewriter.TrinoValuesWriterFactory;
 import io.trino.spi.block.Block;
@@ -211,7 +212,10 @@ final class TestPrimitiveValueWriter
     {
         PrimitiveType parquetType = testCase.parquetType();
         ColumnDescriptor columnDescriptor = new ColumnDescriptor(new String[] {"column"}, parquetType, 0, 1);
-        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(ParquetWriterOptions.builder().build(), maxDictionaryPageSize);
+        TrinoValuesWriterFactory valuesWriterFactory = new TrinoValuesWriterFactory(
+                ParquetWriterOptions.builder()
+                        .setMaxDictionaryPageSize(DataSize.ofBytes(maxDictionaryPageSize))
+                        .build());
         return getValueWriter(valuesWriterFactory.newValuesWriter(columnDescriptor, Optional.empty()), testCase.trinoType(), parquetType, testCase.parquetTimeZone());
     }
 
@@ -236,6 +240,7 @@ final class TestPrimitiveValueWriter
                 .add(testCase(REAL, (long) floatToRawIntBits(1.5f), (long) floatToRawIntBits(-2.5f), (long) floatToRawIntBits(0f)))
                 .add(testCase(DOUBLE, 1.5, -2.5, 0.0))
                 .add(testCase(VARCHAR, utf8Slice("a"), utf8Slice("bbb"), utf8Slice("")))
+                .add(testCase(VARCHAR, utf8Slice("a".repeat(20)), utf8Slice("b".repeat(20)), utf8Slice("c".repeat(20)), utf8Slice("d".repeat(20))))
                 .add(testCase(VARBINARY, wrappedBuffer(new byte[] {1, 2}), wrappedBuffer(new byte[] {3}), wrappedBuffer(new byte[] {})))
                 .add(explicitTypeTestCase(
                         UUID,

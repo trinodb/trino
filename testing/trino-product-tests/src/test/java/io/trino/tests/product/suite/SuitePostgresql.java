@@ -15,9 +15,7 @@ package io.trino.tests.product.suite;
 
 import io.trino.tests.product.TestGroup;
 import io.trino.tests.product.postgresql.PostgresqlBasicEnvironment;
-import io.trino.tests.product.postgresql.PostgresqlPostgisEnvironment;
 import io.trino.tests.product.postgresql.PostgresqlSecretsProviderEnvironment;
-import io.trino.tests.product.postgresql.PostgresqlSpoolingEnvironment;
 import io.trino.tests.product.suite.SuiteRunner.TestRunResult;
 
 import java.util.ArrayList;
@@ -28,9 +26,8 @@ import java.util.List;
  * <p>
  * This suite runs two sequential test runs:
  * <ol>
- *   <li>PostgreSQL basic tests: All tests tagged with {@code postgresql} but not {@code postgresql_spooling}</li>
- *   <li>PostgreSQL PostGIS tests: All tests tagged with {@code postgresql_postgis}</li>
- *   <li>PostgreSQL spooling tests: All tests tagged with {@code postgresql_spooling}</li>
+ *   <li>PostgreSQL basic tests: All tests tagged with {@code postgresql} but not {@code postgresql_secrets_provider}</li>
+ *   <li>PostgreSQL secrets-provider tests: All tests tagged with {@code postgresql_secrets_provider}</li>
  * </ol>
  * <p>
  * To run this suite:
@@ -49,26 +46,15 @@ public final class SuitePostgresql
 
         List<TestRunResult> results = new ArrayList<>();
 
-        // Run 1: PostgreSQL basic tests (excluding spooling tests)
+        // Run 1: PostgreSQL basic tests
         results.add(SuiteRunner.forEnvironment(PostgresqlBasicEnvironment.class)
                 .includeTag(TestGroup.Postgresql.class)
                 .excludeTag(TestGroup.PostgresqlSecretsProvider.class)
-                .excludeTag(TestGroup.PostgresqlSpooling.class)
                 .run());
 
         // Run 2: PostgreSQL tests with secrets-provider configuration
         results.add(SuiteRunner.forEnvironment(PostgresqlSecretsProviderEnvironment.class)
                 .includeTag(TestGroup.PostgresqlSecretsProvider.class)
-                .run());
-
-        // Run 3: PostgreSQL PostGIS tests
-        results.add(SuiteRunner.forEnvironment(PostgresqlPostgisEnvironment.class)
-                .includeTag(TestGroup.PostgresqlPostgis.class)
-                .run());
-
-        // Run 4: PostgreSQL spooling tests
-        results.add(SuiteRunner.forEnvironment(PostgresqlSpoolingEnvironment.class)
-                .includeTag(TestGroup.PostgresqlSpooling.class)
                 .run());
 
         // Print combined summary

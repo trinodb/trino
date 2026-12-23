@@ -30,8 +30,8 @@ import io.trino.spi.connector.ConnectorName;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.H2QueryRunner;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -47,9 +47,8 @@ import static io.trino.testing.QueryAssertions.assertUpdate;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSession;
 import static java.util.Objects.requireNonNull;
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Execution(SAME_THREAD)
+@SequentialMethods
 public class TestDynamicCatalogs
 {
     private static final String BROKEN_CATALOG = "broken_catalog";

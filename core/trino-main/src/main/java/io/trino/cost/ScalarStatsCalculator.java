@@ -15,28 +15,44 @@ package io.trino.cost;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
+import io.airlift.slice.Slice;
 import io.trino.Session;
+import io.trino.operator.scalar.timestamp.DateDiff;
+import io.trino.operator.scalar.timestamp.DateTrunc;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.BigintType;
+import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.SmallintType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrVisitor;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 
+import java.util.List;
 import java.util.OptionalDouble;
+import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.operator.scalar.DateTimeFunctions.diffDate;
+import static io.trino.operator.scalar.DateTimeFunctions.isKnownValidUnit;
+import static io.trino.operator.scalar.DateTimeFunctions.truncateDate;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
@@ -44,13 +60,19 @@ import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.NEGATION;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.analyzer.ExpressionAnalyzer.isNumericType;
+import static io.trino.sql.analyzer.ExpressionAnalyzer.isStringType;
+import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.util.MoreMath.max;
 import static io.trino.util.MoreMath.min;
+import static io.trino.util.MoreMath.minExcludeNaN;
 import static java.lang.Double.NaN;
 import static java.lang.Double.isFinite;
 import static java.lang.Double.isNaN;
 import static java.lang.Math.abs;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public class ScalarStatsCalculator
@@ -110,6 +132,9 @@ public class ScalarStatsCalculator
                 estimate.setLowValue(doubleValue.orElseThrow());
                 estimate.setHighValue(doubleValue.orElseThrow());
             }
+            if (isStringType(type)) {
+                estimate.setAverageRowSize(((Slice) value).length());
+            }
             return estimate.build();
         }
 
@@ -144,7 +169,57 @@ public class ScalarStatsCalculator
                         .build();
             }
 
+            if (node.function().name().equals(builtinFunctionName("date_trunc"))) {
+                return estimateDateTrunc(node);
+            }
+
             return SymbolStatsEstimate.unknown();
+        }
+
+        private SymbolStatsEstimate estimateDateTrunc(Call node)
+        {
+            if (!(node.arguments().getFirst() instanceof Constant(Type _, Slice unit))) {
+                return SymbolStatsEstimate.unknown();
+            }
+            Expression value = node.arguments().get(1);
+            Type type = value.type();
+            if (!(type instanceof DateType || type instanceof TimestampType) || !isKnownValidUnit(type, unit)) {
+                return SymbolStatsEstimate.unknown();
+            }
+
+            SymbolStatsEstimate valueStats = process(value);
+            if (isNaN(valueStats.getLowValue())) {
+                return valueStats;
+            }
+            double distinctValuesCount = valueStats.getDistinctValuesCount();
+            SymbolStatsEstimate.Builder result = SymbolStatsEstimate.builder()
+                    .setNullsFraction(valueStats.getNullsFraction());
+            if (isFinite(valueStats.getLowValue()) && isFinite(valueStats.getHighValue())) {
+                try {
+                    long lowValue;
+                    long highValue;
+                    long buckets;
+                    if (type instanceof DateType) {
+                        int lowDay = toIntExact((long) valueStats.getLowValue());
+                        int highDay = toIntExact((long) valueStats.getHighValue());
+                        lowValue = truncateDate(unit, lowDay);
+                        highValue = truncateDate(unit, highDay);
+                        buckets = diffDate(unit, lowValue, highValue) + 1;
+                    }
+                    else {
+                        lowValue = DateTrunc.truncate(unit, (long) valueStats.getLowValue());
+                        highValue = DateTrunc.truncate(unit, (long) valueStats.getHighValue());
+                        buckets = DateDiff.diff(unit, lowValue, highValue) + 1;
+                    }
+                    result.setLowValue(lowValue)
+                            .setHighValue(highValue);
+                    distinctValuesCount = min(minExcludeNaN(distinctValuesCount, buckets), input.getOutputRowCount());
+                }
+                catch (ArithmeticException _) {
+                    // the bounds or their truncation are outside the DATE or TIMESTAMP range
+                }
+            }
+            return result.setDistinctValuesCount(distinctValuesCount).build();
         }
 
         @Override
@@ -154,33 +229,42 @@ public class ScalarStatsCalculator
 
             // todo - make this general postprocessing rule.
             double distinctValuesCount = sourceStats.getDistinctValuesCount();
-            double lowValue = sourceStats.getLowValue();
-            double highValue = sourceStats.getHighValue();
+            SymbolStatsEstimate.Builder result = SymbolStatsEstimate.builder()
+                    .setNullsFraction(sourceStats.getNullsFraction())
+                    // Source average row size is a reasonable approximation for CAST result
+                    .setAverageRowSize(sourceStats.getAverageRowSize());
 
-            if (isIntegralType(((Expression) node).type())) {
-                // todo handle low/high value changes if range gets narrower due to cast (e.g. BIGINT -> SMALLINT)
-                if (isFinite(lowValue)) {
-                    lowValue = Math.round(lowValue);
-                }
-                if (isFinite(highValue)) {
-                    highValue = Math.round(highValue);
-                }
-                if (isFinite(lowValue) && isFinite(highValue)) {
-                    double integersInRange = highValue - lowValue + 1;
-                    if (!isNaN(distinctValuesCount) && distinctValuesCount > integersInRange) {
-                        distinctValuesCount = integersInRange;
+            // Source low/high carry over only within one stats representation (e.g. DATE days are not TIMESTAMP micros)
+            if (node.kind() == REINTERPRET || isNaN(sourceStats.getLowValue()) || keepsSourceRange(node.expression().type(), node.type())) {
+                double lowValue = sourceStats.getLowValue();
+                double highValue = sourceStats.getHighValue();
+                if (isIntegralType(((Expression) node).type())) {
+                    // todo handle low/high value changes if range gets narrower due to cast (e.g. BIGINT -> SMALLINT)
+                    if (isFinite(lowValue)) {
+                        lowValue = Math.round(lowValue);
+                    }
+                    if (isFinite(highValue)) {
+                        highValue = Math.round(highValue);
+                    }
+                    if (isFinite(lowValue) && isFinite(highValue)) {
+                        double integersInRange = highValue - lowValue + 1;
+                        if (!isNaN(distinctValuesCount) && distinctValuesCount > integersInRange) {
+                            distinctValuesCount = integersInRange;
+                        }
                     }
                 }
+                result.setLowValue(lowValue)
+                        .setHighValue(highValue);
             }
 
-            return SymbolStatsEstimate.builder()
-                    .setNullsFraction(sourceStats.getNullsFraction())
-                    .setLowValue(lowValue)
-                    .setHighValue(highValue)
-                    .setDistinctValuesCount(distinctValuesCount)
-                    // Source average row size is a reasonable approximation for CAST result
-                    .setAverageRowSize(sourceStats.getAverageRowSize())
-                    .build();
+            return result.setDistinctValuesCount(distinctValuesCount).build();
+        }
+
+        private static boolean keepsSourceRange(Type source, Type target)
+        {
+            return ((source == BOOLEAN || isNumericType(source)) && isNumericType(target))
+                    || (source instanceof TimestampType && target instanceof TimestampType)
+                    || (source instanceof TimestampWithTimeZoneType && target instanceof TimestampWithTimeZoneType);
         }
 
         private boolean isIntegralType(Type type)
@@ -298,6 +382,61 @@ public class ScalarStatsCalculator
                     .setNullsFraction(left.getNullsFraction() * right.getNullsFraction())
                     // TODO check if dataSize estimation method is correct
                     .setAverageRowSize(max(left.getAverageRowSize(), right.getAverageRowSize()))
+                    .build();
+        }
+
+        @Override
+        protected SymbolStatsEstimate visitCase(Case node, Void context)
+        {
+            return estimateBranches(Stream.concat(
+                            node.whenClauses().stream()
+                                    .map(WhenClause::result),
+                            Stream.of(node.defaultValue()))
+                    .collect(toImmutableList()));
+        }
+
+        @Override
+        protected SymbolStatsEstimate visitMatch(Match node, Void context)
+        {
+            return estimateBranches(Stream.concat(
+                            node.clauses().stream()
+                                    .map(MatchClause::result),
+                            Stream.of(node.defaultValue()))
+                    .collect(toImmutableList()));
+        }
+
+        private SymbolStatsEstimate estimateBranches(List<Expression> branches)
+        {
+            List<SymbolStatsEstimate> branchStats = branches.stream()
+                    .distinct()
+                    .map(this::process)
+                    .collect(toImmutableList());
+            // a branch that is always NULL has no values, so it does not affect the range, the distinct values or the row size
+            List<SymbolStatsEstimate> valueBranchStats = branchStats.stream()
+                    .filter(stats -> stats.getNullsFraction() != 1)
+                    .collect(toImmutableList());
+            if (valueBranchStats.isEmpty()) {
+                return nullStatsEstimate();
+            }
+            // how many rows take each branch is unknown, so the nulls fraction is known only when no branch produces nulls
+            double nullsFraction = NaN;
+            if (branchStats.stream().allMatch(stats -> stats.getNullsFraction() == 0)) {
+                nullsFraction = 0;
+            }
+            StatisticRange range = valueBranchStats.stream()
+                    .map(StatisticRange::from)
+                    .reduce(StatisticRange::addAndSumDistinctValues)
+                    .orElseThrow();
+            return SymbolStatsEstimate.builder()
+                    .setLowValue(range.getLow())
+                    .setHighValue(range.getHigh())
+                    .setDistinctValuesCount(min(range.getDistinctValuesCount(), input.getOutputRowCount()))
+                    .setNullsFraction(nullsFraction)
+                    // the result's average is a mix of the branch averages, so the largest does not underestimate it
+                    .setAverageRowSize(valueBranchStats.stream()
+                            .mapToDouble(SymbolStatsEstimate::getAverageRowSize)
+                            .max()
+                            .orElseThrow())
                     .build();
         }
     }

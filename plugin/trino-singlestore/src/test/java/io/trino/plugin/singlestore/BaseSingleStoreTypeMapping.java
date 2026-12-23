@@ -16,7 +16,6 @@ package io.trino.plugin.singlestore;
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.plugin.jdbc.UnsupportedTypeHandling;
-import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.VarcharType;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.TestingSession;
@@ -36,9 +35,12 @@ import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.jdbc.DecimalConfig.DecimalMapping.ALLOW_OVERFLOW;
 import static io.trino.plugin.jdbc.DecimalConfig.DecimalMapping.STRICT;
 import static io.trino.plugin.jdbc.DecimalSessionSessionProperties.DECIMAL_DEFAULT_SCALE;
@@ -617,22 +619,8 @@ public abstract class BaseSingleStoreTypeMapping
     @Test
     public void testDate()
     {
-        testDate(UTC);
-        testDate(ZoneId.systemDefault());
-        // no DST in 1970, but has DST in later years (e.g. 2018)
-        testDate(ZoneId.of("Europe/Vilnius"));
-        // minutes offset change since 1970-01-01, no DST
-        testDate(ZoneId.of("Asia/Kathmandu"));
-        testDate(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testDate(ZoneId sessionZone)
-    {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey(sessionZone.getId()))
-                .build();
-
-        SqlDataTypeTest.create()
+        List<Session> sessions = timeZoneSessions();
+        SqlDataTypeTest test = SqlDataTypeTest.create()
                 .addRoundTrip("date", "CAST(NULL AS date)", DATE, "CAST(NULL AS date)")
                 .addRoundTrip("date", "CAST('1000-01-01' AS date)", DATE, "DATE '1000-01-01'") // min date in docs
                 .addRoundTrip("date", "CAST('1582-10-04' AS date)", DATE, "DATE '1582-10-04'") // before julian->gregorian switch
@@ -645,33 +633,17 @@ public abstract class BaseSingleStoreTypeMapping
                 .addRoundTrip("date", "CAST('2017-01-01' AS date)", DATE, "DATE '2017-01-01'") // winter on northern hemisphere (possible DST on southern hemisphere)
                 .addRoundTrip("date", "CAST('9999-12-31' AS date)", DATE, "DATE '9999-12-31'") // max value
                 .addRoundTrip("date", "CAST('1983-04-01' AS date)", DATE, "DATE '1983-04-01'")
-                .addRoundTrip("date", "CAST('1983-10-01' AS date)", DATE, "DATE '1983-10-01'")
-                .execute(getQueryRunner(), session, singleStoreCreateAndInsert("tpch.test_date"))
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "test_date"))
-                .execute(getQueryRunner(), session, trinoCreateAsSelect("test_date"))
-                .execute(getQueryRunner(), session, trinoCreateAndInsert(session, "test_date"))
-                .execute(getQueryRunner(), session, trinoCreateAndInsert("test_date"));
+                .addRoundTrip("date", "CAST('1983-10-01' AS date)", DATE, "DATE '1983-10-01'");
+
+        test.execute(getQueryRunner(), sessions, singleStoreCreateAndInsert("tpch.test_date"));
+        executeTrinoWriteAndReadInAllTimeZones(test, sessions, "test_date");
     }
 
     @Test
     public void testTime()
     {
-        testTime(UTC);
-        testTime(ZoneId.systemDefault());
-        // no DST in 1970, but has DST in later years (e.g. 2018)
-        testTime(ZoneId.of("Europe/Vilnius"));
-        // minutes offset change since 1970-01-01, no DST
-        testTime(ZoneId.of("Asia/Kathmandu"));
-        testTime(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testTime(ZoneId sessionZone)
-    {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
-
-        SqlDataTypeTest.create()
+        List<Session> sessions = timeZoneSessions();
+        SqlDataTypeTest trinoTimeTests = SqlDataTypeTest.create()
                 .addRoundTrip("time", "TIME '00:00:00'", TIME_MICROS, "TIME '00:00:00.000000'") // default to micro second (same as timestamp) in Trino
                 .addRoundTrip("time(0)", "NULL", TIME_SECONDS, "CAST(NULL AS time(0))")
                 .addRoundTrip("time(0)", "TIME '00:00:00'", TIME_SECONDS, "TIME '00:00:00'")
@@ -690,11 +662,9 @@ public abstract class BaseSingleStoreTypeMapping
                 .addRoundTrip("time(6)", "TIME '00:00:00.000000'", TIME_MICROS, "TIME '00:00:00.000000'")
                 .addRoundTrip("time(6)", "TIME '01:02:03.123456'", TIME_MICROS, "TIME '01:02:03.123456'")
                 .addRoundTrip("time(6)", "TIME '23:59:59.999999'", TIME_MICROS, "TIME '23:59:59.999999'")
-                .addRoundTrip("time(6)", "TIME '00:00:00.000000'", TIME_MICROS, "TIME '00:00:00.000000'") // round by engine
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "test_time"))
-                .execute(getQueryRunner(), session, trinoCreateAsSelect("test_time"))
-                .execute(getQueryRunner(), session, trinoCreateAndInsert(session, "test_time"))
-                .execute(getQueryRunner(), session, trinoCreateAndInsert("test_time"));
+                .addRoundTrip("time(6)", "TIME '00:00:00.000000'", TIME_MICROS, "TIME '00:00:00.000000'"); // round by engine
+
+        executeTrinoWriteAndReadInAllTimeZones(trinoTimeTests, sessions, "test_time");
 
         SqlDataTypeTest.create()
                 .addRoundTrip("time", "NULL", TIME_SECONDS, "CAST(NULL AS time(0))") // default to second in SingleStore
@@ -715,7 +685,7 @@ public abstract class BaseSingleStoreTypeMapping
                 .addRoundTrip("time(6)", "'01:02:03.123456'", TIME_MICROS, "TIME '01:02:03.123456'")
                 .addRoundTrip("time(6)", "'23:59:59.999999'", TIME_MICROS, "TIME '23:59:59.999999'")
                 .addRoundTrip("time(6)", "'23:59:59.9999999'", TIME_MICROS, "TIME '23:59:59.999999'") // SingleStore ignores nanos and stores only micros in 'time(6)' type
-                .execute(getQueryRunner(), session, singleStoreCreateAndInsert("tpch.test_time"));
+                .execute(getQueryRunner(), sessions, singleStoreCreateAndInsert("tpch.test_time"));
     }
 
     @Test
@@ -766,21 +736,6 @@ public abstract class BaseSingleStoreTypeMapping
     @Test
     public void testDatetime()
     {
-        testDatetime(UTC);
-        testDatetime(ZoneId.systemDefault());
-        // no DST in 1970, but has DST in later years (e.g. 2018)
-        testDatetime(ZoneId.of("Europe/Vilnius"));
-        // minutes offset change since 1970-01-01, no DST
-        testDatetime(ZoneId.of("Asia/Kathmandu"));
-        testDatetime(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testDatetime(ZoneId sessionZone)
-    {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
-
         // TODO (https://github.com/trinodb/trino/issues/5450) Fix DST handling
         SqlDataTypeTest.create()
                 // before epoch
@@ -828,27 +783,12 @@ public abstract class BaseSingleStoreTypeMapping
                 .addRoundTrip("datetime", "NULL", createTimestampType(0), "CAST(NULL AS TIMESTAMP(0))")
                 .addRoundTrip("datetime(6)", "NULL", createTimestampType(6), "CAST(NULL AS TIMESTAMP(6))")
 
-                .execute(getQueryRunner(), session, singleStoreCreateAndInsert("tpch.test_datetime"));
+                .execute(getQueryRunner(), timeZoneSessions(), singleStoreCreateAndInsert("tpch.test_datetime"));
     }
 
     @Test
     public void testTimestamp()
     {
-        testTimestamp(UTC);
-        testTimestamp(ZoneId.systemDefault());
-        // no DST in 1970, but has DST in later years (e.g. 2018)
-        testTimestamp(ZoneId.of("Europe/Vilnius"));
-        // minutes offset change since 1970-01-01, no DST
-        testTimestamp(ZoneId.of("Asia/Kathmandu"));
-        testTimestamp(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testTimestamp(ZoneId sessionZone)
-    {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
-
         // TODO (https://github.com/trinodb/trino/issues/5450) Fix DST handling
         SqlDataTypeTest.create()
                 // before epoch doesn't exist because min timestamp value is 1970-01-01 in SingleStore
@@ -886,29 +826,16 @@ public abstract class BaseSingleStoreTypeMapping
                 .addRoundTrip("timestamp", "NULL", createTimestampType(0), "CAST(NULL AS TIMESTAMP(0))")
                 .addRoundTrip("timestamp(6)", "NULL", createTimestampType(6), "CAST(NULL AS TIMESTAMP(6))")
 
-                .execute(getQueryRunner(), session, singleStoreCreateAndInsert("tpch.test_timestamp"));
+                .execute(getQueryRunner(), timeZoneSessions(), singleStoreCreateAndInsert("tpch.test_timestamp"));
     }
 
     @Test
     public void testTimestampWrite()
     {
-        testTimestampWrite(UTC);
-        testTimestampWrite(ZoneId.systemDefault());
-        // no DST in 1970, but has DST in later years (e.g. 2018)
-        testTimestampWrite(ZoneId.of("Europe/Vilnius"));
-        // minutes offset change since 1970-01-01, no DST
-        testTimestampWrite(ZoneId.of("Asia/Kathmandu"));
-        testTimestampWrite(TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId());
-    }
-
-    private void testTimestampWrite(ZoneId sessionZone)
-    {
-        Session session = Session.builder(getSession())
-                .setTimeZoneKey(getTimeZoneKey(sessionZone.getId()))
-                .build();
+        List<Session> sessions = timeZoneSessions();
 
         // TODO (https://github.com/trinodb/trino/issues/5450) Fix DST handling
-        SqlDataTypeTest.create()
+        SqlDataTypeTest test = SqlDataTypeTest.create()
                 // without precision
                 .addRoundTrip("TIMESTAMP '2021-10-21 12:34:56.123456'", "TIMESTAMP '2021-10-21 12:34:56.123456'")
                 // before epoch
@@ -954,12 +881,32 @@ public abstract class BaseSingleStoreTypeMapping
 
                 // null
                 .addRoundTrip("timestamp(0)", "NULL", createTimestampType(0), "CAST(NULL AS TIMESTAMP(0))")
-                .addRoundTrip("timestamp(6)", "NULL", createTimestampType(6), "CAST(NULL AS TIMESTAMP(6))")
+                .addRoundTrip("timestamp(6)", "NULL", createTimestampType(6), "CAST(NULL AS TIMESTAMP(6))");
 
-                .execute(getQueryRunner(), session, trinoCreateAsSelect(session, "test_datetime"))
-                .execute(getQueryRunner(), session, trinoCreateAsSelect("test_datetime"))
-                .execute(getQueryRunner(), session, trinoCreateAndInsert(session, "test_datetime"))
-                .execute(getQueryRunner(), session, trinoCreateAndInsert("test_datetime"));
+        executeTrinoWriteAndReadInAllTimeZones(test, sessions, "test_datetime");
+    }
+
+    private void executeTrinoWriteAndReadInAllTimeZones(SqlDataTypeTest test, List<Session> sessions, String tableNamePrefix)
+    {
+        test.execute(getQueryRunner(), sessions, trinoCreateAsSelect(tableNamePrefix))
+                .execute(getQueryRunner(), sessions, trinoCreateAndInsert(tableNamePrefix));
+
+        for (Session session : sessions) {
+            if (session.getTimeZoneKey().equals(getSession().getTimeZoneKey())) {
+                continue;
+            }
+            test.execute(getQueryRunner(), session, trinoCreateAsSelect(session, tableNamePrefix))
+                    .execute(getQueryRunner(), session, trinoCreateAndInsert(session, tableNamePrefix));
+        }
+    }
+
+    private List<Session> timeZoneSessions()
+    {
+        return Stream.of(UTC, jvmZone, vilnius, kathmandu, TestingSession.DEFAULT_TIME_ZONE_KEY.getZoneId())
+                .map(zone -> Session.builder(getSession())
+                        .setTimeZoneKey(getTimeZoneKey(zone.getId()))
+                        .build())
+                .collect(toImmutableList());
     }
 
     @Test

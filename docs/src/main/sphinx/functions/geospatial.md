@@ -325,7 +325,8 @@ Returns the geometry value that represents the point set difference of the given
 :::{function} ST_Envelope(Geometry) -> Geometry
 Returns the bounding rectangular polygon of a geometry. The envelope is
 computed from X and Y coordinates, preserves the input SRID, and returns a
-two-dimensional geometry.
+two-dimensional geometry. If a bound of the envelope is `NaN`, the result is
+the line from the lower left corner to the upper right corner.
 :::
 
 :::{function} ST_EnvelopeAsPts(Geometry) -> array(Geometry)
@@ -709,7 +710,8 @@ multiple non-zero SRIDs, only probes with SRID `0` are allowed.
 :::{function} spatial_partitioning(Geometry) -> varchar
 Returns a serialized KDB tree partitioning for the input geometries. The
 one-argument form is rewritten internally to
-`spatial_partitioning(geometry, 100)`.
+`spatial_partitioning(geometry, 100)`. Empty geometries and geometries whose
+envelope has a `NaN` bound are ignored.
 :::
 
 :::{function} spatial_partitioning(Geometry, partition_count) -> varchar
@@ -721,16 +723,24 @@ specified partition count.
 
 :::{function} spatial_partitions(KdbTree, Geometry) -> array(integer)
 Returns the IDs of spatial partitions whose extents intersect the
-two-dimensional envelope of the input geometry. Returns `NULL` if the input
-geometry is empty.
+two-dimensional envelope of the input geometry. For the part of the envelope
+outside the extent of the KDB tree, returns the IDs of the closest partitions.
+If a bound of the envelope is `NaN`, the envelope covers the whole of that axis.
+Returns `NULL` if the input geometry is empty.
 :::
 
 :::{function} spatial_partitions(KdbTree, Geometry, distance) -> array(integer)
 :noindex: true
 
 Returns the IDs of spatial partitions whose extents intersect the
-two-dimensional envelope of the input geometry expanded by `distance`. Returns
-`NULL` if the input geometry is empty.
+two-dimensional envelope of the input geometry expanded by `distance`. The
+expansion includes a small margin for rounding, which can add a neighboring
+partition even if `distance` is `0`. For the part of the expanded envelope
+outside the extent of the KDB tree, returns the IDs of the closest partitions.
+If a bound of the envelope is `NaN`, the envelope covers the whole of that axis.
+Returns `NULL` if the input geometry is empty. Returns an empty array if
+`distance` is negative or `NaN`. Returns the IDs of all partitions if
+`distance` is positive infinity.
 :::
 
 ## Bing tiles

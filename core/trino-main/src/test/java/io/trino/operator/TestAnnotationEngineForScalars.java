@@ -18,8 +18,11 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.trino.metadata.FunctionManager;
+import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.InternalFunctionDependencies;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.SqlScalarFunction;
+import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.annotations.ImplementationDependency;
 import io.trino.operator.annotations.LiteralImplementationDependency;
 import io.trino.operator.annotations.TypeImplementationDependency;
@@ -28,29 +31,52 @@ import io.trino.operator.scalar.ParametricScalar;
 import io.trino.operator.scalar.annotations.ParametricScalarImplementation.ParametricScalarImplementationChoice;
 import io.trino.operator.scalar.annotations.ScalarFromAnnotationsParser;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.LongArrayBlockBuilder;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.function.BlockIndex;
+import io.trino.spi.function.BlockPosition;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.IsNull;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.Name;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.Signature;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.function.StaticMethod;
 import io.trino.spi.function.TypeParameter;
+import io.trino.spi.function.TypeParameterSpecialization;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeTemplates;
+import io.trino.spi.type.UuidType;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandle;
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.metadata.FunctionManager.createTestingFunctionManager;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.AnnotationEngineAssertions.assertImplementationCount;
+import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -58,7 +84,10 @@ import static io.trino.spi.type.TypeDescriptor.arrayType;
 import static io.trino.spi.type.TypeTemplates.numericVariable;
 import static io.trino.spi.type.TypeTemplates.type;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -571,5 +600,358 @@ public class TestAnnotationEngineForScalars
         assertThat(functionMetadata.isDeterministic()).isTrue();
         assertThat(functionMetadata.isHidden()).isFalse();
         assertThat(functionMetadata.getDescription()).isEqualTo("Parametric scalar that uses TypeParameter with partially fixed type");
+    }
+
+    @Test
+    public void testFunctionSetGroupsMultipleBlockPositionChoices()
+            throws Throwable
+    {
+        List<SqlScalarFunction> functions = ScalarFromAnnotationsParser.parseFunctionDefinitions(MultiChoiceFunctionSet.class);
+        assertThat(functions).hasSize(1);
+        FunctionMetadata metadata = getOnlyElement(functions).getFunctionMetadata();
+        assertThat(metadata.getDescription()).isEqualTo("plain overload description");
+        assertThat(metadata.isHidden()).isTrue();
+
+        MultiChoiceFunctionSet.blockBlockHits.set(0);
+        MultiChoiceFunctionSet.blockSliceHits.set(0);
+        MultiChoiceFunctionSet.sliceBlockHits.set(0);
+        MultiChoiceFunctionSet.sliceSliceHits.set(0);
+
+        TestingFunctionResolution resolution = new TestingFunctionResolution(InternalFunctionBundle.builder().functions(MultiChoiceFunctionSet.class).build());
+        FunctionManager manager = resolution.getPlannerContext().getFunctionManager();
+        ResolvedFunction resolved = resolution.resolveFunction("multi_choice_eq", fromTypes(VARCHAR, VARCHAR));
+
+        VariableWidthBlock left = (VariableWidthBlock) createStringsBlock("alpha", "beta");
+        VariableWidthBlock right = (VariableWidthBlock) createStringsBlock("alpha", "gamma");
+
+        MethodHandle blockBlock = manager.getScalarFunctionImplementation(resolved, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL)).getMethodHandle();
+        assertThat((boolean) blockBlock.invokeExact((ValueBlock) left, 0, (ValueBlock) right, 0)).isTrue();
+        assertThat(MultiChoiceFunctionSet.blockBlockHits.get()).isEqualTo(1);
+
+        MethodHandle blockSlice = manager.getScalarFunctionImplementation(resolved, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL)).getMethodHandle();
+        assertThat((boolean) blockSlice.invokeExact((ValueBlock) left, 0, utf8Slice("alpha"))).isTrue();
+        assertThat(MultiChoiceFunctionSet.blockSliceHits.get()).isEqualTo(1);
+
+        MethodHandle sliceBlock = manager.getScalarFunctionImplementation(resolved, simpleConvention(FAIL_ON_NULL, NEVER_NULL, VALUE_BLOCK_POSITION_NOT_NULL)).getMethodHandle();
+        assertThat((boolean) sliceBlock.invokeExact(utf8Slice("gamma"), (ValueBlock) right, 1)).isTrue();
+        assertThat(MultiChoiceFunctionSet.sliceBlockHits.get()).isEqualTo(1);
+
+        MethodHandle sliceSlice = manager.getScalarFunctionImplementation(resolved, simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL)).getMethodHandle();
+        assertThat((boolean) sliceSlice.invokeExact(utf8Slice("x"), utf8Slice("x"))).isTrue();
+        assertThat(MultiChoiceFunctionSet.sliceSliceHits.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testFunctionSetRejectsUnmatchedBlockPositionMethod()
+    {
+        assertTrinoExceptionThrownBy(() -> ScalarFromAnnotationsParser.parseFunctionDefinitions(UnmatchedBlockPositionFunctionSet.class))
+                .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                .hasMessageContaining("Block position method")
+                .hasMessageContaining("only_block_position")
+                .hasMessageContaining("does not match a scalar overload");
+    }
+
+    @Test
+    public void testFunctionSetPairsBlockPositionByStaticMethodReceiver()
+    {
+        List<SqlScalarFunction> functions = ScalarFromAnnotationsParser.parseFunctionDefinitions(StaticMethodReceiverFunctionSet.class);
+        assertThat(functions).hasSize(2);
+
+        // Guard that FunctionSignatureKey includes the static-method receiver type
+        ParametricScalar bigintScalar = (ParametricScalar) functions.stream()
+                .filter(function -> function.getFunctionMetadata().getReceiverType().equals(Optional.of(type(StandardTypes.BIGINT))))
+                .collect(onlyElement());
+        ParametricScalar varcharScalar = (ParametricScalar) functions.stream()
+                .filter(function -> function.getFunctionMetadata().getReceiverType().equals(Optional.of(type(StandardTypes.VARCHAR))))
+                .collect(onlyElement());
+
+        assertThat(getOnlyElement(bigintScalar.getImplementations().getExactImplementations().values()).getChoices())
+                .extracting(ParametricScalarImplementationChoice::getArgumentConventions)
+                .containsExactly(ImmutableList.of(NEVER_NULL));
+        assertThat(getOnlyElement(varcharScalar.getImplementations().getExactImplementations().values()).getChoices())
+                .extracting(ParametricScalarImplementationChoice::getArgumentConventions)
+                .containsExactly(
+                        ImmutableList.of(NEVER_NULL),
+                        ImmutableList.of(VALUE_BLOCK_POSITION_NOT_NULL));
+    }
+
+    @Test
+    public void testFunctionSetRejectsBlockPositionMissingNativeContainerType()
+    {
+        assertTrinoExceptionThrownBy(() -> ScalarFromAnnotationsParser.parseFunctionDefinitions(MissingNativeContainerTypeFunctionSet.class))
+                .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                .hasMessageContaining("Block position method")
+                .hasMessageContaining("missing_native_container")
+                .hasMessageContaining("does not match a scalar overload");
+    }
+
+    @Test
+    public void testFunctionSetRejectsDuplicatePlainOverload()
+    {
+        assertTrinoExceptionThrownBy(() -> ScalarFromAnnotationsParser.parseFunctionDefinitions(DuplicatePlainOverloadFunctionSet.class))
+                .hasErrorCode(FUNCTION_IMPLEMENTATION_ERROR)
+                .hasMessageContaining("Duplicate scalar overload")
+                .hasMessageContaining("dup_overload");
+    }
+
+    @Test
+    public void testValueBlockChoicePreferredOverGenericBlockChoice()
+    {
+        ParametricScalar scalar = (ParametricScalar) getOnlyElement(ScalarFromAnnotationsParser.parseFunctionDefinition(ValueBlockAndGenericBlockScalar.class));
+        assertThat(getOnlyElement(scalar.getImplementations().getExactImplementations().values()).getChoices())
+                .extracting(ParametricScalarImplementationChoice::getArgumentConventions)
+                .containsExactly(
+                        ImmutableList.of(VALUE_BLOCK_POSITION_NOT_NULL),
+                        ImmutableList.of(BLOCK_POSITION_NOT_NULL));
+    }
+
+    @Test
+    public void testIncompatibleValueBlockChoiceSkippedInFavorOfPlainOverload()
+            throws Throwable
+    {
+        TestingFunctionResolution resolution = new TestingFunctionResolution(InternalFunctionBundle.builder().functions(MismatchedValueBlockFunctionSet.class).build());
+        FunctionManager manager = resolution.getPlannerContext().getFunctionManager();
+
+        // Concrete BIGINT function with incompatible IntArrayBlock skips the block choice and adapts via plain
+        ResolvedFunction badBigint = resolution.resolveFunction("bad_block_type", fromTypes(BIGINT));
+        LongArrayBlockBuilder bigintBuilder = new LongArrayBlockBuilder(null, 1);
+        bigintBuilder.writeLong(42L);
+        ValueBlock bigintBlock = bigintBuilder.buildValueBlock();
+        MethodHandle bigintHandle = manager.getScalarFunctionImplementation(badBigint, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL)).getMethodHandle();
+        assertThat((long) bigintHandle.invokeExact(bigintBlock, 0)).isEqualTo(42L);
+
+        // Generic Slice/VariableWidthBlock pair uses block choice for VARCHAR and falls back to plain for UUID (Int128ArrayBlock)
+        ResolvedFunction genericVarchar = resolution.resolveFunction("generic_slice_len", fromTypes(VARCHAR));
+        ValueBlock varcharBlock = createStringsBlock("hello");
+        MethodHandle varcharHandle = manager.getScalarFunctionImplementation(genericVarchar, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL)).getMethodHandle();
+        assertThat((long) varcharHandle.invokeExact(varcharBlock, 0)).isEqualTo(105L);
+
+        ResolvedFunction genericUuid = resolution.resolveFunction("generic_slice_len", fromTypes(UuidType.UUID));
+        BlockBuilder uuidBuilder = UuidType.UUID.createBlockBuilder(null, 1);
+        UuidType.UUID.writeSlice(uuidBuilder, UuidType.javaUuidToTrinoUuid(UUID.fromString("123e4567-e89b-12d3-a456-426614174000")));
+        ValueBlock uuidBlock = uuidBuilder.buildValueBlock();
+        MethodHandle uuidHandle = manager.getScalarFunctionImplementation(genericUuid, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL)).getMethodHandle();
+        assertThat((long) uuidHandle.invokeExact(uuidBlock, 0)).isEqualTo(16L);
+    }
+
+    public static final class MultiChoiceFunctionSet
+    {
+        private static final AtomicInteger sliceSliceHits = new AtomicInteger();
+        private static final AtomicInteger blockSliceHits = new AtomicInteger();
+        private static final AtomicInteger sliceBlockHits = new AtomicInteger();
+        private static final AtomicInteger blockBlockHits = new AtomicInteger();
+
+        private MultiChoiceFunctionSet() {}
+
+        @ScalarFunction(value = "multi_choice_eq", hidden = true)
+        @Description("plain overload description")
+        @LiteralParameters({"x", "y"})
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean equal(@SqlType("varchar(x)") Slice left, @SqlType("varchar(y)") Slice right)
+        {
+            sliceSliceHits.incrementAndGet();
+            return left.equals(right);
+        }
+
+        @ScalarFunction(value = "multi_choice_eq", hidden = false)
+        @Description("block overload description")
+        @LiteralParameters({"x", "y"})
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean equal(
+                @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock leftBlock,
+                @BlockIndex int leftPosition,
+                @SqlType("varchar(y)") Slice right)
+        {
+            blockSliceHits.incrementAndGet();
+            return leftBlock.getRawSlice().equals(leftBlock.getRawSliceOffset(leftPosition), leftBlock.getSliceLength(leftPosition), right, 0, right.length());
+        }
+
+        @ScalarFunction("multi_choice_eq")
+        @LiteralParameters({"x", "y"})
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean equal(
+                @SqlType("varchar(x)") Slice left,
+                @BlockPosition @SqlType(value = "varchar(y)", nativeContainerType = Slice.class) VariableWidthBlock rightBlock,
+                @BlockIndex int rightPosition)
+        {
+            sliceBlockHits.incrementAndGet();
+            return left.equals(0, left.length(), rightBlock.getRawSlice(), rightBlock.getRawSliceOffset(rightPosition), rightBlock.getSliceLength(rightPosition));
+        }
+
+        @ScalarFunction("multi_choice_eq")
+        @LiteralParameters({"x", "y"})
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean equal(
+                @BlockPosition @SqlType(value = "varchar(x)", nativeContainerType = Slice.class) VariableWidthBlock leftBlock,
+                @BlockIndex int leftPosition,
+                @BlockPosition @SqlType(value = "varchar(y)", nativeContainerType = Slice.class) VariableWidthBlock rightBlock,
+                @BlockIndex int rightPosition)
+        {
+            blockBlockHits.incrementAndGet();
+            return leftBlock.getRawSlice().equals(
+                    leftBlock.getRawSliceOffset(leftPosition),
+                    leftBlock.getSliceLength(leftPosition),
+                    rightBlock.getRawSlice(),
+                    rightBlock.getRawSliceOffset(rightPosition),
+                    rightBlock.getSliceLength(rightPosition));
+        }
+    }
+
+    public static final class UnmatchedBlockPositionFunctionSet
+    {
+        private UnmatchedBlockPositionFunctionSet() {}
+
+        @ScalarFunction("only_block_position")
+        @SqlType(StandardTypes.BIGINT)
+        public static long onlyBlockPosition(
+                @BlockPosition @SqlType(value = StandardTypes.VARCHAR, nativeContainerType = Slice.class) VariableWidthBlock block,
+                @BlockIndex int position)
+        {
+            return block.getSliceLength(position);
+        }
+    }
+
+    public static final class StaticMethodReceiverFunctionSet
+    {
+        private StaticMethodReceiverFunctionSet() {}
+
+        @ScalarFunction("receiver_length")
+        @StaticMethod(StandardTypes.BIGINT)
+        @SqlType(StandardTypes.BIGINT)
+        public static long bigintReceiver(@SqlType(StandardTypes.VARCHAR) Slice value)
+        {
+            return value.length();
+        }
+
+        @ScalarFunction("receiver_length")
+        @StaticMethod(StandardTypes.VARCHAR)
+        @SqlType(StandardTypes.BIGINT)
+        public static long varcharReceiver(@SqlType(StandardTypes.VARCHAR) Slice value)
+        {
+            return value.length() + 1L;
+        }
+
+        @ScalarFunction("receiver_length")
+        @StaticMethod(StandardTypes.VARCHAR)
+        @SqlType(StandardTypes.BIGINT)
+        public static long varcharReceiver(
+                @BlockPosition @SqlType(value = StandardTypes.VARCHAR, nativeContainerType = Slice.class) VariableWidthBlock block,
+                @BlockIndex int position)
+        {
+            return block.getSliceLength(position) + 1L;
+        }
+    }
+
+    public static final class MissingNativeContainerTypeFunctionSet
+    {
+        private MissingNativeContainerTypeFunctionSet() {}
+
+        @ScalarFunction("missing_native_container")
+        @SqlType(StandardTypes.BIGINT)
+        public static long measure(@SqlType(StandardTypes.VARCHAR) Slice value)
+        {
+            return value.length();
+        }
+
+        @ScalarFunction("missing_native_container")
+        @SqlType(StandardTypes.BIGINT)
+        public static long measure(
+                @BlockPosition @SqlType(StandardTypes.VARCHAR) VariableWidthBlock block,
+                @BlockIndex int position)
+        {
+            return block.getSliceLength(position);
+        }
+    }
+
+    public static final class DuplicatePlainOverloadFunctionSet
+    {
+        private DuplicatePlainOverloadFunctionSet() {}
+
+        @ScalarFunction("dup_overload")
+        @SqlType(StandardTypes.BIGINT)
+        public static long first(@Name("a") @SqlType(StandardTypes.VARCHAR) Slice value)
+        {
+            return value.length();
+        }
+
+        @ScalarFunction("dup_overload")
+        @SqlType(StandardTypes.BIGINT)
+        public static long second(@Name("b") @SqlType(StandardTypes.VARCHAR) Slice value)
+        {
+            return value.length();
+        }
+
+        @ScalarFunction("dup_overload")
+        @SqlType(StandardTypes.BIGINT)
+        public static long blockOverload(
+                @BlockPosition @SqlType(value = StandardTypes.VARCHAR, nativeContainerType = Slice.class) VariableWidthBlock block,
+                @BlockIndex int position)
+        {
+            return block.getSliceLength(position);
+        }
+    }
+
+    @ScalarFunction("value_block_beats_generic_block")
+    public static final class ValueBlockAndGenericBlockScalar
+    {
+        private ValueBlockAndGenericBlockScalar() {}
+
+        // Method name sorts before zValueBlock so tie-breaking must come from choice ordering.
+        @SqlType(StandardTypes.BIGINT)
+        public static long aGenericBlock(
+                @BlockPosition @SqlType(value = StandardTypes.VARCHAR, nativeContainerType = Slice.class) Block block,
+                @BlockIndex int position)
+        {
+            return VARCHAR.getSlice(block, position).length();
+        }
+
+        @SqlType(StandardTypes.BIGINT)
+        public static long zValueBlock(
+                @BlockPosition @SqlType(value = StandardTypes.VARCHAR, nativeContainerType = Slice.class) VariableWidthBlock block,
+                @BlockIndex int position)
+        {
+            return block.getSliceLength(position);
+        }
+    }
+
+    public static final class MismatchedValueBlockFunctionSet
+    {
+        private MismatchedValueBlockFunctionSet() {}
+
+        @ScalarFunction("bad_block_type")
+        @SqlType(StandardTypes.BIGINT)
+        public static long badBlockType(@SqlType(StandardTypes.BIGINT) long value)
+        {
+            return value;
+        }
+
+        @ScalarFunction("bad_block_type")
+        @SqlType(StandardTypes.BIGINT)
+        public static long badBlockType(
+                @BlockPosition @SqlType(value = StandardTypes.BIGINT, nativeContainerType = long.class) IntArrayBlock block,
+                @BlockIndex int position)
+        {
+            return block.getInt(position);
+        }
+
+        @ScalarFunction("generic_slice_len")
+        @TypeParameter("T")
+        @SqlType(StandardTypes.BIGINT)
+        public static long genericSliceLength(@SqlType("T") Slice value)
+        {
+            return value.length();
+        }
+
+        @ScalarFunction("generic_slice_len")
+        @TypeParameter("T")
+        @TypeParameterSpecialization(name = "T", nativeContainerType = Slice.class)
+        @SqlType(StandardTypes.BIGINT)
+        public static long genericSliceLength(
+                @BlockPosition @SqlType(value = "T", nativeContainerType = Slice.class) VariableWidthBlock block,
+                @BlockIndex int position)
+        {
+            // Distinct sentinel (+100) to confirm VariableWidthBlock types hit the block choice
+            return block.getSliceLength(position) + 100L;
+        }
     }
 }

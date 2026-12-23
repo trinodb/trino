@@ -219,11 +219,14 @@ public final class SystemSessionProperties
     public static final String USE_EXACT_PARTITIONING = "use_exact_partitioning";
     public static final String USE_COST_BASED_PARTITIONING = "use_cost_based_partitioning";
     public static final String PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT = "push_filter_into_values_max_row_count";
+    public static final String EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT = "evaluate_unnest_over_values_max_row_count";
     public static final String FORCE_SPILLING_JOIN = "force_spilling_join";
+    public static final String JOIN_SHORT_CIRCUIT_ENABLED = "join_short_circuit_enabled";
     public static final String PAGE_PARTITIONING_BUFFER_POOL_SIZE = "page_partitioning_buffer_pool_size";
     public static final String IDLE_WRITER_MIN_DATA_SIZE_THRESHOLD = "idle_writer_min_data_size_threshold";
     public static final String CLOSE_IDLE_WRITERS_TRIGGER_DURATION = "close_idle_writers_trigger_duration";
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
+    public static final String COLUMNAR_PROJECTION_ENABLED = "columnar_projection_enabled";
     public static final String ADAPTIVE_FILTER_REORDERING_ENABLED = "adaptive_filter_reordering_enabled";
     public static final String SPOOLING_ENABLED = "spooling_enabled";
     public static final String DEBUG_ADAPTIVE_PLANNER = "debug_adaptive_planner";
@@ -279,7 +282,7 @@ public final class SystemSessionProperties
                         "Scales the strength of independence assumption for selectivity estimates of multi-clause joins",
                         DOUBLE,
                         Double.class,
-                        optimizerConfig.getJoinMultiClauseIndependenceFactor(),
+                        optimizerConfig.getJoinMultiClauseIndependenceFactor().toDouble(),
                         false,
                         value -> validateDoubleRange(value, JOIN_MULTI_CLAUSE_INDEPENDENCE_FACTOR, 0.0, 1.0),
                         value -> value),
@@ -473,7 +476,7 @@ public final class SystemSessionProperties
                 doubleProperty(
                         TABLE_SCAN_NODE_PARTITIONING_MIN_BUCKET_TO_TASK_RATIO,
                         "Min table scan bucket to task ratio for which plan will be adopted to node pre-partitioned tables",
-                        optimizerConfig.getTableScanNodePartitioningMinBucketToTaskRatio(),
+                        optimizerConfig.getTableScanNodePartitioningMinBucketToTaskRatio().toDouble(),
                         false),
                 enumProperty(
                         JOIN_REORDERING_STRATEGY,
@@ -667,7 +670,7 @@ public final class SystemSessionProperties
                         "Scales the strength of independence assumption for selectivity estimates of the conjunction of multiple filters",
                         DOUBLE,
                         Double.class,
-                        optimizerConfig.getFilterConjunctionIndependenceFactor(),
+                        optimizerConfig.getFilterConjunctionIndependenceFactor().toDouble(),
                         false,
                         value -> validateDoubleRange(value, FILTER_CONJUNCTION_INDEPENDENCE_FACTOR, 0.0, 1.0),
                         value -> value),
@@ -710,7 +713,7 @@ public final class SystemSessionProperties
                 doubleProperty(
                         DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD,
                         "Avoid using dynamic row filters when fraction of rows selected is above threshold",
-                        dynamicFilterConfig.getDynamicRowFilterSelectivityThreshold(),
+                        dynamicFilterConfig.getDynamicRowFilterSelectivityThreshold().toDouble(),
                         value -> {
                             if (value < 0 || value > 1) {
                                 throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be in the range [0, 1]: %s", DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, value));
@@ -936,12 +939,12 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_HASH_DISTRIBUTION_COMPUTE_TASK_TO_NODE_MIN_RATIO,
                         "Minimal ratio of tasks count vs cluster nodes count for hash distributed compute stage in fault-tolerant execution",
-                        queryManagerConfig.getFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio(),
+                        queryManagerConfig.getFaultTolerantExecutionHashDistributionComputeTasksToNodesMinRatio().toDouble(),
                         true),
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_HASH_DISTRIBUTION_WRITE_TASK_TO_NODE_MIN_RATIO,
                         "Minimal ratio of tasks count vs cluster nodes count for hash distributed writer stage in fault-tolerant execution",
-                        queryManagerConfig.getFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio(),
+                        queryManagerConfig.getFaultTolerantExecutionHashDistributionWriteTasksToNodesMinRatio().toDouble(),
                         true),
                 dataSizeProperty(
                         FAULT_TOLERANT_EXECUTION_STANDARD_SPLIT_SIZE,
@@ -971,7 +974,7 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_TASK_MEMORY_ESTIMATION_QUANTILE,
                         "What quantile of memory usage of completed tasks to look at when estimating memory usage for upcoming tasks",
-                        memoryManagerConfig.getFaultTolerantExecutionTaskMemoryEstimationQuantile(),
+                        memoryManagerConfig.getFaultTolerantExecutionTaskMemoryEstimationQuantile().toDouble(),
                         value -> validateDoubleRange(value, FAULT_TOLERANT_EXECUTION_TASK_MEMORY_ESTIMATION_QUANTILE, 0.0, 1.0),
                         true),
                 integerProperty(
@@ -1011,7 +1014,8 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_MIN_SOURCE_STAGE_PROGRESS,
                         "Minimal progress of source stage to consider scheduling of parent stage",
-                        queryManagerConfig.getFaultTolerantExecutionMinSourceStageProgress(),
+                        queryManagerConfig.getFaultTolerantExecutionMinSourceStageProgress().toDouble(),
+                        value -> validateDoubleRange(value, FAULT_TOLERANT_EXECUTION_MIN_SOURCE_STAGE_PROGRESS, 0.0, 1.0),
                         true),
                 booleanProperty(
                         FAULT_TOLERANT_EXECUTION_SMALL_STAGE_ESTIMATION_ENABLED,
@@ -1058,12 +1062,12 @@ public final class SystemSessionProperties
                 doubleProperty(
                         FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO,
                         "The ratio of difference in estimated size of right and left side of join to consider reordering",
-                        queryManagerConfig.getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio(),
+                        queryManagerConfig.getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio().toDouble(),
                         value -> {
                             if (value < 1.0) {
                                 throw new TrinoException(
                                         INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER, value));
+                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO, value));
                             }
                         },
                         true),
@@ -1080,7 +1084,8 @@ public final class SystemSessionProperties
                 doubleProperty(
                         ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD,
                         "Ratio between aggregation output and input rows above which partial aggregation might be adaptively turned off",
-                        optimizerConfig.getAdaptivePartialAggregationUniqueRowsRatioThreshold(),
+                        optimizerConfig.getAdaptivePartialAggregationUniqueRowsRatioThreshold().toDouble(),
+                        value -> validateDoubleRange(value, ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD, 0.0, 1.0),
                         false),
                 booleanProperty(
                         REMOTE_TASK_ADAPTIVE_UPDATE_REQUEST_SIZE_ENABLED,
@@ -1134,15 +1139,30 @@ public final class SystemSessionProperties
                         "Maximum number of rows in values for which filter is pushed down into values",
                         optimizerConfig.getPushFilterIntoValuesMaxRowCount(),
                         false),
+                integerProperty(
+                        EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT,
+                        "Maximum number of rows produced by replacing unnest of constant arrays and maps with values",
+                        optimizerConfig.getEvaluateUnnestOverValuesMaxRowCount(),
+                        false),
                 booleanProperty(
                         FORCE_SPILLING_JOIN,
                         "Force the usage of spliing join operator in favor of the non-spilling one, even if spill is not enabled",
                         featuresConfig.isForceSpillingJoin(),
                         false),
                 booleanProperty(
+                        JOIN_SHORT_CIRCUIT_ENABLED,
+                        "Stop reading one side of a join once the other side turns out to be empty",
+                        featuresConfig.isJoinShortCircuitEnabled(),
+                        true),
+                booleanProperty(
                         COLUMNAR_FILTER_EVALUATION_ENABLED,
                         "Enables columnar evaluation of filters",
                         featuresConfig.isColumnarFilterEvaluationEnabled(),
+                        false),
+                booleanProperty(
+                        COLUMNAR_PROJECTION_ENABLED,
+                        "Enables columnar evaluation of projections",
+                        featuresConfig.isColumnarProjectionEnabled(),
                         false),
                 booleanProperty(
                         ADAPTIVE_FILTER_REORDERING_ENABLED,
@@ -1525,13 +1545,6 @@ public final class SystemSessionProperties
 
     public static boolean isDistributedSortEnabled(Session session)
     {
-        if (getRetryPolicy(session) == RetryPolicy.TASK) {
-            // distributed sort requires all stages of the query to run concurrently, which
-            // task-level retries do not guarantee (stages may run independently). Query-level
-            // retries re-run the whole query with pipelined execution, so they are compatible.
-            return false;
-        }
-
         return session.getSystemProperty(DISTRIBUTED_SORT, Boolean.class);
     }
 
@@ -2060,9 +2073,19 @@ public final class SystemSessionProperties
         return session.getSystemProperty(PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT, Integer.class);
     }
 
+    public static int getEvaluateUnnestOverValuesMaxRowCount(Session session)
+    {
+        return session.getSystemProperty(EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT, Integer.class);
+    }
+
     public static boolean isForceSpillingOperator(Session session)
     {
         return session.getSystemProperty(FORCE_SPILLING_JOIN, Boolean.class);
+    }
+
+    public static boolean isJoinShortCircuitEnabled(Session session)
+    {
+        return session.getSystemProperty(JOIN_SHORT_CIRCUIT_ENABLED, Boolean.class);
     }
 
     public static int getPagePartitioningBufferPoolSize(Session session)
@@ -2083,6 +2106,11 @@ public final class SystemSessionProperties
     public static boolean isColumnarFilterEvaluationEnabled(Session session)
     {
         return session.getSystemProperty(COLUMNAR_FILTER_EVALUATION_ENABLED, Boolean.class);
+    }
+
+    public static boolean isColumnarProjectionEnabled(Session session)
+    {
+        return session.getSystemProperty(COLUMNAR_PROJECTION_ENABLED, Boolean.class);
     }
 
     public static boolean isAdaptiveFilterReorderingEnabled(Session session)

@@ -15,11 +15,9 @@ package io.trino.plugin.bigquery;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.testing.QueryRunner;
-import org.junit.jupiter.api.parallel.Execution;
+import io.trino.testing.services.junit.SequentialMethods;
 
-import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
-
-@Execution(SAME_THREAD) // run single-threaded to avoid interference with other tests
+@SequentialMethods // run methods sequentially to avoid interference between tests
 final class TestBigQueryCaseInsensitiveMappingWithCache
         extends BaseBigQueryCaseInsensitiveMapping
 {

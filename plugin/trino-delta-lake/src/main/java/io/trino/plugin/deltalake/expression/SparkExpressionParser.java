@@ -26,6 +26,7 @@ import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.atn.PredictionMode;
 import org.antlr.v4.runtime.misc.ParseCancellationException;
 
+import java.util.Set;
 import java.util.function.Function;
 
 import static java.util.Objects.requireNonNullElse;
@@ -47,6 +48,12 @@ public final class SparkExpressionParser
     {
         SparkExpression expression = createExpression(sparkExpression);
         return SparkExpressionConverter.toTrinoExpression(expression);
+    }
+
+    public static Set<String> getReferencedColumnNames(String sparkExpression)
+    {
+        SparkExpression expression = createExpression(sparkExpression);
+        return SparkExpressionConverter.getReferencedColumnNames(expression);
     }
 
     @VisibleForTesting

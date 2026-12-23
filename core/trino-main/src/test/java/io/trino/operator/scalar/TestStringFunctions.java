@@ -17,22 +17,38 @@ import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.function.Description;
 import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.SqlVarbinary;
 import io.trino.spi.type.StandardTypes;
+import io.trino.sql.gen.ColumnarProjectionAssertions;
+import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.query.QueryAssertions;
+import io.trino.type.CodePointsType;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+import java.util.function.IntFunction;
+import java.util.function.IntPredicate;
+
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.TOO_MANY_ARGUMENTS;
@@ -40,9 +56,15 @@ import static io.trino.spi.StandardErrorCode.TYPE_NOT_FOUND;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.sliceBlock;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static java.util.Collections.nCopies;
@@ -55,6 +77,11 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestStringFunctions
 {
     private QueryAssertions assertions;
+
+    private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(new TestingFunctionResolution());
+    private static final int POSITION_COUNT = 40;
+    // positions with invalid arguments for the functions that can fail
+    private static final IntPredicate INVALID = position -> position % 3 == 1;
 
     @BeforeAll
     public void init()
@@ -490,57 +517,112 @@ public class TestStringFunctions
     public void testOverlay()
     {
         // canonical SQL example
-        assertThat(assertions.expression("OVERLAY('Txxxxas' PLACING 'hom' FROM 2 FOR 4)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'Txxxxas'")
+                .binding("replacement", "'hom'")
+                .binding("start", "BIGINT '2'")
+                .binding("length", "BIGINT '4'"))
                 .hasType(createVarcharType(10))
                 .isEqualTo("Thomas");
 
         // FOR defaults to the length of the replacement
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'"))
                 .hasType(createVarcharType(8))
                 .isEqualTo("abXYef");
 
         // FOR 0 inserts without removing
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR 0)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "BIGINT '0'"))
                 .isEqualTo("abXYcdef");
 
         // a negative FOR removes nothing and inserts at start, like FOR 0 (matches PostgreSQL; the standard does not error here)
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR -2)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "BIGINT '-2'"))
                 .isEqualTo("abXYcdef");
 
         // FOR longer than the remaining string truncates the tail
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR 100)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "BIGINT '100'"))
                 .isEqualTo("abXY");
 
         // a start position below 1 is a substring error per the SQL standard, not a clamped value
-        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 0 FOR 2)")::evaluate)
+        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '0'")
+                .binding("length", "BIGINT '2'")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
-        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM -1)")::evaluate)
+        assertTrinoExceptionThrownBy(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '-1'")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
 
         // start at 1 replaces from the beginning
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XYZ' FROM 1 FOR 2)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XYZ'")
+                .binding("start", "BIGINT '1'")
+                .binding("length", "BIGINT '2'"))
                 .isEqualTo("XYZcdef");
 
         // start past the end appends
-        assertThat(assertions.expression("OVERLAY('abc' PLACING 'XY' FROM 10 FOR 2)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abc'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '10'")
+                .binding("length", "BIGINT '2'"))
                 .isEqualTo("abcXY");
 
         // empty replacement is a deletion
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING '' FROM 2 FOR 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "''")
+                .binding("start", "BIGINT '2'")
+                .binding("length", "BIGINT '3'"))
                 .isEqualTo("aef");
 
         // multi-byte code points are handled per code point, not per byte
-        assertThat(assertions.expression("OVERLAY('\u00E4\u00F6\u00FC' PLACING 'X' FROM 2 FOR 1)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'\u00E4\u00F6\u00FC'")
+                .binding("replacement", "'X'")
+                .binding("start", "BIGINT '2'")
+                .binding("length", "BIGINT '1'"))
                 .isEqualTo("\u00E4X\u00FC");
 
         // any null argument propagates to a null result (RETURNS NULL ON NULL INPUT)
-        assertThat(assertions.expression("OVERLAY(CAST(NULL AS varchar) PLACING 'XY' FROM 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "CAST(NULL AS varchar)")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'"))
                 .isNull();
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING CAST(NULL AS varchar) FROM 3)"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "CAST(NULL AS varchar)")
+                .binding("start", "BIGINT '3'"))
                 .isNull();
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM CAST(NULL AS bigint))"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "CAST(NULL AS bigint)"))
                 .isNull();
-        assertThat(assertions.expression("OVERLAY('abcdef' PLACING 'XY' FROM 3 FOR CAST(NULL AS bigint))"))
+        assertThat(assertions.expression("OVERLAY(input PLACING replacement FROM start FOR length)")
+                .binding("input", "'abcdef'")
+                .binding("replacement", "'XY'")
+                .binding("start", "BIGINT '3'")
+                .binding("length", "CAST(NULL AS bigint)"))
                 .isNull();
     }
 
@@ -1568,6 +1650,12 @@ public class TestStringFunctions
         assertThat(assertions.function("split_part", "'abc'", "''", "99"))
                 .isNull(createVarcharType(3));
 
+        assertThat(assertions.function("split_part", "'abc'", "''", "BIGINT '2147483648'"))
+                .isNull(createVarcharType(3));
+
+        assertThat(assertions.function("split_part", "'abc'", "''", "BIGINT '9223372036854775807'"))
+                .isNull(createVarcharType(3));
+
         assertThat(assertions.function("split_part", "'abc'", "'abcd'", "1"))
                 .hasType(createVarcharType(3))
                 .isEqualTo("abc");
@@ -2547,6 +2635,10 @@ public class TestStringFunctions
                 .hasType(VARCHAR)
                 .isEqualTo("X#");
 
+        assertThat(assertions.function("from_utf8", "from_hex('58BF')", "0"))
+                .hasType(VARCHAR)
+                .isEqualTo("X\u0000");
+
         assertThat(assertions.function("from_utf8", "from_hex('58BF')", "''"))
                 .hasType(VARCHAR)
                 .isEqualTo("X");
@@ -2562,6 +2654,22 @@ public class TestStringFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("from_utf8", "to_utf8(cast('hello' as char(10)))", "1114112")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "to_utf8('hello')", "-1")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "from_hex('58BF')", "-1")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "from_hex('58BF')", "BIGINT '-4294967231'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_utf8", "from_hex('58BF')", "BIGINT '-9223372036854775808'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Invalid replacement character");
     }
 
     @Test
@@ -2671,6 +2779,25 @@ public class TestStringFunctions
         assertThat(assertions.function("translate", "'abcd'", "'aac'", "'zq'"))
                 .hasType(VARCHAR)
                 .isEqualTo("zbd");
+
+        assertThat(assertions.function("translate", "'abcd'", "'cac'", "'zq'"))
+                .hasType(VARCHAR)
+                .isEqualTo("qbzd");
+
+        assertThat(assertions.function("translate", "'aaa'", "'a'", "''"))
+                .hasType(VARCHAR)
+                .isEqualTo("");
+
+        // the source is a part of a larger string
+        assertThat(assertions.expression("translate(substr(a, 3), 'ab', 'z')")
+                .binding("a", "'xxabcd'"))
+                .hasType(VARCHAR)
+                .isEqualTo("zcd");
+
+        // ASCII from and to strings, and a source that is not ASCII
+        assertThat(assertions.function("translate", "'São Paulo'", "'aS'", "'Ax'"))
+                .hasType(VARCHAR)
+                .isEqualTo("xão PAulo");
     }
 
     @Test
@@ -2729,5 +2856,610 @@ public class TestStringFunctions
         assertThat(assertions.function("soundex", "'x123'"))
                 .hasType(createVarcharType(4))
                 .isEqualTo("X000");
+    }
+
+    @Test
+    public void testColumnarConcat()
+    {
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice(" - ")), new Reference(VARCHAR, "other")),
+                new Input("input", VARCHAR, varcharBlock(position -> position % 7 == 3)),
+                new Input("other", VARCHAR, varcharBlock(position -> position % 5 == 1)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat", new Reference(VARBINARY, "input"), new Reference(VARBINARY, "other")),
+                new Input("input", VARBINARY, varcharBlock(_ -> false)),
+                new Input("other", VARBINARY, varcharBlock(position -> position % 5 == 1)));
+        // the values are read through a region, and through a dictionary whose ids start past its first id
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function(
+                        "concat",
+                        new Constant(VARCHAR, utf8Slice("<")),
+                        new Reference(VARCHAR, "input"),
+                        new Reference(VARCHAR, "other"),
+                        new Constant(VARCHAR, utf8Slice(">"))),
+                new Input("input", VARCHAR, region(VARCHAR, varcharBlock(position -> position % 7 == 3))),
+                new Input("other", VARCHAR, dictionaryOverRegion(VARCHAR, varcharBlock(position -> position % 5 == 1))));
+        // a null constant makes every result null
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat", new Reference(VARCHAR, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR, varcharBlock(position -> position % 7 == 3)));
+        // concat fails when the result is too large
+        String large = "x".repeat(600_000);
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("concat", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "other")),
+                INVALID,
+                new Input("input", VARCHAR, varcharBlock(_ -> false, position -> INVALID.test(position) ? large : "value-" + position)),
+                new Input("other", VARCHAR, varcharBlock(_ -> false, position -> INVALID.test(position) ? large : "other-" + position)));
+    }
+
+    private static Block varcharBlock(IntPredicate isNull)
+    {
+        // every fourth value is empty
+        return varcharBlock(isNull, position -> position % 4 == 0 ? "" : "value-" + position);
+    }
+
+    private static Block varcharBlock(IntPredicate isNull, IntFunction<String> value)
+    {
+        return ColumnarProjectionAssertions.varcharBlock(POSITION_COUNT, isNull, value);
+    }
+
+    @Test
+    public void testColumnarSubstring()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 3) {
+            case 0 -> "Żółw-value-" + position;
+            case 1 -> "";
+            default -> "value-" + position;
+        });
+        for (Block values : ImmutableList.of(input, region(VARCHAR, input), unicodeBlock())) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, 3L)),
+                    new Input("input", VARCHAR, values));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("substring", new Reference(VARCHAR, "input"), new Constant(BIGINT, -4L), new Constant(BIGINT, 2L)),
+                    new Input("input", VARCHAR, values));
+        }
+        // null constant arguments make every result null
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, null)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, 1L), new Constant(BIGINT, null)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Reference(BIGINT, "start"), new Reference(BIGINT, "length")),
+                new Input("input", VARCHAR, input),
+                new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 2, position -> (position % 9) - 4)),
+                new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 7, position -> (position % 5) - 1)));
+        // Trailing stray UTF-8 continuation byte after an ASCII prefix must match scalar offsetOfCodePoint
+        Block trailingContinuation = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, _ -> Slices.wrappedBuffer((byte) 0x61, (byte) 0x62, (byte) 0x80));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("substr", new Reference(VARCHAR, "input"), new Constant(BIGINT, 1L), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, trailingContinuation));
+    }
+
+    @Test
+    public void testColumnarSubstringOfLargeRun()
+    {
+        // the lengths of the selected values add up to more than the largest array, while every substring is empty
+        int positionCount = 2048;
+        Slice value = utf8Slice("a".repeat(1 << 20));
+        Block input = RunLengthEncodedBlock.create(VARCHAR, value, positionCount);
+        Block start = RunLengthEncodedBlock.create(BIGINT, 1L, positionCount);
+        Block length = RunLengthEncodedBlock.create(BIGINT, 0L, positionCount);
+
+        Block result = SubstringBlockProjection.project(SelectedPositions.positionsRange(0, positionCount), input, start, length);
+
+        assertThat(result.getPositionCount()).isEqualTo(positionCount);
+        for (int position = 0; position < positionCount; position++) {
+            assertThat(VARCHAR.getSlice(result, position).length()).isEqualTo(0);
+        }
+    }
+
+    private static Block unicodeBlock()
+    {
+        // the Deseret letters are supplementary code points, and the bytes are not valid UTF-8
+        return sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> switch (position % 3) {
+            case 0 -> utf8Slice("\uD801\uDC28\uD801\uDC00-Ab-" + position);
+            case 1 -> Slices.wrappedBuffer((byte) 'A', (byte) 0xFF, (byte) ' ', (byte) 'b', (byte) 0xC3);
+            default -> utf8Slice(" Ascii-" + position + " ");
+        });
+    }
+
+    @Test
+    public void testColumnarCaseConversion()
+    {
+        List<Block> inputs = ImmutableList.of(
+                varcharBlock(position -> position % 7 == 3, position -> position % 3 == 0 ? "lower-" + position : "Mixed-Case-" + position),
+                varcharBlock(position -> position % 7 == 3, position -> "lower-" + position),
+                varcharBlock(position -> position % 7 == 3, position -> "UPPER-" + position),
+                varcharBlock(_ -> false, position -> switch (position % 4) {
+                    case 0 -> "Żółw-Ab-" + position;
+                    // the case of the Kelvin sign, the dotless i, and the long s converts to an ASCII letter
+                    case 1 -> "\u212A\u0131\u017F-Ab-" + position;
+                    default -> "ascii-Ab-" + position;
+                }),
+                // the first value that is not ASCII follows values with letters to convert
+                varcharBlock(position -> position % 7 == 3, position -> position == 25 ? "Żółw-Ab" : "Ascii-Ab-" + position),
+                region(VARCHAR, varcharBlock(position -> position % 7 == 3, position -> position % 3 == 0 ? "Żółw-Ab-" + position : "Ascii-Ab-" + position)),
+                unicodeBlock());
+        for (String function : ImmutableList.of("lower", "upper")) {
+            for (Block input : inputs) {
+                COLUMNAR.assertEquivalent(
+                        COLUMNAR.function(function, new Reference(VARCHAR, "input")),
+                        new Input("input", VARCHAR, input));
+            }
+        }
+    }
+
+    @Test
+    public void testColumnarCaseConversionOfLargeRun()
+    {
+        // U+212A (Kelvin sign, 3 UTF-8 bytes) lowercases to 'k' (1 byte), so the result shrinks below half the initial buffer
+        Slice value = utf8Slice("\u212A".repeat(250_000));
+        Block input = RunLengthEncodedBlock.create(VARCHAR, value, 2);
+
+        Block result = CaseConversionBlockProjection.toLowerCase(SelectedPositions.positionsRange(0, 2), input);
+        assertThat(result.getPositionCount()).isEqualTo(2);
+        assertThat(VARCHAR.getSlice(result, 0).length()).isEqualTo(250_000);
+        assertThat(VARCHAR.getSlice(result, 1).length()).isEqualTo(250_000);
+        assertThat(result.getRetainedSizeInBytes()).isLessThan(value.length());
+    }
+
+    @Test
+    public void testColumnarTrim()
+    {
+        List<Block> inputs = ImmutableList.of(
+                varcharBlock(position -> position % 7 == 3, position -> switch (position % 5) {
+                    case 0 -> "  value-" + position + " ";
+                    case 1 -> "";
+                    case 2 -> "   ";
+                    // an em space is whitespace that is not ASCII
+                    case 3 -> "\u2003value-" + position + "\u2003";
+                    default -> "value-" + position;
+                }),
+                varcharBlock(position -> position % 7 == 3, position -> "value-" + position),
+                region(VARCHAR, varcharBlock(position -> position % 7 == 3, position -> position % 2 == 0 ? " value-" + position + " " : "value-" + position)),
+                unicodeBlock());
+        for (String function : ImmutableList.of("trim", "ltrim", "rtrim")) {
+            for (Block input : inputs) {
+                COLUMNAR.assertEquivalent(
+                        COLUMNAR.function(function, new Reference(VARCHAR, "input")),
+                        new Input("input", VARCHAR, input));
+            }
+        }
+    }
+
+    @Test
+    public void testColumnarSplitPart()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "a,b,c-" + position;
+            case 1 -> "";
+            case 2 -> "Żółw,," + position;
+            default -> "no delimiter " + position;
+        });
+        for (long index : new long[] {1, 2, 3}) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("split_part", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice(",")), new Constant(BIGINT, index)),
+                    new Input("input", VARCHAR, input));
+        }
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split_part", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice(",")), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+        // a null constant makes every result null
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split_part", new Reference(VARCHAR, "input"), new Constant(VARCHAR, null), new Constant(BIGINT, 1L)),
+                new Input("input", VARCHAR, input));
+        // an empty delimiter splits every character
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split_part", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("")), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, input));
+        // split_part fails for an index that is not positive
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("split_part", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "delimiter"), new Reference(BIGINT, "index")),
+                INVALID,
+                new Input("input", VARCHAR, input),
+                new Input("delimiter", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> position % 2 == 0 ? "," : "-")),
+                new Input("index", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> INVALID.test(position) ? (position % 2) - 1 : (position % 3) + 1)));
+    }
+
+    @Test
+    public void testColumnarReplace()
+    {
+        // the search string matches at the end of a value, in adjacent matches, and as the whole value
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 6) {
+            case 0 -> "a-b-c-" + position;
+            case 1 -> "";
+            case 2 -> "Żółw-" + position;
+            case 3 -> "--" + position + "--";
+            case 4 -> "-";
+            default -> "no match " + position;
+        });
+        // the values of the second input do not contain the search string, so replace returns its input
+        for (Block values : ImmutableList.of(input, varcharBlock(position -> position % 7 == 3, position -> "value " + position))) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("-"))),
+                    new Input("input", VARCHAR, values));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("-")), new Constant(VARCHAR, utf8Slice("_+_"))),
+                    new Input("input", VARCHAR, values));
+        }
+        // an empty search string inserts the replacement around every character
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("")), new Constant(VARCHAR, utf8Slice("."))),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "search"), new Reference(VARCHAR, "replacement")),
+                new Input("input", VARCHAR, input),
+                new Input("search", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> switch (position % 3) {
+                    case 0 -> "-";
+                    case 1 -> "ół";
+                    default -> "w";
+                })),
+                new Input("replacement", VARCHAR, varcharBlock(position -> position % 13 == 6, position -> "<" + position + ">")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("-")), new Constant(VARCHAR, utf8Slice("+"))),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+        // a null constant makes every result null
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("-")), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR, input));
+    }
+
+    @Test
+    public void testColumnarReplaceOfLargeRun()
+    {
+        // the lengths of the selected values add up to more than the largest array, while every result is empty
+        int positionCount = 2048;
+        Slice value = utf8Slice("a".repeat(1 << 20));
+        Block input = RunLengthEncodedBlock.create(VARCHAR, value, positionCount);
+        Block searches = DictionaryBlock.create(positionCount, writeNativeValue(VARCHAR, value), new int[positionCount]);
+
+        Block result = ReplaceBlockProjection.project(SelectedPositions.positionsRange(0, positionCount), input, searches, null);
+
+        assertThat(result.getPositionCount()).isEqualTo(positionCount);
+        for (int position = 0; position < positionCount; position++) {
+            assertThat(VARCHAR.getSlice(result, position).length()).isEqualTo(0);
+        }
+        // the result does not retain a buffer of the size of the input
+        assertThat(result.getRetainedSizeInBytes()).isLessThan(value.length());
+    }
+
+    @Test
+    public void testColumnarToUtf8()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> position % 5 == 0 ? "Żółw-" + position : "value-" + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_utf8", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("to_utf8", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+
+        assertThat(assertions.function("to_utf8", "'hello'"))
+                .hasType(VARBINARY)
+                .isEqualTo(new SqlVarbinary(utf8Slice("hello").getBytes()));
+        assertThat(assertions.function("to_utf8", "'Żółw'"))
+                .hasType(VARBINARY)
+                .isEqualTo(new SqlVarbinary(utf8Slice("Żółw").getBytes()));
+        assertThat(assertions.function("to_utf8", "''"))
+                .hasType(VARBINARY)
+                .isEqualTo(new SqlVarbinary(new byte[0]));
+        assertThat(assertions.function("to_utf8", "CAST(NULL AS varchar)"))
+                .isNull(VARBINARY);
+    }
+
+    @Test
+    public void testColumnarFromUtf8()
+    {
+        Block ascii = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> utf8Slice("ascii-value-" + position));
+        Block mixed = sliceBlock(POSITION_COUNT, position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> utf8Slice("ascii-" + position);
+            case 1 -> utf8Slice("Żółw-" + position);
+            case 2 -> Slices.wrappedBuffer((byte) 'a', (byte) 0xFF, (byte) 'b', (byte) 0xC3);
+            default -> Slices.EMPTY_SLICE;
+        });
+        for (Block input : ImmutableList.of(ascii, mixed, region(VARBINARY, mixed))) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input")),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(VARCHAR, utf8Slice("?"))),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(VARCHAR, utf8Slice(""))),
+                    new Input("input", VARBINARY, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(BIGINT, (long) '#')),
+                    new Input("input", VARBINARY, input));
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Reference(VARCHAR, "replacement")),
+                INVALID,
+                new Input("input", VARBINARY, mixed),
+                new Input("replacement", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> INVALID.test(position) ? "ab" : "?")));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Reference(BIGINT, "replacement")),
+                INVALID,
+                new Input("input", VARBINARY, mixed),
+                new Input("replacement", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> INVALID.test(position) ? 0xD800L : (long) '?')));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("from_utf8", new Reference(VARBINARY, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARBINARY, mixed));
+    }
+
+    @Test
+    public void testColumnarNormalize()
+    {
+        Block ascii = varcharBlock(position -> position % 7 == 3, position -> "ascii-value-" + position);
+        Block mixed = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "ascii-" + position;
+            case 1 -> "e\u0301-" + position;
+            case 2 -> "\u00e9-" + position;
+            default -> "";
+        });
+        for (Block input : ImmutableList.of(ascii, mixed, region(VARCHAR, mixed))) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("NFC"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("NFD"))),
+                    new Input("input", VARCHAR, input));
+        }
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "form")),
+                INVALID,
+                new Input("input", VARCHAR, mixed),
+                new Input("form", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> INVALID.test(position) ? "BAD" : position % 2 == 0 ? "NFC" : "NFD")));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("normalize", new Reference(VARCHAR, "input"), new Constant(VARCHAR, null)),
+                new Input("input", VARCHAR, mixed));
+    }
+
+    @Test
+    public void testColumnarLength()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "ascii-value-" + position;
+            case 1 -> "Żółw-" + position;
+            case 2 -> "";
+            default -> "😀-" + position;
+        });
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("length", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+    }
+
+    @Test
+    public void testColumnarTranslate()
+    {
+        Block ascii = varcharBlock(position -> position % 7 == 3, position -> "abc-def-" + position);
+        Block mixed = varcharBlock(position -> position % 7 == 3, position -> position % 3 == 0 ? "Żółw-abc-" + position : "xyz-abc-" + position);
+        for (Block input : ImmutableList.of(ascii, mixed, region(VARCHAR, mixed))) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("ab-")), new Constant(VARCHAR, utf8Slice("XY"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("a")), new Constant(VARCHAR, utf8Slice("ą"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("a")), new Constant(VARCHAR, utf8Slice("😀"))),
+                    new Input("input", VARCHAR, input));
+        }
+        // no characters match: returns input without copying
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("ZQ")), new Constant(VARCHAR, utf8Slice("12"))),
+                new Input("input", VARCHAR, ascii));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("translate", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "from"), new Reference(VARCHAR, "to")),
+                new Input("input", VARCHAR, mixed),
+                new Input("from", VARCHAR, varcharBlock(position -> position % 11 == 5, _ -> "ab")),
+                new Input("to", VARCHAR, varcharBlock(position -> position % 13 == 6, _ -> "1")));
+    }
+
+    @Test
+    public void testColumnarSplit()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> "a,b,c," + position;
+            case 1 -> "no-delim-" + position;
+            case 2 -> "";
+            case 3 -> "a::b::c::" + position;
+            default -> ",,";
+        });
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("::")), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice(","))),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function("split", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "delimiter"), new Reference(BIGINT, "limit")),
+                INVALID,
+                new Input("input", VARCHAR, input),
+                new Input("delimiter", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> INVALID.test(position) && position % 2 == 0 ? "" : ",")),
+                new Input("limit", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> INVALID.test(position) && position % 2 == 1 ? 0L : (position % 3) + 1)));
+    }
+
+    @Test
+    public void testColumnarConcatWs()
+    {
+        Block first = varcharBlock(position -> position % 7 == 3, position -> "first-" + position);
+        Block second = varcharBlock(position -> position % 5 == 2, position -> "second-" + position);
+        Block separator = varcharBlock(position -> position % 11 == 4, position -> position % 2 == 0 ? "," : "::");
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Constant(VARCHAR, utf8Slice(",")), new Reference(VARCHAR, "first"), new Reference(VARCHAR, "second")),
+                new Input("first", VARCHAR, first),
+                new Input("second", VARCHAR, second));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Reference(VARCHAR, "separator"), new Reference(VARCHAR, "first"), new Constant(VARCHAR, null), new Reference(VARCHAR, "second")),
+                new Input("separator", VARCHAR, separator),
+                new Input("first", VARCHAR, region(VARCHAR, first)),
+                new Input("second", VARCHAR, second));
+
+        var arrayType = new ArrayType(VARCHAR);
+        var arrayBuilder = arrayType.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (position % 7 == 3) {
+                arrayBuilder.appendNull();
+                continue;
+            }
+            int value = position;
+            arrayBuilder.buildEntry(elements -> {
+                for (int i = 0; i < value % 4; i++) {
+                    if (i == 1) {
+                        elements.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(elements, "e-" + value + "-" + i);
+                    }
+                }
+            });
+        }
+        Block arrays = arrayBuilder.build();
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Constant(VARCHAR, utf8Slice("-")), new Reference(arrayType, "arrays")),
+                new Input("arrays", arrayType, arrays));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("concat_ws", new Reference(VARCHAR, "separator"), new Reference(arrayType, "arrays")),
+                new Input("separator", VARCHAR, separator),
+                new Input("arrays", arrayType, region(arrayType, arrays)));
+    }
+
+    @Test
+    public void testColumnarTwoArgTrim()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "##value-" + position + "##";
+            case 1 -> "xxŻółw-" + position + "xx";
+            case 2 -> "clean-" + position;
+            default -> "###";
+        });
+        Constant chars = new Constant(CodePointsType.CODE_POINTS, StringFunctions.castVarcharToCodePoints(utf8Slice("#x")));
+        Constant multibyteChars = new Constant(CodePointsType.CODE_POINTS, StringFunctions.castVarcharToCodePoints(utf8Slice("#Żx")));
+        Constant noMatch = new Constant(CodePointsType.CODE_POINTS, StringFunctions.castVarcharToCodePoints(utf8Slice("!")));
+        var boundedVarchar = createVarcharType(30);
+        for (String function : ImmutableList.of("trim", "ltrim", "rtrim")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), chars),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), multibyteChars),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(boundedVarchar, "input"), chars),
+                    new Input("input", boundedVarchar, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), noMatch),
+                    new Input("input", VARCHAR, region(VARCHAR, input)));
+        }
+
+        // Literal character set constant-folds to CodePoints so QueryAssertions exercises the columnar path
+        assertThat(assertions.expression("trim(input, '#')").binding("input", "'##hello##'"))
+                .isEqualTo("hello");
+        assertThat(assertions.expression("trim(input, 'Żx')").binding("input", "'ŻxŻhelloŻx'"))
+                .isEqualTo("hello");
+        assertThat(assertions.expression("trim(input, '!')").binding("input", "'clean'"))
+                .isEqualTo("clean");
+        assertThat(assertions.expression("trim(input, '#')").binding("input", "CAST(NULL AS varchar)"))
+                .isNull(VARCHAR);
+    }
+
+    @Test
+    public void testColumnarPad()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "abc";
+            case 1 -> "Żółw-" + position;
+            case 2 -> "exact5";
+            default -> "";
+        });
+        Block sameLength = varcharBlock(position -> position % 7 == 3, _ -> "12345");
+        Slice invalidUtf8Pad = Slices.wrappedBuffer((byte) 0x61, (byte) 0x80, (byte) 0x62);
+        for (String function : ImmutableList.of("lpad", "rpad")) {
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 8L), new Constant(VARCHAR, utf8Slice("0"))),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 8L), new Constant(VARCHAR, utf8Slice("ąb"))),
+                    new Input("input", VARCHAR, region(VARCHAR, input)));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 5L), new Constant(VARCHAR, utf8Slice("*"))),
+                    new Input("input", VARCHAR, sameLength));
+            COLUMNAR.assertEquivalent(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Constant(BIGINT, 8L), new Constant(VARCHAR, invalidUtf8Pad)),
+                    new Input("input", VARCHAR, input));
+            COLUMNAR.assertEquivalentForValidPositions(
+                    COLUMNAR.function(function, new Reference(VARCHAR, "input"), new Reference(BIGINT, "length"), new Reference(VARCHAR, "pad")),
+                    INVALID,
+                    new Input("input", VARCHAR, input),
+                    new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 11 == 5, position -> INVALID.test(position) ? -1L : (position % 10))),
+                    new Input("pad", VARCHAR, varcharBlock(position -> position % 13 == 6, position -> position % 2 == 0 ? "xy" : "ąb😀")));
+        }
+    }
+
+    @Test
+    public void testColumnarTitleCase()
+    {
+        Block mixed = varcharBlock(position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> "hello world " + position;
+            case 1 -> "HELLO-WORLD " + position;
+            case 2 -> "österreich café " + position;
+            case 3 -> "123abc \t def";
+            default -> "";
+        });
+        Block alreadyTitle = varcharBlock(position -> position % 7 == 3, position -> "Hello World " + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("title_case", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, mixed));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("title_case", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, mixed)));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("title_case", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, alreadyTitle));
+    }
+
+    @Test
+    public void testColumnarReverse()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> switch (position % 4) {
+            case 0 -> "hello-" + position;
+            case 1 -> "Żółw-" + position;
+            case 2 -> "";
+            default -> "😀abc-" + position;
+        });
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("reverse", new Reference(VARCHAR, "input")),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+    }
+
+    @Test
+    public void testColumnarOverlay()
+    {
+        Block input = varcharBlock(position -> position % 7 == 3, position -> position % 3 == 0 ? "Żółw-hello-" + position : "abcdef-" + position);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function(StringFunctions.OVERLAY_FUNCTION_NAME, new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("XY")), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, input));
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function(StringFunctions.OVERLAY_FUNCTION_NAME, new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("XYZ")), new Constant(BIGINT, 3L), new Constant(BIGINT, 2L)),
+                new Input("input", VARCHAR, region(VARCHAR, input)));
+        COLUMNAR.assertEquivalentForValidPositions(
+                COLUMNAR.function(StringFunctions.OVERLAY_FUNCTION_NAME, new Reference(VARCHAR, "input"), new Reference(VARCHAR, "replacement"), new Reference(BIGINT, "start"), new Reference(BIGINT, "length")),
+                INVALID,
+                new Input("input", VARCHAR, input),
+                new Input("replacement", VARCHAR, varcharBlock(position -> position % 11 == 5, position -> "R" + position)),
+                new Input("start", BIGINT, longBlock(POSITION_COUNT, position -> position % 13 == 6, position -> INVALID.test(position) ? 0L : (position % 4) + 1)),
+                new Input("length", BIGINT, longBlock(POSITION_COUNT, position -> position % 5)));
     }
 }

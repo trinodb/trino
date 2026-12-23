@@ -22,11 +22,12 @@ import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.airlift.units.MaxDuration;
+import io.airlift.units.MaxRatio;
 import io.airlift.units.MinDuration;
+import io.airlift.units.MinRatio;
+import io.airlift.units.Ratio;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.plugin.hive.HiveCompressionOption;
-import jakarta.validation.constraints.DecimalMax;
-import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import org.joda.time.DateTimeZone;
@@ -61,12 +62,14 @@ public class DeltaLakeConfig
 
     private Duration metadataCacheTtl = new Duration(30, TimeUnit.MINUTES);
     private DataSize metadataCacheMaxRetainedSize = DEFAULT_METADATA_CACHE_MAX_RETAINED_SIZE;
+    private Duration tableStatisticsCacheTtl = new Duration(1, TimeUnit.HOURS);
+    private DataSize tableStatisticsCacheMaxRetainedSize = DataSize.of(128, MEGABYTE);
     private DataSize transactionLogMaxCachedFileSize = DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE;
     private int domainCompactionThreshold = 1000;
     private int maxOutstandingSplits = 1_000;
     private int maxSplitsPerSecond = Integer.MAX_VALUE;
     private DataSize maxSplitSize = DataSize.of(128, MEGABYTE);
-    private double minimumAssignedSplitWeight = 0.05;
+    private Ratio minimumAssignedSplitWeight = Ratio.of(0.05);
     private int maxPartitionsPerWriter = 100;
     private boolean s3TransactionLogConditionalWritesEnabled = true;
     private boolean unsafeWritesEnabled;
@@ -122,6 +125,32 @@ public class DeltaLakeConfig
     public DeltaLakeConfig setMetadataCacheMaxRetainedSize(DataSize metadataCacheMaxRetainedSize)
     {
         this.metadataCacheMaxRetainedSize = metadataCacheMaxRetainedSize;
+        return this;
+    }
+
+    public Duration getTableStatisticsCacheTtl()
+    {
+        return tableStatisticsCacheTtl;
+    }
+
+    @Config("delta.table-statistics.cache-ttl")
+    @ConfigDescription("Caching duration for table statistics computed from the transaction log and for extended statistics. 0s disables both caches")
+    public DeltaLakeConfig setTableStatisticsCacheTtl(Duration tableStatisticsCacheTtl)
+    {
+        this.tableStatisticsCacheTtl = tableStatisticsCacheTtl;
+        return this;
+    }
+
+    public DataSize getTableStatisticsCacheMaxRetainedSize()
+    {
+        return tableStatisticsCacheMaxRetainedSize;
+    }
+
+    @Config("delta.table-statistics.cache-max-retained-size")
+    @ConfigDescription("Maximum retained size of table statistics stored in cache")
+    public DeltaLakeConfig setTableStatisticsCacheMaxRetainedSize(DataSize tableStatisticsCacheMaxRetainedSize)
+    {
+        this.tableStatisticsCacheMaxRetainedSize = tableStatisticsCacheMaxRetainedSize;
         return this;
     }
 
@@ -194,15 +223,16 @@ public class DeltaLakeConfig
 
     @Config("delta.minimum-assigned-split-weight")
     @ConfigDescription("Minimum weight that a split can be assigned")
-    public DeltaLakeConfig setMinimumAssignedSplitWeight(double minimumAssignedSplitWeight)
+    public DeltaLakeConfig setMinimumAssignedSplitWeight(Ratio minimumAssignedSplitWeight)
     {
         this.minimumAssignedSplitWeight = minimumAssignedSplitWeight;
         return this;
     }
 
-    @DecimalMax("1")
-    @DecimalMin(value = "0", inclusive = false)
-    public double getMinimumAssignedSplitWeight()
+    @NotNull
+    @MinRatio(value = "0", inclusive = false)
+    @MaxRatio("1")
+    public Ratio getMinimumAssignedSplitWeight()
     {
         return minimumAssignedSplitWeight;
     }

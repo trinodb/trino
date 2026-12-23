@@ -301,9 +301,9 @@ public class Driver
         Optional<ListenableFuture<Void>> result = tryWithLock(100, TimeUnit.MILLISECONDS, true, () -> {
             OperationTimer operationTimer = createTimer();
             driverContext.startProcessTimer();
-            driverContext.getYieldSignal().setWithDelay(maxRuntimeInNanos, driverContext.getYieldExecutor());
+            long start = System.nanoTime();
+            driverContext.getYieldSignal().setWithDelay(maxRuntimeInNanos, start);
             try {
-                long start = System.nanoTime();
                 int iterations = 0;
                 while (!isTerminatingOrDoneInternal()) {
                     ListenableFuture<Void> future = processInternal(operationTimer);
@@ -379,6 +379,9 @@ public class Driver
         handleMemoryRevoke();
 
         processNewSources();
+
+        // state changes that already happened are observed by the loops below
+        List<ListenableFuture<Void>> pendingStateChanges = getPendingStateChanges();
 
         // One of the operators is already finished (and removed from activeOperators list). Finish bottommost operator.
         // Some operators (LookupJoinOperator and HashBuildOperator) are broken and requires finish to be called continuously
@@ -464,10 +467,8 @@ public class Driver
             }
 
             if (!blockedFutures.isEmpty()) {
-                // allow for operators to unblock drivers when they become finished
-                for (Operator operator : activeOperators) {
-                    operator.getOperatorContext().getFinishedFuture().ifPresent(blockedFutures::add);
-                }
+                // allow operators to unblock the driver when their state changes
+                blockedFutures.addAll(pendingStateChanges);
 
                 // unblock when the first future is complete
                 ListenableFuture<Void> blocked = firstFinishedFuture(blockedFutures);
@@ -491,6 +492,25 @@ public class Driver
         }
 
         return NOT_BLOCKED;
+    }
+
+    @GuardedBy("exclusiveLock")
+    private List<ListenableFuture<Void>> getPendingStateChanges()
+    {
+        List<ListenableFuture<Void>> pendingStateChanges = null;
+        for (Operator operator : activeOperators) {
+            ListenableFuture<Void> stateChange = operator.stateChange();
+            if (!stateChange.isDone()) {
+                if (pendingStateChanges == null) {
+                    pendingStateChanges = new ArrayList<>();
+                }
+                pendingStateChanges.add(stateChange);
+            }
+        }
+        if (pendingStateChanges == null) {
+            return ImmutableList.of();
+        }
+        return pendingStateChanges;
     }
 
     @GuardedBy("exclusiveLock")

@@ -98,6 +98,18 @@ in an already heavily loaded system.
 The number of rows in [](/sql/values) below which the planner evaluates a filter
 on top of `VALUES` to optimize the query plan.
 
+## `optimizer.evaluate-unnest-over-values-max-row-count`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `100`
+- **Minimum value:** `0`
+- **Session property:** `evaluate_unnest_over_values_max_row_count`
+
+The maximum number of rows the planner produces when it replaces `UNNEST` of
+constant arrays and maps over [](/sql/values) with `VALUES` to optimize the
+query plan. The planner also keeps `UNNEST` when the values of the other columns,
+repeated in each of these rows, exceed 1MB in total.
+
 ## `optimizer.join-reordering-strategy`
 
 - **Type:** {ref}`prop-type-string`
@@ -168,7 +180,7 @@ low compared to number of workers.
 
 ## `optimizer.table-scan-node-partitioning-min-bucket-to-task-ratio`
 
-- **Type:** {ref}`prop-type-double`
+- **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.5`
 - **Session property:** `table_scan_node_partitioning_min_bucket_to_task_ratio`
 
@@ -190,7 +202,7 @@ avoid exchanging data between workers using a co-located join to improve query p
 
 ## `optimizer.filter-conjunction-independence-factor`
 
-- **Type:** {ref}`prop-type-double`
+- **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.75`
 - **Min allowed value:** `0`
 - **Max allowed value:** `1`
@@ -205,7 +217,7 @@ the most selective predicate drives the selectivity of a conjunction of predicat
 
 ## `optimizer.join-multi-clause-independence-factor`
 
-- **Type:** {ref}`prop-type-double`
+- **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.25`
 - **Min allowed value:** `0`
 - **Max allowed value:** `1`

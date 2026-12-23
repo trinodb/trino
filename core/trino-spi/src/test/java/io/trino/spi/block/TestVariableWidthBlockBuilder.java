@@ -48,6 +48,46 @@ final class TestVariableWidthBlockBuilder
     }
 
     @Test
+    public void testAppendRangeUpdatesBlockBuilderStatus()
+    {
+        VariableWidthBlockBuilder sourceBuilder = new VariableWidthBlockBuilder(null, 5, 64);
+        sourceBuilder.writeEntry(utf8Slice("ignored"));
+        sourceBuilder.writeEntry(utf8Slice("hello"));
+        sourceBuilder.appendNull();
+        sourceBuilder.writeEntry(utf8Slice("world!!"));
+        sourceBuilder.writeEntry(utf8Slice("tail"));
+        VariableWidthBlock source = sourceBuilder.buildValueBlock();
+
+        int expectedBytes = 3 * (Integer.BYTES + Byte.BYTES) + "hello".length() + "world!!".length();
+        PageBuilderStatus pageBuilderStatus = new PageBuilderStatus(expectedBytes);
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(pageBuilderStatus.createBlockBuilderStatus(), 4, 0);
+
+        builder.appendRange(source, 1, 3);
+        assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(expectedBytes);
+        assertThat(pageBuilderStatus.isFull()).isTrue();
+    }
+
+    @Test
+    public void testAppendPositionsUpdatesBlockBuilderStatus()
+    {
+        VariableWidthBlockBuilder sourceBuilder = new VariableWidthBlockBuilder(null, 5, 64);
+        sourceBuilder.writeEntry(utf8Slice("ignored"));
+        sourceBuilder.writeEntry(utf8Slice("hello"));
+        sourceBuilder.appendNull();
+        sourceBuilder.writeEntry(utf8Slice("world!!"));
+        sourceBuilder.writeEntry(utf8Slice("tail"));
+        VariableWidthBlock source = sourceBuilder.buildValueBlock();
+
+        int expectedBytes = 3 * (Integer.BYTES + Byte.BYTES) + "hello".length() + "world!!".length();
+        PageBuilderStatus pageBuilderStatus = new PageBuilderStatus(expectedBytes);
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(pageBuilderStatus.createBlockBuilderStatus(), 4, 0);
+
+        builder.appendPositions(source, new int[] {-1, 3, 2, 1, -1}, 1, 3);
+        assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(expectedBytes);
+        assertThat(pageBuilderStatus.isFull()).isTrue();
+    }
+
+    @Test
     public void testInitialEntryCapacity()
     {
         assertInitialEntryCapacity(0, 1, 1);
