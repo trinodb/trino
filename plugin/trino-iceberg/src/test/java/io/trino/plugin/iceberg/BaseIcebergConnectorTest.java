@@ -6364,6 +6364,50 @@ public abstract class BaseIcebergConnectorTest
     }
 
     @Test
+    public void testReadArrayOfRowsWithoutReadableFields()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_array_of_rows_without_readable_fields_",
+                "(id INT, " +
+                        "items ARRAY(ROW(x INT)), " +
+                        "array_first ROW(items ARRAY(ROW(x INT)), id INT, unused INT), " +
+                        "array_last ROW(id INT, items ARRAY(ROW(x INT))))")) {
+            assertUpdate(
+                    "INSERT INTO " + table.getName() + " VALUES " +
+                            "(1, NULL, ROW(NULL, 42, 0), ROW(42, NULL)), " +
+                            "(2, ARRAY[ROW(7), ROW(8)], ROW(ARRAY[ROW(7), ROW(8)], 43, 0), ROW(43, ARRAY[ROW(7), ROW(8)]))",
+                    2);
+            for (String array : ImmutableList.of("items", "array_first.items", "array_last.items")) {
+                assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN " + array + ".element.y INT");
+                assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN " + array + ".element.x");
+            }
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN array_first.a INT");
+
+            String nullItems = "CAST(NULL AS ARRAY(ROW(y INT)))";
+            String items;
+            if (format == PARQUET) {
+                // Parquet reads an array as NULL when the file has no field of its elements
+                items = nullItems;
+            }
+            else {
+                items = "CAST(ARRAY[ROW(NULL), ROW(NULL)] AS ARRAY(ROW(y INT)))";
+            }
+            String arrayFirstType = "ROW(items ARRAY(ROW(y INT)), id INT, unused INT, a INT)";
+            String arrayLastType = "ROW(id INT, items ARRAY(ROW(y INT)))";
+
+            assertThat(query("SELECT id, items FROM " + table.getName()))
+                    .matches("VALUES (1, %s), (2, %s)".formatted(nullItems, items));
+            assertThat(query("SELECT array_first FROM " + table.getName()))
+                    .matches("VALUES ROW(CAST(ROW(%s, 42, 0, NULL) AS %s)), ROW(CAST(ROW(%s, 43, 0, NULL) AS %s))".formatted(nullItems, arrayFirstType, items, arrayFirstType));
+            assertThat(query("SELECT array_last FROM " + table.getName()))
+                    .matches("VALUES ROW(CAST(ROW(42, %s) AS %s)), ROW(CAST(ROW(43, %s) AS %s))".formatted(nullItems, arrayLastType, items, arrayLastType));
+            // The array is the last field read from the row
+            assertThat(query("SELECT array_first.id, array_first.a, array_first.items FROM " + table.getName()))
+                    .matches("VALUES (42, CAST(NULL AS INT), %s), (43, CAST(NULL AS INT), %s)".formatted(nullItems, items));
+        }
+    }
+
+    @Test
     public void testProjectionPushdownAfterRename()
     {
         assertUpdate("CREATE TABLE projection_pushdown_after_rename (id INT, a ROW(b INT, c ROW (d INT)))");
