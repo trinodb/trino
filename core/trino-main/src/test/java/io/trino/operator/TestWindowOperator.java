@@ -13,11 +13,15 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ListMultimap;
 import com.google.common.primitives.Ints;
+import com.google.common.primitives.Longs;
 import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.WindowOperator.WindowOperatorFactory;
 import io.trino.operator.window.FirstValueFunction;
 import io.trino.operator.window.FrameInfo;
@@ -35,6 +39,8 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.function.RankingWindowFunction;
 import io.trino.spi.metrics.Metric;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillerFactory;
@@ -46,22 +52,35 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.IntFunction;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.assertOperatorEqualsIgnoreOrder;
+import static io.trino.operator.OperatorAssertion.finishOperator;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.OperatorAssertion.toPages;
+import static io.trino.operator.OperatorAssertion.toPagesPartial;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WindowFunctionDefinition.window;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -74,7 +93,12 @@ import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static io.trino.type.IpAddressType.IPADDRESS;
 import static java.lang.String.format;
+import static java.util.Arrays.fill;
+import static java.util.Collections.emptyIterator;
+import static java.util.Collections.nCopies;
+import static java.util.Collections.shuffle;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,7 +111,10 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestWindowOperator
 {
     private static final TypeOperators TYPE_OPERATORS_CACHE = new TypeOperators();
+    private static final FlatSortCodecCompiler FLAT_SORT_CODEC_COMPILER = new FlatSortCodecCompiler(TYPE_OPERATORS_CACHE);
     private static final FrameInfo UNBOUNDED_FRAME = new FrameInfo(RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), NO_OTHERS);
+
+    private static final int SINGLE_PARTITION_ROWS = 100_000;
 
     public static final List<WindowFunctionDefinition> ROW_NUMBER = ImmutableList.of(
             window(new ReflectionWindowFunctionSupplier(0, RowNumberFunction.class), BIGINT, UNBOUNDED_FRAME, false, ImmutableList.of()));
@@ -110,6 +137,10 @@ public class TestWindowOperator
     private static final List<WindowFunctionDefinition> LEAD = ImmutableList.of(
             window(new ReflectionWindowFunctionSupplier(3, LeadFunction.class), VARCHAR, UNBOUNDED_FRAME, false, ImmutableList.of(), 1, 3, 4));
 
+    private static final List<WindowFunctionDefinition> FIRST_AND_LAST_BIGINT_VALUE = ImmutableList.of(
+            window(new ReflectionWindowFunctionSupplier(1, FirstValueFunction.class), BIGINT, UNBOUNDED_FRAME, false, ImmutableList.of(), 1),
+            window(new ReflectionWindowFunctionSupplier(1, LastValueFunction.class), BIGINT, UNBOUNDED_FRAME, false, ImmutableList.of(), 1));
+
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
 
@@ -120,35 +151,41 @@ public class TestWindowOperator
         scheduledExecutor.shutdownNow();
     }
 
-    @Test
-    public void testMultipleOutputPages()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMultipleOutputPages(boolean flatSortBufferEnabled)
     {
-        testMultipleOutputPages(false, false, 0);
-        testMultipleOutputPages(true, false, 8);
-        testMultipleOutputPages(true, true, 8);
-        testMultipleOutputPages(true, false, 0);
-        testMultipleOutputPages(true, true, 0);
+        testMultipleOutputPages(false, false, 0, flatSortBufferEnabled);
+        testMultipleOutputPages(true, false, 8, flatSortBufferEnabled);
+        testMultipleOutputPages(true, true, 8, flatSortBufferEnabled);
+        testMultipleOutputPages(true, false, 0, flatSortBufferEnabled);
+        testMultipleOutputPages(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testMultipleOutputPages(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testMultipleOutputPages(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         DummySpillerFactory spillerFactory = new DummySpillerFactory();
 
         // make operator produce multiple pages during finish phase
         int numberOfRows = 80_000;
-        List<Page> input = rowPagesBuilder(BIGINT, DOUBLE)
-                .addSequencePage(numberOfRows, 0, 0)
+        List<Page> input = rowPagesBuilder(BIGINT, DOUBLE, BIGINT)
+                .addBlocksPage(
+                        createLongSequenceBlock(0, numberOfRows),
+                        createDoubleSequenceBlock(0, numberOfRows),
+                        createRepeatedValuesBlock(1L, numberOfRows))
                 .build();
 
         WindowOperatorFactory operatorFactory = createFactoryUnbounded(
-                ImmutableList.of(BIGINT, DOUBLE),
+                ImmutableList.of(BIGINT, DOUBLE, BIGINT),
                 Ints.asList(1, 0),
                 ROW_NUMBER,
-                Ints.asList(),
+                Ints.asList(2),
                 Ints.asList(0),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.DESC_NULLS_FIRST}),
                 spillerFactory,
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult.Builder expectedBuilder = resultBuilder(DOUBLE, BIGINT, BIGINT);
@@ -168,17 +205,18 @@ public class TestWindowOperator
                 .isTrue();
     }
 
-    @Test
-    public void testRowNumber()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRowNumber(boolean flatSortBufferEnabled)
     {
-        testRowNumber(false, false, 0);
-        testRowNumber(true, false, 8);
-        testRowNumber(true, true, 8);
-        testRowNumber(true, false, 0);
-        testRowNumber(true, true, 0);
+        testRowNumber(false, false, 0, flatSortBufferEnabled);
+        testRowNumber(true, false, 8, flatSortBufferEnabled);
+        testRowNumber(true, true, 8, flatSortBufferEnabled);
+        testRowNumber(true, false, 0, flatSortBufferEnabled);
+        testRowNumber(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testRowNumber(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testRowNumber(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(BIGINT, DOUBLE)
                 .row(2L, 0.3)
@@ -197,7 +235,10 @@ public class TestWindowOperator
                 Ints.asList(0),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        // without spill, a window without partition channels does not hold its only partition twice
+        assertSortPath(operatorFactory, flatSortBufferEnabled && spillEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(DOUBLE, BIGINT, BIGINT)
@@ -211,17 +252,18 @@ public class TestWindowOperator
         assertOperatorEquals(operatorFactory, driverContext, input, expected, revokeMemoryWhenAddingPages);
     }
 
-    @Test
-    public void testRowNumberPartition()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRowNumberPartition(boolean flatSortBufferEnabled)
     {
-        testRowNumberPartition(false, false, 0);
-        testRowNumberPartition(true, false, 8);
-        testRowNumberPartition(true, true, 8);
-        testRowNumberPartition(true, false, 0);
-        testRowNumberPartition(true, true, 0);
+        testRowNumberPartition(false, false, 0, flatSortBufferEnabled);
+        testRowNumberPartition(true, false, 8, flatSortBufferEnabled);
+        testRowNumberPartition(true, true, 8, flatSortBufferEnabled);
+        testRowNumberPartition(true, false, 0, flatSortBufferEnabled);
+        testRowNumberPartition(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testRowNumberPartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testRowNumberPartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(VARCHAR, BIGINT, DOUBLE, BOOLEAN)
                 .row("b", -1L, -0.1, true)
@@ -240,7 +282,9 @@ public class TestWindowOperator
                 Ints.asList(1),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(VARCHAR, BIGINT, DOUBLE, BOOLEAN, BIGINT)
@@ -277,7 +321,9 @@ public class TestWindowOperator
                 Ints.asList(),
                 ImmutableList.copyOf(new SortOrder[] {}),
                 new DummySpillerFactory(),
-                false);
+                false,
+                true);
+        assertSortPath(operatorFactory, false);
 
         DriverContext driverContext = createDriverContext();
         MaterializedResult expected = resultBuilder(BIGINT, BIGINT)
@@ -318,7 +364,9 @@ public class TestWindowOperator
                 Ints.asList(),
                 ImmutableList.copyOf(new SortOrder[] {}),
                 spillerFactory,
+                true,
                 true);
+        assertSortPath(operatorFactory, false);
 
         DriverContext driverContext = createDriverContext();
         // spilled rows are merged without a sort key, so they stay in the order of the input, like without spill
@@ -337,17 +385,18 @@ public class TestWindowOperator
         assertThat(spillerFactory.getSpillsCount()).isGreaterThan(0);
     }
 
-    @Test
-    public void testDistinctPartitionAndPeers()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDistinctPartitionAndPeers(boolean flatSortBufferEnabled)
     {
-        testDistinctPartitionAndPeers(false, false, 0);
-        testDistinctPartitionAndPeers(true, false, 8);
-        testDistinctPartitionAndPeers(true, true, 8);
-        testDistinctPartitionAndPeers(true, false, 0);
-        testDistinctPartitionAndPeers(true, true, 0);
+        testDistinctPartitionAndPeers(false, false, 0, flatSortBufferEnabled);
+        testDistinctPartitionAndPeers(true, false, 8, flatSortBufferEnabled);
+        testDistinctPartitionAndPeers(true, true, 8, flatSortBufferEnabled);
+        testDistinctPartitionAndPeers(true, false, 0, flatSortBufferEnabled);
+        testDistinctPartitionAndPeers(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testDistinctPartitionAndPeers(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testDistinctPartitionAndPeers(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(DOUBLE, DOUBLE)
                 .row(1.0, 1.0)
@@ -380,7 +429,9 @@ public class TestWindowOperator
                 Ints.asList(1),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(DOUBLE, DOUBLE, BIGINT)
@@ -408,8 +459,9 @@ public class TestWindowOperator
         assertOperatorEquals(operatorFactory, driverContext, input, expected, revokeMemoryWhenAddingPages);
     }
 
-    @Test
-    public void testMemoryLimit()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testMemoryLimit(boolean flatSortBufferEnabled)
     {
         assertThatThrownBy(() -> {
             List<Page> input = rowPagesBuilder(BIGINT, DOUBLE)
@@ -420,19 +472,19 @@ public class TestWindowOperator
                     .row(4L, 0.4)
                     .build();
 
-            DriverContext driverContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION, DataSize.ofBytes(10))
-                    .addPipelineContext(0, true, true, false)
-                    .addDriverContext();
+            DriverContext driverContext = createDriverContextWithQueryMaxMemory(DataSize.ofBytes(10));
 
             WindowOperatorFactory operatorFactory = createFactoryUnbounded(
                     ImmutableList.of(BIGINT, DOUBLE),
                     Ints.asList(1),
                     ROW_NUMBER,
-                    Ints.asList(),
                     Ints.asList(0),
+                    Ints.asList(1),
                     ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                     new DummySpillerFactory(),
-                    false);
+                    false,
+                    flatSortBufferEnabled);
+            assertSortPath(operatorFactory, flatSortBufferEnabled);
 
             toPages(operatorFactory, driverContext, input);
         })
@@ -440,17 +492,18 @@ public class TestWindowOperator
                 .hasMessageMatching("Query exceeded per-node memory limit of 10B.*");
     }
 
-    @Test
-    public void testFirstValuePartition()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFirstValuePartition(boolean flatSortBufferEnabled)
     {
-        testFirstValuePartition(false, false, 0);
-        testFirstValuePartition(true, false, 8);
-        testFirstValuePartition(true, true, 8);
-        testFirstValuePartition(true, false, 0);
-        testFirstValuePartition(true, true, 0);
+        testFirstValuePartition(false, false, 0, flatSortBufferEnabled);
+        testFirstValuePartition(true, false, 8, flatSortBufferEnabled);
+        testFirstValuePartition(true, true, 8, flatSortBufferEnabled);
+        testFirstValuePartition(true, false, 0, flatSortBufferEnabled);
+        testFirstValuePartition(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testFirstValuePartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testFirstValuePartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(VARCHAR, VARCHAR, BIGINT, BOOLEAN, VARCHAR)
                 .row("b", "A1", 1L, true, "")
@@ -470,7 +523,9 @@ public class TestWindowOperator
                 Ints.asList(2),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(VARCHAR, VARCHAR, BIGINT, BOOLEAN, VARCHAR)
@@ -485,8 +540,9 @@ public class TestWindowOperator
         assertOperatorEquals(operatorFactory, driverContext, input, expected, revokeMemoryWhenAddingPages);
     }
 
-    @Test
-    public void testClose()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testClose(boolean flatSortBufferEnabled)
             throws Exception
     {
         RowPagesBuilder pageBuilder = rowPagesBuilder(VARCHAR, BIGINT);
@@ -506,7 +562,9 @@ public class TestWindowOperator
                 Ints.asList(1),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                false);
+                false,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(1000);
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
@@ -521,17 +579,18 @@ public class TestWindowOperator
         }
     }
 
-    @Test
-    public void testLastValuePartition()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLastValuePartition(boolean flatSortBufferEnabled)
     {
-        testLastValuePartition(false, false, 0);
-        testLastValuePartition(true, false, 8);
-        testLastValuePartition(true, true, 8);
-        testLastValuePartition(true, false, 0);
-        testLastValuePartition(true, true, 0);
+        testLastValuePartition(false, false, 0, flatSortBufferEnabled);
+        testLastValuePartition(true, false, 8, flatSortBufferEnabled);
+        testLastValuePartition(true, true, 8, flatSortBufferEnabled);
+        testLastValuePartition(true, false, 0, flatSortBufferEnabled);
+        testLastValuePartition(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testLastValuePartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testLastValuePartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(VARCHAR, VARCHAR, BIGINT, BOOLEAN, VARCHAR)
                 .row("b", "A1", 1L, true, "")
@@ -552,7 +611,9 @@ public class TestWindowOperator
                 Ints.asList(2),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         MaterializedResult expected = resultBuilder(VARCHAR, VARCHAR, BIGINT, BOOLEAN, VARCHAR)
                 .row("a", "A2", 1L, false, "C2")
@@ -565,17 +626,18 @@ public class TestWindowOperator
         assertOperatorEquals(operatorFactory, driverContext, input, expected, revokeMemoryWhenAddingPages);
     }
 
-    @Test
-    public void testNthValuePartition()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testNthValuePartition(boolean flatSortBufferEnabled)
     {
-        testNthValuePartition(false, false, 0);
-        testNthValuePartition(true, false, 8);
-        testNthValuePartition(true, true, 8);
-        testNthValuePartition(true, false, 0);
-        testNthValuePartition(true, true, 0);
+        testNthValuePartition(false, false, 0, flatSortBufferEnabled);
+        testNthValuePartition(true, false, 8, flatSortBufferEnabled);
+        testNthValuePartition(true, true, 8, flatSortBufferEnabled);
+        testNthValuePartition(true, false, 0, flatSortBufferEnabled);
+        testNthValuePartition(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testNthValuePartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testNthValuePartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(VARCHAR, VARCHAR, BIGINT, BIGINT, BOOLEAN, VARCHAR)
                 .row("b", "A1", 1L, 2L, true, "")
@@ -595,7 +657,9 @@ public class TestWindowOperator
                 Ints.asList(2),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(VARCHAR, VARCHAR, BIGINT, BOOLEAN, VARCHAR)
@@ -610,17 +674,18 @@ public class TestWindowOperator
         assertOperatorEquals(operatorFactory, driverContext, input, expected, revokeMemoryWhenAddingPages);
     }
 
-    @Test
-    public void testLagPartition()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLagPartition(boolean flatSortBufferEnabled)
     {
-        testLagPartition(false, false, 0);
-        testLagPartition(true, false, 8);
-        testLagPartition(true, true, 8);
-        testLagPartition(true, false, 0);
-        testLagPartition(true, true, 0);
+        testLagPartition(false, false, 0, flatSortBufferEnabled);
+        testLagPartition(true, false, 8, flatSortBufferEnabled);
+        testLagPartition(true, true, 8, flatSortBufferEnabled);
+        testLagPartition(true, false, 0, flatSortBufferEnabled);
+        testLagPartition(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testLagPartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testLagPartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(VARCHAR, VARCHAR, BIGINT, BIGINT, VARCHAR, BOOLEAN, VARCHAR)
                 .row("b", "A1", 1L, 1L, "D", true, "")
@@ -640,7 +705,9 @@ public class TestWindowOperator
                 Ints.asList(2),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(VARCHAR, VARCHAR, BIGINT, BOOLEAN, VARCHAR)
@@ -655,17 +722,18 @@ public class TestWindowOperator
         assertOperatorEquals(operatorFactory, driverContext, input, expected, revokeMemoryWhenAddingPages);
     }
 
-    @Test
-    public void testLeadPartition()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testLeadPartition(boolean flatSortBufferEnabled)
     {
-        testLeadPartition(false, false, 0);
-        testLeadPartition(true, false, 8);
-        testLeadPartition(true, true, 8);
-        testLeadPartition(true, false, 0);
-        testLeadPartition(true, true, 0);
+        testLeadPartition(false, false, 0, flatSortBufferEnabled);
+        testLeadPartition(true, false, 8, flatSortBufferEnabled);
+        testLeadPartition(true, true, 8, flatSortBufferEnabled);
+        testLeadPartition(true, false, 0, flatSortBufferEnabled);
+        testLeadPartition(true, true, 0, flatSortBufferEnabled);
     }
 
-    private void testLeadPartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit)
+    private void testLeadPartition(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimit, boolean flatSortBufferEnabled)
     {
         List<Page> input = rowPagesBuilder(VARCHAR, VARCHAR, BIGINT, BIGINT, VARCHAR, BOOLEAN, VARCHAR)
                 .row("b", "A1", 1L, 1L, "D", true, "")
@@ -685,7 +753,9 @@ public class TestWindowOperator
                 Ints.asList(2),
                 ImmutableList.copyOf(new SortOrder[] {SortOrder.ASC_NULLS_LAST}),
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(VARCHAR, VARCHAR, BIGINT, BOOLEAN, VARCHAR)
@@ -727,7 +797,9 @@ public class TestWindowOperator
                 ImmutableList.of(SortOrder.ASC_NULLS_LAST),
                 0,
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                true);
+        assertSortPath(operatorFactory, false);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(BIGINT, VARCHAR, BIGINT, VARCHAR, BIGINT)
@@ -771,7 +843,9 @@ public class TestWindowOperator
                 ImmutableList.of(SortOrder.ASC_NULLS_LAST),
                 0,
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                true);
+        assertSortPath(operatorFactory, false);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(BIGINT, VARCHAR, BIGINT, VARCHAR, BIGINT)
@@ -822,7 +896,9 @@ public class TestWindowOperator
                 ImmutableList.of(SortOrder.ASC_NULLS_LAST),
                 0,
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                true);
+        assertSortPath(operatorFactory, false);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(BIGINT, VARCHAR, BIGINT, VARCHAR, BIGINT)
@@ -875,7 +951,9 @@ public class TestWindowOperator
                 ImmutableList.of(SortOrder.ASC_NULLS_LAST, SortOrder.ASC_NULLS_LAST),
                 1,
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                true);
+        assertSortPath(operatorFactory, false);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(BIGINT, VARCHAR, BIGINT, VARCHAR, BIGINT)
@@ -929,7 +1007,9 @@ public class TestWindowOperator
                 ImmutableList.of(SortOrder.ASC_NULLS_LAST),
                 1,
                 new DummySpillerFactory(),
-                spillEnabled);
+                spillEnabled,
+                true);
+        assertSortPath(operatorFactory, false);
 
         DriverContext driverContext = createDriverContext(memoryLimit);
         MaterializedResult expected = resultBuilder(BIGINT, VARCHAR, BIGINT, VARCHAR, BIGINT)
@@ -945,6 +1025,422 @@ public class TestWindowOperator
 
         // Since fully grouped and sorted already, should respect original input order
         assertOperatorEquals(operatorFactory, driverContext, input, expected, revokeMemoryWhenAddingPages);
+    }
+
+    @Test
+    public void testFullySortedWithoutPartition()
+    {
+        List<Page> input = rowPagesBuilder(BIGINT)
+                .row(1L)
+                .row(2L)
+                .pageBreak()
+                .row(3L)
+                .build();
+
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ROW_NUMBER,
+                Ints.asList(),
+                Ints.asList(),
+                Ints.asList(0),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                1,
+                new DummySpillerFactory(),
+                false,
+                true);
+        // the input is already sorted, so its rows are not copied to be sorted again
+        assertSortPath(operatorFactory, false);
+
+        MaterializedResult expected = resultBuilder(BIGINT, BIGINT)
+                .row(1L, 1L)
+                .row(2L, 2L)
+                .row(3L, 3L)
+                .build();
+
+        assertOperatorEquals(operatorFactory, createDriverContext(), input, expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFlatSortPartitionsAcrossSortedPages(boolean spillEnabled)
+            throws Exception
+    {
+        // The payload puts 11 rows in a sorted page, so the partitions of 1 to 24 rows are read from part of a page, from
+        // several pages, and, as the first 10 of them have 55 rows, from pages that start and end with a partition. The
+        // single row partitions after them are read many to a page. The rows are partitioned by two channels that are not
+        // in the order of the input, and the last value of each key is null.
+        String payload = "x".repeat(100_000);
+        List<Object[]> rows = new ArrayList<>();
+        MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT);
+        for (int partition = 0; partition < 64; partition++) {
+            Long firstKey = partition / 8 == 7 ? null : (long) (partition / 8);
+            Long secondKey = partition % 8 == 7 ? null : (long) (partition % 8);
+            long size = partition < 24 ? partition + 1 : 1;
+            for (long value = 0; value < size; value++) {
+                rows.add(new Object[] {secondKey, value, firstKey, payload});
+                expectedBuilder.row(firstKey, secondKey, value, 0L, size - 1);
+            }
+        }
+        MaterializedResult expected = expectedBuilder.build();
+        shuffle(rows, new Random(42));
+        RowPagesBuilder pagesBuilder = rowPagesBuilder(BIGINT, BIGINT, BIGINT, VARCHAR);
+        for (int row = 0; row < rows.size(); row++) {
+            if (row % 100 == 0) {
+                pagesBuilder.pageBreak();
+            }
+            pagesBuilder.row(rows.get(row));
+        }
+        List<Page> input = pagesBuilder.build();
+
+        DummySpillerFactory spillerFactory = new DummySpillerFactory();
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, BIGINT, BIGINT, VARCHAR),
+                Ints.asList(2, 0, 1),
+                FIRST_AND_LAST_BIGINT_VALUE,
+                Ints.asList(2, 0),
+                Ints.asList(1),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                spillerFactory,
+                spillEnabled,
+                true);
+        assertSortPath(operatorFactory, true);
+
+        try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
+            // the last page is still in memory when the input finishes
+            int lastPage = input.size() - 1;
+            toPagesPartial(operator, input.subList(0, lastPage).iterator(), true);
+            toPagesPartial(operator, input.subList(lastPage, input.size()).iterator(), false);
+            List<Page> output = finishOperator(operator);
+
+            assertThat(toMaterializedResult(expected.getTypes(), output).getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
+            assertThat(spillerFactory.getSpillsCount()).isEqualTo(spillEnabled ? input.size() : 0);
+            assertNoMemoryReserved(operator);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFlatSortWithEmptyInput(boolean spillEnabled)
+            throws Exception
+    {
+        DummySpillerFactory spillerFactory = new DummySpillerFactory();
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, BIGINT),
+                Ints.asList(0, 1),
+                ROW_NUMBER,
+                Ints.asList(0),
+                Ints.asList(1),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                spillerFactory,
+                spillEnabled,
+                true);
+        assertSortPath(operatorFactory, true);
+
+        try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
+            assertThat(toPages(operator, emptyIterator())).isEmpty();
+            assertThat(spillerFactory.getSpillsCount()).isZero();
+            assertNoMemoryReserved(operator);
+        }
+    }
+
+    @Test
+    public void testContainerKeysSortWithPagesIndex()
+    {
+        for (Type keyType : ImmutableList.of(new ArrayType(BIGINT), RowType.anonymous(ImmutableList.of(BIGINT)))) {
+            // each key is a partition of one row
+            testContainerKeySortsWithPagesIndex(keyType, 0, 1, 1, 1, 1);
+            // all rows are one partition, sorted by the key
+            testContainerKeySortsWithPagesIndex(keyType, 1, 0, 1, 2, 3);
+        }
+    }
+
+    private void testContainerKeySortsWithPagesIndex(Type keyType, int partitionChannel, int sortChannel, long... expectedRowNumbers)
+    {
+        List<Page> input = rowPagesBuilder(keyType, BIGINT, BIGINT)
+                .row(ImmutableList.of(2L), 0L, 2L)
+                .row(ImmutableList.of(1L), 0L, 1L)
+                .pageBreak()
+                .row(ImmutableList.of(3L), 0L, 3L)
+                .build();
+
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(keyType, BIGINT, BIGINT),
+                Ints.asList(2),
+                ROW_NUMBER,
+                Ints.asList(partitionChannel),
+                Ints.asList(sortChannel),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                new DummySpillerFactory(),
+                false,
+                true);
+        assertSortPath(operatorFactory, false);
+
+        MaterializedResult expected = resultBuilder(BIGINT, BIGINT)
+                .row(1L, expectedRowNumbers[0])
+                .row(2L, expectedRowNumbers[1])
+                .row(3L, expectedRowNumbers[2])
+                .build();
+        assertOperatorEquals(operatorFactory, createDriverContext(), input, expected);
+    }
+
+    @Test
+    public void testFlatSortSpillsWhenSortedPagesDoNotFit()
+            throws Exception
+    {
+        // the payload makes the sorted rows take many pages
+        String payload = "x".repeat(100);
+        List<Page> input = singlePartitionInput(1, _ -> payload);
+        long reservedBytes = sortedRowsReservation(input);
+
+        // a limit that holds the rows, but not also the sorted copy of their only partition, spills the rows
+        assertSinglePartition(input, reservedBytes * 3 / 4, 1);
+        assertSecondOperatorSpills(input, reservedBytes);
+    }
+
+    @Test
+    public void testFlatSortReservesSortedPages()
+            throws Exception
+    {
+        // the first of the sorted rows take most of the copy
+        String payload = "x".repeat(5_000);
+        List<Page> largeRowsFirst = singlePartitionInput(1, value -> value < 1_000 ? payload : "");
+        assertSinglePartition(largeRowsFirst, sortedRowsReservation(largeRowsFirst), 0);
+
+        // short strings take more memory in the sorted pages than in the rows
+        List<Page> shortStrings = singlePartitionInput(20, value -> value % 100 == 0 ? null : "abc");
+        assertSinglePartition(shortStrings, sortedRowsReservation(shortStrings), 0);
+    }
+
+    /**
+     * Shuffled rows of one partition, with payload columns chosen by the value they are sorted by.
+     */
+    private static List<Page> singlePartitionInput(int payloadColumns, IntFunction<String> payload)
+    {
+        RowPagesBuilder pagesBuilder = rowPagesBuilder(singlePartitionTypes(payloadColumns));
+        for (int i = 0; i < SINGLE_PARTITION_ROWS; i++) {
+            int value = (int) (i * 7919L % SINGLE_PARTITION_ROWS);
+            Object[] row = new Object[payloadColumns + 2];
+            fill(row, payload.apply(value));
+            row[0] = 1L;
+            row[1] = (long) value;
+            pagesBuilder.row(row);
+        }
+        return pagesBuilder.build();
+    }
+
+    private static List<Type> singlePartitionTypes(int payloadColumns)
+    {
+        return ImmutableList.<Type>builder()
+                .add(BIGINT, BIGINT)
+                .addAll(nCopies(payloadColumns, VARCHAR))
+                .build();
+    }
+
+    private WindowOperatorFactory createSinglePartitionFactory(List<Page> input, DummySpillerFactory spillerFactory)
+    {
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                singlePartitionTypes(input.getFirst().getChannelCount() - 2),
+                Ints.asList(1),
+                FIRST_AND_LAST_BIGINT_VALUE,
+                Ints.asList(0),
+                Ints.asList(1),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                spillerFactory,
+                true,
+                true);
+        assertSortPath(operatorFactory, true);
+        return operatorFactory;
+    }
+
+    private static void assertSinglePartitionOutput(Operator operator, List<Page> output)
+    {
+        MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, BIGINT, BIGINT);
+        for (long value = 0; value < SINGLE_PARTITION_ROWS; value++) {
+            expectedBuilder.row(value, 0L, SINGLE_PARTITION_ROWS - 1L);
+        }
+        MaterializedResult expected = expectedBuilder.build();
+        assertThat(toMaterializedResult(expected.getTypes(), output).getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
+        assertNoMemoryReserved(operator);
+    }
+
+    /**
+     * The memory reserved to read the sorted rows from memory: the rows and a copy of them.
+     */
+    private long sortedRowsReservation(List<Page> input)
+            throws Exception
+    {
+        DriverContext driverContext = createDriverContextWithQueryMaxMemory(DataSize.of(100, MEGABYTE));
+        try (Operator operator = createSinglePartitionFactory(input, new DummySpillerFactory()).createOperator(driverContext)) {
+            toPagesPartial(operator, input.iterator(), false);
+            // yield before the first sorted page is read
+            driverContext.getYieldSignal().forceYieldForTesting();
+            operator.finish();
+            assertThat(operator.getOutput()).isNull();
+            return operator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes();
+        }
+    }
+
+    private void assertSinglePartition(List<Page> input, long queryMaxMemory, int expectedSpills)
+            throws Exception
+    {
+        DummySpillerFactory spillerFactory = new DummySpillerFactory();
+        try (Operator operator = createSinglePartitionFactory(input, spillerFactory).createOperator(createDriverContextWithQueryMaxMemory(DataSize.ofBytes(queryMaxMemory)))) {
+            assertSinglePartitionOutput(operator, toPages(operator, input.iterator(), false));
+            assertThat(spillerFactory.getSpillsCount()).isEqualTo(expectedSpills);
+        }
+    }
+
+    /**
+     * Finishes a second operator after the first one has read two of its sorted pages, with a limit that holds one operator
+     * reading its rows from memory and one that spilled, but not two reading from memory at once.
+     */
+    private void assertSecondOperatorSpills(List<Page> input, long reservedBytes)
+            throws Exception
+    {
+        DummySpillerFactory spillerFactory = new DummySpillerFactory();
+        WindowOperatorFactory operatorFactory = createSinglePartitionFactory(input, spillerFactory);
+        DriverContext firstDriver = createDriverContextWithQueryMaxMemory(DataSize.ofBytes(reservedBytes * 15 / 8));
+        DriverContext secondDriver = firstDriver.getPipelineContext().addDriverContext();
+        try (Operator first = operatorFactory.createOperator(firstDriver);
+                Operator second = operatorFactory.createOperator(secondDriver)) {
+            toPagesPartial(first, input.iterator(), false);
+            toPagesPartial(second, input.iterator(), false);
+
+            // the first call for output sorts the rows, and each call after it reads one sorted page
+            firstDriver.getYieldSignal().forceYieldForTesting();
+            secondDriver.getYieldSignal().forceYieldForTesting();
+            first.finish();
+            for (int i = 0; i < 3; i++) {
+                assertThat(first.getOutput()).isNull();
+            }
+
+            second.finish();
+            ListMultimap<Operator, Page> output = ArrayListMultimap.create();
+            while (!first.isFinished() || !second.isFinished()) {
+                for (Operator operator : ImmutableList.of(first, second)) {
+                    Page page = operator.getOutput();
+                    if (page != null) {
+                        output.put(operator, page);
+                    }
+                }
+            }
+            assertSinglePartitionOutput(first, output.get(first));
+            assertSinglePartitionOutput(second, output.get(second));
+            assertThat(spillerFactory.getSpillsCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    public void testFlatSortReservesSortedPageOfNextPartition()
+            throws Exception
+    {
+        // each row is a partition and a sorted page of its own
+        String payload = "x".repeat(2 * 1024 * 1024);
+        List<Page> input = rowPagesBuilder(BIGINT, VARCHAR)
+                .row(1L, payload)
+                .row(2L, payload)
+                .build();
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, VARCHAR),
+                Ints.asList(0, 1),
+                ROW_NUMBER,
+                Ints.asList(0),
+                Ints.asList(),
+                ImmutableList.of(),
+                new DummySpillerFactory(),
+                false,
+                true);
+        assertSortPath(operatorFactory, true);
+
+        try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
+            toPagesPartial(operator, input.iterator(), false);
+            operator.finish();
+            // the first partition is output while the page of the second one waits to be read, and the unsorted rows are freed
+            assertThat(operator.getOutput().getPositionCount()).isEqualTo(1);
+            assertThat(operator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes()).isBetween(2L * payload.length(), 3L * payload.length());
+        }
+    }
+
+    @Test
+    public void testFlatSortCompactsSortedPagesThatDoNotFit()
+            throws Exception
+    {
+        // a sorted page holds two of the strings, in an array of twice their size
+        int rows = 40;
+        RowPagesBuilder pagesBuilder = rowPagesBuilder(BIGINT, BIGINT, VARCHAR);
+        MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, VARCHAR, BIGINT);
+        for (int i = 0; i < rows; i++) {
+            pagesBuilder.row(1L, rows - 1L - i, largeString(rows - 1 - i));
+            expectedBuilder.row((long) i, largeString(i), i + 1L);
+        }
+        MaterializedResult expected = expectedBuilder.build();
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, BIGINT, VARCHAR),
+                Ints.asList(1, 2),
+                ROW_NUMBER,
+                Ints.asList(0),
+                Ints.asList(1),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                new DummySpillerFactory(),
+                false,
+                true);
+        assertSortPath(operatorFactory, true);
+
+        // the limit holds the 20 MB of rows and a compact copy of them, but not also the unused half of the sorted pages
+        try (Operator operator = operatorFactory.createOperator(createDriverContextWithQueryMaxMemory(DataSize.of(50, MEGABYTE)))) {
+            List<Page> output = toPages(operator, pagesBuilder.build().iterator());
+            assertThat(toMaterializedResult(expected.getTypes(), output).getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
+            assertNoMemoryReserved(operator);
+        }
+    }
+
+    private static String largeString(int value)
+    {
+        return Character.toString('0' + value).repeat(512 * 1024 + 1);
+    }
+
+    @Test
+    public void testFlatSortSpillsWithoutUserMemory()
+            throws Exception
+    {
+        // an IPADDRESS key has no sort key prefix, so the sort compares rows, which takes working memory for every row
+        int rows = 10_000;
+        RowPagesBuilder pagesBuilder = rowPagesBuilder(BIGINT, IPADDRESS);
+        MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, BIGINT);
+        for (int i = 0; i < rows; i++) {
+            long value = i * 7919L % rows;
+            // the address whose big-endian bytes start with the value
+            pagesBuilder.row(value, wrappedBuffer(Arrays.copyOf(Longs.toByteArray(value), 16)));
+            expectedBuilder.row((long) i, i + 1L);
+        }
+        MaterializedResult expected = expectedBuilder.build();
+        DummySpillerFactory spillerFactory = new DummySpillerFactory();
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, IPADDRESS),
+                Ints.asList(0),
+                ROW_NUMBER,
+                Ints.asList(),
+                Ints.asList(1),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                spillerFactory,
+                true,
+                true);
+        assertSortPath(operatorFactory, true);
+
+        DataSize queryMaxMemory = DataSize.of(100, MEGABYTE);
+        DriverContext driverContext = createDriverContextWithQueryMaxMemory(queryMaxMemory);
+        LocalMemoryContext otherOperatorMemory = driverContext.addOperatorContext(1, new PlanNodeId("other"), "other").localUserMemoryContext();
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            otherOperatorMemory.setBytes(queryMaxMemory.toBytes() - 1024);
+            toPagesPartial(operator, pagesBuilder.build().iterator(), true);
+            assertThat(spillerFactory.getSpillsCount()).isEqualTo(1);
+
+            otherOperatorMemory.setBytes(0);
+            List<Page> output = finishOperator(operator);
+            assertThat(toMaterializedResult(expected.getTypes(), output).getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
+            assertNoMemoryReserved(operator);
+        }
     }
 
     @Test
@@ -1025,7 +1521,8 @@ public class TestWindowOperator
                 ImmutableList.of(),
                 0,
                 new DummySpillerFactory(),
-                false);
+                false,
+                true);
         PipelineContext pipelineContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION)
                 .addPipelineContext(0, true, true, false);
         for (List<Page> input : inputs) {
@@ -1049,7 +1546,8 @@ public class TestWindowOperator
             List<Integer> sortChannels,
             List<SortOrder> sortOrder,
             SpillerFactory spillerFactory,
-            boolean spillEnabled)
+            boolean spillEnabled,
+            boolean flatSortBufferEnabled)
     {
         return createFactoryUnbounded(
                 sourceTypes,
@@ -1061,39 +1559,8 @@ public class TestWindowOperator
                 sortOrder,
                 0,
                 spillerFactory,
-                spillEnabled);
-    }
-
-    private WindowOperatorFactory createFactoryUnbounded(
-            List<? extends Type> sourceTypes,
-            List<Integer> outputChannels,
-            List<WindowFunctionDefinition> functions,
-            List<Integer> partitionChannels,
-            List<Integer> preGroupedChannels,
-            List<Integer> sortChannels,
-            List<SortOrder> sortOrder,
-            int preSortedChannelPrefix,
-            DummySpillerFactory spillerFactory,
-            boolean spillEnabled)
-    {
-        return new WindowOperatorFactory(
-                0,
-                new PlanNodeId("test"),
-                sourceTypes,
-                outputChannels,
-                functions,
-                partitionChannels,
-                preGroupedChannels,
-                sortChannels,
-                sortOrder,
-                preSortedChannelPrefix,
-                10,
-                new PagesIndex.TestingFactory(false),
                 spillEnabled,
-                spillerFactory,
-                new OrderingCompiler(TYPE_OPERATORS_CACHE),
-                ImmutableList.of(),
-                new RegularPartitionerSupplier());
+                flatSortBufferEnabled);
     }
 
     public static WindowOperatorFactory createFactoryUnbounded(
@@ -1106,7 +1573,8 @@ public class TestWindowOperator
             List<SortOrder> sortOrder,
             int preSortedChannelPrefix,
             SpillerFactory spillerFactory,
-            boolean spillEnabled)
+            boolean spillEnabled,
+            boolean flatSortBufferEnabled)
     {
         return new WindowOperatorFactory(
                 0,
@@ -1125,7 +1593,30 @@ public class TestWindowOperator
                 spillerFactory,
                 new OrderingCompiler(TYPE_OPERATORS_CACHE),
                 ImmutableList.of(),
-                new RegularPartitionerSupplier());
+                new RegularPartitionerSupplier(),
+                flatSortBufferEnabled,
+                FLAT_SORT_CODEC_COMPILER);
+    }
+
+    private void assertSortPath(WindowOperatorFactory operatorFactory, boolean flatSort)
+    {
+        try (WindowOperator operator = (WindowOperator) operatorFactory.createOperator(createDriverContext(0))) {
+            assertThat(operator.usesFlatSortBuffer()).isEqualTo(flatSort);
+        }
+    }
+
+    private static void assertNoMemoryReserved(Operator operator)
+    {
+        OperatorStats operatorStats = operator.getOperatorContext().getOperatorStats();
+        assertThat(operatorStats.getUserMemoryReservation().toBytes()).isZero();
+        assertThat(operatorStats.getRevocableMemoryReservation().toBytes()).isZero();
+    }
+
+    private DriverContext createDriverContextWithQueryMaxMemory(DataSize queryMaxMemory)
+    {
+        return createTaskContext(executor, scheduledExecutor, TEST_SESSION, queryMaxMemory)
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext();
     }
 
     private DriverContext createDriverContext()
