@@ -13,7 +13,7 @@
  */
 package io.trino.sql.gen.columnar;
 
-import com.google.common.collect.ImmutableList;
+import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -25,29 +25,28 @@ import io.trino.type.CharVarcharCoercion;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isReorderingSafe;
+import static io.trino.sql.gen.columnar.LogicalTermEvaluators.createTermEvaluators;
 
 public final class OrFilterEvaluator
         implements FilterEvaluator
 {
-    public static Optional<Supplier<FilterEvaluator>> createOrExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
+    public static Optional<Supplier<FilterEvaluator>> createOrExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<Function<Expression, Supplier<PageFilter>>> pageFilterCompiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
     {
         checkArgument(logical.operator() == Logical.Operator.OR, "logical %s should be OR", logical);
         checkArgument(logical.terms().size() >= 2, "OR expression %s should have at least 2 arguments", logical);
 
-        ImmutableList.Builder<Supplier<FilterEvaluator>> builder = ImmutableList.builder();
-        for (Expression expression : logical.terms()) {
-            Optional<Supplier<FilterEvaluator>> subExpressionEvaluator = FilterEvaluator.createColumnarFilterEvaluator(charVarcharCoercion, expression, layout, compiler, filterReorderingEnabled, dynamicFilter);
-            if (subExpressionEvaluator.isEmpty()) {
-                return Optional.empty();
-            }
-            builder.add(subExpressionEvaluator.get());
+        Optional<List<Supplier<FilterEvaluator>>> termEvaluators = createTermEvaluators(charVarcharCoercion, compiler, pageFilterCompiler, logical, layout, filterReorderingEnabled, dynamicFilter);
+        if (termEvaluators.isEmpty()) {
+            return Optional.empty();
         }
-        List<Supplier<FilterEvaluator>> subExpressionEvaluators = builder.build();
+        List<Supplier<FilterEvaluator>> subExpressionEvaluators = termEvaluators.get();
         boolean reorderingSafe = filterReorderingEnabled && isReorderingSafe(compiler.getPlannerContext(), charVarcharCoercion, logical.terms());
         return Optional.of(() -> new OrFilterEvaluator(
                 subExpressionEvaluators.stream().map(Supplier::get).collect(toImmutableList()),
@@ -61,7 +60,13 @@ public final class OrFilterEvaluator
     {
         checkArgument(subFilterEvaluators.size() >= 2, "must have at least 2 subexpressions to OR");
         this.subFilterEvaluators = subFilterEvaluators;
-        this.profiler = new FilterReorderingProfiler(subFilterEvaluators.size(), filterReorderingEnabled);
+        this.profiler = new FilterReorderingProfiler(subFilterEvaluators.size(), filterReorderingEnabled && !hasRowWiseTerm());
+    }
+
+    @Override
+    public boolean hasRowWiseTerm()
+    {
+        return subFilterEvaluators.stream().anyMatch(FilterEvaluator::hasRowWiseTerm);
     }
 
     @Override
@@ -69,37 +74,23 @@ public final class OrFilterEvaluator
     {
         int inputPositions = activePositions.size();
         long filterTimeNanos = 0;
-        SelectionResult result = getFirst().evaluate(session, activePositions, page);
-        SelectedPositions accumulatedPositions = result.selectedPositions();
-        profiler.addFilterMetrics(getFilterIndex(0), result.filterTimeNanos(), accumulatedPositions.size());
-        filterTimeNanos += result.filterTimeNanos();
-        activePositions = activePositions.difference(accumulatedPositions);
-        for (int index = 1; index < subFilterEvaluators.size() - 1; index++) {
-            int filterIndex = getFilterIndex(index);
-            FilterEvaluator evaluator = subFilterEvaluators.get(filterIndex);
-            result = evaluator.evaluate(session, activePositions, page);
+        SelectedPositions accumulatedPositions = positionsRange(0, 0);
+        int[] filterOrder = profiler.getFilterOrder();
+        for (int index = 0; index < filterOrder.length; index++) {
+            if (activePositions.isEmpty()) {
+                break;
+            }
+            int filterIndex = filterOrder[index];
+            SelectionResult result = subFilterEvaluators.get(filterIndex).evaluate(session, activePositions, page);
             SelectedPositions selectedPositions = result.selectedPositions();
             profiler.addFilterMetrics(filterIndex, result.filterTimeNanos(), selectedPositions.size());
             filterTimeNanos += result.filterTimeNanos();
             accumulatedPositions = accumulatedPositions.union(selectedPositions);
-            activePositions = activePositions.difference(selectedPositions);
+            if (index < filterOrder.length - 1) {
+                activePositions = activePositions.difference(selectedPositions);
+            }
         }
-        int filterIndex = getFilterIndex(subFilterEvaluators.size() - 1);
-        result = subFilterEvaluators.get(filterIndex).evaluate(session, activePositions, page);
-        profiler.addFilterMetrics(filterIndex, result.filterTimeNanos(), result.selectedPositions().size());
         profiler.reorderFilters(inputPositions);
-        filterTimeNanos += result.filterTimeNanos();
-        accumulatedPositions = accumulatedPositions.union(result.selectedPositions());
         return new SelectionResult(accumulatedPositions, filterTimeNanos);
-    }
-
-    private int getFilterIndex(int index)
-    {
-        return profiler.getFilterOrder()[index];
-    }
-
-    private FilterEvaluator getFirst()
-    {
-        return subFilterEvaluators.get(getFilterIndex(0));
     }
 }

@@ -37,6 +37,8 @@ public class DictionaryAwarePageFilter
     @Nullable
     private boolean[] lastOutputDictionary;
     private long lastDictionaryUsageCount;
+    // true when filtering the last dictionary failed, so it is never processed again
+    private boolean lastDictionaryFilterFailed;
 
     public DictionaryAwarePageFilter(PageFilter filter)
     {
@@ -65,7 +67,8 @@ public class DictionaryAwarePageFilter
             return activePositions;
         }
 
-        if (!activePositions.isAllPositions(page.getPositionCount()) && !getInputChannels().isEagerlyLoaded(0)) {
+        boolean allPositionsActive = activePositions.isAllPositions(page.getPositionCount());
+        if (!allPositionsActive && !getInputChannels().isEagerlyLoaded(0)) {
             // For partial pages, avoid inspecting the encoding because that could load a column
             // the predicate never reads; full pages always inspect the block.
             return filter.filter(session, page, activePositions);
@@ -74,7 +77,7 @@ public class DictionaryAwarePageFilter
         Block block = page.getBlock(0);
         if (block instanceof RunLengthEncodedBlock runLengthEncodedBlock) {
             ValueBlock value = runLengthEncodedBlock.getValue();
-            boolean[] selectedPosition = processDictionary(session, value, activePositions.size());
+            boolean[] selectedPosition = processDictionary(session, value, activePositions.size(), allPositionsActive);
             // Single value block is always considered effective, but processing could have thrown;
             // in that case fall back and process again so the correct error message is sent.
             if (selectedPosition != null) {
@@ -83,7 +86,7 @@ public class DictionaryAwarePageFilter
         }
         else if (block instanceof DictionaryBlock dictionaryBlock) {
             // Attempt to process the dictionary. If dictionary processing is not considered effective, null is returned.
-            boolean[] selectedDictionaryPositions = processDictionary(session, dictionaryBlock.getDictionary(), activePositions.size());
+            boolean[] selectedDictionaryPositions = processDictionary(session, dictionaryBlock.getDictionary(), activePositions.size(), allPositionsActive);
             // Record the active-row usage count regardless of dictionary processing choice, so we have stats for next time.
             lastDictionaryUsageCount += activePositions.size();
             if (selectedDictionaryPositions != null) {
@@ -95,38 +98,42 @@ public class DictionaryAwarePageFilter
     }
 
     @Nullable
-    private boolean[] processDictionary(ConnectorSession session, ValueBlock dictionary, int activePositionsCount)
+    private boolean[] processDictionary(ConnectorSession session, ValueBlock dictionary, int activePositionsCount, boolean allPositionsActive)
     {
         if (lastInputDictionary == dictionary) {
-            return lastOutputDictionary;
-        }
-
-        // Process dictionary if:
-        //   this is the first block
-        //   dictionary positions count is not greater than active positions count
-        //   the last dictionary was used for at least as many active positions as it has entries
-        boolean shouldProcessDictionary = lastInputDictionary == null
-                || dictionary.getPositionCount() <= activePositionsCount
-                || lastDictionaryUsageCount >= lastInputDictionary.getPositionCount();
-
-        lastDictionaryUsageCount = 0;
-        lastInputDictionary = dictionary;
-
-        if (shouldProcessDictionary) {
-            try {
-                SelectedPositions selectedDictionaryPositions = filter.filter(session, SourcePage.create(dictionary));
-                lastOutputDictionary = toPositionsMask(selectedDictionaryPositions, dictionary.getPositionCount());
-            }
-            catch (Exception _) {
-                // Processing of dictionary failed, but we ignore the exception here
-                // and force reprocessing of the active positions using the normal code.
-                // The second pass may not fail if the failing entry is not referenced by active positions.
-                // todo dictionary processing should be able to tolerate failures of unused elements
-                lastOutputDictionary = null;
+            // A skipped dictionary is processed once it has served at least as many active positions as it has entries
+            if (lastOutputDictionary != null || lastDictionaryFilterFailed || lastDictionaryUsageCount + activePositionsCount < dictionary.getPositionCount()) {
+                return lastOutputDictionary;
             }
         }
         else {
+            // Process dictionary if:
+            //   this is the first dictionary and every position of the page is active
+            //   dictionary positions count is not greater than active positions count
+            //   the last dictionary was used for at least as many active positions as it has entries
+            boolean shouldProcessDictionary = (lastInputDictionary == null && allPositionsActive)
+                    || dictionary.getPositionCount() <= activePositionsCount
+                    || (lastInputDictionary != null && lastDictionaryUsageCount >= lastInputDictionary.getPositionCount());
+
+            lastDictionaryUsageCount = 0;
+            lastInputDictionary = dictionary;
             lastOutputDictionary = null;
+            lastDictionaryFilterFailed = false;
+            if (!shouldProcessDictionary) {
+                return null;
+            }
+        }
+
+        try {
+            SelectedPositions selectedDictionaryPositions = filter.filter(session, SourcePage.create(dictionary));
+            lastOutputDictionary = toPositionsMask(selectedDictionaryPositions, dictionary.getPositionCount());
+        }
+        catch (Exception _) {
+            // Processing of dictionary failed, but we ignore the exception here
+            // and force reprocessing of the active positions using the normal code.
+            // The second pass may not fail if the failing entry is not referenced by active positions.
+            // todo dictionary processing should be able to tolerate failures of unused elements
+            lastDictionaryFilterFailed = true;
         }
         return lastOutputDictionary;
     }

@@ -130,7 +130,7 @@ public class TestDictionaryAwarePageFilter
         Block effectiveBlock = createDictionaryBlock(10, 100);
         Block anotherIneffectiveBlock = createDictionaryBlock(100, 25);
 
-        // function will always process the first dictionary
+        // function will always process the first dictionary when the whole page is active
         nestedFilter.setExpectedType(LongArrayBlock.class);
         testFilter(filter, ineffectiveBlock, true);
 
@@ -138,10 +138,14 @@ public class TestDictionaryAwarePageFilter
         nestedFilter.setExpectedType(DictionaryBlock.class);
         testFilter(filter, anotherIneffectiveBlock, true);
 
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 2; i++) {
             // Increase usage count of large ineffective dictionary with multiple pages of small positions count
             testFilter(filter, anotherIneffectiveBlock, true);
         }
+        // the page that brings the usage count to the dictionary size enables processing of the skipped dictionary
+        nestedFilter.setExpectedType(LongArrayBlock.class);
+        testFilter(filter, anotherIneffectiveBlock, true);
+
         // last dictionary effective, so dictionary processing is enabled
         nestedFilter.setExpectedType(LongArrayBlock.class);
         testFilter(filter, ineffectiveBlock, true);
@@ -222,7 +226,7 @@ public class TestDictionaryAwarePageFilter
         var visited = new ArrayList<Long>();
         DictionaryAwarePageFilter filter = recordingFilter(visited);
         SourcePage page = dictionaryPage(createLongsBlock(2L, -1L, 5L), 0, 1, 2, 0);
-        assertSelected(filter, page, positionsRange(0, 2), 0);
+        assertSelected(filter, page, positionsRange(0, 4), 0, 2, 3);
         assertThat(visited).containsExactlyInAnyOrder(2L, -1L, 5L);
 
         // Empty selections must return early without evaluating the RLE value or clearing cached dictionary state.
@@ -240,10 +244,10 @@ public class TestDictionaryAwarePageFilter
         var visited = new ArrayList<Long>();
         DictionaryAwarePageFilter filter = recordingFilter(visited);
 
-        // First block processes the whole dictionary, counting only the 2 active rows (not all 5 page rows).
+        // The first dictionary has more entries than active rows, so only the 2 active rows (not all 5 page rows) are evaluated and counted.
         SourcePage first = dictionaryPage(createLongsBlock(2, 3, 4), 0, 1, 2, 0, 1);
         assertSelected(filter, first, positionsRange(0, 2), 0, 1);
-        assertThat(visited).containsExactly(2L, 3L, 4L);
+        assertThat(visited).containsExactly(2L, 3L);
 
         // Whole-dictionary evaluation is skipped because both dictionaries have more entries than active rows.
         Block secondDictionary = createLongsBlock(5, 6, 7);
@@ -252,10 +256,10 @@ public class TestDictionaryAwarePageFilter
         assertSelected(filter, skipped, positionsRange(0, 2), 0, 1);
         assertThat(visited).containsExactly(5L, 5L);
 
-        // A second partial selection accumulates 4 active rows (>= 3 entries) while staying on direct row filtering.
+        // A second partial selection brings the skipped dictionary to 4 active rows (>= 3 entries), so it is processed after all.
         visited.clear();
         assertSelected(filter, skipped, positionsRange(1, 2), 1, 2);
-        assertThat(visited).containsExactly(5L, 6L);
+        assertThat(visited).containsExactly(5L, 6L, 7L);
 
         // Previous dictionary reached 4 active rows (>= 3 entries), so the replacement processes the whole dictionary.
         visited.clear();

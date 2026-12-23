@@ -33,11 +33,13 @@ import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
@@ -234,6 +236,34 @@ public class BenchmarkColumnarFilter
                         FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)),
                         new Reference(type, COL_0));
             }
+        },
+        AND_ROW_WISE_LAST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.and(comparison(ComparisonOperator.EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)), rowWiseTerm(type));
+            }
+        },
+        AND_ROW_WISE_FIRST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.and(rowWiseTerm(type), comparison(ComparisonOperator.EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)));
+            }
+        },
+        UNSELECTIVE_AND_ROW_WISE_LAST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.and(comparison(ComparisonOperator.NOT_EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)), rowWiseTerm(type));
+            }
+        },
+        OR_ROW_WISE_LAST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.or(comparison(ComparisonOperator.EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)), rowWiseTerm(type));
+            }
         }
         /**/;
 
@@ -243,6 +273,15 @@ public class BenchmarkColumnarFilter
         {
             // these filters read a BOOLEAN column whatever the dataType
             return this == BOOLEAN_VALUE || this == NOT_BOOLEAN_VALUE;
+        }
+
+        private static Expression rowWiseTerm(Type type)
+        {
+            // COALESCE is not evaluated columnarly
+            return comparison(
+                    ComparisonOperator.LESS_THAN,
+                    new Coalesce(new Reference(type, COL_1), constant(type, CONSTANT)),
+                    constant(type, CONSTANT));
         }
     }
 
@@ -266,7 +305,14 @@ public class BenchmarkColumnarFilter
 
         if (columnarEvaluationEnabled) {
             checkState(
-                    createColumnarFilterEvaluator(getCharVarcharCoercion(TEST_SESSION), true, Optional.of(filter), layout, FUNCTION_RESOLUTION.getColumnarFilterCompiler(), true).isPresent(),
+                    createColumnarFilterEvaluator(
+                            getCharVarcharCoercion(TEST_SESSION),
+                            true,
+                            Optional.of(filter),
+                            layout,
+                            FUNCTION_RESOLUTION.getColumnarFilterCompiler(),
+                            Optional.of(expression -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, layout, getCharVarcharCoercion(TEST_SESSION), Optional.empty())),
+                            true).isPresent(),
                     "%s on %s is not evaluated columnar",
                     filterProvider,
                     columnType());

@@ -201,6 +201,7 @@ public class TestPageFilterEvaluator
                 Optional.of(predicate),
                 LAYOUT,
                 FUNCTIONS.getColumnarFilterCompiler(),
+                Optional.of(expression -> FUNCTIONS.getPageFunctionCompiler().compileFilter(expression, LAYOUT, getCharVarcharCoercion(TEST_SESSION), Optional.empty())),
                 true))
                 .isEmpty();
         PageProcessor processor = FUNCTIONS.getExpressionCompiler().compilePageProcessor(

@@ -14,6 +14,7 @@
 package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -35,6 +36,7 @@ import io.trino.type.CharVarcharCoercion;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -62,6 +64,13 @@ public sealed interface FilterEvaluator
 {
     SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page);
 
+    // An AND or OR with a term evaluated row by row, at any depth, keeps its written order. An earlier term may guard
+    // the row-wise one against failing, and mayFail is not trusted to rule that out for arbitrary expressions.
+    default boolean hasRowWiseTerm()
+    {
+        return false;
+    }
+
     record SelectionResult(SelectedPositions selectedPositions, long filterTimeNanos) {}
 
     static Optional<Supplier<FilterEvaluator>> createColumnarFilterEvaluator(
@@ -70,15 +79,31 @@ public sealed interface FilterEvaluator
             Optional<Expression> filter,
             Map<Symbol, Integer> layout,
             ColumnarFilterCompiler columnarFilterCompiler,
+            Optional<Function<Expression, Supplier<PageFilter>>> pageFilterCompiler,
             boolean filterReorderingEnabled)
     {
         if (columnarFilterEvaluationEnabled && filter.isPresent()) {
-            return createColumnarFilterEvaluator(charVarcharCoercion, filter.get(), layout, columnarFilterCompiler, filterReorderingEnabled, false);
+            return createColumnarFilterEvaluator(charVarcharCoercion, filter.get(), layout, columnarFilterCompiler, pageFilterCompiler, filterReorderingEnabled, false);
         }
         return Optional.empty();
     }
 
+    // Returns empty unless the whole expression can be evaluated columnarly.
     static Optional<Supplier<FilterEvaluator>> createColumnarFilterEvaluator(CharVarcharCoercion charVarcharCoercion, Expression expression, Map<Symbol, Integer> layout, ColumnarFilterCompiler compiler, boolean filterReorderingEnabled, boolean dynamicFilter)
+    {
+        return createColumnarFilterEvaluator(charVarcharCoercion, expression, layout, compiler, Optional.empty(), filterReorderingEnabled, dynamicFilter);
+    }
+
+    // With a page filter compiler, AND and OR terms that cannot be evaluated columnarly are evaluated row by row,
+    // and the result is empty when no term is left to evaluate columnarly.
+    static Optional<Supplier<FilterEvaluator>> createColumnarFilterEvaluator(
+            CharVarcharCoercion charVarcharCoercion,
+            Expression expression,
+            Map<Symbol, Integer> layout,
+            ColumnarFilterCompiler compiler,
+            Optional<Function<Expression, Supplier<PageFilter>>> pageFilterCompiler,
+            boolean filterReorderingEnabled,
+            boolean dynamicFilter)
     {
         return switch (expression) {
             case Constant constant when constant.value() instanceof Boolean booleanValue -> booleanValue ? Optional.of(SelectAllEvaluator::new) : Optional.of(SelectNoneEvaluator::new);
@@ -86,13 +111,13 @@ public sealed interface FilterEvaluator
             case Reference reference when reference.type().equals(BOOLEAN) -> createReferenceExpressionEvaluator(charVarcharCoercion, compiler, reference, layout, dynamicFilter);
             case Call call -> {
                 if (isNotExpression(call)) {
-                    yield createNotExpressionEvaluator(charVarcharCoercion, compiler, call, layout, filterReorderingEnabled, dynamicFilter);
+                    yield createNotExpressionEvaluator(charVarcharCoercion, compiler, pageFilterCompiler, call, layout, filterReorderingEnabled, dynamicFilter);
                 }
                 yield createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
             }
             case IsNull isNull -> createIsNullExpressionEvaluator(charVarcharCoercion, compiler, isNull, layout, dynamicFilter);
-            case Logical logical when logical.operator() == Logical.Operator.AND -> createAndExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, filterReorderingEnabled, dynamicFilter);
-            case Logical logical when logical.operator() == Logical.Operator.OR -> createOrExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, filterReorderingEnabled, dynamicFilter);
+            case Logical logical when logical.operator() == Logical.Operator.AND -> createAndExpressionEvaluator(charVarcharCoercion, compiler, pageFilterCompiler, logical, layout, filterReorderingEnabled, dynamicFilter);
+            case Logical logical when logical.operator() == Logical.Operator.OR -> createOrExpressionEvaluator(charVarcharCoercion, compiler, pageFilterCompiler, logical, layout, filterReorderingEnabled, dynamicFilter);
             case In in -> createInExpressionEvaluator(charVarcharCoercion, compiler, in, layout, dynamicFilter);
             default -> Optional.empty();
         };
@@ -142,18 +167,18 @@ public sealed interface FilterEvaluator
     }
 
     // Selects the rows where the argument is FALSE. Rows where it is NULL are not selected.
-    private static Optional<Supplier<FilterEvaluator>> createNotExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Call notCall, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
+    private static Optional<Supplier<FilterEvaluator>> createNotExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<Function<Expression, Supplier<PageFilter>>> pageFilterCompiler, Call notCall, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
     {
         checkArgument(isNotExpression(notCall), "call %s should be not", notCall);
         return switch (notCall.arguments().getFirst()) {
             case Constant constant -> Boolean.FALSE.equals(constant.value()) ? Optional.of(SelectAllEvaluator::new) : Optional.of(SelectNoneEvaluator::new);
-            case Call call when isNotExpression(call) -> createColumnarFilterEvaluator(charVarcharCoercion, call.arguments().getFirst(), layout, compiler, filterReorderingEnabled, dynamicFilter);
+            case Call call when isNotExpression(call) -> createColumnarFilterEvaluator(charVarcharCoercion, call.arguments().getFirst(), layout, compiler, pageFilterCompiler, filterReorderingEnabled, dynamicFilter);
             case Logical logical -> {
                 // De Morgan's laws hold in three-valued logic
                 List<Expression> negatedTerms = logical.terms().stream()
                         .map(term -> new Call(notCall.function(), ImmutableList.of(term)))
                         .collect(toImmutableList());
-                yield createColumnarFilterEvaluator(charVarcharCoercion, new Logical(logical.operator().flip(), negatedTerms), layout, compiler, filterReorderingEnabled, dynamicFilter);
+                yield createColumnarFilterEvaluator(charVarcharCoercion, new Logical(logical.operator().flip(), negatedTerms), layout, compiler, pageFilterCompiler, filterReorderingEnabled, dynamicFilter);
             }
             // NOT IN over constants is never true when the list contains a NULL
             case In in when in.value() instanceof Reference
