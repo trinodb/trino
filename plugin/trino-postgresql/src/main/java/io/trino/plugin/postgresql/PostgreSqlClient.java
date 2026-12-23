@@ -286,7 +286,7 @@ public class PostgreSqlClient
             return FULL_PUSHDOWN.apply(session, domain);
         }
 
-        if (isEnableStringPushdownWithCollate(session)) {
+        if (isEnableStringPushdownWithCollate(session) && !(domain.getType() instanceof CharType)) {
             return FULL_PUSHDOWN.apply(session, domain);
         }
 
@@ -363,12 +363,11 @@ public class PostgreSqlClient
                 .map("$not(value: boolean)").to("NOT value")
                 .map("$is_null(value)").to("value IS NULL")
                 .map("$nullif(first, second)").to("NULLIF(first, second)")
-                .withTypeClass("collatable_type", ImmutableSet.of("char", "varchar"))
-                .when(pushdownWithCollateEnabled).map("$less_than(left: collatable_type, right: collatable_type)").to("left < right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$less_than_or_equal(left: collatable_type, right: collatable_type)").to("left <= right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$greater_than(left: collatable_type, right: collatable_type)").to("left > right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$greater_than_or_equal(left: collatable_type, right: collatable_type)").to("left >= right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$between(value: collatable_type, min: collatable_type, max: collatable_type)").to("value COLLATE \"C\" BETWEEN min AND max")
+                .when(pushdownWithCollateEnabled).map("$less_than(left: varchar, right: varchar)").to("left < right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$less_than_or_equal(left: varchar, right: varchar)").to("left <= right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$greater_than(left: varchar, right: varchar)").to("left > right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$greater_than_or_equal(left: varchar, right: varchar)").to("left >= right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$between(value: varchar, min: varchar, max: varchar)").to("value COLLATE \"C\" BETWEEN min AND max")
                 .build();
 
         this.projectFunctionRewriter = new ProjectFunctionRewriter<>(
@@ -937,10 +936,11 @@ public class PostgreSqlClient
     {
         for (JdbcSortItem sortItem : sortOrder) {
             Type sortItemType = sortItem.column().getColumnType();
-            if (sortItemType instanceof CharType || sortItemType instanceof VarcharType) {
-                if (!isCollatable(sortItem.column())) {
-                    return false;
-                }
+            if (sortItemType instanceof CharType) {
+                return false;
+            }
+            if (sortItemType instanceof VarcharType && !isCollatable(sortItem.column())) {
+                return false;
             }
         }
         return true;
@@ -1412,11 +1412,14 @@ public class PostgreSqlClient
         boolean isVarchar = Stream.of(joinCondition.getLeftColumn(), joinCondition.getRightColumn())
                 .map(JdbcColumnHandle::getColumnType)
                 .anyMatch(type -> type instanceof CharType || type instanceof VarcharType);
+        boolean isChar = Stream.of(joinCondition.getLeftColumn(), joinCondition.getRightColumn())
+                .map(JdbcColumnHandle::getColumnType)
+                .anyMatch(CharType.class::isInstance);
         if (isVarchar) {
             // PostgreSQL is case sensitive by default, but orders varchars differently
             JoinCondition.Operator operator = joinCondition.getOperator();
             return switch (operator) {
-                case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> isEnableStringPushdownWithCollate(session);
+                case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> isEnableStringPushdownWithCollate(session) && !isChar;
                 case EQUAL, NOT_EQUAL, IDENTICAL -> true;
             };
         }

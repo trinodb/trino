@@ -550,7 +550,7 @@ SELECT * FROM nation WHERE name = 'CANADA';
 ```
 
 There is experimental support to enable pushdown of range predicates on columns
-with character string types which can be enabled by setting the
+with `VARCHAR` type which can be enabled by setting the
 `postgresql.experimental.enable-string-pushdown-with-collate` catalog
 configuration property or the corresponding
 `enable_string_pushdown_with_collate` session property to `true`.
