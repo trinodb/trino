@@ -134,8 +134,7 @@ public final class MergeFileWriter
         MergePage mergePage = createDeleteAndInsertPages(page, inputColumns.size());
         mergePage.getDeletionsPage().ifPresent(deletePage -> {
             Block acidBlock = deletePage.getBlock(deletePage.getChannelCount() - 1);
-            Page orcDeletePage = buildDeletePage(acidBlock, transaction.getWriteId());
-            getOrCreateDeleteFileWriter().appendRows(orcDeletePage);
+            getOrCreateDeleteFileWriter().appendRows(buildRowIdPage(acidBlock));
             deleteRowCount += deletePage.getPositionCount();
         });
         mergePage.getInsertionsPage().ifPresent(insertPage -> {
@@ -224,7 +223,7 @@ public final class MergeFileWriter
                 deleteFileWriter.isPresent() ? Optional.of(deleteDeltaDirectory.toString()) : Optional.empty());
     }
 
-    private Page buildDeletePage(Block rowIds, long writeId)
+    private static Page buildRowIdPage(Block rowIds)
     {
         int positionCount = rowIds.getPositionCount();
         if (rowIds.mayHaveNull()) {
@@ -233,15 +232,10 @@ public final class MergeFileWriter
             }
         }
         List<Block> fields = getRowFieldsFromBlock(rowIds);
-        Block[] blockArray = {
-                RunLengthEncodedBlock.create(DELETE_OPERATION_BLOCK, positionCount),
+        return new Page(
                 fields.get(ORIGINAL_TRANSACTION_CHANNEL),
                 fields.get(BUCKET_CHANNEL),
-                fields.get(ROW_ID_CHANNEL),
-                RunLengthEncodedBlock.create(BIGINT, writeId, positionCount),
-                RunLengthEncodedBlock.create(hiveRowTypeNullsBlock, positionCount),
-        };
-        return new Page(blockArray);
+                fields.get(ROW_ID_CHANNEL));
     }
 
     private FileWriter getOrCreateInsertFileWriter()
@@ -277,7 +271,7 @@ public final class MergeFileWriter
                     transaction,
                     true,
                     WriterKind.DELETE));
-            deleteFileWriter = Optional.of(sortingFileWriterMaker.makeFileWriter(writer, deletePath));
+            deleteFileWriter = Optional.of(sortingFileWriterMaker.makeFileWriter(new DeleteFileWriter(writer), deletePath));
         }
         return getWriter(deleteFileWriter);
     }
@@ -295,5 +289,63 @@ public final class MergeFileWriter
     private static FileWriter getWriter(Optional<FileWriter> writer)
     {
         return writer.orElseThrow(() -> new IllegalArgumentException("writer is not present"));
+    }
+
+    /**
+     * Writes the sorted row ids of the deleted rows. The other ACID columns have the same value in every row, so they
+     * are added here instead of being sorted with the row ids.
+     */
+    private final class DeleteFileWriter
+            implements FileWriter
+    {
+        private final FileWriter orcFileWriter;
+
+        public DeleteFileWriter(FileWriter orcFileWriter)
+        {
+            this.orcFileWriter = requireNonNull(orcFileWriter, "orcFileWriter is null");
+        }
+
+        @Override
+        public long getWrittenBytes()
+        {
+            return orcFileWriter.getWrittenBytes();
+        }
+
+        @Override
+        public long getMemoryUsage()
+        {
+            return orcFileWriter.getMemoryUsage();
+        }
+
+        @Override
+        public void appendRows(Page rowIdPage)
+        {
+            int positionCount = rowIdPage.getPositionCount();
+            orcFileWriter.appendRows(new Page(
+                    RunLengthEncodedBlock.create(DELETE_OPERATION_BLOCK, positionCount),
+                    rowIdPage.getBlock(ORIGINAL_TRANSACTION_CHANNEL),
+                    rowIdPage.getBlock(BUCKET_CHANNEL),
+                    rowIdPage.getBlock(ROW_ID_CHANNEL),
+                    RunLengthEncodedBlock.create(BIGINT, transaction.getWriteId(), positionCount),
+                    RunLengthEncodedBlock.create(hiveRowTypeNullsBlock, positionCount)));
+        }
+
+        @Override
+        public RollbackAction commit()
+        {
+            return orcFileWriter.commit();
+        }
+
+        @Override
+        public void rollback()
+        {
+            orcFileWriter.rollback();
+        }
+
+        @Override
+        public long getValidationCpuNanos()
+        {
+            return orcFileWriter.getValidationCpuNanos();
+        }
     }
 }
