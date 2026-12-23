@@ -21,4 +21,15 @@ interface TileKernel
     /// A kernel does not know which operands are null, so it may report a failure for a null row, but it must not miss a
     /// row that the row-wise operation rejects. The operands of a unary kernel are the same register.
     boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length);
+
+    /// Returns true if a kernel can use one index for all of its arrays.
+    ///
+    /// C2 does not vectorize a loop that writes an array and reads arrays of the same element type at other offsets, because the
+    /// arrays could overlap. A second loop for equal offsets is vectorized, but it can also slow down a kernel, so only kernels
+    /// that are faster with it in a projection have one. JDK 26 checks for overlap at run time (JDK-8324751), so the second
+    /// loops can go when Trino requires it.
+    static boolean haveSameOffset(TileRegister left, TileRegister right, TileRegister output)
+    {
+        return left.offset() == output.offset() && right.offset() == output.offset();
+    }
 }

@@ -147,7 +147,7 @@ public final class TilePageProjection
             for (TileLoader loader : loaders) {
                 loader.load(start, length);
             }
-            output.setValues(outputValues, start);
+            output.setValues(outputValues, start * program.outputStorage().elementsPerValue());
             for (int index = 0; index < steps.size(); index++) {
                 Step step = steps.get(index);
                 TileRegister left = registers[step.left()];

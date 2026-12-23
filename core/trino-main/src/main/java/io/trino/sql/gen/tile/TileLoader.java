@@ -141,6 +141,7 @@ interface TileLoader
             switch (source.storage()) {
                 case INT -> gatherInts((int[]) source.values(), source.offset(), positions, positionsOffset, (int[]) values, length);
                 case LONG -> gatherLongs((long[]) source.values(), source.offset(), positions, positionsOffset, (long[]) values, length);
+                case INT128 -> throw new UnsupportedOperationException();
             }
             if (validity != null) {
                 gatherValidity(source.validity(), source.offset(), positions, positionsOffset, validity, length);
