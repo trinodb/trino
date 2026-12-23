@@ -17,10 +17,13 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.cost.StatsAndCosts;
 import io.trino.server.DynamicFilterBenefitEstimator.Benefit;
 import io.trino.server.DynamicFilterBenefitEstimator.BenefitParameters;
+import io.trino.server.DynamicFilterBenefitEstimator.ConditionalBenefit;
 import io.trino.server.DynamicFilterBenefitEstimator.FilterEstimate;
+import io.trino.server.DynamicFilterBenefitEstimator.GateEstimate;
 import io.trino.server.DynamicFilterBenefitEstimator.OutputSymbols;
 import io.trino.server.DynamicFilterBenefitEstimator.WorkEstimator;
 import io.trino.split.DynamicFilterWaitTier;
@@ -58,16 +61,23 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.server.DynamicFilterBenefitEstimator.buildSource;
 import static io.trino.server.DynamicFilterBenefitEstimator.isUnion;
+import static io.trino.server.DynamicFilterBenefitEstimator.stats;
 import static io.trino.server.DynamicFilterService.getDynamicFilterSymbolsProducedInPlanNode;
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.DynamicFilters.extractSourceSymbols;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
+import static io.trino.sql.planner.plan.JoinType.FULL;
+import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static java.util.Comparator.comparingDouble;
 import static java.util.Objects.requireNonNull;
+import static java.util.function.Function.identity;
 
 /**
  * Classifies, for each table scan that consumes a dynamic filter, the plan path from the scan up to
@@ -92,6 +102,13 @@ import static java.util.Objects.requireNonNull;
  * probe work it saves, as {@link Benefit} describes. A filter saves only the rows that the scan's other
  * filters on the same column keep, so the blocking paths of a scan are judged in ascending order of build
  * work, each against the filters of its waiting streaming paths and of the beneficial paths judged before it.
+ * <p>
+ * The statistics of a build do not model the dynamic filters that reach it from outside, so a blocking path can look
+ * useless only because a dynamic filter from elsewhere in the plan, a gate, will reduce its build. Such a path is
+ * {@linkplain DynamicFilterWaitTier#CONDITIONAL conditional}: the coordinator judges it again once its gates
+ * resolve, with the build scaled by the values they collected, as {@link ConditionalBenefit} describes. The
+ * {@linkplain DynamicFilterWaitTier#CONNECTOR_BUDGET connector budget} paths of the gates' scans to the gates' producers
+ * are {@linkplain DynamicFilterWaitTier#GATING gating}, so that the gates reduce the build before it runs.
  */
 final class DynamicFilterWaitClassifier
 {
@@ -140,6 +157,8 @@ final class DynamicFilterWaitClassifier
         BuildKeyHavingDetector havingDetector = new BuildKeyHavingDetector(statsAndCosts, outputSymbols);
         DynamicFilterBenefitEstimator benefitEstimator = new DynamicFilterBenefitEstimator(statsAndCosts, outputSymbols, singleTaskDynamicFilters, parameters, sourceIndexes);
         Map<ScanProducer, ScanPath> paths = new LinkedHashMap<>();
+        Map<FilterNode, ConsumerFilters> consumerFilters = new LinkedHashMap<>();
+        Map<PlanNodeId, Map<Symbol, Double>> keptByScan = new HashMap<>();
         for (FilterNode consumer : consumers) {
             Map<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>> filtersByProducer = new LinkedHashMap<>();
             List<DynamicFilters.Descriptor> descriptors = extractDynamicFilters(consumer.getPredicate()).dynamicConjuncts();
@@ -149,14 +168,17 @@ final class DynamicFilterWaitClassifier
                     filtersByProducer.computeIfAbsent(producer, _ -> new LinkedHashMap<>()).put(filterId, ImmutableList.copyOf(filterDescriptors));
                 }
             });
+            consumerFilters.put(consumer, new ConsumerFilters(filtersByProducer));
             List<ScanPath> scanPaths = walk(consumer, filtersByProducer, parents, work, havingDetector, benefitEstimator, parameters);
-            for (ScanPath path : admitBeneficialBlockingPaths(scanPaths, parameters)) {
+            AdmittedPaths admitted = admitBeneficialBlockingPaths(scanPaths, parameters);
+            keptByScan.put(consumer.getSource().getId(), admitted.keptByColumn());
+            for (ScanPath path : admitted.paths()) {
                 ScanPath previous = paths.put(new ScanProducer(path.scan(), path.producer()), path);
                 // a plan is a tree, so a scan reaches each producer by a single path
                 checkState(previous == null, "Table scan %s reaches dynamic filter producer %s by several paths", path.scan(), path.producer());
             }
         }
-        return ImmutableList.copyOf(paths.values());
+        return admitGatedPaths(paths, consumerFilters, keptByScan, parents, work, statsAndCosts, parameters);
     }
 
     /**
@@ -166,14 +188,17 @@ final class DynamicFilterWaitClassifier
      * removes the rows of a scan column, and waits for a more expensive build of a filter on the same column only for
      * the rows the filters before it keep, as {@link Benefit#kept(Map)} estimates. The filters of the waiting
      * streaming paths count as judged before every blocking path.
+     * <p>
+     * Also returns the fraction of probe rows that the filters of the waiting paths keep, for each scan column they
+     * filter, or none when no blocking path has a benefit.
      *
      * @param scanPaths the path from the scan to each producer, in which a blocking path with a benefit has tier
      *         {@link DynamicFilterWaitTier#CONNECTOR_BUDGET}
      */
-    private static List<ScanPath> admitBeneficialBlockingPaths(List<ScanPath> scanPaths, BenefitParameters parameters)
+    private static AdmittedPaths admitBeneficialBlockingPaths(List<ScanPath> scanPaths, BenefitParameters parameters)
     {
         if (scanPaths.stream().noneMatch(DynamicFilterWaitClassifier::isBlockingWithBenefit)) {
-            return ImmutableList.copyOf(scanPaths);
+            return new AdmittedPaths(scanPaths, ImmutableMap.of());
         }
 
         // the fraction of probe rows that the filters of the waiting paths keep, for each scan column they filter
@@ -197,11 +222,213 @@ final class DynamicFilterWaitClassifier
                         addKept(keptByColumn, benefit.filters());
                     }
                 });
-        return scanPaths.stream()
-                .map(path -> beneficial.contains(path.producer())
-                        ? new ScanPath(path.scan(), path.producer(), path.dynamicFilters(), path.pathClass(), path.benefit(), DynamicFilterWaitTier.BENEFICIAL)
-                        : path)
+        List<ScanPath> paths = scanPaths.stream()
+                .map(path -> beneficial.contains(path.producer()) ? path.withTier(DynamicFilterWaitTier.BENEFICIAL) : path)
                 .collect(toImmutableList());
+        return new AdmittedPaths(paths, keptByColumn);
+    }
+
+    /**
+     * Returns the paths with the gated blocking paths marked. A blocking path into the probe side of a join that
+     * {@link #admitBeneficialBlockingPaths} left a {@link DynamicFilterWaitTier#CONNECTOR_BUDGET} is
+     * {@link DynamicFilterWaitTier#CONDITIONAL} when
+     * <ul>
+     * <li>the build input of the join has a gate, a dynamic filter that a scan in the build input consumes with
+     * equalities and feeds into the build input as {@link #streamingConsumer} describes, so that the filter scales the
+     * build rows; whose producer lies outside the build input, as the statistics of the build include the joins inside it;
+     * whose scan column has a known number of distinct values; and which may keep at most {@code 1 - minBenefit} of the
+     * scan's rows, as when the statistics cannot estimate it,</li>
+     * <li>every filter of the path compares the scan with equalities only and has known distinct values on both sides,
+     * and the rows and work of the build are known, so the coordinator can judge it again with a smaller build,</li>
+     * <li>and its probe work is known, positive and at least {@link BenefitParameters#gatedMinProbeWorkBytes()}.</li>
+     * </ul>
+     * A {@link DynamicFilterWaitTier#CONNECTOR_BUDGET} path from the scan of a gate to the producer of the gate is
+     * {@link DynamicFilterWaitTier#GATING}, also when it is itself conditional, since the gate waiting until it
+     * resolves is what reduces the build.
+     *
+     * @param keptByScan for each scan, the fraction of probe rows that the filters of its waiting paths keep, for each
+     *         scan column they filter, as {@link #admitBeneficialBlockingPaths} returns it
+     */
+    private static List<ScanPath> admitGatedPaths(
+            Map<ScanProducer, ScanPath> paths,
+            Map<FilterNode, ConsumerFilters> consumerFilters,
+            Map<PlanNodeId, Map<Symbol, Double>> keptByScan,
+            Map<PlanNode, PlanNode> parents,
+            WorkEstimator work,
+            StatsAndCosts statsAndCosts,
+            BenefitParameters parameters)
+    {
+        Map<ScanProducer, ConditionalBenefit> conditional = new HashMap<>();
+        Set<ScanProducer> gating = new HashSet<>();
+        // the gates of each producer, which the probe scans of the producer share
+        Map<PlanNode, List<Gate>> producerGates = new IdentityHashMap<>();
+        for (Map.Entry<FilterNode, ConsumerFilters> entry : consumerFilters.entrySet()) {
+            PlanNodeId scan = entry.getKey().getSource().getId();
+            for (Map.Entry<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>> producerFilters : entry.getValue().byProducer().entrySet()) {
+                PlanNode producer = producerFilters.getKey();
+                ScanProducer pair = new ScanProducer(scan, producer.getId());
+                ScanPath path = paths.get(pair);
+                if (path.tier() != DynamicFilterWaitTier.CONNECTOR_BUDGET || !isBlockingWithBenefit(path)) {
+                    continue;
+                }
+                Benefit benefit = path.benefit().orElseThrow();
+                double buildRows = stats(statsAndCosts, buildSource(producer)).getOutputRowCount();
+                if (!canJudgeAgain(benefit, producerFilters.getValue(), buildRows, parameters)) {
+                    continue;
+                }
+                List<Gate> gates = producerGates.computeIfAbsent(producer, _ -> gates(producer, consumerFilters, paths, parents, statsAndCosts, parameters));
+                if (gates.isEmpty()) {
+                    continue;
+                }
+                Map<DynamicFilterId, GateEstimate> gateEstimates = new HashMap<>();
+                for (Gate gate : gates) {
+                    gateEstimates.put(gate.dynamicFilter(), gate.estimate());
+                    gating.add(gate.path());
+                }
+                double gatedWork = gatedWork(buildSource(producer), parents, work);
+                conditional.put(pair, new ConditionalBenefit(scan, producer.getId(), benefit, buildRows, gatedWork, keptByScan.get(scan), gateEstimates, parameters.minBenefit(), parameters.costRatio()));
+            }
+        }
+        return paths.values().stream()
+                .map(path -> {
+                    ScanProducer pair = new ScanProducer(path.scan(), path.producer());
+                    if (gating.contains(pair) && path.tier() == DynamicFilterWaitTier.CONNECTOR_BUDGET) {
+                        return path.withTier(DynamicFilterWaitTier.GATING);
+                    }
+                    ConditionalBenefit conditionalBenefit = conditional.get(pair);
+                    if (conditionalBenefit != null) {
+                        return path.withConditionalBenefit(conditionalBenefit);
+                    }
+                    return path;
+                })
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Whether the coordinator can judge the path again with a smaller build: every filter of the path compares the scan
+     * with equalities that do not match nulls and has known distinct values of its build and probe symbols, the rows and
+     * work of the build are known, and the probe work is known, positive and at least
+     * {@link BenefitParameters#gatedMinProbeWorkBytes()}, as {@link Benefit} judges no path with no probe work beneficial.
+     */
+    private static boolean canJudgeAgain(Benefit benefit, Map<DynamicFilterId, List<DynamicFilters.Descriptor>> filters, double buildRows, BenefitParameters parameters)
+    {
+        double probeWork = benefit.probeWork();
+        if (!Double.isFinite(buildRows) || !Double.isFinite(benefit.buildWork()) || !Double.isFinite(probeWork) || probeWork <= 0 || probeWork < parameters.gatedMinProbeWorkBytes()) {
+            return false;
+        }
+        return filters.values().stream().allMatch(DynamicFilterWaitClassifier::isEquality) &&
+                benefit.filters().stream().allMatch(filter -> Double.isFinite(filter.buildDistinctValues()) &&
+                        !filter.probeDistinctValues().isEmpty() &&
+                        filter.probeDistinctValues().values().stream().allMatch(Double::isFinite));
+    }
+
+    private static boolean isEquality(List<DynamicFilters.Descriptor> descriptors)
+    {
+        return descriptors.stream().allMatch(descriptor -> descriptor.getOperator() == EQUAL && !descriptor.isNullAllowed());
+    }
+
+    /**
+     * The gates of the build input of the producer, as {@link #admitGatedPaths} describes them.
+     */
+    private static List<Gate> gates(
+            PlanNode producer,
+            Map<FilterNode, ConsumerFilters> consumerFilters,
+            Map<ScanProducer, ScanPath> paths,
+            Map<PlanNode, PlanNode> parents,
+            StatsAndCosts statsAndCosts,
+            BenefitParameters parameters)
+    {
+        PlanNode build = buildSource(producer);
+        Optional<FilterNode> consumer = streamingConsumer(build);
+        if (consumer.isEmpty()) {
+            return ImmutableList.of();
+        }
+        PlanNodeId scan = consumer.orElseThrow().getSource().getId();
+        PlanNodeStatsEstimate consumerStats = stats(statsAndCosts, consumer.orElseThrow());
+        ImmutableList.Builder<Gate> gates = ImmutableList.builder();
+        consumerFilters.get(consumer.orElseThrow()).byProducer().forEach((gateProducer, filters) -> {
+            ScanPath gatePath = paths.get(new ScanProducer(scan, gateProducer.getId()));
+            // a path with no benefit does not reach the probe input of its producer
+            if (isWithin(gateProducer, build, parents) || gatePath.benefit().isEmpty()) {
+                return;
+            }
+            Map<DynamicFilterId, FilterEstimate> estimates = gatePath.benefit().orElseThrow().filters().stream()
+                    .collect(toImmutableMap(FilterEstimate::id, identity()));
+            filters.forEach((filterId, descriptors) -> {
+                if (!isEquality(descriptors)) {
+                    return;
+                }
+                FilterEstimate estimate = requireNonNull(estimates.get(filterId), () -> "Missing estimate for dynamic filter " + filterId);
+                // The gate scales the rows of the scan, so it keeps a fraction of the distinct values of the scan
+                // column, not of the probe symbol of its producer, which the joins in between can reduce. The gate
+                // keeps the fewest rows on the column with the most distinct values.
+                Optional<GateEstimate> column = estimate.probeDistinctValues().keySet().stream()
+                        .map(scanColumn -> new GateEstimate(scanColumn, consumerStats.getSymbolStatistics(scanColumn).getDistinctValuesCount()))
+                        .filter(gate -> Double.isFinite(gate.probeDistinctValues()) && gate.probeDistinctValues() > 0)
+                        .max(comparingDouble(GateEstimate::probeDistinctValues));
+                if (column.isEmpty()) {
+                    return;
+                }
+                double kept = estimate.kept(column.orElseThrow().probeDistinctValues());
+                // a gate whose selectivity the statistics cannot estimate passes, as it may reduce the build
+                if (!Double.isNaN(kept) && kept > 1 - parameters.minBenefit()) {
+                    return;
+                }
+                gates.add(new Gate(new ScanProducer(gatePath.scan(), gatePath.producer()), filterId, column.orElseThrow()));
+            });
+        });
+        return gates.build();
+    }
+
+    /**
+     * The filter on the scan that feeds the build input through streaming operators only, so that a filter on the scan
+     * scales the rows of the build input. The walk stops at a union, whose other branches the filter does not reduce, at
+     * a right or full join, which outputs the build rows it does not match, and at an aggregation, which outputs a row
+     * for each group, however few input rows the group keeps. Each of the other operators streams a single input, so
+     * at most one scan feeds the build input this way.
+     */
+    private static Optional<FilterNode> streamingConsumer(PlanNode build)
+    {
+        PlanNode node = build;
+        while (!(node instanceof FilterNode filter && filter.getSource() instanceof TableScanNode)) {
+            if (isUnion(node) || node instanceof AggregationNode || (node instanceof JoinNode join && (join.getType() == RIGHT || join.getType() == FULL))) {
+                return Optional.empty();
+            }
+            PlanNode parent = node;
+            Optional<PlanNode> next = node.getSources().stream()
+                    .filter(source -> isStreamingInput(parent, source))
+                    .findFirst();
+            if (next.isEmpty()) {
+                return Optional.empty();
+            }
+            node = next.orElseThrow();
+        }
+        return Optional.of(filter);
+    }
+
+    /**
+     * The work on the path from the scan of the gates of the build input, as {@link #streamingConsumer} finds it, up to
+     * the build input. The gates scale the rows on the path, but not the builds of the joins on it.
+     */
+    private static double gatedWork(PlanNode build, Map<PlanNode, PlanNode> parents, WorkEstimator work)
+    {
+        PlanNode node = streamingConsumer(build).orElseThrow().getSource();
+        double gatedWork = work.nodeWork(node);
+        while (node != build) {
+            node = parents.get(node);
+            gatedWork += work.nodeWork(node);
+        }
+        return gatedWork;
+    }
+
+    private static boolean isWithin(PlanNode node, PlanNode subtree, Map<PlanNode, PlanNode> parents)
+    {
+        for (PlanNode ancestor = node; ancestor != null; ancestor = parents.get(ancestor)) {
+            if (ancestor == subtree) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void addKept(Map<Symbol, Double> keptByColumn, List<FilterEstimate> filters)
@@ -385,6 +612,8 @@ final class DynamicFilterWaitClassifier
      *
      * @param benefit the estimated benefit of the filters, present for a path into the probe side of a join, with the
      *         probe work of the path
+     * @param conditionalBenefit what the coordinator needs to judge the path again, present for a
+     *         {@link DynamicFilterWaitTier#CONDITIONAL} path
      */
     record ScanPath(
             PlanNodeId scan,
@@ -392,7 +621,8 @@ final class DynamicFilterWaitClassifier
             Set<DynamicFilterId> dynamicFilters,
             PathClass pathClass,
             Optional<Benefit> benefit,
-            DynamicFilterWaitTier tier)
+            DynamicFilterWaitTier tier,
+            Optional<ConditionalBenefit> conditionalBenefit)
     {
         ScanPath
         {
@@ -402,6 +632,32 @@ final class DynamicFilterWaitClassifier
             requireNonNull(pathClass, "pathClass is null");
             requireNonNull(benefit, "benefit is null");
             requireNonNull(tier, "tier is null");
+            requireNonNull(conditionalBenefit, "conditionalBenefit is null");
+            checkArgument(conditionalBenefit.isPresent() == (tier == DynamicFilterWaitTier.CONDITIONAL), "conditionalBenefit must be present exactly for a conditional path");
+        }
+
+        /**
+         * A path whose tier the plan decides.
+         */
+        ScanPath(PlanNodeId scan, PlanNodeId producer, Set<DynamicFilterId> dynamicFilters, PathClass pathClass, Optional<Benefit> benefit, DynamicFilterWaitTier tier)
+        {
+            this(scan, producer, dynamicFilters, pathClass, benefit, tier, Optional.empty());
+        }
+
+        /**
+         * The path with a tier the plan decides.
+         */
+        ScanPath withTier(DynamicFilterWaitTier tier)
+        {
+            return new ScanPath(scan, producer, dynamicFilters, pathClass, benefit, tier);
+        }
+
+        /**
+         * The path as a {@link DynamicFilterWaitTier#CONDITIONAL} path, which the coordinator judges again with the benefit.
+         */
+        ScanPath withConditionalBenefit(ConditionalBenefit conditionalBenefit)
+        {
+            return new ScanPath(scan, producer, dynamicFilters, pathClass, benefit, DynamicFilterWaitTier.CONDITIONAL, Optional.of(conditionalBenefit));
         }
     }
 
@@ -413,12 +669,17 @@ final class DynamicFilterWaitClassifier
         static final Classification EMPTY = new Classification(ImmutableList.of());
 
         private final Map<ScanProducer, DynamicFilterWaitTier> tiers;
+        private final Map<ScanProducer, ConditionalBenefit> conditionalBenefits;
         private final Map<DynamicFilterId, PlanNodeId> producers;
 
-        private Classification(List<ScanPath> paths)
+        @VisibleForTesting
+        Classification(List<ScanPath> paths)
         {
             this.tiers = paths.stream()
                     .collect(toImmutableMap(path -> new ScanProducer(path.scan(), path.producer()), ScanPath::tier));
+            this.conditionalBenefits = paths.stream()
+                    .filter(path -> path.conditionalBenefit().isPresent())
+                    .collect(toImmutableMap(path -> new ScanProducer(path.scan(), path.producer()), path -> path.conditionalBenefit().orElseThrow()));
             ImmutableMap.Builder<DynamicFilterId, PlanNodeId> producers = ImmutableMap.builder();
             for (ScanPath path : paths) {
                 path.dynamicFilters().forEach(filterId -> producers.put(filterId, path.producer()));
@@ -438,11 +699,73 @@ final class DynamicFilterWaitClassifier
             }
             return tiers.getOrDefault(new ScanProducer(scan, producer), DynamicFilterWaitTier.CONNECTOR_BUDGET);
         }
+
+        /**
+         * Returns what the coordinator needs to decide the tier of each {@link DynamicFilterWaitTier#CONDITIONAL} path.
+         */
+        Map<ScanProducer, ConditionalBenefit> conditionalBenefits()
+        {
+            return conditionalBenefits;
+        }
+
+        /**
+         * Returns the conditional path of the dynamic filter for the scan, present when its tier is
+         * {@link DynamicFilterWaitTier#CONDITIONAL}.
+         */
+        Optional<ScanProducer> conditionalPath(PlanNodeId scan, DynamicFilterId dynamicFilterId)
+        {
+            PlanNodeId producer = producers.get(dynamicFilterId);
+            if (producer == null) {
+                return Optional.empty();
+            }
+            ScanProducer path = new ScanProducer(scan, producer);
+            return conditionalBenefits.containsKey(path) ? Optional.of(path) : Optional.empty();
+        }
     }
 
-    private record ScanProducer(PlanNodeId scan, PlanNodeId producer)
+    /**
+     * The dynamic filters a consuming table scan consumes, grouped by the node producing them.
+     */
+    private record ConsumerFilters(Map<PlanNode, Map<DynamicFilterId, List<DynamicFilters.Descriptor>>> byProducer)
     {
-        private ScanProducer
+        private ConsumerFilters
+        {
+            requireNonNull(byProducer, "byProducer is null");
+        }
+    }
+
+    /**
+     * A gate of a {@link DynamicFilterWaitTier#CONDITIONAL} path, with the path from its scan to its producer.
+     */
+    private record Gate(ScanProducer path, DynamicFilterId dynamicFilter, GateEstimate estimate)
+    {
+        private Gate
+        {
+            requireNonNull(path, "path is null");
+            requireNonNull(dynamicFilter, "dynamicFilter is null");
+            requireNonNull(estimate, "estimate is null");
+        }
+    }
+
+    /**
+     * @param keptByColumn the fraction of probe rows that the filters of the waiting paths keep, for each scan column
+     *         they filter, empty when no blocking path has a benefit
+     */
+    private record AdmittedPaths(List<ScanPath> paths, Map<Symbol, Double> keptByColumn)
+    {
+        private AdmittedPaths
+        {
+            paths = ImmutableList.copyOf(paths);
+            keptByColumn = ImmutableMap.copyOf(keptByColumn);
+        }
+    }
+
+    /**
+     * A consuming table scan and a node producing dynamic filters the scan consumes.
+     */
+    record ScanProducer(PlanNodeId scan, PlanNodeId producer)
+    {
+        ScanProducer
         {
             requireNonNull(scan, "scan is null");
             requireNonNull(producer, "producer is null");

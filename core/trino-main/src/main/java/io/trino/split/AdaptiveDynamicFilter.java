@@ -68,7 +68,8 @@ public final class AdaptiveDynamicFilter
     }
 
     /**
-     * Maximum wait for a {@link DynamicFilterWaitTier#BENEFICIAL} filter, measured from split source creation.
+     * Maximum wait for a {@link DynamicFilterWaitTier#BENEFICIAL} or {@link DynamicFilterWaitTier#GATING} filter, and for
+     * a {@link DynamicFilterWaitTier#CONDITIONAL} filter until its tier is decided, measured from split source creation.
      */
     public Duration blockingMaxWait()
     {
@@ -128,7 +129,7 @@ public final class AdaptiveDynamicFilter
      * A lazy dynamic filter of the scan. The {@code resolved} future completes once the filter is collected,
      * unblocked or abandoned, and only after the collected domain has reached every consumer. The {@code decided}
      * future completes with the tier the scan waits in once the coordinator decides it at runtime; until then the
-     * scan waits in {@code tier}. It is already done for a tier the plan decides.
+     * scan waits in {@code tier}. It is pending only for a {@link DynamicFilterWaitTier#CONDITIONAL} filter.
      */
     public record LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved, ListenableFuture<DynamicFilterWaitTier> decided)
     {
@@ -138,6 +139,7 @@ public final class AdaptiveDynamicFilter
             requireNonNull(tier, "tier is null");
             requireNonNull(resolved, "resolved is null");
             requireNonNull(decided, "decided is null");
+            checkArgument(tier == DynamicFilterWaitTier.CONDITIONAL || decided.isDone(), "the tier of dynamic filter %s is decided by the plan, but its decision is pending", id);
         }
 
         /**
@@ -146,6 +148,7 @@ public final class AdaptiveDynamicFilter
         public LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved)
         {
             this(id, tier, resolved, immediateFuture(requireNonNull(tier, "tier is null")));
+            checkArgument(tier != DynamicFilterWaitTier.CONDITIONAL, "the tier of conditional dynamic filter %s is decided at runtime", id);
         }
     }
 }

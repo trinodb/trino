@@ -58,12 +58,13 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  * <ul>
  * <li>{@link DynamicFilterWaitTier#STREAMING}: the connector budget from split source creation, or the maximum
  * wait from the first split request, whichever ends later.</li>
- * <li>{@link DynamicFilterWaitTier#BENEFICIAL}: the connector budget or the blocking maximum wait,
- * whichever is longer, from split source creation.</li>
+ * <li>{@link DynamicFilterWaitTier#BENEFICIAL} and {@link DynamicFilterWaitTier#GATING}: the connector budget or the
+ * blocking maximum wait, whichever is longer, from split source creation.</li>
  * <li>{@link DynamicFilterWaitTier#CONNECTOR_BUDGET}: the connector budget from split source creation, as under the fixed policy.</li>
+ * <li>{@link DynamicFilterWaitTier#CONDITIONAL}: like a beneficial filter until the coordinator decides the tier, and in
+ * the decided tier from then on. A filter decided not beneficial is released as {@linkplain ReleaseReason#DEMOTED demoted}
+ * once the connector budget has passed, at once if it already has.</li>
  * </ul>
- * A filter whose tier the coordinator decides at runtime waits in its tier from the plan until the decision, and in
- * the decided tier from then on.
  * A connector budget of zero opts out of waiting, and a budget of {@link Long#MAX_VALUE} waits until every filter resolves.
  * Under these rules the scan never waits less than under the fixed policy.
  */
@@ -79,6 +80,10 @@ final class AdaptiveDynamicFilterWait
             .collect(toImmutableEnumMap(tier -> tier, tier -> "Dynamic filters waited (" + tier.name().toLowerCase(ENGLISH).replace('_', ' ') + ")"));
     private static final Map<ReleaseReason, String> RELEASED_METRIC_NAMES = Stream.of(ReleaseReason.values())
             .collect(toImmutableEnumMap(reason -> reason, reason -> "Dynamic filters released (" + reason.name().toLowerCase(ENGLISH).replace('_', ' ') + ")"));
+    @VisibleForTesting
+    static final String DECIDED_BENEFICIAL = "Dynamic filters decided (beneficial)";
+    @VisibleForTesting
+    static final String DECIDED_NOT_BENEFICIAL = "Dynamic filters decided (not beneficial)";
 
     private final List<LazyDynamicFilter> lazyDynamicFilters;
     private final long budgetMillis;
@@ -113,6 +118,12 @@ final class AdaptiveDynamicFilterWait
     private final Map<DynamicFilterWaitTier, Long> waitedByTier = new EnumMap<>(DynamicFilterWaitTier.class);
     @GuardedBy("this")
     private final Map<ReleaseReason, Long> releasedByReason = new EnumMap<>(ReleaseReason.class);
+    @GuardedBy("this")
+    private final Set<DynamicFilterId> decidedFilters = new HashSet<>();
+    @GuardedBy("this")
+    private long decidedBeneficial;
+    @GuardedBy("this")
+    private long decidedNotBeneficial;
     // the metrics once the scan proceeded or the split source closed, after which they no longer change
     @Nullable
     private volatile Metrics finalMetrics;
@@ -164,31 +175,32 @@ final class AdaptiveDynamicFilterWait
             if (releasedFilters.contains(filter.id())) {
                 continue;
             }
+            // read the decision once, so that a decision made after this read still wakes the wait below
+            Optional<DynamicFilterWaitTier> decidedTier = decidedTier(filter);
+            DynamicFilterWaitTier effectiveTier = decidedTier.orElse(filter.tier());
+            RemainingWait remaining = remainingWait(effectiveTier, now);
             if (filter.resolved().isDone()) {
                 release(filter, switch (getFutureValue(filter.resolved())) {
                     case COLLECTED -> ReleaseReason.COLLECTED;
                     case UNBLOCKED -> ReleaseReason.UNBLOCKED;
                     case ABANDONED -> ReleaseReason.ABANDONED;
                 });
-                continue;
             }
-            // read the decision once, so that a decision made after this read still wakes the wait below
-            Optional<DynamicFilterWaitTier> decidedTier = decidedTier(filter);
-            DynamicFilterWaitTier effectiveTier = decidedTier.orElse(filter.tier());
-            RemainingWait remaining = remainingWait(effectiveTier, now);
-            if (remaining.millis() <= 0) {
-                release(filter, remaining.limitedByMaxWait() ? ReleaseReason.MAX_WAIT : ReleaseReason.DEADLINE);
-                continue;
+            else if (remaining.millis() <= 0) {
+                release(filter, deadlineReason(filter, effectiveTier, remaining));
             }
-            if (waitedFilters.add(filter.id())) {
-                waitedByTier.merge(filter.tier(), 1L, Long::sum);
+            else {
+                if (waitedFilters.add(filter.id())) {
+                    waitedByTier.merge(filter.tier(), 1L, Long::sum);
+                }
+                pendingFutures.add(filter.resolved());
+                if (decidedTier.isEmpty()) {
+                    // the decision can move the deadline before the filter resolves
+                    pendingFutures.add(filter.decided());
+                }
+                minRemainingMillis = min(minRemainingMillis, remaining.millis());
             }
-            pendingFutures.add(filter.resolved());
-            if (decidedTier.isEmpty()) {
-                // the decision can move the deadline before the filter resolves
-                pendingFutures.add(filter.decided());
-            }
-            minRemainingMillis = min(minRemainingMillis, remaining.millis());
+            recordDecision(filter, decidedTier);
         }
 
         if (pendingFutures.isEmpty()) {
@@ -270,6 +282,12 @@ final class AdaptiveDynamicFilterWait
         metrics.put(WAIT_TIME, new DurationTiming(new Duration(totalWaitNanos, NANOSECONDS)));
         waitedByTier.forEach((tier, count) -> metrics.put(waitedMetricName(tier), new LongCount(count)));
         releasedByReason.forEach((reason, count) -> metrics.put(releasedMetricName(reason), new LongCount(count)));
+        if (decidedBeneficial > 0) {
+            metrics.put(DECIDED_BENEFICIAL, new LongCount(decidedBeneficial));
+        }
+        if (decidedNotBeneficial > 0) {
+            metrics.put(DECIDED_NOT_BENEFICIAL, new LongCount(decidedNotBeneficial));
+        }
         return new Metrics(metrics.buildOrThrow());
     }
 
@@ -308,9 +326,38 @@ final class AdaptiveDynamicFilterWait
                 // the maximum wait, not the connector budget, limits a streaming filter when it ends later
                 yield new RemainingWait(max(budgetRemainingMillis, maxWaitRemainingMillis), maxWaitRemainingMillis > budgetRemainingMillis);
             }
-            case BENEFICIAL -> new RemainingWait(max(budgetMillis, blockingMaxWaitMillis) - sinceCreationMillis, false);
+            // a conditional filter waits in this tier only until the coordinator decides its tier
+            case BENEFICIAL, GATING, CONDITIONAL -> new RemainingWait(max(budgetMillis, blockingMaxWaitMillis) - sinceCreationMillis, false);
             case CONNECTOR_BUDGET -> new RemainingWait(budgetRemainingMillis, false);
         };
+    }
+
+    private static ReleaseReason deadlineReason(LazyDynamicFilter filter, DynamicFilterWaitTier effectiveTier, RemainingWait remaining)
+    {
+        if (remaining.limitedByMaxWait()) {
+            return ReleaseReason.MAX_WAIT;
+        }
+        if (filter.tier() == DynamicFilterWaitTier.CONDITIONAL && effectiveTier == DynamicFilterWaitTier.CONNECTOR_BUDGET) {
+            return ReleaseReason.DEMOTED;
+        }
+        return ReleaseReason.DEADLINE;
+    }
+
+    /**
+     * Counts the decision of a conditional filter the scan waited for, once the scan sees it. The coordinator decides
+     * a conditional filter {@link DynamicFilterWaitTier#BENEFICIAL} or {@link DynamicFilterWaitTier#CONNECTOR_BUDGET}.
+     */
+    @GuardedBy("this")
+    private void recordDecision(LazyDynamicFilter filter, Optional<DynamicFilterWaitTier> decidedTier)
+    {
+        if (filter.tier() != DynamicFilterWaitTier.CONDITIONAL || decidedTier.isEmpty() || !waitedFilters.contains(filter.id()) || !decidedFilters.add(filter.id())) {
+            return;
+        }
+        switch (decidedTier.orElseThrow()) {
+            case BENEFICIAL -> decidedBeneficial++;
+            case CONNECTOR_BUDGET -> decidedNotBeneficial++;
+            case STREAMING, GATING, CONDITIONAL -> throw new IllegalStateException("Dynamic filter %s of table scan %s was decided %s".formatted(filter.id(), sourceDescription, decidedTier.orElseThrow()));
+        }
     }
 
     @GuardedBy("this")
@@ -335,6 +382,10 @@ final class AdaptiveDynamicFilterWait
         ABANDONED,
         DEADLINE,
         MAX_WAIT,
+        /**
+         * The connector budget of a conditional filter passed, and the coordinator decided that the filter is not beneficial.
+         */
+        DEMOTED,
     }
 
     /**

@@ -22,6 +22,7 @@ import io.trino.Session;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.FunctionPreimages;
 import io.trino.metadata.Metadata;
+import io.trino.spi.block.Block;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.IsNull;
@@ -29,6 +30,7 @@ import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.EquatableValueSet;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.SortedRangeSet;
@@ -75,6 +77,9 @@ import static java.util.Objects.requireNonNull;
 
 public final class DynamicFilters
 {
+    // the most ranges of a collected dynamic filter whose values are counted range by range
+    private static final int MAX_COUNTED_RANGES = 10_000;
+
     private DynamicFilters() {}
 
     public static Expression createDynamicFilterExpression(
@@ -220,6 +225,66 @@ public final class DynamicFilters
             return domain;
         }
         return Domain.create(ValueSet.ofRanges(span), domain.isNullAllowed());
+    }
+
+    /**
+     * The number of distinct values of a collected dynamic filter other than null, which an equality that does not match
+     * nulls keeps no rows for, counting NaN as a value, or NaN when unknown. A single value counts one and a range over a
+     * type whose values are consecutive integers counts the integers it spans, while all values, an unbounded range, a
+     * range over any other type and a domain of more than {@value #MAX_COUNTED_RANGES} ranges that are not all single
+     * values are unknown.
+     */
+    public static double distinctValues(Domain domain)
+    {
+        if (domain.isNone() || domain.isOnlyNull()) {
+            return 0;
+        }
+        if (domain.isAll()) {
+            return Double.NaN;
+        }
+        if (domain.getValues().isAll()) {
+            return Double.NaN;
+        }
+        return switch (domain.getValues()) {
+            case SortedRangeSet ranges -> {
+                if (ranges.isDiscreteSet()) {
+                    yield ranges.getRangeCount();
+                }
+                if (ranges.getRangeCount() > MAX_COUNTED_RANGES || !isDirectLongComparisonValidForContinuousValues(domain.getType())) {
+                    yield Double.NaN;
+                }
+                yield rangeValues(domain.getType(), ranges);
+            }
+            case FloatingPointValueSet values when values.isDiscreteSet() -> values.getOrderedValues().getRangeCount() + (values.isNaNAllowed() ? 1 : 0);
+            case EquatableValueSet values when values.inclusive() -> values.getValuesCount();
+            default -> Double.NaN;
+        };
+    }
+
+    /**
+     * The integers the ranges span, or NaN when a range is unbounded. The bounds are read from the sorted ranges, a low
+     * and a high bound for each range, where a null bound is unbounded.
+     */
+    private static double rangeValues(Type type, SortedRangeSet ranges)
+    {
+        Block bounds = ranges.getSortedRanges();
+        boolean[] inclusive = ranges.getInclusive();
+        double count = 0;
+        for (int low = 0; low < 2 * ranges.getRangeCount(); low += 2) {
+            int high = low + 1;
+            if (bounds.isNull(low) || bounds.isNull(high)) {
+                return Double.NaN;
+            }
+            long lowValue = type.getLong(bounds, low);
+            long highValue = type.getLong(bounds, high);
+            long difference = highValue - lowValue;
+            // the difference of the longs is exact unless it overflows, for a range of more than 2^63 integers
+            double width = difference >= 0 ? difference : (double) highValue - (double) lowValue;
+            count += width + 1
+                    - (inclusive[low] ? 0 : 1)
+                    - (inclusive[high] ? 0 : 1);
+        }
+        return count;
     }
 
     public static boolean isDynamicFilter(Expression expression)
