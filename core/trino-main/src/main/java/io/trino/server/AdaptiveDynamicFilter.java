@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -120,15 +121,26 @@ public final class AdaptiveDynamicFilter
 
     /**
      * A lazy dynamic filter of the scan. The {@code resolved} future completes once the filter is collected,
-     * unblocked or abandoned, and only after the collected domain has reached every consumer.
+     * unblocked or abandoned, and only after the collected domain has reached every consumer. The {@code decided}
+     * future completes with the tier the scan waits in once the coordinator decides it at runtime; until then the
+     * scan waits in {@code tier}. It is already done for a tier the plan decides.
      */
-    public record LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved)
+    public record LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved, ListenableFuture<DynamicFilterWaitTier> decided)
     {
         public LazyDynamicFilter
         {
             requireNonNull(id, "id is null");
             requireNonNull(tier, "tier is null");
             requireNonNull(resolved, "resolved is null");
+            requireNonNull(decided, "decided is null");
+        }
+
+        /**
+         * A lazy dynamic filter whose tier the plan decides.
+         */
+        public LazyDynamicFilter(DynamicFilterId id, DynamicFilterWaitTier tier, ListenableFuture<Resolution> resolved)
+        {
+            this(id, tier, resolved, immediateFuture(requireNonNull(tier, "tier is null")));
         }
     }
 }
