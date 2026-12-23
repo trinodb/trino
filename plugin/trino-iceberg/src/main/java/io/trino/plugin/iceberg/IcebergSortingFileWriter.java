@@ -70,7 +70,7 @@ public final class IcebergSortingFileWriter
             }
 
             ColumnTransform transform = getColumnTransform(sortField.transform(), getNestedType(types, path));
-            derivedSortColumns.add(new DerivedSortColumn(transform.type(), page -> transform.blockTransform().apply(getNestedBlock(page, path)), !identity));
+            derivedSortColumns.add(new DerivedSortColumn(transform.type(), page -> transform.blockTransform().apply(getNestedBlock(page, path))));
             sortChannels.add(nextChannel++);
         }
 

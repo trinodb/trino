@@ -63,8 +63,7 @@ public final class SortingFileWriter
     private static final int INSTANCE_SIZE = instanceSize(SortingFileWriter.class);
 
     // A sort key extracted or computed from each input page, appended after the original channels while sorting and stripped before writing.
-    // computed is false when the block is a view into the input page, whose retained size is already accounted for.
-    public record DerivedSortColumn(Type type, Function<Page, Block> blockProvider, boolean computed)
+    public record DerivedSortColumn(Type type, Function<Page, Block> blockProvider)
     {
         public DerivedSortColumn
         {
@@ -149,16 +148,10 @@ public final class SortingFileWriter
     public void appendRows(Page page)
     {
         Page sortPage = expandPage(page);
-        long retainedSizeInBytes = page.getRetainedSizeInBytes();
-        for (int i = 0; i < derivedSortColumns.size(); i++) {
-            if (derivedSortColumns.get(i).computed()) {
-                retainedSizeInBytes += sortPage.getBlock(originalChannelCount + i).getRetainedSizeInBytes();
-            }
-        }
         if (!sortBuffer.canAdd(sortPage)) {
             flushToTempFile();
         }
-        sortBuffer.add(sortPage, retainedSizeInBytes);
+        sortBuffer.add(sortPage);
     }
 
     @Override
