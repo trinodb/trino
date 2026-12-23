@@ -126,6 +126,7 @@ import io.trino.operator.DriverContext;
 import io.trino.operator.DriverFactory;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatSortCodecCompiler;
+import io.trino.operator.FlatSortPageSorter;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OutputFactory;
@@ -375,7 +376,10 @@ public class PlanTester
         this.hashCompiler = new NullSafeHashCompiler(typeOperators);
         this.sqlParser = new SqlParser();
         InternalNodeManager nodeManager = TestingInternalNodeManager.createDefault();
-        PageSorter pageSorter = new PagesIndexPageSorter(new PagesIndex.TestingFactory(false));
+        PageSorter pageSorter = new FlatSortPageSorter(
+                new PagesIndexPageSorter(new PagesIndex.TestingFactory(false)),
+                new FlatSortCodecCompiler(typeOperators),
+                new FeaturesConfig());
         NodeSchedulerConfig nodeSchedulerConfig = new NodeSchedulerConfig().setIncludeCoordinator(true);
         this.optimizerConfig = new OptimizerConfig();
         LazyCatalogFactory catalogFactory = new LazyCatalogFactory();

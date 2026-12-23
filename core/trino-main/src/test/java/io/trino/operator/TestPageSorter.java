@@ -15,11 +15,14 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
+import io.trino.FeaturesConfig;
 import io.trino.RowPagesBuilder;
 import io.trino.spi.Page;
 import io.trino.spi.PageSortBuffer;
 import io.trino.spi.PageSorter;
+import io.trino.spi.block.Block;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.testing.MaterializedResult;
 import org.junit.jupiter.api.Test;
@@ -27,18 +30,26 @@ import org.junit.jupiter.api.Test;
 import java.util.Collections;
 import java.util.List;
 
+import static io.trino.block.BlockAssertions.createArrayBigintBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createRowBlock;
+import static io.trino.operator.FlatSortPageSorter.createTestingPageSorter;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
+import static io.trino.operator.PagesIndex.TestingFactory.TYPE_OPERATORS;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RowType.anonymousRow;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestPageSorter
 {
-    private static final List<PageSorter> PAGE_SORTERS = ImmutableList.of(new PagesIndexPageSorter(new PagesIndex.TestingFactory(false)));
+    private static final PagesIndexPageSorter PAGES_INDEX_PAGE_SORTER = new PagesIndexPageSorter(new PagesIndex.TestingFactory(false));
+    private static final List<PageSorter> PAGE_SORTERS = ImmutableList.of(
+            PAGES_INDEX_PAGE_SORTER,
+            createTestingPageSorter());
 
     @Test
     public void testPageSorter()
@@ -164,6 +175,27 @@ public class TestPageSorter
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessage("buffer is already sorted");
         }
+    }
+
+    @Test
+    public void testFlatSortFallsBackToPagesIndex()
+    {
+        PageSorter disabledFlatSort = new FlatSortPageSorter(PAGES_INDEX_PAGE_SORTER, new FlatSortCodecCompiler(TYPE_OPERATORS), new FeaturesConfig().setFlatSortBufferEnabled(false));
+        assertFallsBackToPagesIndex(disabledFlatSort, BIGINT, createLongsBlock(3L, 1L, 2L));
+        // a ROW or ARRAY sort key has no flat sort
+        assertFallsBackToPagesIndex(createTestingPageSorter(), anonymousRow(BIGINT), createRowBlock(ImmutableList.of(BIGINT), new Object[][] {{3L}, {1L}, {2L}}));
+        assertFallsBackToPagesIndex(createTestingPageSorter(), new ArrayType(BIGINT), createArrayBigintBlock(ImmutableList.of(ImmutableList.of(3L), ImmutableList.of(1L), ImmutableList.of(2L))));
+    }
+
+    private static void assertFallsBackToPagesIndex(PageSorter sorter, Type keyType, Block keys)
+    {
+        List<Type> types = ImmutableList.of(keyType, BIGINT);
+        PageSortBuffer buffer = sorter.createSortBuffer(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST));
+        assertThat(buffer).hasSameClassAs(PAGES_INDEX_PAGE_SORTER.createSortBuffer(types, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_FIRST)));
+        buffer.addPage(new Page(keys, createLongsBlock(30L, 10L, 20L)));
+        assertThat(toMaterializedResult(types, ImmutableList.copyOf(buffer.sort())).getMaterializedRows())
+                .extracting(row -> row.getField(1))
+                .containsExactly(10L, 20L, 30L);
     }
 
     private static void assertSorted(List<Page> inputPages, List<Page> expectedPages, List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders, int expectedPositions)

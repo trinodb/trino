@@ -19,7 +19,10 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.memory.MemoryFileSystem;
+import io.trino.operator.PagesIndex;
+import io.trino.operator.PagesIndexPageSorter;
 import io.trino.spi.Page;
+import io.trino.spi.PageSorter;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
@@ -42,6 +45,13 @@ public class TestSortingFileWriter
     public void testRollbackReleasesMemoryAndDeletesTempFiles()
             throws IOException
     {
+        testRollbackReleasesMemoryAndDeletesTempFiles(PAGE_SORTER);
+        testRollbackReleasesMemoryAndDeletesTempFiles(new PagesIndexPageSorter(new PagesIndex.TestingFactory(false)));
+    }
+
+    private static void testRollbackReleasesMemoryAndDeletesTempFiles(PageSorter pageSorter)
+            throws IOException
+    {
         TrinoFileSystem fileSystem = new MemoryFileSystem();
         SortingFileWriter writer = new SortingFileWriter(
                 fileSystem,
@@ -52,7 +62,7 @@ public class TestSortingFileWriter
                 ImmutableList.of(BIGINT),
                 ImmutableList.of(0),
                 ImmutableList.of(ASC_NULLS_FIRST),
-                PAGE_SORTER,
+                pageSorter,
                 new TypeOperators(),
                 ImmutableList.of());
         long emptyMemoryUsage = writer.getMemoryUsage();
