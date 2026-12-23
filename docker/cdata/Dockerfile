@@ -21,7 +21,8 @@ ARG TRINO_IMAGE
 FROM ${TRINO_IMAGE}
 
 # Driver JAR only (not drivers/README.md). A .lic file, when used, must sit next to the JAR.
-COPY --chown=trino:trino drivers/*.jar /usr/lib/trino/plugin/cdata/
+# Driver JARs, license files, and libraries a driver needs next to it. All stay out of Git.
+COPY --chown=trino:trino drivers/ /usr/lib/trino/plugin/cdata/
 COPY --chown=trino:trino catalog/ /etc/trino/catalog/
 
 # Writable location for OAuthSettingsLocation, where the driver stores refreshed OAuth tokens

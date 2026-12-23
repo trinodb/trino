@@ -12,8 +12,8 @@
 # limitations under the License.
 #
 
-# Single node Trino with the Zendesk catalog. Needs .env and the driver in drivers/.
-.PHONY: start stop logs image dev
+# Trino with the catalogs of catalog/, each on a CData JDBC driver of drivers/. Needs .env.
+.PHONY: start stop logs image dev validate catalog registry
 
 REPO := $(abspath ../..)
 WEBAPP := $(REPO)/core/trino-web-ui/src/main/resources/webapp
@@ -22,19 +22,40 @@ VERSION := $(shell sed -n 's:.*<version>\(.*-SNAPSHOT\)</version>.*:\1:p' $(REPO
 BASE_IMAGE ?= trino-with-cdata:local
 WORKBENCH_IMAGE ?= trino-with-cdata:workbench
 
-# Builds the image, starts Trino and waits until the zendesk catalog is loaded.
+# Number of workers to start next to the coordinator
+WORKERS ?= 0
+# Catalog checked by validate, and where its report is written
+CATALOG ?= zendesk
+REPORTS := $(REPO)/research/cdata/validation
+
+# Builds the image, starts Trino and waits until every catalog of catalog/ is loaded.
 # TRINO_IMAGE from the environment or Make overrides .env; otherwise Compose uses .env.
 start:
-	docker compose up --build --detach --wait
+	docker compose $(if $(filter-out 0,$(WORKERS)),--profile workers) up --build --detach --wait $(if $(filter-out 0,$(WORKERS)),--scale worker=$(WORKERS))
 	@echo "Trino is up: http://localhost:8080/ui  (SQL workbench: http://localhost:8080/ui/workbench)"
 
 stop:
-	docker compose down
+	docker compose --profile workers down
+
+# Runs the read-only validation queries on a running catalog and writes a report, for example:
+#   make validate CATALOG=zendesk TABLE=zendesk.tickets
+validate:
+	@mkdir -p "$(REPORTS)"
+	bin/validate.sh "$(CATALOG)" "$(TABLE)" | tee "$(REPORTS)/$(CATALOG).md"
+
+# Writes catalog/<name>.properties for a driver of the registry, and prints the variables to add
+# to .env, for example: make catalog SOURCE=salesforce
+catalog:
+	python3 bin/registry.py catalog "$(SOURCE)"
+
+# Regenerates research/cdata/inventory.md from the registry
+registry:
+	python3 bin/registry.py inventory > "$(REPO)/research/cdata/inventory.md"
 
 logs:
 	docker compose logs --follow trino
 
-# Rebuilds the Web UI (with the SQL workbench) and the server jar from this checkout, and layers them
+# Rebuilds the Web UI (with the SQL workbench), the server jar and the cdata plugin jar from this checkout, and layers them
 # on BASE_IMAGE. This is a shortcut for local work that is only valid while BASE_IMAGE was built from
 # the same Trino version: the full build is ./mvnw install followed by core/docker/build.sh.
 # Needs bun for the Web UI build; Maven runs in a JDK container, so no local JDK is needed.
@@ -43,10 +64,10 @@ image:
 	docker run --rm -v "$(REPO)":/w -v trino-cdata-m2:/root/.m2 -w /w eclipse-temurin:25-jdk bash -c \
 		'apt-get update -qq >/dev/null && apt-get install -y -qq git >/dev/null && git config --global --add safe.directory /w && \
 		rm -rf core/trino-web-ui/target/classes/webapp && \
-		./mvnw -nsu -B -q -pl core/trino-web-ui,core/trino-main package -DskipTests -Dair.check.skip-all=true -Dskip.bun -Dskip.installbun'
+		./mvnw -nsu -B -q -pl core/trino-web-ui,core/trino-main,plugin/trino-cdata package -DskipTests -Dair.check.skip-all=true -Dskip.bun -Dskip.installbun'
 	rm -rf .workbench && mkdir .workbench
-	cp "$(REPO)/core/trino-main/target/trino-main-$(VERSION).jar" "$(REPO)/core/trino-web-ui/target/trino-web-ui-$(VERSION).jar" .workbench/
-	printf 'FROM %s\nCOPY --chown=trino:trino trino-main-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-main-$(VERSION).jar\nCOPY --chown=trino:trino trino-web-ui-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-web-ui-$(VERSION).jar\n' "$(BASE_IMAGE)" \
+	cp "$(REPO)/core/trino-main/target/trino-main-$(VERSION).jar" "$(REPO)/core/trino-web-ui/target/trino-web-ui-$(VERSION).jar" "$(REPO)/plugin/trino-cdata/target/trino-cdata-$(VERSION).jar" .workbench/
+	printf 'FROM %s\nCOPY --chown=trino:trino trino-main-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-main-$(VERSION).jar\nCOPY --chown=trino:trino trino-web-ui-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-web-ui-$(VERSION).jar\nCOPY --chown=trino:trino trino-cdata-$(VERSION).jar /usr/lib/trino/plugin/cdata/trino-cdata-$(VERSION).jar\n' "$(BASE_IMAGE)" \
 		| docker build -t "$(WORKBENCH_IMAGE)" -f - .workbench
 	rm -rf .workbench
 

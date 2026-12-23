@@ -1,5 +1,6 @@
-# Single node Trino with the Zendesk catalog, for local testing.
-# Usage: create .env, fill it in, copy the driver into drivers/, then: docker compose up --build
+# Trino with one catalog per file in catalog/, each backed by a CData JDBC driver in drivers/.
+# Usage: create .env from .env.example, copy the drivers into drivers/, then: make start
+# Workers are optional: make start WORKERS=2
 services:
   trino:
     build:
@@ -8,23 +9,52 @@ services:
         TRINO_IMAGE: ${TRINO_IMAGE:?set TRINO_IMAGE in .env}
     ports:
       - "8080:8080"
-    environment:
-      ZENDESK_JDBC_URL: ${ZENDESK_JDBC_URL:?set ZENDESK_JDBC_URL in .env}
-      ZENDESK_CLIENT_ID: ${ZENDESK_CLIENT_ID:-}
-      ZENDESK_CLIENT_SECRET: ${ZENDESK_CLIENT_SECRET:-}
-      ZENDESK_OAUTH_TOKEN_URL: ${ZENDESK_OAUTH_TOKEN_URL:?set ZENDESK_OAUTH_TOKEN_URL in .env}
-      CDATA_ZENDESK_RTK: ${CDATA_ZENDESK_RTK:-}
+    # Every variable of .env reaches the container, so a catalog file can reference any of them
+    # as ${ENV:NAME}. Trino refuses to start when a referenced variable is not set.
+    env_file: .env
     volumes:
-      # keeps refreshed OAuth tokens across restarts
+      # keeps OAuth tokens refreshed by a driver across restarts (OAuthSettingsLocation)
       - cdata-oauth:/data/trino/cdata
     # The image health check (/usr/lib/trino/bin/health-check) is inherited from the base image.
-    # This one additionally requires the zendesk catalog to be loaded.
+    # This one additionally requires every catalog in /etc/trino/catalog to be loaded.
     healthcheck:
-      test: ["CMD-SHELL", "trino --execute 'SHOW CATALOGS' | grep -q zendesk"]
+      test:
+        - CMD-SHELL
+        - |
+          loaded=$$(trino --execute 'SHOW CATALOGS') || exit 1
+          for file in /etc/trino/catalog/*.properties; do
+            echo "$$loaded" | grep -qx "\"$$(basename "$$file" .properties)\"" || exit 1
+          done
       interval: 15s
       timeout: 10s
       retries: 10
       start_period: 60s
+
+  # Same image as the coordinator, so that every node has the same plugin, drivers and catalogs.
+  # A worker keeps driver OAuth state in its own file system: the volume is not shared between nodes.
+  worker:
+    profiles: [workers]
+    build:
+      context: .
+      args:
+        TRINO_IMAGE: ${TRINO_IMAGE:?set TRINO_IMAGE in .env}
+    env_file: .env
+    volumes:
+      - ./etc/worker.properties:/etc/trino/config.properties:ro
+    # The inherited health check needs curl, which this image does not have
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/localhost/8080 && printf 'GET /v1/info HTTP/1.0\r\n\r\n' >&3 && grep -q '"starting":false' <&3
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    depends_on:
+      trino:
+        condition: service_healthy
 
 volumes:
   cdata-oauth:
