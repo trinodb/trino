@@ -230,7 +230,9 @@ public abstract class AbstractValueDecodersTest
     {
         byte[] buffer = input.readBytes();
         try {
-            reader.initFromPage(0, ByteBufferInputStream.wrap(ByteBuffer.wrap(buffer, 0, buffer.length)));
+            // BYTE_STREAM_SPLIT readers reject a page with more values than the value count, and a BYTE_STREAM_SPLIT page holds at most one value per byte;
+            // the other readers used here ignore the count
+            reader.initFromPage(buffer.length, ByteBufferInputStream.wrap(ByteBuffer.wrap(buffer, 0, buffer.length)));
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);

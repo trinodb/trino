@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 
+import static io.trino.parquet.ParquetEncoding.BYTE_STREAM_SPLIT;
 import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 
@@ -29,7 +30,7 @@ public class TestShortDecimalColumnReaderBenchmark
             throws IOException
     {
         for (int typeLength = 1; typeLength <= 8; typeLength++) {
-            for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BYTE_ARRAY)) {
+            for (ParquetEncoding encoding : ImmutableList.of(PLAIN, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT)) {
                 BenchmarkShortDecimalColumnReader benchmark = new BenchmarkShortDecimalColumnReader();
                 benchmark.byteArrayLength = typeLength;
                 benchmark.encoding = encoding;

@@ -24,7 +24,10 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.ValuesReader;
 import org.apache.parquet.column.values.bitpacking.ByteBitPackingValuesReader;
 import org.apache.parquet.column.values.bytestreamsplit.ByteStreamSplitValuesReaderForDouble;
+import org.apache.parquet.column.values.bytestreamsplit.ByteStreamSplitValuesReaderForFLBA;
 import org.apache.parquet.column.values.bytestreamsplit.ByteStreamSplitValuesReaderForFloat;
+import org.apache.parquet.column.values.bytestreamsplit.ByteStreamSplitValuesReaderForInteger;
+import org.apache.parquet.column.values.bytestreamsplit.ByteStreamSplitValuesReaderForLong;
 import org.apache.parquet.column.values.delta.DeltaBinaryPackingValuesReader;
 import org.apache.parquet.column.values.deltalengthbytearray.DeltaLengthByteArrayValuesReader;
 import org.apache.parquet.column.values.deltastrings.DeltaByteArrayReader;
@@ -46,9 +49,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static org.apache.parquet.column.values.bitpacking.Packer.BIG_ENDIAN;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BOOLEAN;
-import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
-import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 
@@ -160,12 +161,14 @@ public enum ParquetEncoding
         public ValuesReader getValuesReader(ColumnDescriptor descriptor, ValuesType valuesType)
         {
             PrimitiveTypeName typeName = descriptor.getPrimitiveType().getPrimitiveTypeName();
-            checkArgument(typeName == FLOAT || typeName == DOUBLE, "Encoding BYTE_STREAM_SPLIT is only " +
-                    "supported for type FLOAT and DOUBLE");
-            if (typeName == FLOAT) {
-                return new ByteStreamSplitValuesReaderForFloat();
-            }
-            return new ByteStreamSplitValuesReaderForDouble();
+            return switch (typeName) {
+                case INT32 -> new ByteStreamSplitValuesReaderForInteger();
+                case INT64 -> new ByteStreamSplitValuesReaderForLong();
+                case FLOAT -> new ByteStreamSplitValuesReaderForFloat();
+                case DOUBLE -> new ByteStreamSplitValuesReaderForDouble();
+                case FIXED_LEN_BYTE_ARRAY -> new ByteStreamSplitValuesReaderForFLBA(descriptor.getPrimitiveType().getTypeLength());
+                case BOOLEAN, BINARY, INT96 -> throw new IllegalArgumentException("Encoding BYTE_STREAM_SPLIT is only supported for type INT32, INT64, FLOAT, DOUBLE and FIXED_LEN_BYTE_ARRAY, not " + typeName);
+            };
         }
     };
 

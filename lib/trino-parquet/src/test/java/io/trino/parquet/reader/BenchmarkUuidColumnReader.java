@@ -21,6 +21,7 @@ import io.trino.spi.type.UuidType;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.ValuesWriter;
+import org.apache.parquet.column.values.bytestreamsplit.ByteStreamSplitValuesWriter.FixedLenByteArrayByteStreamSplitValuesWriter;
 import org.apache.parquet.column.values.deltastrings.DeltaByteArrayWriter;
 import org.apache.parquet.column.values.plain.FixedLenByteArrayPlainValuesWriter;
 import org.apache.parquet.io.api.Binary;
@@ -32,8 +33,6 @@ import org.openjdk.jmh.annotations.Param;
 import java.util.UUID;
 
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
-import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
-import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static java.lang.String.format;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
 
@@ -45,6 +44,7 @@ public class BenchmarkUuidColumnReader
     @Param({
             "PLAIN",
             "DELTA_BYTE_ARRAY",
+            "BYTE_STREAM_SPLIT",
     })
     public ParquetEncoding encoding;
 
@@ -65,13 +65,12 @@ public class BenchmarkUuidColumnReader
     @Override
     protected ValuesWriter createValuesWriter(int bufferSize)
     {
-        if (encoding.equals(PLAIN)) {
-            return new FixedLenByteArrayPlainValuesWriter(LENGTH, bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
-        }
-        else if (encoding.equals(DELTA_BYTE_ARRAY)) {
-            return new DeltaByteArrayWriter(bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
-        }
-        throw new UnsupportedOperationException(format("encoding %s is not supported", encoding));
+        return switch (encoding) {
+            case PLAIN -> new FixedLenByteArrayPlainValuesWriter(LENGTH, bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
+            case DELTA_BYTE_ARRAY -> new DeltaByteArrayWriter(bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
+            case BYTE_STREAM_SPLIT -> new FixedLenByteArrayByteStreamSplitValuesWriter(LENGTH, bufferSize, bufferSize, HeapByteBufferAllocator.getInstance());
+            default -> throw new UnsupportedOperationException(format("encoding %s is not supported", encoding));
+        };
     }
 
     @Override
