@@ -14,14 +14,19 @@
 package io.trino.operator.aggregation.state;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.GroupedAccumulatorState;
 
 import java.lang.invoke.MethodHandle;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
@@ -29,7 +34,8 @@ import static java.util.Objects.requireNonNull;
 /**
  * Factory for a state whose fields are all fixed-width, so its grouped form can also live in a
  * shared {@link FlatStateRows} row. Single and per-field grouped states come from the
- * delegate factory; the flat class is generated on first use.
+ * delegate factory; the flat class is generated on first use, and a view of the state at a
+ * placement in a row is generated on request, for states that have views.
  * <p>
  * In a flat row the state has a wide part holding its 8-byte fields and a narrow part holding
  * the rest, each placed independently by {@link FlatAggregationStateLayout}. Both parts are
@@ -44,16 +50,26 @@ public final class FlatStateFactory<T extends AccumulatorState>
     private final int narrowWidth;
     // (FlatStateRows, int, int)AccumulatorState
     private final Supplier<MethodHandle> flatStateConstructor;
+    // see generateViewConstructor
+    private final Optional<Function<StatePlacement, MethodHandle>> viewConstructor;
 
     /**
      * @param flatStateConstructor the constructor of the flat class generated for
      *         {@code fields}, memoized so every factory of the state shares one class
+     * @param viewConstructor generates a view class for a placement of the state in a row, and
+     *         returns its constructor (see {@link #generateViewConstructor}), or empty if the
+     *         state has no views
      */
-    FlatStateFactory(AccumulatorStateFactory<T> delegate, List<FlatStateField> fields, Supplier<MethodHandle> flatStateConstructor)
+    FlatStateFactory(
+            AccumulatorStateFactory<T> delegate,
+            List<FlatStateField> fields,
+            Supplier<MethodHandle> flatStateConstructor,
+            Optional<Function<StatePlacement, MethodHandle>> viewConstructor)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
         this.flatStateConstructor = requireNonNull(flatStateConstructor, "flatStateConstructor is null");
+        this.viewConstructor = requireNonNull(viewConstructor, "viewConstructor is null");
 
         int wideWidth = 0;
         int narrowWidth = 0;
@@ -123,5 +139,20 @@ public final class FlatStateFactory<T extends AccumulatorState>
             throwIfUnchecked(e);
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Generates a view class of the state at {@code placement}, a placement of this factory's state, and
+     * returns its constructor, typed
+     * {@code (byte[] slab, int base, int groupId, GroupedAccumulatorState owner)AccumulatorState}:
+     * a view of the row {@code base} bytes into {@code slab}, which reads and writes any field kept
+     * outside the row through {@code owner}, the flat state at the same placement, moving it to
+     * group {@code groupId}. Each call generates a new class.
+     */
+    MethodHandle generateViewConstructor(StatePlacement placement)
+    {
+        checkArgument(placement.factory() == this, "placement is of another state: %s", placement);
+        checkState(viewConstructor.isPresent(), "state has no views");
+        return viewConstructor.get().apply(placement);
     }
 }

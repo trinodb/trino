@@ -43,6 +43,7 @@ import io.trino.array.SliceBigArray;
 import io.trino.array.SqlMapBigArray;
 import io.trino.array.SqlRowBigArray;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateCompiler.FlatValueOperators;
 import io.trino.operator.aggregation.state.FlatStateField.UnplacedField;
 import io.trino.spi.TrinoException;
@@ -456,7 +457,7 @@ public final class StateCompiler
         List<FlatStateField> flatFields = FlatStateField.layOut(ImmutableList.of(
                 new UnplacedField(Optional.empty(), Optional.empty(), javaType, null),
                 new UnplacedField(Optional.empty(), Optional.empty(), boolean.class, true)));
-        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generatePrimitiveInOutFlatStateClass(type, flatFields.get(0), flatFields.get(1))));
+        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generatePrimitiveInOutFlatStateClass(type, flatFields.get(0), flatFields.get(1))), Optional.empty());
     }
 
     /**
@@ -488,11 +489,11 @@ public final class StateCompiler
         fields.addAll(nCopies(valueFieldCount, new UnplacedField(Optional.empty(), Optional.empty(), long.class, null)));
         fields.add(new UnplacedField(Optional.empty(), Optional.empty(), boolean.class, true));
         List<FlatStateField> flatFields = FlatStateField.layOut(fields.build());
-        return new FlatStateFactory<>(factory, flatFields, Suppliers.memoize(() -> generateObjectInOutFlatStateClass(
-                type,
-                operators,
-                flatFields.get(0),
-                flatFields.get(valueFieldCount))));
+        return new FlatStateFactory<>(
+                factory,
+                flatFields,
+                Suppliers.memoize(() -> generateObjectInOutFlatStateClass(type, operators, flatFields.get(0), flatFields.get(valueFieldCount))),
+                Optional.empty());
     }
 
     private static ClassDefinition generateInOutSingleStateClass(Type type)
@@ -932,8 +933,9 @@ public final class StateCompiler
                 .filter(StateField::isRarelyNonZero)
                 .map(StateField::getName)
                 .collect(toImmutableList());
-        Supplier<MethodHandle> flatStateConstructor = Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields));
-        return factory -> new FlatStateFactory<>(factory, flatFields, flatStateConstructor);
+        Supplier<MethodHandle> flatStateConstructor = Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields, Optional.empty()));
+        Function<StatePlacement, MethodHandle> viewConstructor = placement -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields, Optional.of(placement));
+        return factory -> new FlatStateFactory<>(factory, flatFields, flatStateConstructor, Optional.of(viewConstructor));
     }
 
     private static <T extends AccumulatorState> AccumulatorStateFactory<T> generateStateFactory(

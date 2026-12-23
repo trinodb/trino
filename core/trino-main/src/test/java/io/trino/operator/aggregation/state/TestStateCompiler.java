@@ -24,6 +24,7 @@ import io.trino.array.BooleanBigArray;
 import io.trino.array.DoubleBigArray;
 import io.trino.array.LongBigArray;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockBuilderStatus;
@@ -52,6 +53,7 @@ import io.trino.sql.gen.IsolatedClass;
 import org.junit.jupiter.api.Test;
 
 import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -59,6 +61,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.Parameter.arg;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -934,6 +937,9 @@ public class TestStateCompiler
         List<TestFlatState> flatStates = layout.createStates(rows).stream()
                 .map(TestFlatState.class::cast)
                 .collect(toImmutableList());
+        List<MethodHandle> viewConstructors = layout.placements().stream()
+                .map(StatePlacement::generateViewConstructor)
+                .collect(toImmutableList());
         List<TestFlatState> bigArrayStates = ImmutableList.of(factory.createGroupedState(), factory.createGroupedState());
 
         // cross the first slab's growth steps and two slab boundaries, growing as groups appear
@@ -943,23 +949,32 @@ public class TestStateCompiler
                 for (TestFlatState groupedState : ImmutableList.of(flatStates.get(state), bigArrayStates.get(state))) {
                     GroupedAccumulatorState grouped = (GroupedAccumulatorState) groupedState;
                     grouped.ensureCapacity(groupId + 1);
-                    grouped.setGroupId(groupId);
+                    TestFlatState written = groupedState;
+                    // every other group's flat row is written through a view, created while the
+                    // flat state is still on another group
+                    if (groupedState == flatStates.get(state) && groupId % 2 == 1) {
+                        written = (TestFlatState) view(viewConstructors.get(state), rows, groupId, grouped);
+                    }
+                    else {
+                        grouped.setGroupId(groupId);
+                    }
                     if (groupId % 3 != state) {
-                        groupedState.setLong(groupId * 3L + state);
-                        groupedState.setDouble(groupId / 2.0 - state);
-                        groupedState.setFlag(groupId % 2 == state);
-                        groupedState.setByte((byte) (groupId + state));
-                        groupedState.setInt(-groupId - state);
+                        written.setLong(groupId * 3L + state);
+                        written.setDouble(groupId / 2.0 - state);
+                        written.setFlag(groupId % 2 == state);
+                        written.setByte((byte) (groupId + state));
+                        written.setInt(-groupId - state);
                         // only the first state sets the rarely non-zero field, once some groups
-                        // exist, and every other time sets it back to zero
-                        if (state == 0 && groupId % 1000 == 500) {
-                            groupedState.setRare(groupId);
-                            if (groupId % 2000 == 1500) {
-                                groupedState.setRare(0);
+                        // exist, in a group written directly and in one written through a view,
+                        // and every other time sets it back to zero
+                        if (state == 0 && (groupId % 1000 == 500 || groupId % 1000 == 501)) {
+                            written.setRare(groupId);
+                            if (groupId % 2000 >= 1500) {
+                                written.setRare(0);
                             }
                         }
                         else {
-                            groupedState.setRare(0);
+                            written.setRare(0);
                         }
                     }
                 }
@@ -970,8 +985,16 @@ public class TestStateCompiler
             for (int state = 0; state < 2; state++) {
                 TestFlatState flatState = flatStates.get(state);
                 TestFlatState bigArrayState = bigArrayStates.get(state);
-                ((GroupedAccumulatorState) flatState).setGroupId(groupId);
                 ((GroupedAccumulatorState) bigArrayState).setGroupId(groupId);
+                // the view is created and read while the flat state is still on another group
+                TestFlatState view = (TestFlatState) view(viewConstructors.get(state), rows, groupId, (GroupedAccumulatorState) flatState);
+                assertThat(view.getLong()).isEqualTo(bigArrayState.getLong());
+                assertThat(view.getDouble()).isEqualTo(bigArrayState.getDouble());
+                assertThat(view.isFlag()).isEqualTo(bigArrayState.isFlag());
+                assertThat(view.getByte()).isEqualTo(bigArrayState.getByte());
+                assertThat(view.getInt()).isEqualTo(bigArrayState.getInt());
+                assertThat(view.getRare()).isEqualTo(bigArrayState.getRare());
+                ((GroupedAccumulatorState) flatState).setGroupId(groupId);
                 assertThat(flatState.getLong()).isEqualTo(bigArrayState.getLong());
                 assertThat(flatState.getDouble()).isEqualTo(bigArrayState.getDouble());
                 assertThat(flatState.isFlag()).isEqualTo(bigArrayState.isFlag());
@@ -1109,6 +1132,18 @@ public class TestStateCompiler
         // a row is rebuilt from its flat form on every read, so it keeps its own state
         assertThat(StateCompiler.generateInOutStateFactory(RowType.anonymousRow(BIGINT, DOUBLE))).isNotInstanceOf(FlatStateFactory.class);
         assertThat(StateCompiler.generateInOutStateFactory(new FixedWidthTypeWithoutFlatOperators())).isNotInstanceOf(FlatStateFactory.class);
+    }
+
+    // a view of the group's row at a state's placement, reading fields kept outside the row from the state
+    private static AccumulatorState view(MethodHandle viewConstructor, FlatStateRows rows, int groupId, GroupedAccumulatorState state)
+    {
+        try {
+            return (AccumulatorState) viewConstructor.invokeExact(rows.records().slab(groupId), rows.records().offset(groupId), groupId, state);
+        }
+        catch (Throwable e) {
+            throwIfUnchecked(e);
+            throw new RuntimeException(e);
+        }
     }
 
     // the value through the typed getter that min, max, and copying from another state use
