@@ -1635,7 +1635,7 @@ public final class SystemSessionProperties
     private static double validateDoubleRange(Object value, String property, double lowerBoundIncluded, double upperBoundIncluded)
     {
         double doubleValue = (double) value;
-        if (doubleValue < lowerBoundIncluded || doubleValue > upperBoundIncluded) {
+        if (!Double.isFinite(doubleValue) || doubleValue < lowerBoundIncluded || doubleValue > upperBoundIncluded) {
             throw new TrinoException(
                     INVALID_SESSION_PROPERTY,
                     format("%s must be in the range [%.2f, %.2f]: %.2f", property, lowerBoundIncluded, upperBoundIncluded, doubleValue));
