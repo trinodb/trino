@@ -15,6 +15,7 @@ package io.trino.execution.buffer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -31,12 +32,9 @@ import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.plugin.base.util.Lazy;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -67,8 +65,8 @@ public class ArbitraryOutputBuffer
 
     private final MasterBuffer masterBuffer;
 
-    @GuardedBy("this")
-    private final ConcurrentMap<OutputBufferId, ClientBuffer> buffers = new ConcurrentHashMap<>();
+    // Replaced under the lock when a buffer is created, buffers are never removed
+    private volatile ImmutableMap<OutputBufferId, ClientBuffer> buffers = ImmutableMap.of();
 
     //  The index of the first client buffer that should be polled
     private final AtomicInteger nextClientBufferIndex = new AtomicInteger(0);
@@ -135,10 +133,7 @@ public class ArbitraryOutputBuffer
         // always get the state first before any other stats
         BufferState state = stateMachine.getState();
 
-        // buffers it a concurrent collection so it is safe to access out side of guard
-        // in this case we only want a snapshot of the current buffers
-        @SuppressWarnings("FieldAccessNotGuarded")
-        Collection<ClientBuffer> buffers = this.buffers.values();
+        List<ClientBuffer> buffers = this.buffers.values().asList();
 
         int totalBufferedPages = masterBuffer.getBufferedPages();
         ImmutableList.Builder<PipelinedBufferInfo> infos = ImmutableList.builderWithExpectedSize(buffers.size());
@@ -367,7 +362,18 @@ public class ArbitraryOutputBuffer
         memoryManager.close();
     }
 
-    private synchronized ClientBuffer getBuffer(OutputBufferId id)
+    private ClientBuffer getBuffer(OutputBufferId id)
+    {
+        // buffers are never removed, and a buffer is fully set up before it is published,
+        // so a buffer found without the lock is safe to use
+        ClientBuffer buffer = buffers.get(id);
+        if (buffer != null) {
+            return buffer;
+        }
+        return createBuffer(id);
+    }
+
+    private synchronized ClientBuffer createBuffer(OutputBufferId id)
     {
         ClientBuffer buffer = buffers.get(id);
         if (buffer != null) {
@@ -390,7 +396,8 @@ public class ArbitraryOutputBuffer
             buffer.destroy();
         }
 
-        buffers.put(id, buffer);
+        // publish the buffer only after it is fully set up, since readers do not take the lock
+        buffers = ImmutableMap.<OutputBufferId, ClientBuffer>builder().putAll(buffers).put(id, buffer).buildOrThrow();
         return buffer;
     }
 
