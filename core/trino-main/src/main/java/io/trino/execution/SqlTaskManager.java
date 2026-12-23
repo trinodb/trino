@@ -38,6 +38,7 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.BufferResult;
+import io.trino.execution.buffer.ExchangeStreamProducer;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.executor.RunningSplitInfo;
@@ -587,6 +588,18 @@ public class SqlTaskManager
     }
 
     /**
+     * Gets a task output buffer for an exchange stream. If the task or buffer has not been created
+     * yet, an uninitialized task is created, like for {@link #getTaskResults}.
+     */
+    public SqlTaskOutput getTaskOutputForStream(TaskId taskId, PipelinedOutputBuffers.OutputBufferId bufferId)
+    {
+        requireNonNull(taskId, "taskId is null");
+        requireNonNull(bufferId, "bufferId is null");
+
+        return new SqlTaskOutput(tasks.getUnchecked(taskId), bufferId);
+    }
+
+    /**
      * Acknowledges previously received results.
      */
     public void acknowledgeTaskResults(TaskId taskId, PipelinedOutputBuffers.OutputBufferId bufferId, long sequenceId)
@@ -867,15 +880,81 @@ public class SqlTaskManager
 
         public boolean isTaskFailedOrFailing()
         {
-            return switch (task.getTaskState()) {
-                case ABORTED, ABORTING, FAILED, FAILING -> true;
-                default -> false;
-            };
+            return isFailedOrFailing(task.getTaskState());
         }
 
         public ListenableFuture<BufferResult> getResultsFuture()
         {
             return resultsFuture;
         }
+    }
+
+    public static final class SqlTaskOutput
+            implements ExchangeStreamProducer.TaskOutput
+    {
+        private final SqlTask task;
+        private final PipelinedOutputBuffers.OutputBufferId bufferId;
+
+        public SqlTaskOutput(SqlTask task, PipelinedOutputBuffers.OutputBufferId bufferId)
+        {
+            this.task = requireNonNull(task, "task is null");
+            this.bufferId = requireNonNull(bufferId, "bufferId is null");
+        }
+
+        public long getTaskInstanceId()
+        {
+            return task.getTaskInstanceId();
+        }
+
+        @Override
+        public ListenableFuture<BufferResult> readAhead(long readerId, long sequenceId, long maxBytes)
+        {
+            return task.readAheadTaskResults(bufferId, readerId, sequenceId, maxBytes);
+        }
+
+        @Override
+        public void acknowledge(long sequenceId)
+        {
+            task.acknowledgeTaskResults(bufferId, sequenceId);
+        }
+
+        @Override
+        public void destroy()
+        {
+            task.destroyTaskResults(bufferId);
+        }
+
+        @Override
+        public void recordHeartbeat()
+        {
+            task.recordHeartbeat();
+        }
+
+        @Override
+        public boolean isTaskFailedOrFailing()
+        {
+            return isFailedOrFailing(task.getTaskState());
+        }
+
+        @Override
+        public void addTaskStateChangeListener(Runnable listener)
+        {
+            requireNonNull(listener, "listener is null");
+            task.addStateChangeListener(_ -> listener.run());
+        }
+
+        @Override
+        public String toString()
+        {
+            return "task %s buffer %s".formatted(task.getTaskId(), bufferId);
+        }
+    }
+
+    private static boolean isFailedOrFailing(TaskState state)
+    {
+        return switch (state) {
+            case ABORTED, ABORTING, FAILED, FAILING -> true;
+            default -> false;
+        };
     }
 }

@@ -626,6 +626,14 @@ public class SqlTask
         return outputBuffer.get(bufferId, startingSequenceId, maxSize);
     }
 
+    public ListenableFuture<BufferResult> readAheadTaskResults(PipelinedOutputBuffers.OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        requireNonNull(bufferId, "bufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+
+        return outputBuffer.readAhead(bufferId, readerId, sequenceId, maxBytes);
+    }
+
     public void acknowledgeTaskResults(PipelinedOutputBuffers.OutputBufferId bufferId, long sequenceId)
     {
         requireNonNull(bufferId, "bufferId is null");

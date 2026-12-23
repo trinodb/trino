@@ -42,6 +42,11 @@ public class PagesInputStreamFactory
         this.dataIntegrityVerificationEnabled = featuresConfig.getExchangeDataIntegrityVerification() != DataIntegrityVerification.NONE;
     }
 
+    public boolean isDataIntegrityVerificationEnabled()
+    {
+        return dataIntegrityVerificationEnabled;
+    }
+
     public void write(OutputStream stream, List<Slice> serializedPages)
             throws IOException
     {
