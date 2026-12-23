@@ -44,6 +44,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.SystemSessionProperties.QUERY_MAX_TOTAL_MEMORY;
 import static io.trino.SystemSessionProperties.RESOURCE_OVERCOMMIT;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.FINISHED;
@@ -328,19 +329,19 @@ public class TestMemoryManager
     @Timeout(60)
     public void testQueryTotalMemoryLimit()
     {
+        // Keep the user memory limit above the session's total limit so it cannot fire first.
+        Session session = Session.builder(SESSION)
+                .setSystemProperty(QUERY_MAX_TOTAL_MEMORY, "120MB")
+                .build();
         assertThatThrownBy(() -> {
             Map<String, String> properties = ImmutableMap.<String, String>builder()
-                    // Relatively high memory limit is required, so that the table scan memory usage alone does not cause the query to fail.
-                    .put("query.max-memory", "120MB")
-                    .put("query.max-total-memory", "120MB")
-                    // The user memory enforcement is tested in testQueryTotalMemoryLimit().
-                    // Total memory = user memory + revocable memory.
+                    .put("query.max-memory", "1GB")
                     .put("spill-enabled", "true")
                     .put("spiller-spill-path", Path.of(System.getProperty("java.io.tmpdir"), "trino", "spills", randomUUID().toString()).toString())
                     .put("spiller-max-used-space-threshold", "1.0")
                     .buildOrThrow();
-            try (QueryRunner queryRunner = createQueryRunner(SESSION, properties)) {
-                queryRunner.execute(SESSION, "SELECT * FROM tpch.sf10.orders ORDER BY orderkey");
+            try (QueryRunner queryRunner = createQueryRunner(session, properties)) {
+                queryRunner.execute(session, "SELECT * FROM tpch.sf10.orders ORDER BY orderkey");
             }
         })
                 .isInstanceOf(RuntimeException.class)
