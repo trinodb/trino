@@ -23,6 +23,9 @@ import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout;
+import io.trino.operator.aggregation.state.FlatStateFactory;
+import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.type.Int128;
@@ -60,6 +63,8 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.OperatorAssertion.toPages;
+import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.MAX_CACHED_STATE_ROWS_BYTES;
+import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.STATE_ROWS_STRIP_POSITIONS;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -124,12 +129,13 @@ public class TestHashAggregationOperatorFlatState
     }
 
     // flat aggregation state produces the same rows as per-field state for any mix of
-    // flat and per-field aggregations, group counts, masks, steps, and spills
+    // flat and per-field aggregations, group counts, masks, steps, spills, and update strips
     @Test
     public void testFlatAggregationStateMatchesPerField()
     {
         List<OracleAggregation> pool = createOracleAggregationPool();
         int flatSpills = 0;
+        int flatStrips = 0;
         for (int seed = 0; seed < ORACLE_ITERATIONS; seed++) {
             OracleCase oracleCase = OracleCase.draw(new Random(seed), pool);
             String description = "seed %s: %s".formatted(seed, oracleCase);
@@ -143,12 +149,16 @@ public class TestHashAggregationOperatorFlatState
                 if (flatSpillerFactory.getSpillsCount() > 0 && oracleCase.aggregations().stream().filter(OracleAggregation::flat).count() >= 2) {
                     flatSpills++;
                 }
+                if (oracleCase.updatesFlatStateInStrips()) {
+                    flatStrips++;
+                }
             }
             catch (RuntimeException | AssertionError e) {
                 throw new AssertionError(description, e);
             }
         }
         assertThat(flatSpills).as("iterations that spill flat state").isGreaterThanOrEqualTo(ORACLE_ITERATIONS / 10);
+        assertThat(flatStrips).as("iterations that update flat state in strips").isGreaterThanOrEqualTo(ORACLE_ITERATIONS / 10);
     }
 
     private List<List<Object>> runOracleCase(OracleCase oracleCase, List<Page> input, boolean flatAggregationState, DummySpillerFactory spillerFactory)
@@ -445,6 +455,22 @@ public class TestHashAggregationOperatorFlatState
                     random.nextBoolean(),
                     OracleSpill.SETTINGS.get(random.nextInt(OracleSpill.SETTINGS.size())),
                     random.nextLong());
+        }
+
+        // the flat rows of every group outgrow the cache, and each input page spans several strips
+        boolean updatesFlatStateInStrips()
+        {
+            if (aggregations.stream().filter(OracleAggregation::flat).count() < 2) {
+                return false;
+            }
+            List<FlatStateFactory<?>> flatStateFactories = aggregations.stream()
+                    .map(aggregation -> aggregation.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()).getFlatStateFactories())
+                    .flatMap(Optional::stream)
+                    .flatMap(List::stream)
+                    .collect(toImmutableList());
+            FlatStateRows rows = FlatAggregationStateLayout.create(flatStateFactories).orElseThrow().createRows();
+            rows.ensureCapacity(groupCount);
+            return rows.getRetainedSizeInBytes() > MAX_CACHED_STATE_ROWS_BYTES && rowCount / pageCount > STATE_ROWS_STRIP_POSITIONS;
         }
 
         List<Page> createInput()

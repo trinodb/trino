@@ -69,7 +69,8 @@ final class AggregationLoopBuilder
      * {@code (state0..stateN, valueBlock0, position0, ..., valueBlockM, positionM, lambda0..lambdaK) -> void}.
      *
      * <p>The returned method handle takes:
-     * {@code (AggregationMask, [int[] groupIds if grouped], state0..stateN, block0..blockM, lambda0..lambdaK) -> void}.
+     * {@code (AggregationMask, int fromPosition, int toPosition, [int[] groupIds if grouped], state0..stateN, block0..blockM, lambda0..lambdaK) -> void},
+     * and adds the positions the mask selects from {@code fromPosition}, inclusive, to {@code toPosition}, exclusive.
      */
     public static MethodHandle buildLoop(MethodHandle function, int stateCount, int parameterCount, boolean grouped)
     {
@@ -195,19 +196,23 @@ final class AggregationLoopBuilder
 
         List<BytecodeExpression> arguments = aggregationArguments.build();
 
-        Variable positionCount = body.declare("positionCount", parameters.mask().invoke("getSelectedPositionCount", int.class));
         Statement selectAllLoop = ForLoop.builder()
-                .initialize(position.set(constantInt(0)))
-                .condition(position.lessThan(positionCount))
+                .initialize(position.set(parameters.fromPosition()))
+                .condition(position.lessThan(parameters.toPosition()))
                 .update(position.increment())
                 .body(buildInvokeFunction(parameters, boundFunction, position, arguments))
                 .build();
 
-        Variable index = body.declare("index", constantInt(0));
+        Variable index = body.declare(int.class, "index");
+        Variable endIndex = body.declare(int.class, "endIndex");
         Variable selectedPositions = body.declare(int[].class, "selectedPositions");
         Statement maskedLoop = ForLoop.builder()
-                .initialize(selectedPositions.set(parameters.mask().invoke("getSelectedPositions", int[].class)))
-                .condition(index.lessThan(positionCount))
+                .initialize(blockBuilder()
+                        .append(selectedPositions.set(parameters.mask().invoke("getSelectedPositions", int[].class)))
+                        .append(index.set(parameters.mask().invoke("countSelectedPositionsBefore", int.class, parameters.fromPosition())))
+                        .append(endIndex.set(parameters.mask().invoke("countSelectedPositionsBefore", int.class, parameters.toPosition())))
+                        .build())
+                .condition(index.lessThan(endIndex))
                 .update(index.increment())
                 .body(blockBuilder()
                         .append(position.set(selectedPositions.getElement(index)))
@@ -303,6 +308,8 @@ final class AggregationLoopBuilder
 
     private record AggregationParameters(
             Parameter mask,
+            Parameter fromPosition,
+            Parameter toPosition,
             Optional<Parameter> groupIds,
             List<Parameter> states,
             List<Parameter> blocks,
@@ -312,6 +319,8 @@ final class AggregationLoopBuilder
         static AggregationParameters create(MethodHandle function, int stateCount, int parameterCount, boolean grouped)
         {
             Parameter mask = arg("aggregationMask", AggregationMask.class);
+            Parameter fromPosition = arg("fromPosition", int.class);
+            Parameter toPosition = arg("toPosition", int.class);
 
             Optional<Parameter> groupIds = Optional.empty();
             if (grouped) {
@@ -339,18 +348,22 @@ final class AggregationLoopBuilder
             List<Parameter> lambdaParameters = lambdas.build();
             List<Class<?>> parameterTypes = ImmutableList.<Class<?>>builder()
                     .add(AggregationMask.class)
+                    .add(int.class)
+                    .add(int.class)
                     .addAll(grouped ? ImmutableList.of(int[].class) : ImmutableList.of())
                     .addAll(function.type().parameterList().subList(0, stateCount))
                     .addAll(limit(cycle(Block.class), parameterCount))
                     .addAll(function.type().parameterList().subList(lambdaFunctionOffset, function.type().parameterCount()))
                     .build();
-            return new AggregationParameters(mask, groupIds, stateParameters, blockParameters, lambdaParameters, parameterTypes);
+            return new AggregationParameters(mask, fromPosition, toPosition, groupIds, stateParameters, blockParameters, lambdaParameters, parameterTypes);
         }
 
         public List<Parameter> allParameters()
         {
             return ImmutableList.<Parameter>builder()
                     .add(mask)
+                    .add(fromPosition)
+                    .add(toPosition)
                     .addAll(groupIds.stream().iterator())
                     .addAll(states)
                     .addAll(blocks)
