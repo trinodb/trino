@@ -573,7 +573,7 @@ public class WindowOperator
      * Whenever a frame bound is specified as RANGE X PRECEDING or RANGE X FOLLOWING,
      * a dedicated comparator is created to compare sort key values with expected frame bound values.
      */
-    private static Map<FrameBoundKey, PagesIndexComparator> createFrameBoundComparators(PagesIndex pagesIndex, List<WindowFunctionDefinition> windowFunctionDefinitions)
+    public static Map<FrameBoundKey, PagesIndexComparator> createFrameBoundComparators(PagesIndex pagesIndex, List<WindowFunctionDefinition> windowFunctionDefinitions)
     {
         ImmutableMap.Builder<FrameBoundKey, PagesIndexComparator> builder = ImmutableMap.builder();
 
