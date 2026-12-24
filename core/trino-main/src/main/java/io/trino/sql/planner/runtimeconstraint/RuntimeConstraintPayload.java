@@ -28,7 +28,10 @@ import static com.google.common.math.LongMath.saturatedMultiply;
 /// coordinator mirror, and transforms that do not accept the kind use that projection. The default methods work on the
 /// projection, so a kind overrides only what its exact form does better.
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
-@JsonSubTypes(@JsonSubTypes.Type(value = RuntimeMembershipPayload.class, name = "membership"))
+@JsonSubTypes({
+        @JsonSubTypes.Type(value = RuntimeMembershipPayload.class, name = "membership"),
+        @JsonSubTypes.Type(value = PartitionedBloomPayload.class, name = "partitioned_bloom"),
+})
 public interface RuntimeConstraintPayload
 {
     /// A membership payload admitting every value this payload admits.
