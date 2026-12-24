@@ -27,6 +27,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.ir.Case;
@@ -53,6 +54,7 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.RunnerException;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -304,12 +306,84 @@ public class BenchmarkTiledProjection
             }
 
             @Override
-            Block createInput(int channel, Random random, int positions, double nullRate, double matchRate)
+            Block createInput(int channel, Random random, int positions, double nullRate, double matchRate, WideValues wideValues)
             {
                 if (channel == 0) {
                     return createUnmatched(random, positions, matchRate);
                 }
-                return super.createInput(channel, random, positions, nullRate, matchRate);
+                return super.createInput(channel, random, positions, nullRate, matchRate, wideValues);
+            }
+        },
+        /// price * (1 - discount) * (1 + tax), as in TPC-H query 1
+        CHARGE(createDecimalType(12, 2), createDecimalType(12, 2), createDecimalType(12, 2)) {
+            @Override
+            Expression create()
+            {
+                return charge(1);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return charge(2);
+            }
+
+            private Expression charge(long base)
+            {
+                Constant constant = new Constant(createDecimalType(10, 0), base);
+                return operator(
+                        MULTIPLY,
+                        operator(MULTIPLY, input(0), operator(SUBTRACT, constant, input(1))),
+                        operator(ADD, constant, input(2)));
+            }
+
+            /// Discounts are 0.00 to 0.10, and taxes are 0.00 to 0.08.
+            @Override
+            int valueBound(int channel)
+            {
+                return switch (channel) {
+                    case 1 -> 11;
+                    case 2 -> 9;
+                    default -> super.valueBound(channel);
+                };
+            }
+
+            /// The inputs are short, but price * (1 - discount) needs more than 64 bits if the discount is a large negative number.
+            @Override
+            BigInteger wideOffset(int channel)
+            {
+                return switch (channel) {
+                    case 0 -> BigInteger.valueOf(900_000_000_000L);
+                    case 1 -> BigInteger.valueOf(-900_000_000_000L);
+                    default -> BigInteger.ZERO;
+                };
+            }
+        },
+        LONG_SUBTRACT(createDecimalType(38, 2), createDecimalType(38, 2)) {
+            @Override
+            Expression create()
+            {
+                return operator(SUBTRACT, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(SUBTRACT, input(1), input(0));
+            }
+        },
+        /// 0.950000 * sum, as in TPC-DS query 23. The product has more digits after the decimal point than the result.
+        LONG_MULTIPLY_ROUND(createDecimalType(38, 2)) {
+            @Override
+            Expression create()
+            {
+                return operator(MULTIPLY, input(0), new Constant(createDecimalType(17, 6), 950_000L));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, input(0), new Constant(createDecimalType(17, 6), 900_000L));
             }
         };
 
@@ -370,15 +444,15 @@ public class BenchmarkTiledProjection
 
         Page createPage(double nullRate, boolean dictionary)
         {
-            return createPage(POSITIONS, nullRate, dictionary, EVEN_MATCH_RATE);
+            return createPage(POSITIONS, nullRate, dictionary, EVEN_MATCH_RATE, WideValues.NONE);
         }
 
-        Page createPage(int positions, double nullRate, boolean dictionary, double matchRate)
+        Page createPage(int positions, double nullRate, boolean dictionary, double matchRate, WideValues wideValues)
         {
             Random random = new Random(42);
             Block[] blocks = new Block[inputTypes.size()];
             for (int channel = 0; channel < blocks.length; channel++) {
-                blocks[channel] = createInput(channel, random, positions, nullRate, matchRate);
+                blocks[channel] = createInput(channel, random, positions, nullRate, matchRate, wideValues);
             }
             if (dictionary) {
                 int dictionarySize = Math.min(1000, positions);
@@ -390,9 +464,9 @@ public class BenchmarkTiledProjection
             return new Page(blocks);
         }
 
-        Block createInput(int channel, Random random, int positions, double nullRate, double matchRate)
+        Block createInput(int channel, Random random, int positions, double nullRate, double matchRate, WideValues wideValues)
         {
-            return createBlock(inputTypes.get(channel), random, positions, valueBound(channel), nullRate(channel, nullRate));
+            return createBlock(inputTypes.get(channel), random, positions, valueBound(channel), nullRate(channel, nullRate), wideValues, wideOffset(channel));
         }
 
         /// The unscaled values are from zero to this bound, exclusive.
@@ -417,6 +491,12 @@ public class BenchmarkTiledProjection
             return 0;
         }
 
+        /// This is added to the unscaled values of wide rows.
+        BigInteger wideOffset(int channel)
+        {
+            return inputTypes.get(channel).getJavaType() == Int128.class ? BigInteger.TEN.pow(20) : BigInteger.ZERO;
+        }
+
         Reference input(int channel)
         {
             return new Reference(inputTypes.get(channel), inputName(channel));
@@ -425,6 +505,25 @@ public class BenchmarkTiledProjection
         private static String inputName(int channel)
         {
             return String.valueOf((char) ('a' + channel));
+        }
+    }
+
+    /// The rows with long decimals that do not fit in 64 bits. This only affects [BenchmarkExpression#CHARGE], and expressions
+    /// with a long decimal input.
+    public enum WideValues
+    {
+        NONE,
+        /// One row in each 1,024, which is a tile when every row is selected
+        ONE_PER_TILE,
+        ALL;
+
+        boolean isWide(int position)
+        {
+            return switch (this) {
+                case NONE -> false;
+                case ONE_PER_TILE -> position % 1024 == 500;
+                case ALL -> true;
+            };
         }
     }
 
@@ -453,6 +552,9 @@ public class BenchmarkTiledProjection
         @Param("8192")
         int positions;
 
+        @Param("NONE")
+        WideValues wideValues;
+
         private PageProjection projection;
         private SourcePage page;
         private SelectedPositions selectedPositions;
@@ -462,7 +564,7 @@ public class BenchmarkTiledProjection
         @Setup
         public void setup()
         {
-            page = SourcePage.create(expression.createPage(positions, nullRate, dictionary, matchRate));
+            page = SourcePage.create(expression.createPage(positions, nullRate, dictionary, matchRate, wideValues));
             if (selectivity == 1.0) {
                 selectedPositions = SelectedPositions.positionsRange(0, positions);
             }
@@ -555,15 +657,23 @@ public class BenchmarkTiledProjection
         return call(FUNCTIONS.resolveOperator(operator, ImmutableList.of(left.type(), right.type())), left, right);
     }
 
-    private static Block createBlock(Type type, Random random, int positions, int valueBound, double nullRate)
+    private static Block createBlock(Type type, Random random, int positions, int valueBound, double nullRate, WideValues wideValues, BigInteger wideOffset)
     {
         BlockBuilder builder = type.createBlockBuilder(null, positions);
         for (int position = 0; position < positions; position++) {
             if (random.nextDouble() < nullRate) {
                 builder.appendNull();
+                continue;
+            }
+            BigInteger value = BigInteger.valueOf(random.nextInt(valueBound));
+            if (wideValues.isWide(position)) {
+                value = value.add(wideOffset);
+            }
+            if (type.getJavaType() == Int128.class) {
+                type.writeObject(builder, Int128.valueOf(value));
             }
             else {
-                type.writeLong(builder, random.nextInt(valueBound));
+                type.writeLong(builder, value.longValueExact());
             }
         }
         return builder.build();
@@ -588,6 +698,7 @@ public class BenchmarkTiledProjection
         projectionState.vectorized = true;
         projectionState.matchRate = EVEN_MATCH_RATE;
         projectionState.positions = POSITIONS;
+        projectionState.wideValues = WideValues.NONE;
         for (BenchmarkExpression expression : BenchmarkExpression.values()) {
             projectionState.expression = expression;
             for (double selectivity : ImmutableList.of(1.0, 0.2)) {
@@ -613,6 +724,19 @@ public class BenchmarkTiledProjection
             projectionState.expression = expression;
             for (double matchRate : ImmutableList.of(0.01, 0.9, 0.99)) {
                 projectionState.matchRate = matchRate;
+                projectionState.setup();
+                project(projectionState);
+                projectionState.verify();
+            }
+        }
+
+        projectionState.nullRate = 0.0;
+        projectionState.matchRate = EVEN_MATCH_RATE;
+        projectionState.positions = POSITIONS;
+        for (BenchmarkExpression expression : BenchmarkExpression.values()) {
+            projectionState.expression = expression;
+            for (WideValues wideValues : ImmutableList.of(WideValues.ONE_PER_TILE, WideValues.ALL)) {
+                projectionState.wideValues = wideValues;
                 projectionState.setup();
                 project(projectionState);
                 projectionState.verify();
