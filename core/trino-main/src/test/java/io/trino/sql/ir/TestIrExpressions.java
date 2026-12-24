@@ -18,6 +18,8 @@ import io.trino.json.JsonItems;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Type;
 import io.trino.sql.ir.IrExpressions.Between;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.IrExpressions.NullIf;
@@ -28,12 +30,19 @@ import org.junit.jupiter.api.Test;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.NEGATION;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -49,6 +58,7 @@ import static io.trino.sql.ir.IrExpressions.matchBetween;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.matchNullIf;
 import static io.trino.sql.ir.IrExpressions.mayBeNull;
+import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrExpressions.mayReturnNullOnNonNullInput;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.Operator.AND;
@@ -58,6 +68,8 @@ import static io.trino.sql.ir.TestingIr.nullIf;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
+import static io.trino.type.JoniRegexpType.JONI_REGEXP;
+import static io.trino.type.JsonPathType.JSON_PATH;
 import static io.trino.type.JsonType.JSON;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -216,5 +228,50 @@ public class TestIrExpressions
                 constantNull(DOUBLE),
                 random)))
                 .isNull();
+    }
+
+    @Test
+    public void testMayFailDivisionAndModulo()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution();
+        for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER, BIGINT)) {
+            ResolvedFunction divide = functions.resolveOperator(DIVIDE, ImmutableList.of(type, type));
+            ResolvedFunction modulo = functions.resolveOperator(MODULO, ImmutableList.of(type, type));
+            Reference x = new Reference(type, "x");
+
+            assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(divide, ImmutableList.of(x, new Constant(type, 0L))))).isTrue();
+            assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(divide, ImmutableList.of(x, new Constant(type, -1L))))).isTrue();
+            assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(divide, ImmutableList.of(x, new Constant(type, 2L))))).isFalse();
+
+            assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(modulo, ImmutableList.of(x, new Constant(type, 0L))))).isTrue();
+            assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(modulo, ImmutableList.of(x, new Constant(type, -1L))))).isFalse();
+            assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(modulo, ImmutableList.of(x, new Constant(type, 2L))))).isFalse();
+        }
+
+        // Decimal division and modulo can overflow even for non-zero constant divisors
+        DecimalType decimal = createDecimalType(5, 2);
+        ResolvedFunction decimalDivide = functions.resolveOperator(DIVIDE, ImmutableList.of(decimal, decimal));
+        ResolvedFunction decimalModulo = functions.resolveOperator(MODULO, ImmutableList.of(decimal, decimal));
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(decimalDivide, ImmutableList.of(new Reference(decimal, "x"), new Constant(decimal, 1L))))).isTrue();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(decimalModulo, ImmutableList.of(new Reference(decimal, "x"), new Constant(decimal, 1L))))).isTrue();
+
+        // Double division and modulo never throw
+        ResolvedFunction doubleDivide = functions.resolveOperator(DIVIDE, ImmutableList.of(DOUBLE, DOUBLE));
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(doubleDivide, ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, 0.0))))).isFalse();
+    }
+
+    @Test
+    public void testMayFailCasts()
+    {
+        // Fallible casts to VARCHAR / bounded varchar / regex / json_path must report mayFail = true
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Reference(JSON, "j"), VARCHAR))).isTrue();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Reference(VARIANT, "v"), VARCHAR))).isTrue();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Reference(INTEGER, "x"), createVarcharType(1)))).isTrue();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Reference(VARCHAR, "p"), JONI_REGEXP))).isTrue();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Reference(VARCHAR, "p"), JSON_PATH))).isTrue();
+
+        // Safe casts marked neverFails or to unbounded VARCHAR from infallible types report mayFail = false
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Reference(INTEGER, "x"), BIGINT))).isFalse();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Cast(new Reference(INTEGER, "x"), VARCHAR))).isFalse();
     }
 }

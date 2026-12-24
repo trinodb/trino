@@ -19,28 +19,33 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.BigintType;
+import io.trino.spi.type.BooleanType;
+import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.DoubleType;
-import io.trino.spi.type.Int128;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.NumberType;
 import io.trino.spi.type.RealType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.SmallintType;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimeWithTimeZoneType;
+import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TinyintType;
-import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import io.trino.spi.type.UuidType;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.IntervalDayTimeType;
+import io.trino.type.IntervalYearMonthType;
 import io.trino.type.TypeCoercion;
 import jakarta.annotation.Nullable;
 
-import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -66,6 +71,7 @@ import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
+import static io.trino.type.UnknownType.UNKNOWN;
 
 public final class IrExpressions
 {
@@ -499,7 +505,8 @@ public final class IrExpressions
     {
         return switch (expression) {
             // These expressions never fail
-            case Bind _, Constant _, Lambda _, Reference _ -> false;
+            case Constant _, Lambda _, Reference _ -> false;
+            case Bind e -> e.values().stream().anyMatch(value -> mayFail(plannerContext, charVarcharCoercion, value));
             case FieldReference e -> mayFail(plannerContext, charVarcharCoercion, e.base());
 
             // These expressions need to verify their operands
@@ -517,7 +524,11 @@ public final class IrExpressions
             case Let e -> mayFail(plannerContext, charVarcharCoercion, e.value()) || mayFail(plannerContext, charVarcharCoercion, e.body());
             case Logical e -> e.terms().stream().anyMatch(argument -> mayFail(plannerContext, charVarcharCoercion, argument));
             case Row e -> e.items().stream().anyMatch(argument -> mayFail(plannerContext, charVarcharCoercion, argument));
-            case Match e -> mayFail(plannerContext, charVarcharCoercion, e.operand()) || e.clauses().stream().anyMatch(clause -> mayFail(plannerContext, charVarcharCoercion, clause.lambda().body()) || mayFail(plannerContext, charVarcharCoercion, clause.result())) ||
+            case Match e -> mayFail(plannerContext, charVarcharCoercion, e.operand()) ||
+                    e.clauses().stream().anyMatch(clause ->
+                            (clause.bind() != null && clause.bind().values().stream().anyMatch(value -> mayFail(plannerContext, charVarcharCoercion, value))) ||
+                                    mayFail(plannerContext, charVarcharCoercion, clause.lambda().body()) ||
+                                    mayFail(plannerContext, charVarcharCoercion, clause.result())) ||
                     mayFail(plannerContext, charVarcharCoercion, e.defaultValue());
         };
     }
@@ -528,17 +539,44 @@ public final class IrExpressions
         if (mayFail(plannerContext, charVarcharCoercion, cast.expression())) {
             return true;
         }
+        if (cast.kind() == REINTERPRET || cast.expression().type().equals(cast.type()) || cast.expression().type().equals(UNKNOWN)) {
+            return false;
+        }
         ResolvedFunction castFunction = plannerContext.getMetadata().getCoercion(charVarcharCoercion, cast.expression().type(), cast.type());
         if (castFunction.neverFails()) {
             return false;
         }
-
-        TypeCoercion coercions = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
-        if (coercions.canCoerce(cast.expression().type(), cast.type())) {
-            return false;
+        // Parametric casts to varchar(x) cannot declare neverFails unconditionally because bounded
+        // targets reject values exceeding the length, while casts from these types to unbounded
+        // VARCHAR always succeed.
+        if (cast.type().equals(VARCHAR)) {
+            return !canSafelyCastToUnboundedVarchar(cast.expression().type());
         }
+        return true;
+    }
 
-        return !cast.type().equals(VARCHAR);
+    private static boolean canSafelyCastToUnboundedVarchar(Type type)
+    {
+        return switch (type) {
+            case BooleanType _,
+                 TinyintType _,
+                 SmallintType _,
+                 IntegerType _,
+                 BigintType _,
+                 RealType _,
+                 DoubleType _,
+                 DecimalType _,
+                 NumberType _,
+                 DateType _,
+                 TimeType _,
+                 TimeWithTimeZoneType _,
+                 TimestampType _,
+                 TimestampWithTimeZoneType _,
+                 IntervalDayTimeType _,
+                 IntervalYearMonthType _,
+                 UuidType _ -> true;
+            default -> false;
+        };
     }
 
     private static boolean mayFail(Call call)
@@ -548,35 +586,27 @@ public final class IrExpressions
             return false;
         }
         List<Expression> arguments = call.arguments();
-        if (isModulsOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor)) {
+        if (isModuloOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionOrModuloError(function, divisor)) {
             return false;
         }
         return true;
     }
 
-    private static boolean isModulsOrDivide(ResolvedFunction function)
+    private static boolean isModuloOrDivide(ResolvedFunction function)
     {
         return (function.name().equals(builtinFunctionName(MODULO)) || function.name().equals(builtinFunctionName(DIVIDE))) && function.signature().getArity() == 2;
     }
 
-    private static boolean canCauseDivisionByZeroError(Constant divisor)
+    private static boolean canCauseDivisionOrModuloError(ResolvedFunction function, Constant divisor)
     {
         Object value = divisor.value();
         if (value == null) {
-            return false; // dividing by null is null
+            return false; // dividing or modulo by null is null
         }
+        boolean isDivide = function.name().equals(builtinFunctionName(DIVIDE));
         return switch (divisor.type()) {
-            case TinyintType _, SmallintType _, IntegerType _, BigintType _ -> (long) value == 0;
-            case DecimalType decimalType -> {
-                if (decimalType.isShort()) {
-                    yield (long) value == 0;
-                }
-                yield ((Int128) value).isZero();
-            }
-            case NumberType _ -> switch (((TrinoNumber) value).toBigDecimal()) {
-                case TrinoNumber.BigDecimalValue(BigDecimal bigdecimal) -> bigdecimal.signum() == 0;
-                case TrinoNumber.Infinity _, TrinoNumber.NotANumber _ -> false;
-            };
+            // Signed integer division overflows on MIN_VALUE / -1; modulo by -1 is always 0.
+            case TinyintType _, SmallintType _, IntegerType _, BigintType _ -> (long) value == 0 || (isDivide && (long) value == -1);
             case RealType _, DoubleType _ -> false; // will return NaN or ±Inf on division by 0
             default -> true;
         };
