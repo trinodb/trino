@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
+import io.trino.execution.TaskId;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.spi.connector.ColumnHandle;
@@ -192,6 +193,18 @@ public final class RuntimeConstraintWiringContext
     public boolean isEnabled()
     {
         return enabled;
+    }
+
+    /// The session of the task being wired; absent for a context without one.
+    public Optional<Session> session()
+    {
+        return Optional.ofNullable(session);
+    }
+
+    /// The task being wired; absent for a context without a task manager.
+    public Optional<TaskId> taskId()
+    {
+        return Optional.ofNullable(manager).map(TaskRuntimeConstraintManager::taskId);
     }
 
     public boolean isTaskRetry()
