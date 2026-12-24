@@ -225,9 +225,18 @@ export async function* runStatement(sql: string, session: Session, options: RunO
 
     const request = async (url: string, init: StatementRequest): Promise<Page> => {
         for (let attempt = 1; ; attempt++) {
-            const response = await fetchFn(url, { ...init, signal, credentials: 'same-origin' })
             // only polling is safe to repeat; a repeated submission could run the statement twice
-            if (RETRYABLE.includes(response.status) && init.method === 'GET' && attempt < MAX_ATTEMPTS) {
+            const repeatable = init.method === 'GET' && attempt < MAX_ATTEMPTS
+            let response: Response
+            try {
+                response = await fetchFn(url, { ...init, signal, credentials: 'same-origin' })
+            } catch (error) {
+                // no response at all, for example a connection reset: the query is still running on the server
+                if (!repeatable || signal?.aborted) throw error
+                await sleep(retryDelayMillis * 2 ** (attempt - 1))
+                continue
+            }
+            if (RETRYABLE.includes(response.status) && repeatable) {
                 await sleep(retryDelayMillis * 2 ** (attempt - 1))
                 continue
             }
