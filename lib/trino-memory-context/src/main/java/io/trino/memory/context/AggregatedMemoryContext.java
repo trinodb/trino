@@ -39,7 +39,7 @@ public interface AggregatedMemoryContext
     long getBytes();
 
     /// Waits until the engine can grant the memory reported so far, if the
-    /// engine supports waiting.
+    /// engine supports waiting. See [MemoryContext#waitForMemory()].
     default void waitForMemory() {}
 
     void close();
