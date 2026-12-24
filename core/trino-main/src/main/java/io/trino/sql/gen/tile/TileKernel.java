@@ -13,7 +13,10 @@
  */
 package io.trino.sql.gen.tile;
 
-/// One operation of a [TileProgram]. Every kernel is its own class with its own loop, so kernels do not share a JIT profile.
+import static io.trino.sql.gen.tile.TileFailures.rerunNeededRows;
+
+/// One operation of a [TileProgram]. Every kernel has a loop in a class of its own, so kernels do not share a JIT profile. For a
+/// [FunctionKernel], this is the [FunctionLoop] class that is generated for its function.
 interface TileKernel
 {
     /// Computes the first `length` rows of the output, and returns true if a row may have failed.
@@ -26,6 +29,14 @@ interface TileKernel
     /// If no row needs the right operand, a kernel with the null rule `BOTH_NULL`, `AND` or `OR` gets the left register as both
     /// operands. It must write a copy of it to the output, and return false.
     boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length);
+
+    /// Computes at least the rows of the guard without a null operand, and returns true if one of those rows may have failed.
+    ///
+    /// Most kernels are cheapest when they compute every row, and check afterward whether a failure counts.
+    default boolean evaluateNeeded(TileRegister left, TileRegister right, TileRegister output, TileGuards guards, int guard, TileHistory history, int length)
+    {
+        return evaluate(left, right, output, length) && rerunNeededRows(this, left, right, output, guards, guard, length);
+    }
 
     /// Decides which rows of the output are null. The caller applies this, so kernels only write values.
     default NullRule nullRule()
