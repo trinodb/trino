@@ -202,19 +202,8 @@ public class CompressingDecryptingPageDeserializer
         @Override
         public int read(byte[] destination, int destinationIndex, int length)
         {
-            ReadBuffer buffer = buffers[0];
-            int bytesRemaining = length;
-            while (bytesRemaining > 0) {
-                ensureReadable(min(Long.BYTES, bytesRemaining));
-                int bytesToRead = min(bytesRemaining, buffer.available());
-                int bytesRead = buffer.read(destination, destinationIndex, bytesToRead);
-                if (bytesRead == -1) {
-                    break;
-                }
-                bytesRemaining -= bytesRead;
-                destinationIndex += bytesRead;
-            }
-            return length - bytesRemaining;
+            readBytes(destination, destinationIndex, length);
+            return length;
         }
 
         @Override
@@ -237,7 +226,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int shortsRemaining = length;
             while (shortsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, shortsRemaining * Short.BYTES));
+                ensureReadable(min(shortsRemaining, Long.BYTES / Short.BYTES) * Short.BYTES);
                 int shortsToRead = min(shortsRemaining, buffer.available() / Short.BYTES);
                 buffer.readShorts(destination, destinationIndex, shortsToRead);
                 shortsRemaining -= shortsToRead;
@@ -251,7 +240,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int intsRemaining = length;
             while (intsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, intsRemaining * Integer.BYTES));
+                ensureReadable(min(intsRemaining, Long.BYTES / Integer.BYTES) * Integer.BYTES);
                 int intsToRead = min(intsRemaining, buffer.available() / Integer.BYTES);
                 buffer.readInts(destination, destinationIndex, intsToRead);
                 intsRemaining -= intsToRead;
@@ -265,7 +254,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int longsRemaining = length;
             while (longsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, longsRemaining * Long.BYTES));
+                ensureReadable(Long.BYTES);
                 int longsToRead = min(longsRemaining, buffer.available() / Long.BYTES);
                 buffer.readLongs(destination, destinationIndex, longsToRead);
                 longsRemaining -= longsToRead;
@@ -279,7 +268,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int floatsRemaining = length;
             while (floatsRemaining > 0) {
-                ensureReadable(min(Long.BYTES, floatsRemaining * Float.BYTES));
+                ensureReadable(min(floatsRemaining, Long.BYTES / Float.BYTES) * Float.BYTES);
                 int floatsToRead = min(floatsRemaining, buffer.available() / Float.BYTES);
                 buffer.readFloats(destination, destinationIndex, floatsToRead);
                 floatsRemaining -= floatsToRead;
@@ -293,7 +282,7 @@ public class CompressingDecryptingPageDeserializer
             ReadBuffer buffer = buffers[0];
             int doublesRemaining = length;
             while (doublesRemaining > 0) {
-                ensureReadable(min(Long.BYTES, doublesRemaining * Double.BYTES));
+                ensureReadable(Double.BYTES);
                 int doublesToRead = min(doublesRemaining, buffer.available() / Double.BYTES);
                 buffer.readDoubles(destination, destinationIndex, doublesToRead);
                 doublesRemaining -= doublesToRead;
@@ -320,8 +309,29 @@ public class CompressingDecryptingPageDeserializer
             if (buffers[0].available() >= bytes) {
                 return;
             }
-            decrypt();
-            decompress();
+            refill(bytes);
+        }
+
+        private void refill(int bytes)
+        {
+            while (buffers[0].available() < bytes) {
+                if (!hasUndecodedData()) {
+                    throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Cannot read %s bytes with %s bytes left in the page", bytes, buffers[0].available()));
+                }
+                decrypt();
+                decompress();
+            }
+        }
+
+        private boolean hasUndecodedData()
+        {
+            // buffers[0] is read directly; the others hold page data that is not yet decrypted or decompressed
+            for (int i = 1; i < buffers.length; i++) {
+                if (buffers[i].available() > 0) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void decrypt()
@@ -396,13 +406,16 @@ public class CompressingDecryptingPageDeserializer
                 return;
             }
 
-            ReadBuffer sink = buffers[0];
-            // grows with the pages, up to a partly read long plus one block
-            int bytesPreserved = sink.rollOver(maxDecompressedBlockSize, blockSizeInBytes + Long.BYTES);
-
             int compressedBlockMarker = source.readInt();
             int blockSize = getCompressedBlockSize(compressedBlockMarker);
             boolean compressed = isCompressed(compressedBlockMarker);
+            if (blockSize > source.available()) {
+                throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Invalid compressed block size %s with %s bytes left in the page", blockSize, source.available()));
+            }
+
+            ReadBuffer sink = buffers[0];
+            // grows with the pages, up to a partly read long plus one block
+            int bytesPreserved = sink.rollOver(maxDecompressedBlockSize, blockSizeInBytes + Long.BYTES);
 
             int decompressedSize;
             if (compressed) {
@@ -636,14 +649,6 @@ public class CompressingDecryptingPageDeserializer
             double value = slice.getDouble(position);
             position += Double.BYTES;
             return value;
-        }
-
-        public int read(byte[] destination, int destinationIndex, int length)
-        {
-            int bytesToRead = min(length, slice.length() - position);
-            slice.getBytes(position, destination, destinationIndex, bytesToRead);
-            position += bytesToRead;
-            return bytesToRead;
         }
 
         public void readBytes(byte[] destination, int destinationIndex, int length)

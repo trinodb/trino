@@ -39,6 +39,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -57,8 +58,11 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongRepeatBlock;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
+import static io.trino.execution.buffer.CompressionCodec.ZSTD;
 import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
@@ -364,6 +368,49 @@ public class TestPagesSerde
     }
 
     @Test
+    @Timeout(30)
+    public void testBlockLongerThanPage()
+    {
+        // bulk reads, over a page without its last 1000 values and part of one more
+        assertTruncatedPageFails(blockEncodingSerde, new Page(createLongSequenceBlock(0, 3000)), 1000 * Long.BYTES + 3);
+        // single-value reads; 1009 values in 1009-byte blocks leave the last value alone in the last block, and dropping 3 bytes cuts it to 5
+        assertTruncatedPageFails(new RolloverBlockSerde(), createTestPage(1009), 3);
+    }
+
+    private static void assertTruncatedPageFails(BlockEncodingSerde serde, Page page, int droppedBytes)
+    {
+        // the page spans several compression blocks
+        int blockSizeInBytes = 1009;
+        BlockEncodingSerde truncatingSerde = new TruncatingBlockEncodingSerde(serde, droppedBytes);
+        for (Optional<SecretKey> encryptionKey : ImmutableList.of(Optional.<SecretKey>empty(), Optional.of(createRandomAesEncryptionKey()))) {
+            for (CompressionCodec compressionCodec : CompressionCodec.values()) {
+                Slice serialized = new PagesSerdeFactory(truncatingSerde, compressionCodec, blockSizeInBytes).createSerializer(encryptionKey).serialize(page);
+                PageDeserializer deserializer = new PagesSerdeFactory(serde, compressionCodec, blockSizeInBytes).createDeserializer(encryptionKey);
+                assertThatThrownBy(() -> deserializer.deserialize(serialized))
+                        .isInstanceOf(TrinoException.class)
+                        .hasMessageContaining("Cannot read");
+            }
+        }
+    }
+
+    @Test
+    public void testPageCutInsideCompressedBlock()
+    {
+        Page page = new Page(createLongSequenceBlock(0, 3000));
+        // only compressed pages have block markers, and an encrypted page would fail its own size check first
+        for (CompressionCodec compressionCodec : ImmutableList.of(LZ4, ZSTD)) {
+            PagesSerdeFactory serdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec);
+            Slice serialized = serdeFactory.createSerializer(Optional.empty()).serialize(page);
+            // cut inside the page's only compressed block; a view keeps the cut bytes in memory after the page, as in a larger exchange buffer
+            Slice truncated = serialized.slice(0, serialized.length() - 10);
+            PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
+            assertThatThrownBy(() -> deserializer.deserialize(truncated))
+                    .isInstanceOf(TrinoException.class)
+                    .hasMessageContaining("Invalid compressed block size");
+        }
+    }
+
+    @Test
     public void testLargeLogicalSizeEncodedPages()
     {
         int positionCount = 25_000;
@@ -549,6 +596,46 @@ public class TestPagesSerde
                 failed = true;
                 throw new RuntimeException("Injected failure");
             }
+        }
+
+        @Override
+        public Type readType(SliceInput sliceInput)
+        {
+            return delegate.readType(sliceInput);
+        }
+
+        @Override
+        public void writeType(SliceOutput sliceOutput, Type type)
+        {
+            delegate.writeType(sliceOutput, type);
+        }
+    }
+
+    private static class TruncatingBlockEncodingSerde
+            implements BlockEncodingSerde
+    {
+        private final BlockEncodingSerde delegate;
+        private final int truncatedBytes;
+
+        private TruncatingBlockEncodingSerde(BlockEncodingSerde delegate, int truncatedBytes)
+        {
+            this.delegate = delegate;
+            this.truncatedBytes = truncatedBytes;
+        }
+
+        @Override
+        public Block readBlock(SliceInput input)
+        {
+            return delegate.readBlock(input);
+        }
+
+        @Override
+        public void writeBlock(SliceOutput output, Block block)
+        {
+            // write the block without its last bytes
+            DynamicSliceOutput blockOutput = new DynamicSliceOutput(1024);
+            delegate.writeBlock(blockOutput, block);
+            output.writeBytes(blockOutput.slice(), 0, blockOutput.size() - truncatedBytes);
         }
 
         @Override
