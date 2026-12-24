@@ -29,12 +29,15 @@ import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.GENERIC_USER_ERROR;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.util.Arrays.asList;
@@ -119,6 +122,22 @@ public class TestTryFunction
         assertThat(assertions.expression("try(abs(a))")
                 .binding("a", "-9223372036854775807 - 1"))
                 .isNull(BIGINT);
+
+        // Division or modulo by a non-zero constant that overflows
+        assertThat(assertions.expression("try(a / -1)")
+                .binding("a", "INTEGER '-2147483648'"))
+                .isNull(INTEGER);
+        assertThat(assertions.expression("try(a / DECIMAL '0.1')")
+                .binding("a", "DECIMAL '99999999999999999999999999999999999999'"))
+                .isNull(createDecimalType(38, 6));
+        assertThat(assertions.expression("try(a % DECIMAL '0.01')")
+                .binding("a", "DECIMAL '99999999999999999999999999999999999999'"))
+                .isNull(createDecimalType(2, 2));
+
+        // Unlike DOUBLE / DOUBLE, an interval divided by a zero DOUBLE fails
+        assertThat(assertions.expression("try(a / 0e0)")
+                .binding("a", "INTERVAL '1' DAY"))
+                .isNull(createIntervalDayTimeType(DAY, DAY));
 
         // JSON path evaluation error (strict path miss)
         assertThat(assertions.expression("try(json_value('[1, 2, 3]', 'strict $[100]' ERROR ON ERROR))"))
