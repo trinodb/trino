@@ -50,7 +50,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.client.spooling.DataAttribute.ROWS_COUNT;
 import static io.trino.client.spooling.DataAttribute.SEGMENT_SIZE;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpoolingOperator.SPOOLING_THRESHOLD;
+import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.SPOOLING_THRESHOLD;
 import static io.trino.server.protocol.spooling.SpooledMetadataBlockSerde.deserialize;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.INITIAL_SEGMENT_SIZE;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.INLINING_ENABLED;
