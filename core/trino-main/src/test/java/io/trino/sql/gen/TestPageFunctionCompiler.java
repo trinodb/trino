@@ -110,6 +110,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntPredicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -144,10 +145,13 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.ExpressionBytecodeCompiler.MEGAMORPHIC_FIELD_COUNT;
@@ -357,6 +361,35 @@ public class TestPageFunctionCompiler
                 new Input("s1", VARCHAR, s1),
                 new Input("s2", VARCHAR, s2));
 
+        // Types that are merged in raw arrays, and SMALLINT, which is not
+        for (Type type : ImmutableList.of(SMALLINT, INTEGER, BIGINT, createDecimalType(38, 2))) {
+            Block first = createSequenceWithNulls(type, 1000, position -> position % 3 != 1);
+            Block second = createSequenceWithNulls(type, 2000, position -> position % 5 == 2);
+            Block third = createSequenceWithNulls(type, 3000, position -> position % 7 < 4);
+            int positionCount = first.getPositionCount();
+
+            List<Block> encodedSecond = ImmutableList.of(
+                    region(type, second),
+                    dictionaryOverRegion(type, second),
+                    RunLengthEncodedBlock.create(second.getRegion(1, 1), positionCount),
+                    region(type, createSequenceWithNulls(type, 4000, _ -> false)));
+            for (Block encoded : encodedSecond) {
+                COLUMNAR.assertEquivalent(
+                        new Coalesce(new Reference(type, "a"), new Reference(type, "b"), new Reference(type, "c")),
+                        new Input("a", type, region(type, first)),
+                        new Input("b", type, encoded),
+                        new Input("c", type, third));
+            }
+            Object fallback = 7L;
+            if (type.getJavaType() == Int128.class) {
+                fallback = Int128.valueOf(7);
+            }
+            COLUMNAR.assertEquivalent(
+                    new Coalesce(new Reference(type, "a"), new Reference(type, "b"), new Constant(type, fallback)),
+                    new Input("a", type, first),
+                    new Input("b", type, second));
+        }
+
         // Trailing operand is not loaded when earlier operands cover every selected row
         Coalesce threeArgs = new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b"), new Reference(BIGINT, "c"));
         PageProjection threeArgsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
@@ -379,6 +412,7 @@ public class TestPageFunctionCompiler
                 threeArgsProjection.getInputChannels().getInputChannels(coveredByFirstTwo),
                 SelectedPositions.positionsRange(0, 2));
         assertBlockValues(coveredResult, 1L, 2L);
+        assertThat(coveredResult.mayHaveNull()).isFalse();
         assertThat(coveredByFirstTwo.wasLoaded(0)).isTrue();
         assertThat(coveredByFirstTwo.wasLoaded(1)).isTrue();
         assertThat(coveredByFirstTwo.wasLoaded(2)).isFalse();
@@ -394,6 +428,25 @@ public class TestPageFunctionCompiler
                 SelectedPositions.positionsRange(0, 2));
         assertBlockValues(thirdResult, 1L, 4L);
         assertThat(needsThird.wasLoaded(2)).isTrue();
+    }
+
+    private static Block createSequenceWithNulls(Type type, int start, IntPredicate isNull)
+    {
+        // More positions than one word of a validity bitmap, and a region that starts in the middle has other nulls
+        int positionCount = 152;
+        BlockBuilder builder = type.createBlockBuilder(null, positionCount);
+        for (int position = 0; position < positionCount; position++) {
+            if (isNull.test(position)) {
+                builder.appendNull();
+            }
+            else if (type.getJavaType() == Int128.class) {
+                type.writeObject(builder, Int128.valueOf(position, start + position));
+            }
+            else {
+                type.writeLong(builder, start + position);
+            }
+        }
+        return builder.build();
     }
 
     @Test
