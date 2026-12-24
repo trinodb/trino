@@ -13,15 +13,9 @@
  */
 package io.trino.sql.gen;
 
-import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.Access;
-import io.airlift.bytecode.ParameterizedType;
 import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassKind;
 import io.airlift.classfile.MethodDefinition;
-import org.objectweb.asm.Handle;
-import org.objectweb.asm.Opcodes;
-import org.objectweb.asm.Type;
 
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDescs;
@@ -30,21 +24,15 @@ import java.lang.constant.DynamicCallSiteDesc;
 import java.lang.constant.MethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.LambdaMetafactory;
-import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.ParameterizedType.type;
 import static io.airlift.classfile.BytecodeExpressions.invokeDynamic;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
 import static io.airlift.classfile.DescriptorUtils.methodType;
-import static io.trino.sql.gen.LambdaCapture.LAMBDA_CAPTURE_METHOD;
 import static io.trino.util.CompilerUtils.getSingleAbstractMethod;
 import static java.lang.constant.ConstantDescs.CD_CallSite;
 import static java.lang.constant.ConstantDescs.CD_MethodHandle;
@@ -55,12 +43,9 @@ import static java.lang.constant.DirectMethodHandleDesc.Kind.INTERFACE_VIRTUAL;
 import static java.lang.constant.DirectMethodHandleDesc.Kind.STATIC;
 import static java.lang.constant.DirectMethodHandleDesc.Kind.VIRTUAL;
 import static java.util.Objects.requireNonNull;
-import static org.objectweb.asm.Type.getMethodType;
-import static org.objectweb.asm.Type.getType;
 
 public final class LambdaMetafactoryGenerator
 {
-    private static final Method METAFACTORY;
     private static final DirectMethodHandleDesc METAFACTORY_HANDLE = ConstantDescs.ofCallsiteBootstrap(
             classDesc(LambdaMetafactory.class),
             "metafactory",
@@ -69,82 +54,7 @@ public final class LambdaMetafactoryGenerator
             CD_MethodHandle,
             CD_MethodType);
 
-    static {
-        try {
-            METAFACTORY = LambdaMetafactory.class.getMethod("metafactory", MethodHandles.Lookup.class, String.class, MethodType.class, MethodType.class, MethodHandle.class, MethodType.class);
-        }
-        catch (NoSuchMethodException e) {
-            throw new AssertionError(e);
-        }
-    }
-
     private LambdaMetafactoryGenerator() {}
-
-    public static <T> io.airlift.bytecode.expression.BytecodeExpression generateMetafactory(
-            Class<T> interfaceType,
-            io.airlift.bytecode.MethodDefinition targetMethod,
-            List<io.airlift.bytecode.expression.BytecodeExpression> additionalArguments)
-    {
-        Method interfaceMethod = getSingleAbstractMethod(interfaceType);
-
-        // verify target method has signature of additionalArguments + interfaceMethod
-        List<ParameterizedType> expectedTypes = new ArrayList<>();
-        if (targetMethod.getAccess().contains(Access.STATIC)) {
-            additionalArguments.forEach(argument -> expectedTypes.add(argument.getType()));
-        }
-        else {
-            checkArgument(!additionalArguments.isEmpty() && additionalArguments.getFirst().getType().equals(targetMethod.getDeclaringClass().getType()),
-                    "Expected first additional argument to be 'this' for non-static method");
-            additionalArguments
-                    .subList(1, additionalArguments.size())
-                    .forEach(argument -> expectedTypes.add(argument.getType()));
-        }
-        Arrays.stream(interfaceMethod.getParameterTypes()).forEach(type -> expectedTypes.add(type(type)));
-        checkArgument(expectedTypes.equals(targetMethod.getParameterTypes()),
-                "Expected target method to have parameter types %s, but has %s",
-                expectedTypes,
-                targetMethod.getParameterTypes());
-
-        Type interfaceMethodType = toMethodType(interfaceMethod);
-
-        if (!targetMethod.getAccess().contains(Access.STATIC)) {
-            List<io.airlift.bytecode.expression.BytecodeExpression> arguments = new ArrayList<>();
-            arguments.add(additionalArguments.getFirst().cast(Object.class));
-            arguments.addAll(additionalArguments.subList(1, additionalArguments.size()));
-            return io.airlift.bytecode.expression.BytecodeExpressions.invokeDynamic(
-                    LAMBDA_CAPTURE_METHOD,
-                    ImmutableList.of(
-                            interfaceMethodType,
-                            targetMethod.getName(),
-                            getMethodType(targetMethod.getMethodDescriptor()),
-                            interfaceMethodType),
-                    interfaceMethod.getName(),
-                    type(interfaceType),
-                    arguments);
-        }
-
-        return io.airlift.bytecode.expression.BytecodeExpressions.invokeDynamic(
-                METAFACTORY,
-                ImmutableList.of(
-                        interfaceMethodType,
-                        new Handle(
-                                Opcodes.H_INVOKESTATIC,
-                                targetMethod.getDeclaringClass().getName(),
-                                targetMethod.getName(),
-                                targetMethod.getMethodDescriptor(),
-                                false),
-                        interfaceMethodType),
-                "build",
-                type(interfaceType),
-                additionalArguments);
-    }
-
-    private static Type toMethodType(Method interfaceMethod)
-    {
-        return getMethodType(
-                getType(interfaceMethod.getReturnType()),
-                Arrays.stream(interfaceMethod.getParameterTypes()).map(Type::getType).toArray(Type[]::new));
-    }
 
     public static <T> BytecodeExpression generateMetafactory(
             ClassDesc definingClass,

@@ -66,11 +66,6 @@
 
         <dependency>
             <groupId>io.airlift</groupId>
-            <artifactId>bytecode</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>io.airlift</groupId>
             <artifactId>classfile</artifactId>
         </dependency>
 
@@ -348,11 +343,6 @@
         <dependency>
             <groupId>org.locationtech.jts</groupId>
             <artifactId>jts-core</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>org.ow2.asm</groupId>
-            <artifactId>asm</artifactId>
         </dependency>
 
         <dependency>
