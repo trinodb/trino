@@ -16,6 +16,8 @@ package io.trino.sql.gen.tile;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.primitives.Shorts;
+import com.google.common.primitives.SignedBytes;
 import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassDefinition;
 import io.airlift.classfile.CodeBlock;
@@ -65,6 +67,8 @@ import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.sql.gen.tile.TileStorage.storageOf;
 import static io.trino.util.CompilerUtils.accessibleType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
@@ -85,7 +89,7 @@ import static java.util.Objects.requireNonNull;
 /// are constants, up to a maximum size.
 public final class FunctionKernelCompiler
 {
-    private static final Set<Type> INTEGER_TYPES = ImmutableSet.of(INTEGER, BIGINT);
+    private static final Set<Type> INTEGER_TYPES = ImmutableSet.of(TINYINT, SMALLINT, INTEGER, BIGINT);
 
     private final FunctionManager functionManager;
     @Nullable
@@ -343,39 +347,44 @@ public final class FunctionKernelCompiler
                     Parameter offset = firstOperand ? leftOffset : rightOffset;
                     firstOperand = false;
                     Variable values = body.declare(array.name() + "Values", array.cast(arrayClass(storage)));
-                    yield readValue(storage, values.getElement(offset.add(row)));
+                    yield readValue(storage, values.getElement(offset.add(row)), loop.function().type().parameterType(index));
                 }
             };
         }
         Variable results = body.declare("results", output.cast(arrayClass(loop.resultStorage())));
         BytecodeExpression result = boundMethodHandle(loop.function()).invoke(arguments);
-        return new LoopMethod(body, row, results.setElement(outputOffset.add(row), writeValue(loop.resultStorage(), result)));
+        return new LoopMethod(body, row, results.setElement(outputOffset.add(row), writeValue(loop.resultStorage(), result, loop.function().type().returnType())));
     }
 
     private static Class<?> arrayClass(TileStorage storage)
     {
         return switch (storage) {
+            case BYTE -> byte[].class;
+            case SHORT -> short[].class;
             case INT -> int[].class;
             case LONG -> long[].class;
             case INT128, BOOLEAN -> throw new UnsupportedOperationException();
         };
     }
 
-    private static BytecodeExpression readValue(TileStorage storage, BytecodeExpression element)
+    private static BytecodeExpression readValue(TileStorage storage, BytecodeExpression element, Class<?> type)
     {
         return switch (storage) {
-            case INT -> element.cast(long.class);
-            case LONG -> element;
+            case BYTE, SHORT, INT -> element.cast(long.class);
+            case LONG -> type == double.class ? invokeStatic(Double.class, "longBitsToDouble", double.class, element) : element;
             case INT128, BOOLEAN -> throw new UnsupportedOperationException();
         };
     }
 
-    private static BytecodeExpression writeValue(TileStorage storage, BytecodeExpression value)
+    private static BytecodeExpression writeValue(TileStorage storage, BytecodeExpression value, Class<?> type)
     {
         return switch (storage) {
             // A type rejects a result that does not fit when it is written to a block, so the loop must fail too
+            case BYTE -> invokeStatic(SignedBytes.class, "checkedCast", byte.class, value);
+            case SHORT -> invokeStatic(Shorts.class, "checkedCast", short.class, value);
             case INT -> invokeStatic(Math.class, "toIntExact", int.class, value);
-            case LONG -> value;
+            // Every NaN has the same bits in a block
+            case LONG -> type == double.class ? invokeStatic(Double.class, "doubleToLongBits", long.class, value) : value;
             case INT128, BOOLEAN -> throw new UnsupportedOperationException();
         };
     }

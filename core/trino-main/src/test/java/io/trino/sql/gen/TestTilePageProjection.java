@@ -24,7 +24,6 @@ import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
 import io.trino.spi.block.BitArrayBlock;
-import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
@@ -96,9 +95,12 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
 import static io.trino.spi.type.Decimals.longTenToNth;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
@@ -110,6 +112,8 @@ import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
+import static java.lang.Double.doubleToRawLongBits;
+import static java.lang.Double.longBitsToDouble;
 import static java.lang.Float.floatToRawIntBits;
 import static java.math.BigInteger.ONE;
 import static java.math.BigInteger.TWO;
@@ -669,6 +673,63 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testDoubleFunctions()
+    {
+        Reference x = new Reference(DOUBLE, "x");
+        Reference y = new Reference(DOUBLE, "y");
+        Input xInput = input(x, position -> position % 7 == 3, position -> doubleToRawLongBits(switch (position % 6) {
+            case 0 -> Double.NaN;
+            case 1 -> -0.0;
+            case 2 -> Double.MAX_VALUE;
+            case 3 -> Double.NEGATIVE_INFINITY;
+            default -> position / 7.0;
+        }));
+        Input yInput = input(y, position -> position % 11 == 5, position -> doubleToRawLongBits(position % 9 - 4));
+        TILES.assertEquivalent(TILES.operator(DIVIDE, x, y), xInput, yInput);
+        TILES.assertEquivalent(TILES.operator(MULTIPLY, new Constant(DOUBLE, 0.1), x), xInput);
+        TILES.assertEquivalent(TILES.operator(MULTIPLY, new Coalesce(x, y), y), xInput, yInput);
+        TILES.assertEquivalent(TILES.function("sqrt", TILES.operator(SUBTRACT, x, new Constant(DOUBLE, 3.0))), xInput);
+
+        // Conversions with other types
+        TILES.assertEquivalent(TILES.operator(MULTIPLY, TILES.cast(A, DOUBLE), y), input(A, position -> position % 3 == 1, position -> position), yInput);
+        TILES.assertEquivalent(TILES.cast(y, BIGINT), yInput);
+        TILES.assertEquivalent(TILES.cast(x, REAL), xInput);
+
+        // Constants in the branches of CASE
+        Input a = input(A, position -> position % 3 == 1, position -> position);
+        Expression isSmall = TILES.operator(LESS_THAN, A, integer(1500));
+        for (double constant : new double[] {0.0, -0.0, -2.5, Double.NaN}) {
+            TILES.assertEquivalent(caseWhen(isSmall, x, new Constant(DOUBLE, constant)), a, xInput);
+            Reference real = new Reference(REAL, "real");
+            TILES.assertEquivalent(
+                    caseWhen(isSmall, real, new Constant(REAL, (long) floatToRawIntBits((float) constant))),
+                    a,
+                    input(real, position -> position % 7 == 3, position -> floatToRawIntBits(position / 7.0f)));
+        }
+    }
+
+    @Test
+    void testSmallintAndTinyintFunctions()
+    {
+        for (Type type : ImmutableList.of(SMALLINT, TINYINT)) {
+            long maxValue = type.equals(SMALLINT) ? Short.MAX_VALUE : Byte.MAX_VALUE;
+            Reference x = new Reference(type, "x");
+            Reference y = new Reference(type, "y");
+            Input xInput = input(x, position -> position % 7 == 3, position -> switch (position % 5) {
+                case 0 -> -maxValue;
+                case 1 -> maxValue;
+                default -> position % 100;
+            });
+            Block yValues = block(type, POSITIONS, position -> position % 11 == 5, position -> position % 9 - 10);
+            // The second input does not start at the first position of its array
+            TILES.assertEquivalent(TILES.operator(MODULO, x, y), xInput, new Input("y", type, region(type, yValues)));
+            TILES.assertEquivalent(TILES.operator(DIVIDE, new Constant(type, 100L), y), new Input("y", type, yValues));
+            TILES.assertEquivalent(TILES.cast(TILES.function("abs", x), BIGINT), xInput);
+            TILES.assertEquivalent(TILES.cast(A, type), input(A, position -> position % 3 == 1, position -> position % 128));
+        }
+    }
+
+    @Test
     void testFunctionFailures()
     {
         Reference x = new Reference(BIGINT, "x");
@@ -686,8 +747,10 @@ final class TestTilePageProjection
         Expression division = TILES.operator(DIVIDE, x, y);
         TILES.assertEquivalent(TILES.operator(ADD, new Reference(BIGINT, "z"), division), input(new Reference(BIGINT, "z"), _ -> true, _ -> 0), xInput, input(y, NO_NULLS, _ -> 0));
 
-        // The result does not fit the type
-        TEST_FUNCTION_TILES.assertSameFailure(TEST_FUNCTION_TILES.function("invalid_integer", A), input(A, NO_NULLS, position -> position));
+        // One result is too large for its type, by one
+        for (String function : ImmutableList.of("invalid_integer", "invalid_smallint", "invalid_tinyint")) {
+            TEST_FUNCTION_TILES.assertSameFailure(TEST_FUNCTION_TILES.function(function, A), input(A, NO_NULLS, position -> position == 1500 ? 1 : 0));
+        }
     }
 
     /// The function must not be called for a null, so a value that it rejects does not replay the page.
@@ -697,21 +760,22 @@ final class TestTilePageProjection
         IntPredicate dividendIsNull = position -> position % 5 == 2;
         IntPredicate divisorIsNull = position -> position % 3 == 1 || (position >= 1024 && position < 1200);
         IntPredicate isNull = dividendIsNull.or(divisorIsNull);
-        Block dividends = block(INTEGER, POSITIONS, dividendIsNull, position -> position);
-        Block divisors = new IntArrayBlock(
-                POSITIONS,
-                Optional.of(validity(divisorIsNull)),
-                IntStream.range(0, POSITIONS).map(position -> isNull.test(position) ? 0 : 3).toArray());
-        Block expected = block(INTEGER, POSITIONS, isNull, position -> position / 3);
-
         // The rows do not start at a validity word
         int offset = 100;
         int length = POSITIONS - offset;
-        Expression expression = TILES.function("abs", TILES.operator(DIVIDE, A, B));
-        assertBlockEquals(
-                INTEGER,
-                projectWithoutReplay(expression, new Page(dividends.getRegion(offset, length), divisors.getRegion(offset, length))),
-                expected.getRegion(offset, length));
+        for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER, BIGINT)) {
+            Block dividends = block(type, POSITIONS, dividendIsNull, position -> position % 100 - 50);
+            // The value under a null is zero too
+            Block divisors = block(type, POSITIONS, divisorIsNull, position -> isNull.test(position) ? 0 : 3);
+            Block expected = block(type, POSITIONS, isNull, position -> Math.abs((position % 100 - 50) / 3));
+            Expression quotient = TILES.operator(DIVIDE, new Reference(type, "x"), new Reference(type, "y"));
+            assertBlockEquals(
+                    type,
+                    projectWithoutReplay(
+                            TILES.function("abs", quotient),
+                            new Page(dividends.getRegion(offset, length), divisors.getRegion(offset, length))),
+                    expected.getRegion(offset, length));
+        }
     }
 
     /// A function can be expensive, so it must be called for few other rows, and never for a null.
@@ -854,7 +918,7 @@ final class TestTilePageProjection
         TILES.assertGenerated(TILES.operator(MODULO, new Constant(INTEGER, null), A), a);
 
         // The JIT compiler can replace the division in generated code
-        for (Type type : ImmutableList.of(INTEGER, BIGINT)) {
+        for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER, BIGINT)) {
             Reference y = new Reference(type, "y");
             Constant divisor = new Constant(type, 10L);
             Input yInput = input(y, NO_NULLS, position -> position % 100);
@@ -1589,15 +1653,6 @@ final class TestTilePageProjection
         return projection.project(SESSION, SourcePage.create(page), SelectedPositions.positionsRange(0, page.getPositionCount()));
     }
 
-    private static long[] validity(IntPredicate isNull)
-    {
-        long[] validity = new long[wordsForBits(POSITIONS)];
-        IntStream.range(0, POSITIONS)
-                .filter(isNull.negate())
-                .forEach(position -> Bitmap.set(validity, 0, position));
-        return validity;
-    }
-
     public static final class TestFunctions
     {
         private TestFunctions() {}
@@ -1651,6 +1706,20 @@ final class TestTilePageProjection
         public static long invalidInteger(@SqlType("integer") long value)
         {
             return value + Integer.MAX_VALUE;
+        }
+
+        @ScalarFunction("invalid_smallint")
+        @SqlType("smallint")
+        public static long invalidSmallint(@SqlType("integer") long value)
+        {
+            return value + Short.MAX_VALUE;
+        }
+
+        @ScalarFunction("invalid_tinyint")
+        @SqlType("tinyint")
+        public static long invalidTinyint(@SqlType("integer") long value)
+        {
+            return value + Byte.MAX_VALUE;
         }
     }
 
@@ -1947,6 +2016,7 @@ final class TestTilePageProjection
         return new Input(reference.name(), type, builder.build());
     }
 
+    /// The value of a double is its bits, as for a real.
     private static Block block(Type type, int positionCount, IntPredicate isNull, IntToLongFunction value)
     {
         BlockBuilder builder = type.createBlockBuilder(null, positionCount);
@@ -1956,6 +2026,9 @@ final class TestTilePageProjection
             }
             else if (type.equals(BOOLEAN)) {
                 BOOLEAN.writeBoolean(builder, value.applyAsLong(position) == 1);
+            }
+            else if (type.equals(DOUBLE)) {
+                type.writeDouble(builder, longBitsToDouble(value.applyAsLong(position)));
             }
             else {
                 type.writeLong(builder, value.applyAsLong(position));

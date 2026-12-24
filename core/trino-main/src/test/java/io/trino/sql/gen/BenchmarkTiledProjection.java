@@ -82,7 +82,9 @@ import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -333,6 +335,34 @@ public class BenchmarkTiledProjection
             Expression createOther()
             {
                 return operator(MULTIPLY, input(1), input(0));
+            }
+        },
+        /// Every value is converted between its bits and a double
+        DOUBLE_MULTIPLY(DOUBLE, DOUBLE) {
+            @Override
+            Expression create()
+            {
+                return operator(MULTIPLY, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, input(1), input(0));
+            }
+        },
+        /// Short arrays, and a check that the result fits
+        SMALLINT_ADD(SMALLINT, SMALLINT) {
+            @Override
+            Expression create()
+            {
+                return operator(ADD, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(ADD, input(1), input(0));
             }
         },
         YEAR_OF_DATE(DATE) {
@@ -801,7 +831,10 @@ public class BenchmarkTiledProjection
             if (wideValues.isWide(position)) {
                 value = value.add(wideOffset);
             }
-            if (type.getJavaType() == Int128.class) {
+            if (type.equals(DOUBLE)) {
+                type.writeDouble(builder, value.doubleValue());
+            }
+            else if (type.getJavaType() == Int128.class) {
                 type.writeObject(builder, Int128.valueOf(value));
             }
             else {

@@ -91,6 +91,8 @@ final class TileFailures
                 }
                 result.setValues(operand.storage(), results, 0);
             }
+            // Only functions read these, and they check the needed rows themselves
+            case BYTE, SHORT -> throw new IllegalArgumentException("Unsupported storage: " + operand.storage());
         }
         return result;
     }
