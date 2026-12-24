@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.Set;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -59,6 +60,7 @@ import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.project.SelectedPositions.positionsList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
+import static io.trino.simd.SimdCapability.COMPRESS_POSITIONS;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
@@ -119,7 +121,7 @@ final class TestVectorizedColumnarFilter
     void testChoiceFollowsHardwareSupport()
     {
         Expression integerFilter = comparison(LESS_THAN, new Reference(INTEGER, "x"), new Constant(INTEGER, 1L));
-        assertThat(compile(COMPILER.withVectorizedFilters(SimdSupport.ALL), INTEGER, integerFilter)).isInstanceOf(VectorizedColumnarFilter.class);
+        assertThat(compile(COMPILER.withVectorizedFilters(new SimdSupport(Set.of(COMPRESS_POSITIONS))), INTEGER, integerFilter)).isInstanceOf(VectorizedColumnarFilter.class);
         // The compilers share a cache
         assertThat(compile(COMPILER.withVectorizedFilters(SimdSupport.NONE), INTEGER, integerFilter)).isNotInstanceOf(VectorizedColumnarFilter.class);
         assertThat(compile(COMPILER, INTEGER, integerFilter)).isNotInstanceOf(VectorizedColumnarFilter.class);

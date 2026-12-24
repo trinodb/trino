@@ -25,6 +25,7 @@ import java.util.Set;
 import static io.trino.simd.SimdCapability.COMPRESS_BYTE;
 import static io.trino.simd.SimdCapability.COMPRESS_INT;
 import static io.trino.simd.SimdCapability.COMPRESS_LONG;
+import static io.trino.simd.SimdCapability.COMPRESS_POSITIONS;
 import static io.trino.simd.SimdCapability.COMPRESS_SHORT;
 import static io.trino.simd.SimdCapability.EXPAND_BYTE;
 import static io.trino.simd.SimdCapability.EXPAND_INT;
@@ -41,8 +42,8 @@ support is so much slower than the simple scalar code that exists, but since we 
 directly from the JDK vector API we have to assume that native support exists whenever the CPU advertises it.
 
 On AVX2 with BMI2, the JVM also compiles compress and expand of int and long vectors to native code, which permutes the
-vector through a lookup table. This has not been measured against the scalar code, so x86 machines without AVX-512 are
-treated as not supporting compress and expand.
+vector through a lookup table. That is fast enough for the positions of a filter. The block encodings have not been
+measured with it, so for them x86 machines without AVX-512 are treated as not supporting compress and expand.
 
 On ARM, the situation is similar but the threshold for useful performance is different: NEON does not provide a native
 equivalent for the vector compress operation and JVM emulation tends to be significantly slower than our scalar fallback.
@@ -117,6 +118,8 @@ public record SimdSupport(Set<SimdCapability> capabilities)
     {
         enum X86SimdInstructionSet
         {
+            avx2,
+            bmi2,
             avx512f,
             avx512vbmi2,
         }
@@ -149,6 +152,10 @@ public record SimdSupport(Set<SimdCapability> capabilities)
             capabilities.add(EXPAND_INT);
             capabilities.add(COMPRESS_LONG);
             capabilities.add(EXPAND_LONG);
+            capabilities.add(COMPRESS_POSITIONS);
+        }
+        if (x86Flags.contains(X86SimdInstructionSet.avx2) && x86Flags.contains(X86SimdInstructionSet.bmi2)) {
+            capabilities.add(COMPRESS_POSITIONS);
         }
         return new SimdSupport(capabilities);
     }
@@ -181,6 +188,7 @@ public record SimdSupport(Set<SimdCapability> capabilities)
         capabilities.add(COMPRESS_BYTE);
         capabilities.add(COMPRESS_SHORT);
         capabilities.add(COMPRESS_INT);
+        capabilities.add(COMPRESS_POSITIONS);
         if (preferredVectorBitWidth > 128) { // only vectorize long compression if we can handle more than 2 values per instruction
             capabilities.add(COMPRESS_LONG);
         }

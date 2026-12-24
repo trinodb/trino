@@ -27,4 +27,9 @@ public enum SimdCapability
     EXPAND_INT,
     COMPRESS_LONG,
     EXPAND_LONG,
+    /**
+     * Moves the positions that a filter selects to the front of an int vector. This pays off on more hardware than {@link #COMPRESS_INT},
+     * which also has to beat the scalar loops of the block encodings.
+     */
+    COMPRESS_POSITIONS,
 }
