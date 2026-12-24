@@ -36,6 +36,11 @@ export interface StatementStats {
     physicalWrittenBytes: number
     peakMemoryBytes: number
     spilledBytes: number
+    planningTimeMillis?: number
+    analysisTimeMillis?: number
+    // time the connectors spent reading from their sources
+    physicalInputTimeMillis?: number
+    internalNetworkInputBytes?: number
 }
 
 export interface StatementError {
