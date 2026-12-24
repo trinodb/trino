@@ -449,6 +449,11 @@ public class TestColumnarFilters
         assertSelectedPositions(
                 page,
                 layout,
+                new IsNull(new Reference(TINYINT, tinyintColumn)),
+                tinyint::isNull);
+        assertSelectedPositions(
+                page,
+                layout,
                 comparison(LESS_THAN, new Reference(SMALLINT, smallintColumn), new Constant(SMALLINT, -3L)),
                 position -> !smallint.isNull(position) && SMALLINT.getLong(smallint, position) < -3);
         assertSelectedPositions(
@@ -689,6 +694,39 @@ public class TestColumnarFilters
         verifyFilter(inputPages, orFilter);
     }
 
+    @Test
+    public void testOrSelectivities()
+    {
+        int positionCount = 1000;
+        List<Integer> thresholds = ImmutableList.of(0, 2, 500, 998, 1000);
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                new Symbol(INTEGER, "$col_0"), 0,
+                new Symbol(INTEGER, "$col_1"), 1,
+                new Symbol(INTEGER, "$col_2"), 2);
+        Page page = new Page(IntStream.range(0, 3)
+                .mapToObj(_ -> new IntArrayBlock(positionCount, Optional.empty(), RANDOM.ints(positionCount, 0, 1000).toArray()))
+                .toArray(Block[]::new));
+        for (int first : thresholds) {
+            for (int second : thresholds) {
+                for (int third : thresholds) {
+                    int[] limits = {first, second, third};
+                    Expression filter = new Logical(Logical.Operator.OR, IntStream.range(0, 3)
+                            .mapToObj(channel -> comparison(LESS_THAN, new Reference(INTEGER, "$col_" + channel), new Constant(INTEGER, (long) limits[channel])))
+                            .collect(toImmutableList()));
+                    IntPredicate expected = position -> IntStream.range(0, 3).anyMatch(channel -> INTEGER.getInt(page.getBlock(channel), position) < limits[channel]);
+
+                    FilterEvaluator evaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, filter, layout, COMPILER, false, false).orElseThrow().get();
+                    // One evaluator for all inputs, because its buffers are reused
+                    assertFilterPositions(positionCount, activePositions -> evaluate(() -> evaluator, page, activePositions), expected);
+
+                    // A page with every row selected must be recognizable, because its blocks are then passed through
+                    SelectedPositions selected = evaluator.evaluate(FULL_CONNECTOR_SESSION, positionsRange(0, positionCount), SourcePage.create(page)).selectedPositions();
+                    assertThat(selected.isAllPositions(positionCount)).isEqualTo(IntStream.range(0, positionCount).allMatch(expected));
+                }
+            }
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("inputProviders")
     public void testLogicalWithNull(NullsProvider nullsProvider, boolean dictionaryEncoded)
@@ -916,23 +954,17 @@ public class TestColumnarFilters
     @Test
     public void testOrLazyColumnLoading()
     {
-        // OR(col_a = col_a, col_b = constant) — col_b should never be loaded
-        // because the first conjunct selects all rows (every non-null value equals itself)
-        String colA = "$col_0";
-        String colB = "$col_1";
+        // The first two terms together select all rows, so the column of the last term is never loaded
+        Reference colA = new Reference(BIGINT, "$col_0");
+        Reference colB = new Reference(BIGINT, "$col_1");
         Map<Symbol, Integer> layout = ImmutableMap.of(
-                new Symbol(BIGINT, colA), 0,
-                new Symbol(BIGINT, colB), 1);
+                new Symbol(BIGINT, colA.name()), 0,
+                new Symbol(BIGINT, colB.name()), 1);
 
         Expression orFilter = new Logical(Logical.Operator.OR, ImmutableList.of(
-                comparison(
-                        EQUAL,
-                        new Reference(BIGINT, colA),
-                        new Reference(BIGINT, colA)),
-                comparison(
-                        EQUAL,
-                        new Reference(BIGINT, colB),
-                        new Constant(BIGINT, CONSTANT))));
+                comparison(LESS_THAN, colA, new Constant(BIGINT, 40L)),
+                comparison(GREATER_THAN_OR_EQUAL, colA, new Constant(BIGINT, 40L)),
+                comparison(EQUAL, colB, new Constant(BIGINT, CONSTANT))));
 
         TestingSourcePage testingPage = new TestingSourcePage(
                 100,
@@ -941,7 +973,6 @@ public class TestColumnarFilters
         FilterEvaluator filterEvaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, orFilter, layout, COMPILER, true, false).orElseThrow().get();
         filterEvaluator.evaluate(FULL_CONNECTOR_SESSION, SelectedPositions.positionsRange(0, 100), testingPage);
 
-        // col_b (channel 1) should not have been loaded because the first conjunct selected all rows
         assertThat(testingPage.wasLoaded(1)).isFalse();
     }
 

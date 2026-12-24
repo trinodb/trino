@@ -63,6 +63,7 @@ public sealed interface FilterEvaluator
                 SelectAllEvaluator,
                 SelectNoneEvaluator
 {
+    // The selected positions may be held in an array that the next call on the same evaluator overwrites
     SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page);
 
     // An AND or OR with a term evaluated row by row, at any depth, keeps its written order. An earlier term may guard

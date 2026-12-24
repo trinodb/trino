@@ -33,8 +33,9 @@ public final class ColumnarFilterUtils
         int position = offset;
         while (position < end) {
             int bitsInWord = min(Long.SIZE, end - position);
+            long allBits = -1L >>> (Long.SIZE - bitsInWord);
             long bits = getBits(validity, rawBitOffset, position, bitsInWord);
-            if (Long.bitCount(bits) == bitsInWord) {
+            if (bits == allBits) {
                 // Dense case: emitting sequentially beats walking bits one at a time
                 for (int bit = 0; bit < bitsInWord; bit++) {
                     outputPositions[outputCount++] = position + bit;
@@ -59,14 +60,20 @@ public final class ColumnarFilterUtils
         int position = offset;
         while (position < end) {
             int bitsInWord = min(Long.SIZE, end - position);
-            long bits = ~getBits(validity, rawBitOffset, position, bitsInWord);
-            while (bits != 0) {
-                int bit = Long.numberOfTrailingZeros(bits);
-                if (bit >= bitsInWord) {
-                    break;
+            long allBits = -1L >>> (Long.SIZE - bitsInWord);
+            long bits = ~getBits(validity, rawBitOffset, position, bitsInWord) & allBits;
+            if (bits == allBits) {
+                // Dense case, same as above
+                for (int bit = 0; bit < bitsInWord; bit++) {
+                    outputPositions[outputCount++] = position + bit;
                 }
-                outputPositions[outputCount++] = position + bit;
-                bits &= bits - 1;
+            }
+            else {
+                while (bits != 0) {
+                    int bit = Long.numberOfTrailingZeros(bits);
+                    outputPositions[outputCount++] = position + bit;
+                    bits &= bits - 1;
+                }
             }
             position += bitsInWord;
         }

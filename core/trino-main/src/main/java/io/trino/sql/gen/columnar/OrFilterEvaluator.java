@@ -55,6 +55,7 @@ public final class OrFilterEvaluator
 
     private final List<FilterEvaluator> subFilterEvaluators;
     private final FilterReorderingProfiler profiler;
+    private final PositionsBitmap selectedBitmap = new PositionsBitmap();
 
     private OrFilterEvaluator(List<FilterEvaluator> subFilterEvaluators, boolean filterReorderingEnabled)
     {
@@ -74,23 +75,54 @@ public final class OrFilterEvaluator
     {
         int inputPositions = activePositions.size();
         long filterTimeNanos = 0;
-        SelectedPositions accumulatedPositions = positionsRange(0, 0);
+        // A term only sees the positions that no earlier term selected, so the terms never select the same position
+        SelectedPositions remainingPositions = activePositions;
+        int selectedCount = 0;
+        SelectedPositions firstSelection = positionsRange(0, 0);
+        int selectingTerms = 0;
         int[] filterOrder = profiler.getFilterOrder();
-        for (int index = 0; index < filterOrder.length; index++) {
-            if (activePositions.isEmpty()) {
-                break;
-            }
+        for (int index = 0; index < filterOrder.length && !remainingPositions.isEmpty(); index++) {
             int filterIndex = filterOrder[index];
-            SelectionResult result = subFilterEvaluators.get(filterIndex).evaluate(session, activePositions, page);
+            SelectionResult result = subFilterEvaluators.get(filterIndex).evaluate(session, remainingPositions, page);
             SelectedPositions selectedPositions = result.selectedPositions();
             profiler.addFilterMetrics(filterIndex, result.filterTimeNanos(), selectedPositions.size());
             filterTimeNanos += result.filterTimeNanos();
-            accumulatedPositions = accumulatedPositions.union(selectedPositions);
-            if (index < filterOrder.length - 1) {
-                activePositions = activePositions.difference(selectedPositions);
+            if (selectedPositions.isEmpty()) {
+                continue;
+            }
+
+            selectingTerms++;
+            selectedCount += selectedPositions.size();
+            if (selectingTerms == 1) {
+                firstSelection = selectedPositions;
+            }
+            boolean lastTerm = index == filterOrder.length - 1;
+            if (selectedCount == inputPositions || (selectingTerms == 1 && lastTerm)) {
+                // Nothing to merge
+                break;
+            }
+
+            if (selectingTerms == 1) {
+                selectedBitmap.clear(activePositions);
+            }
+            selectedBitmap.add(selectedPositions);
+            if (!lastTerm) {
+                remainingPositions = selectedBitmap.unselected(remainingPositions);
             }
         }
         profiler.reorderFilters(inputPositions);
-        return new SelectionResult(accumulatedPositions, filterTimeNanos);
+
+        SelectedPositions selectedPositions;
+        if (selectedCount == inputPositions) {
+            // Keeps a range as a range
+            selectedPositions = activePositions;
+        }
+        else if (selectingTerms <= 1) {
+            selectedPositions = firstSelection;
+        }
+        else {
+            selectedPositions = selectedBitmap.selected(activePositions);
+        }
+        return new SelectionResult(selectedPositions, filterTimeNanos);
     }
 }
