@@ -154,10 +154,13 @@ public class CallColumnarFilterGenerator
             setup = (_, _) -> {};
             int field = channels.getFirst().field();
             Binding binding = pattern.orElseThrow();
-            evaluator = (_, row, result) -> result.set(invoke(
-                    binding,
-                    function.name().functionName(),
-                    row.valueBlock(field).invoke("getSlice", Slice.class, row.valuePosition(field))));
+            evaluator = (_, row, result) -> {
+                BytecodeExpression matches = invoke(
+                        binding,
+                        function.name().functionName(),
+                        row.valueBlock(field).invoke("getSlice", Slice.class, row.valuePosition(field)));
+                return result.set(negated ? not(matches) : matches);
+            };
         }
         else if (directLongComparison.isPresent()) {
             BinaryOperator<BytecodeExpression> comparison = directLongComparison.get();

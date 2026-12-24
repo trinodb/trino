@@ -30,6 +30,7 @@ import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.testing.StandaloneQueryRunner;
@@ -56,6 +57,7 @@ import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.IrExpressions.call;
+import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.optimizer.IrExpressionOptimizer.newOptimizer;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.TestingConnectorSession.SESSION;
@@ -226,6 +228,26 @@ public class TestRegulatorExpressionCompiler
         assertFilter(compiler, expression(LIKE_FUNCTION_NAME, likePattern("c_d", REGULATOR)), 2);
     }
 
+    @Test
+    public void testNegatedColumnarFilter()
+    {
+        ColumnarFilterCompiler compiler = functionResolution.getColumnarFilterCompiler(10);
+        RegulatorRegexp regexp = RegulatorRegexp.parse(utf8Slice("^[ab]{2,3}$"));
+        assertFilter(
+                compiler,
+                not(functionResolution.getMetadata(), SQL_STANDARD, expression("regexp_like", new Constant(REGULATOR_REGEXP, regexp))),
+                2);
+        assertThat(regexp.regex().usesGeneratedBytecode()).isTrue();
+
+        LikePattern like = LikePattern.compile("c_d", Optional.empty(), REGULATOR);
+        assertFilter(
+                compiler,
+                not(functionResolution.getMetadata(), SQL_STANDARD, expression(LIKE_FUNCTION_NAME, new Constant(LIKE_PATTERN, like))),
+                0);
+        assertThat(like.regulatorMatcherWithGeneratedBytecode().usesGeneratedBytecode()).isTrue();
+        assertThat(compiler.getFilterTemplateCache().size()).isZero();
+    }
+
     private Constant foldPattern(Constant pattern)
     {
         return (Constant) newOptimizer(queryRunner.getPlannerContext())
@@ -260,7 +282,7 @@ public class TestRegulatorExpressionCompiler
         return projection.project(SESSION, projection.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, values.length));
     }
 
-    private static void assertFilter(ColumnarFilterCompiler compiler, Call expression, int expectedPosition)
+    private static void assertFilter(ColumnarFilterCompiler compiler, Expression expression, int expectedPosition)
     {
         ColumnarFilter filter = compiler.generateFilter(SQL_STANDARD, expression, LAYOUT).orElseThrow().get();
         Block values = createStringsBlock("aba", null, "cdd");
