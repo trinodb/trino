@@ -100,6 +100,95 @@ describe('metadata cache', () => {
         expect(cache.size).toBe(0)
     })
 
+    test('saves answers and restores them without asking again', async () => {
+        const saved = new Map<string, string>()
+        const storage = {
+            getItem: (key: string) => saved.get(key) ?? null,
+            setItem: (key: string, value: string) => void saved.set(key, value),
+        }
+        let calls = 0
+        const query = async () => {
+            calls++
+            return [['a']]
+        }
+        const cache = new MetadataCache(query, 10, () => 0, storage)
+        expect(await cache.schemas('c')).toEqual(['a'])
+        await cache.tables('c', 'a')
+        // the answers of a burst are written together
+        expect(saved.size).toBe(0)
+        cache.flush()
+        expect(Object.keys(JSON.parse(saved.get('trino-workbench-metadata')!))).toEqual(['/c/', '/c/a/'])
+
+        const reloaded = new MetadataCache(query, 10, () => 1e12, storage)
+        expect(await reloaded.schemas('c')).toEqual(['a'])
+        expect(calls).toBe(2)
+
+        reloaded.invalidate('c')
+        reloaded.flush()
+        await new MetadataCache(query, 10, () => 0, storage).schemas('c')
+        expect(calls).toBe(3)
+    })
+
+    test('applies the lifetime when an entry is read, and drops the least recently used entry', async () => {
+        let now = 0
+        let calls = 0
+        const cache = new MetadataCache(
+            async () => {
+                calls++
+                return [['a']]
+            },
+            2,
+            () => now
+        )
+        await cache.schemas('first')
+        now = 1_000_000
+        await cache.schemas('first')
+        expect(calls).toBe(1)
+        // a lifetime set afterwards applies to what is already loaded
+        cache.ttlMillis = 100
+        await cache.schemas('first')
+        expect(calls).toBe(2)
+
+        await cache.schemas('second')
+        await cache.schemas('first')
+        await cache.schemas('third')
+        // "second" was used least recently, so it was dropped, and "first" was kept
+        await cache.schemas('first')
+        expect(calls).toBe(4)
+        await cache.schemas('second')
+        expect(calls).toBe(5)
+    })
+
+    test('does not keep a refusal for long, and does not save it', async () => {
+        const saved = new Map<string, string>()
+        const storage = {
+            getItem: (key: string) => saved.get(key) ?? null,
+            setItem: (key: string, value: string) => void saved.set(key, value),
+        }
+        let now = 0
+        let refuse = true
+        const cache = new MetadataCache(
+            async () => {
+                if (refuse) throw new QueryFailedError({ message: 'warehouse is stopped', errorType: 'EXTERNAL' })
+                return [[1]]
+            },
+            10,
+            () => now,
+            storage
+        )
+        expect(await cache.isQueryable('c', 's', 't')).toBe(false)
+        cache.flush()
+        expect(saved.get('trino-workbench-metadata')).toBe('{}')
+
+        // the cause has passed: the table is checked again after five minutes, although nothing else expires
+        refuse = false
+        expect(await cache.isQueryable('c', 's', 't')).toBe(false)
+        now = 5 * 60_000
+        expect(await cache.isQueryable('c', 's', 't')).toBe(true)
+        cache.flush()
+        expect(saved.get('trino-workbench-metadata')).toContain('/c/s/t/access')
+    })
+
     test('checks whether tables can be queried', async () => {
         let running = 0
         let peak = 0
