@@ -328,9 +328,11 @@ public class BenchmarkTiledProjection
         /// Creates a different expression over the same inputs that uses the same tile kernels.
         abstract Expression createOther();
 
+        /// A vectorized projection also tries tiles for the pages for which a query would use the generated projection.
         PageProjection compile(PageFunctionCompiler compiler, Expression expression, boolean vectorized)
         {
-            return compiler.compileProjection(expression, createLayout(), SQL_STANDARD, Optional.empty(), true, vectorized).get();
+            PageProjection projection = compiler.compileProjection(expression, createLayout(), SQL_STANDARD, Optional.empty(), true, vectorized).get();
+            return vectorized ? ((TilePageProjection) projection).withAlwaysTryTiles() : projection;
         }
 
         /// Verifies that the projection is the variant that was measured, and that it returns the result of the other variant.
@@ -352,6 +354,7 @@ public class BenchmarkTiledProjection
                     () -> {
                         throw new AssertionError("Tiles replay the page: " + expression);
                     })
+                    .withAlwaysTryTiles()
                     .project(SESSION, page, selectedPositions);
             assertBlockEquals(expression.type(), result, expected);
         }

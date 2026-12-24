@@ -350,7 +350,7 @@ public class PageFunctionCompiler
             return Optional.empty();
         }
 
-        // Most queries never replay a page, so the class is generated on the first replay, once for all drivers
+        // Most queries evaluate every page in tiles, so the class is generated when a page first needs it, once for all drivers
         Supplier<Supplier<PageProjection>> generatedProjection = Suppliers.memoize(() ->
                 compileProjection(projection, result.compactLayout(), charVarcharCoercion, classNameSuffix, false, false));
         return Optional.of(() -> new TilePageProjection(
