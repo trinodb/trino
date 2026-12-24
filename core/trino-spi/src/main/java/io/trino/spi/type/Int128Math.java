@@ -910,6 +910,8 @@ public final class Int128Math
 
         dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, remainder);
 
+        long truncatedQuotientHigh = quotient[0];
+
         // if (2 * remainder >= divisor) - increment quotient by one
         shiftLeft(remainder, 1);
         long remainderLow = remainder[1];
@@ -917,6 +919,12 @@ public final class Int128Math
 
         if (compareUnsigned(remainderHigh, remainderLow, divisorHigh, divisorLow) >= 0) {
             incrementUnsafe(quotient, 0);
+        }
+
+        // The quotient is unsigned, so a set high bit means it does not fit in a signed value.
+        // Rounding can clear the high bit by wrapping to zero, so the quotient before rounding is checked, too.
+        if ((truncatedQuotientHigh | quotient[0]) < 0) {
+            throw overflowException();
         }
 
         if (quotientIsNegative) {
