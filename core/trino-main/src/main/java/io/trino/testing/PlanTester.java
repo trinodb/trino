@@ -71,6 +71,7 @@ import io.trino.eventlistener.EventListenerManager;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.EnforcedFilterColumnsConfig;
 import io.trino.execution.NodeTaskMap;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryPreparer;
@@ -998,7 +999,8 @@ public class PlanTester
                 plannerContext,
                 statsCalculator,
                 costCalculator,
-                new NodeVersion("test"));
+                new NodeVersion("test"),
+                new EnforcedFilterColumnsConfig());
     }
 
     private PlanOptimizersFactory createPlanOptimizersFactory(List<PlanOptimizer> optimizers)
