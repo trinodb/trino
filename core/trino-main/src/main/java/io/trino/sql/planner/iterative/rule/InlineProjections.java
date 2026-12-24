@@ -24,6 +24,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.planner.iterative.Rule;
@@ -179,6 +180,9 @@ public class InlineProjections
                 .filter(entry -> {
                     // skip dereferences, otherwise, inlining can cause conflicts with PushdownDereferences
                     Expression assignment = child.getAssignments().get(entry.getKey());
+                    if (assignment instanceof SensitiveExpression sensitive) {
+                        assignment = sensitive.expression();
+                    }
 
                     if (assignment instanceof FieldReference fieldReference) {
                         return !(fieldReference.base().type() instanceof RowType);

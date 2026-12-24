@@ -32,6 +32,7 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.SensitiveSymbols;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.Assignments;
@@ -230,16 +231,19 @@ public class IndexJoinOptimizer
         private final PlannerContext plannerContext;
         private final Session session;
         private final DomainTranslator domainTranslator;
+        private final PlanNode indexSide;
 
         private IndexSourceRewriter(
                 PlanNodeIdAllocator idAllocator,
                 PlannerContext plannerContext,
-                Session session)
+                Session session,
+                PlanNode indexSide)
         {
             this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
             this.idAllocator = requireNonNull(idAllocator, "idAllocator is null");
             this.session = requireNonNull(session, "session is null");
             this.domainTranslator = new DomainTranslator(plannerContext.getMetadata());
+            this.indexSide = requireNonNull(indexSide, "indexSide is null");
         }
 
         /// A subtree rewritten into an index source is re-executed for every probe-side lookup, so
@@ -253,7 +257,7 @@ public class IndexJoinOptimizer
                 Session session)
         {
             AtomicBoolean success = new AtomicBoolean();
-            IndexSourceRewriter indexSourceRewriter = new IndexSourceRewriter(idAllocator, plannerContext, session);
+            IndexSourceRewriter indexSourceRewriter = new IndexSourceRewriter(idAllocator, plannerContext, session, planNode);
             PlanNode rewritten = SimplePlanRewriter.rewriteWith(indexSourceRewriter, planNode, new Context(lookupSymbols, success));
             if (success.get()) {
                 return Optional.of(rewritten);
@@ -311,7 +315,11 @@ public class IndexJoinOptimizer
                     node.getAssignments());
 
             Expression resultingPredicate = combineConjuncts(
-                    domainTranslator.toPredicate(getCharVarcharCoercion(session), resolvedIndex.getUnresolvedTupleDomain().transformKeys(inverseAssignments::get)),
+                    // The enforced constraint of the scan can include the domain of a sensitive filter
+                    domainTranslator.toPredicate(
+                            getCharVarcharCoercion(session),
+                            resolvedIndex.getUnresolvedTupleDomain().transformKeys(inverseAssignments::get),
+                            SensitiveSymbols.inPlan(indexSide)),
                     decomposedPredicate.remainingExpression());
 
             if (!resultingPredicate.equals(TRUE)) {

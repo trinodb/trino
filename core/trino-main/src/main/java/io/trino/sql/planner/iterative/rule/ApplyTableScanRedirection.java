@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import io.trino.Session;
+import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.metadata.QualifiedObjectName;
@@ -31,8 +32,10 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.SensitiveExpressions;
 import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.SensitiveSymbols;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.Assignments;
@@ -47,12 +50,15 @@ import java.util.Optional;
 import java.util.Set;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.matching.Capture.newCapture;
 import static io.trino.metadata.QualifiedObjectName.convertFromSchemaTableName;
 import static io.trino.spi.StandardErrorCode.COLUMN_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
 import static io.trino.sql.ir.IrExpressions.cast;
+import static io.trino.sql.planner.plan.Patterns.filter;
+import static io.trino.sql.planner.plan.Patterns.source;
 import static io.trino.sql.planner.plan.Patterns.tableScan;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -81,9 +87,16 @@ public class ApplyTableScanRedirection
     @Override
     public Result apply(TableScanNode scanNode, Captures captures, Context context)
     {
+        return redirect(scanNode, ImmutableSet.of(), context)
+                .map(Result::ofPlanNode)
+                .orElseGet(Result::empty);
+    }
+
+    private Optional<PlanNode> redirect(TableScanNode scanNode, Set<Symbol> sensitiveSymbols, Context context)
+    {
         Optional<TableScanRedirectApplicationResult> tableScanRedirectApplicationResult = plannerContext.getMetadata().applyTableScanRedirect(context.getSession(), scanNode.getTable());
         if (tableScanRedirectApplicationResult.isEmpty()) {
-            return Result.empty();
+            return Optional.empty();
         }
 
         CatalogSchemaTableName destinationTable = tableScanRedirectApplicationResult.get().getDestinationTable();
@@ -97,7 +110,7 @@ public class ApplyTableScanRedirection
 
         CatalogSchemaTableName sourceTable = plannerContext.getMetadata().getTableName(context.getSession(), scanNode.getTable());
         if (destinationTable.equals(sourceTable)) {
-            return Result.empty();
+            return Optional.empty();
         }
 
         TableHandle destinationTableHandle = plannerContext.getMetadata().getTableHandle(
@@ -144,7 +157,7 @@ public class ApplyTableScanRedirection
         TupleDomain<String> requiredFilter = tableScanRedirectApplicationResult.get().getFilter();
         if (requiredFilter.isAll()) {
             Map<Symbol, ColumnHandle> newAssignments = newAssignmentsBuilder.buildOrThrow();
-            return Result.ofPlanNode(applyProjection(
+            return Optional.of(applyProjection(
                     context.getIdAllocator(),
                     ImmutableSet.copyOf(scanNode.getOutputSymbols()),
                     casts.buildOrThrow(),
@@ -222,9 +235,9 @@ public class ApplyTableScanRedirection
                         newAssignments.keySet(),
                         casts.buildOrThrow(),
                         newScanNode),
-                domainTranslator.toPredicate(getCharVarcharCoercion(context.getSession()), transformedConstraint));
+                domainTranslator.toPredicate(getCharVarcharCoercion(context.getSession()), transformedConstraint, sensitiveSymbols));
 
-        return Result.ofPlanNode(applyProjection(
+        return Optional.of(applyProjection(
                 context.getIdAllocator(),
                 ImmutableSet.copyOf(scanNode.getOutputSymbols()),
                 ImmutableMap.of(),
@@ -276,5 +289,40 @@ public class ApplyTableScanRedirection
         }
 
         return cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), destinationSymbol.toSymbolReference(), sourceType);
+    }
+
+    /**
+     * Redirects a scan together with the sensitive filter above it. The redirection returns the domains that were pushed
+     * into the scan, and only the filter tells which of them are sensitive.
+     */
+    public static class ApplyTableScanRedirectionBelowSensitiveFilter
+            implements Rule<FilterNode>
+    {
+        private static final Capture<TableScanNode> TABLE_SCAN = newCapture();
+
+        private static final Pattern<FilterNode> PATTERN = filter()
+                .matching(node -> SensitiveExpressions.isPresent(node.getPredicate()))
+                .with(source().matching(ApplyTableScanRedirection.PATTERN.capturedAs(TABLE_SCAN)));
+
+        private final ApplyTableScanRedirection redirection;
+
+        public ApplyTableScanRedirectionBelowSensitiveFilter(PlannerContext plannerContext)
+        {
+            this.redirection = new ApplyTableScanRedirection(plannerContext);
+        }
+
+        @Override
+        public Pattern<FilterNode> getPattern()
+        {
+            return PATTERN;
+        }
+
+        @Override
+        public Result apply(FilterNode filterNode, Captures captures, Context context)
+        {
+            return redirection.redirect(captures.get(TABLE_SCAN), SensitiveSymbols.referencedIn(filterNode.getPredicate()), context)
+                    .map(redirected -> Result.ofPlanNode(filterNode.replaceChildren(ImmutableList.of(redirected))))
+                    .orElseGet(Result::empty);
+        }
     }
 }

@@ -13,12 +13,16 @@
  */
 package io.trino.sql.ir;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
 
 import java.util.Set;
 
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.Logical.Operator.AND;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.InterfaceTestUtils.assertAllMethodsOverridden;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -56,6 +60,19 @@ public class TestExpressionFormatter
                         new Constant(BIGINT, 1L),
                         new Reference(BIGINT, "x")),
                 "LET(x::[bigint] = bigint '1', x)");
+    }
+
+    @Test
+    public void testSensitiveExpressionIsRedacted()
+    {
+        SensitiveExpression sensitive = new SensitiveExpression(comparison(
+                GREATER_THAN,
+                new Reference(BIGINT, "policy_secret"),
+                new Constant(BIGINT, 100000L)));
+
+        assertFormattedExpression(sensitive, SensitiveExpression.REDACTED);
+        // Only the reported plans show several sensitive terms as one
+        assertFormattedExpression(new Logical(AND, ImmutableList.of(sensitive, sensitive)), "([REDACTED] AND [REDACTED])");
     }
 
     private void assertFormattedExpression(Expression expression, String expected)

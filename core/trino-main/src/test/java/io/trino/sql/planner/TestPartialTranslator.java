@@ -33,6 +33,7 @@ import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.NodeRef;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.transaction.TransactionId;
 import org.junit.jupiter.api.Test;
 
@@ -181,6 +182,43 @@ public class TestPartialTranslator
         Expression nullIf = nullIf(PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getTypeManager(), getCharVarcharCoercion(TEST_SESSION), new SymbolAllocator(ImmutableList.of()), value, new Constant(BIGINT, 1L));
         assertThat(nullIf).isInstanceOf(Let.class);
         assertFullTranslation(nullIf);
+    }
+
+    @Test
+    public void testTranslatesOnlyInputsOfSensitiveExpression()
+    {
+        Expression field = new FieldReference(new Reference(RowType.anonymousRow(BIGINT, BIGINT), "row"), 1);
+        Expression column = new Reference(BIGINT, "column");
+        Expression policy = new Call(ADD_BIGINT, ImmutableList.of(new Call(ADD_BIGINT, ImmutableList.of(field, new Constant(BIGINT, 1L))), column));
+        assertFullTranslation(policy);
+
+        assertThat(extractPartialTranslations(new Cast(new SensitiveExpression(policy), VARCHAR), TEST_SESSION))
+                .containsOnly(
+                        Map.entry(NodeRef.of(field), translate(TEST_SESSION, field).orElseThrow()),
+                        Map.entry(NodeRef.of(column), translate(TEST_SESSION, column).orElseThrow()));
+    }
+
+    @Test
+    public void testDoesNotTranslateLocalSymbolsOfSensitiveExpression()
+    {
+        Symbol captureArgument = new Symbol(BIGINT, "capture_0");
+        Symbol argument = new Symbol(BIGINT, "x");
+        Expression array = new Reference(BIGINT_ARRAY, "array");
+        Expression capture = new Reference(BIGINT, "capture");
+        Lambda function = new Lambda(
+                ImmutableList.of(captureArgument, argument),
+                new Call(ADD_BIGINT, ImmutableList.of(argument.toSymbolReference(), captureArgument.toSymbolReference())));
+        assertThat(extractPartialTranslations(new SensitiveExpression(new Call(TRANSFORM_BIGINT, ImmutableList.of(array, new Bind(ImmutableList.of(capture), function)))), TEST_SESSION))
+                .containsOnly(
+                        Map.entry(NodeRef.of(array), translate(TEST_SESSION, array).orElseThrow()),
+                        Map.entry(NodeRef.of(capture), translate(TEST_SESSION, capture).orElseThrow()));
+
+        Symbol local = new Symbol(BIGINT, "let");
+        Expression value = new FieldReference(new Reference(RowType.anonymousRow(BIGINT), "row"), 0);
+        assertThat(extractPartialTranslations(new SensitiveExpression(new Let(local, value, local.toSymbolReference())), TEST_SESSION))
+                .containsExactly(Map.entry(NodeRef.of(value), translate(TEST_SESSION, value).orElseThrow()));
+        assertThat(extractPartialTranslations(new Let(local, value, new SensitiveExpression(local.toSymbolReference())), TEST_SESSION))
+                .containsExactly(Map.entry(NodeRef.of(value), translate(TEST_SESSION, value).orElseThrow()));
     }
 
     private void assertFullTranslation(Expression expression)

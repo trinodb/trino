@@ -37,6 +37,7 @@ import io.trino.sql.planner.iterative.rule.AddDynamicFilterSource;
 import io.trino.sql.planner.iterative.rule.AddExchangesBelowPartialAggregationOverGroupIdRuleSet;
 import io.trino.sql.planner.iterative.rule.AddIntermediateAggregations;
 import io.trino.sql.planner.iterative.rule.ApplyTableScanRedirection;
+import io.trino.sql.planner.iterative.rule.ApplyTableScanRedirection.ApplyTableScanRedirectionBelowSensitiveFilter;
 import io.trino.sql.planner.iterative.rule.ArraySortAfterArrayDistinct;
 import io.trino.sql.planner.iterative.rule.CanonicalizeExpressions;
 import io.trino.sql.planner.iterative.rule.CreatePartialTopN;
@@ -640,6 +641,8 @@ public class PlanOptimizers
                                 .add(new ApplyTableScanRedirection(plannerContext))
                                 .add(new PruneTableScanColumns(metadata))
                                 .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
+                                // must be after PushPredicateIntoTableScan, so that the redirection can depend on the pushed down predicate
+                                .add(new ApplyTableScanRedirectionBelowSensitiveFilter(plannerContext))
                                 .build()));
 
         Set<Rule<?>> pushIntoTableScanRulesExceptJoins = ImmutableSet.<Rule<?>>builder()

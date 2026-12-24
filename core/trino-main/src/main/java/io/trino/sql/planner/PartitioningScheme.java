@@ -127,6 +127,14 @@ public class PartitioningScheme
         return partitionCount;
     }
 
+    /**
+     * Replaces the constant partitioning arguments with placeholders. The result is for reporting only.
+     */
+    public PartitioningScheme withRedactedConstants()
+    {
+        return new PartitioningScheme(partitioning.withRedactedConstants(), outputLayout, replicateNullsAndAny, bucketToPartition, bucketCount, partitionCount);
+    }
+
     public PartitioningScheme withBucketToPartition(Optional<int[]> bucketToPartition)
     {
         return new PartitioningScheme(partitioning, outputLayout, replicateNullsAndAny, bucketToPartition, bucketCount, partitionCount);

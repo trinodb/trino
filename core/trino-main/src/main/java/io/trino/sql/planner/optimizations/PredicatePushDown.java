@@ -32,6 +32,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.ComparisonPreimages;
 import io.trino.sql.planner.EffectivePredicateExtractor;
@@ -416,7 +417,27 @@ public class PredicatePushDown
         @Override
         public PlanNode visitFilter(FilterNode node, RewriteContext<Expression> context)
         {
-            PlanNode rewrittenPlan = context.rewrite(node.getSource(), combineConjuncts(node.getPredicate(), context.get()));
+            List<Expression> pushdownConjuncts = new ArrayList<>();
+            List<Expression> retainedConjuncts = new ArrayList<>();
+            boolean afterSensitivePredicate = false;
+            for (Expression conjunct : extractConjuncts(combineConjuncts(node.getPredicate(), context.get()))) {
+                // A term that can fail stays behind a sensitive predicate. Otherwise, it could fail on a row that an access
+                // control policy removes.
+                if (afterSensitivePredicate && mayFail(plannerContext, getCharVarcharCoercion(session), conjunct)) {
+                    retainedConjuncts.add(conjunct);
+                }
+                else {
+                    pushdownConjuncts.add(conjunct);
+                }
+                afterSensitivePredicate |= conjunct instanceof SensitiveExpression;
+            }
+
+            PlanNode rewrittenPlan = context.rewrite(node.getSource(), combineConjuncts(pushdownConjuncts));
+            if (!retainedConjuncts.isEmpty()) {
+                rewrittenPlan = rewrittenPlan instanceof FilterNode filter
+                        ? new FilterNode(filter.getId(), filter.getSource(), combineConjuncts(filter.getPredicate(), combineConjuncts(retainedConjuncts)))
+                        : new FilterNode(idAllocator.getNextId(), rewrittenPlan, combineConjuncts(retainedConjuncts));
+            }
             if (!(rewrittenPlan instanceof FilterNode rewrittenFilterNode)) {
                 return rewrittenPlan;
             }

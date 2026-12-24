@@ -24,6 +24,7 @@ import io.trino.connector.MockConnectorFactory.ApplyFilter;
 import io.trino.connector.MockConnectorFactory.ApplyProjection;
 import io.trino.connector.MockConnectorFactory.ApplyTableScanRedirect;
 import io.trino.connector.MockConnectorTableHandle;
+import io.trino.metadata.QualifiedObjectName;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.Assignment;
 import io.trino.spi.connector.CatalogSchemaTableName;
@@ -40,11 +41,14 @@ import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.FieldDereference;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.security.ViewExpression;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.planner.assertions.PlanAssert;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.testing.PlanTester;
@@ -56,6 +60,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static io.trino.SystemSessionProperties.SENSITIVE_EXPRESSION_REDACTION_ENABLED;
 import static io.trino.spi.expression.StandardFunctions.CAST_FUNCTION_NAME;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -212,6 +217,42 @@ public class TestTableScanRedirectionWithPushdown
                                                     TupleDomain.withColumnDomains(ImmutableMap.of(DESTINATION_COLUMN_HANDLE_B, singleValue(INTEGER, 2L))),
                                                     Optional.empty())::equals,
                                             TupleDomain.withColumnDomains(ImmutableMap.of(DESTINATION_COLUMN_HANDLE_B::equals, singleValue(INTEGER, 2L))),
+                                            ImmutableMap.of(
+                                                    "DEST_COL_A", DESTINATION_COLUMN_HANDLE_A::equals,
+                                                    "DEST_COL_B", DESTINATION_COLUMN_HANDLE_B::equals)))));
+        }
+    }
+
+    @Test
+    public void testRedirectionKeepsDomainOfSensitiveFilterMarked()
+    {
+        try (PlanTester planTester = createPlanTester(
+                getMockApplyRedirectAfterPredicatePushdown(REDIRECTION_MAPPING_AB, Optional.empty()),
+                Optional.empty(),
+                Optional.of(getMockApplyFilter(ImmutableSet.of(SOURCE_COLUMN_HANDLE_A, SOURCE_COLUMN_HANDLE_B))))) {
+            planTester.getAccessControl().rowFilter(
+                    new QualifiedObjectName(MOCK_CATALOG, TEST_SCHEMA, TEST_TABLE),
+                    MOCK_SESSION.getUser(),
+                    ViewExpression.builder()
+                            .expression("source_col_a = 1")
+                            .sensitive(true)
+                            .build());
+            // The redirection returns the domains of both predicates
+            assertPlan(
+                    planTester,
+                    Session.builder(MOCK_SESSION)
+                            .setSystemProperty(SENSITIVE_EXPRESSION_REDACTION_ENABLED, "true")
+                            .build(),
+                    "SELECT source_col_a, source_col_b FROM test_table WHERE source_col_b = 2",
+                    output(
+                            ImmutableList.of("DEST_COL_A", "DEST_COL_B"),
+                            filter(
+                                    Logical.and(
+                                            comparison(EQUAL, new Reference(INTEGER, "DEST_COL_B"), new Constant(INTEGER, 2L)),
+                                            new SensitiveExpression(comparison(EQUAL, new Reference(INTEGER, "DEST_COL_A"), new Constant(INTEGER, 1L)))),
+                                    tableScan(
+                                            new MockConnectorTableHandle(DESTINATION_TABLE)::equals,
+                                            TupleDomain.all(),
                                             ImmutableMap.of(
                                                     "DEST_COL_A", DESTINATION_COLUMN_HANDLE_A::equals,
                                                     "DEST_COL_B", DESTINATION_COLUMN_HANDLE_B::equals)))));
@@ -488,7 +529,12 @@ public class TestTableScanRedirectionWithPushdown
 
     private void assertPlan(PlanTester planTester, @Language("SQL") String sql, PlanMatchPattern pattern)
     {
-        planTester.inTransaction(transactionSession -> {
+        assertPlan(planTester, planTester.getDefaultSession(), sql, pattern);
+    }
+
+    private void assertPlan(PlanTester planTester, Session session, @Language("SQL") String sql, PlanMatchPattern pattern)
+    {
+        planTester.inTransaction(session, transactionSession -> {
             Plan actualPlan = planTester.createPlan(transactionSession, sql);
             PlanAssert.assertPlan(transactionSession, planTester.getPlannerContext().getMetadata(), planTester.getPlannerContext().getFunctionManager(), planTester.getStatsCalculator(), actualPlan, pattern);
             return null;

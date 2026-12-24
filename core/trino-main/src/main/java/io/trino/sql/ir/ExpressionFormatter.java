@@ -129,6 +129,12 @@ public final class ExpressionFormatter
         }
 
         @Override
+        protected String visitSensitiveExpression(SensitiveExpression node, Void context)
+        {
+            return SensitiveExpression.REDACTED;
+        }
+
+        @Override
         protected String visitLambda(Lambda node, Void context)
         {
             return "(" +

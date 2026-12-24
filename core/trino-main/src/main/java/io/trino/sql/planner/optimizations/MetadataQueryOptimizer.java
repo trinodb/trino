@@ -54,6 +54,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.sql.planner.PlanFragmentRedactor.hasSensitiveExpression;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -80,6 +81,10 @@ public class MetadataQueryOptimizer
     public PlanNode optimize(PlanNode plan, Context context)
     {
         if (!SystemSessionProperties.isOptimizeMetadataQueries(context.session())) {
+            return plan;
+        }
+        // The partition values would become part of the plan, also those that an access control policy hides
+        if (hasSensitiveExpression(plan)) {
             return plan;
         }
         return SimplePlanRewriter.rewriteWith(new Optimizer(context.session(), plannerContext, context.idAllocator()), plan, null);

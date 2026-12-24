@@ -40,6 +40,7 @@ import io.trino.sql.ir.IrVisitor;
 import io.trino.sql.ir.Match;
 import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
@@ -112,6 +113,13 @@ public class ScalarStatsCalculator
         protected SymbolStatsEstimate visitReference(Reference node, Void context)
         {
             return input.getSymbolStatistics(Symbol.from(node));
+        }
+
+        @Override
+        protected SymbolStatsEstimate visitSensitiveExpression(SensitiveExpression node, Void context)
+        {
+            // Semantically identical to the wrapped expression
+            return process(node.expression());
         }
 
         @Override

@@ -37,10 +37,12 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Booleans;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.SensitiveExpression;
 import io.trino.sql.planner.ConnectorExpressionTranslator;
 import io.trino.sql.planner.ConnectorExpressionTranslator.ConnectorExpressionTranslation;
 import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.EngineExpressions;
+import io.trino.sql.planner.SensitiveSymbols;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.iterative.Rule;
@@ -190,7 +192,7 @@ public class PushPredicateIntoTableScan
 
         SplitExpression splitExpression = splitExpression(filterNode.getPredicate());
 
-        DomainTranslator.ExtractionResult decomposedPredicate = DomainTranslator.getExtractionResult(
+        DomainTranslator.ExtractionResult decomposedPredicate = DomainTranslator.getExtractionResultForPushdown(
                 plannerContext,
                 session,
                 splitExpression.deterministicPredicate());
@@ -218,7 +220,8 @@ public class PushPredicateIntoTableScan
                     splitExpression.deterministicPredicate(),
                     // Simplify the tuple domain to avoid creating an expression with too many nodes,
                     // which would be expensive to evaluate in the call to isCandidate below.
-                    new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), newDomain.simplify().transformKeys(assignments::get)));
+                    // Keep sensitive domains marked if the connector returns the engine expression as a residual.
+                    new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), newDomain.simplify().transformKeys(assignments::get), SensitiveSymbols.referencedIn(splitExpression.deterministicPredicate())));
             ConnectorExpression expression = ConnectorExpressions.and(
                     connectorExpression,
                     EngineExpressions.buildEngineExpression(predicate, plannerContext.getExpressionCodec()));
@@ -237,6 +240,7 @@ public class PushPredicateIntoTableScan
                     plannerContext,
                     session,
                     symbolAllocator,
+                    filterNode.getPredicate(),
                     splitExpression.dynamicFilter(),
                     Booleans.TRUE,
                     splitExpression.nonDeterministicPredicate(),
@@ -308,8 +312,10 @@ public class PushPredicateIntoTableScan
                 plannerContext,
                 session,
                 symbolAllocator,
+                filterNode.getPredicate(),
                 splitExpression.dynamicFilter(),
-                new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), remainingFilter.transformKeys(assignments::get)),
+                // Domains derived from sensitive expressions must not be rebuilt in clear text
+                new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), remainingFilter.transformKeys(assignments::get), SensitiveSymbols.referencedIn(splitExpression.deterministicPredicate())),
                 splitExpression.nonDeterministicPredicate(),
                 remainingDecomposedPredicate);
 
@@ -368,6 +374,7 @@ public class PushPredicateIntoTableScan
             PlannerContext plannerContext,
             Session session,
             SymbolAllocator symbolAllocator,
+            Expression originalPredicate,
             Expression dynamicFilter,
             Expression unenforcedConstraints,
             Expression nonDeterministicPredicate,
@@ -382,13 +389,39 @@ public class PushPredicateIntoTableScan
         // * Short of implementing the previous bullet point, the current order of non-deterministic expressions
         //   and non-TupleDomain-expressible expressions should be retained. Changing the order can lead
         //   to failures of previously successful queries.
-        Expression expression = combineConjuncts(dynamicFilter, unenforcedConstraints, nonDeterministicPredicate, remainingDecomposedPredicate);
+        // * Terms that follow a sensitive predicate stay behind it. Otherwise, a term could fail on a row that an access
+        //   control policy removes.
+        Expression expression = combineConjuncts(
+                dynamicFilter,
+                unenforcedConstraints,
+                keepBehindSensitivePredicate(originalPredicate, combineConjuncts(nonDeterministicPredicate, remainingDecomposedPredicate)));
 
         // Make sure we produce an expression whose terms are consistent with the canonical form used in other optimizations
         // Otherwise, we'll end up ping-ponging among rules
         expression = SimplifyExpressions.rewrite(expression, session, plannerContext.getMetadata(), symbolAllocator, plannerContext.getExpressionOptimizer());
 
         return expression;
+    }
+
+    /**
+     * Moves the terms up to the last sensitive predicate to the front, in their original order.
+     */
+    private static Expression keepBehindSensitivePredicate(Expression originalPredicate, Expression remainingPredicate)
+    {
+        List<Expression> originalConjuncts = extractConjuncts(originalPredicate);
+        int last = originalConjuncts.size() - 1;
+        while (last >= 0 && !(originalConjuncts.get(last) instanceof SensitiveExpression)) {
+            last--;
+        }
+
+        List<Expression> first = new ArrayList<>();
+        List<Expression> behind = new ArrayList<>(extractConjuncts(remainingPredicate));
+        for (Expression conjunct : originalConjuncts.subList(0, last + 1)) {
+            if (behind.remove(conjunct)) {
+                first.add(conjunct);
+            }
+        }
+        return combineConjuncts(combineConjuncts(first), combineConjuncts(behind));
     }
 
     public static TupleDomain<ColumnHandle> computeEnforced(TupleDomain<ColumnHandle> predicate, TupleDomain<ColumnHandle> unenforced)
