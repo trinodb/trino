@@ -45,11 +45,14 @@ import io.trino.spi.BlocksHashFactory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.EmptyPageSource;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -62,8 +65,10 @@ import org.apache.iceberg.avro.Avro;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.avro.DataWriter;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -77,7 +82,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.LongStream;
 
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.units.DataSize.Unit.BYTE;
@@ -95,6 +103,10 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
+import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION;
+import static org.apache.iceberg.TableProperties.PARQUET_PAGE_ROW_LIMIT;
+import static org.apache.iceberg.TableProperties.PARQUET_PAGE_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -349,6 +361,360 @@ class TestIcebergPageSourceProvider
         assertThat(cache.get(maxSizeKey)).isPresent();
     }
 
+    @Test
+    void testParquetRowGroupPruningWithLimit(@TempDir Path tempDir)
+            throws IOException
+    {
+        ColumnIdentity idIdentity = new ColumnIdentity(1, "id", PRIMITIVE, ImmutableList.of());
+        IcebergColumnHandle idHandle = IcebergColumnHandle.optional(idIdentity).columnType(BIGINT).build();
+        ColumnIdentity payloadIdentity = new ColumnIdentity(2, "payload", PRIMITIVE, ImmutableList.of());
+        IcebergColumnHandle payloadHandle = IcebergColumnHandle.optional(payloadIdentity).columnType(VARCHAR).build();
+        Schema tableSchema = new Schema(
+                optional(idIdentity.getId(), "id", Types.LongType.get()),
+                optional(payloadIdentity.getId(), "payload", Types.StringType.get()));
+
+        Path dataFilePath = tempDir.resolve("multi_row_group.parquet");
+        long totalRows = 4_000;
+        byte[] parquetBytes = writeMultiRowGroupIcebergParquetFile(dataFilePath, tableSchema, totalRows, 32 * 1024);
+
+        ParquetMetadata metadata = MetadataReader.readFooter(
+                new RecordingParquetDataSource(Slices.wrappedBuffer(parquetBytes)),
+                PARQUET_READER_CONFIG.toParquetReaderOptions(),
+                Optional.empty(),
+                Optional.empty());
+        assertThat(metadata.getBlocks().size()).isGreaterThanOrEqualTo(4);
+        long firstRowGroupRows = metadata.getBlocks().get(0).rowCount();
+        long secondRowGroupRows = metadata.getBlocks().get(1).rowCount();
+
+        LocalInputFile dataInputFile = new LocalInputFile(dataFilePath.toFile());
+        IcebergPageSourceProvider provider = createPageSourceProvider(MemoryContext.NO_LIMIT);
+        TestingConnectorSession session = createSession(ImmutableMap.of("parquet_small_file_threshold", "0B"));
+
+        // Without limit: reads all row groups
+        ReadResult fullResult = readParquetRows(provider, session, ImmutableList.of(idHandle, payloadHandle), tableSchema, dataInputFile, totalRows, ImmutableList.of(), DynamicFilter.EMPTY, TupleDomain.all(), OptionalLong.empty());
+        assertThat(fullResult.rowCount()).isEqualTo(totalRows);
+
+        // Limit within first row group: sub-row-group OffsetIndex pruning reads only the first page(s) and exact limit rows
+        ReadResult singleRowResult = readParquetRows(provider, session, ImmutableList.of(idHandle, payloadHandle), tableSchema, dataInputFile, totalRows, ImmutableList.of(), DynamicFilter.EMPTY, TupleDomain.all(), OptionalLong.of(1));
+        assertThat(singleRowResult.rowCount()).isEqualTo(1);
+        ReadResult singleGroupResult = readParquetRows(provider, session, ImmutableList.of(idHandle, payloadHandle), tableSchema, dataInputFile, totalRows, ImmutableList.of(), DynamicFilter.EMPTY, TupleDomain.all(), OptionalLong.of(firstRowGroupRows));
+        assertThat(singleGroupResult.rowCount()).isEqualTo(firstRowGroupRows);
+        assertThat(singleRowResult.completedBytes()).isLessThan(singleGroupResult.completedBytes());
+        assertThat(singleGroupResult.completedBytes()).isLessThan(fullResult.completedBytes());
+
+        // Limit spanning two row groups: reads row group 0 plus only leading page(s) of row group 1
+        ReadResult acrossTwoGroupsResult = readParquetRows(provider, session, ImmutableList.of(idHandle, payloadHandle), tableSchema, dataInputFile, totalRows, ImmutableList.of(), DynamicFilter.EMPTY, TupleDomain.all(), OptionalLong.of(firstRowGroupRows + 1));
+        assertThat(acrossTwoGroupsResult.rowCount()).isEqualTo(firstRowGroupRows + 1);
+        ReadResult wholeTwoGroupsResult = readParquetRows(provider, session, ImmutableList.of(idHandle, payloadHandle), tableSchema, dataInputFile, totalRows, ImmutableList.of(), DynamicFilter.EMPTY, TupleDomain.all(), OptionalLong.of(firstRowGroupRows + secondRowGroupRows));
+        assertThat(wholeTwoGroupsResult.rowCount()).isEqualTo(firstRowGroupRows + secondRowGroupRows);
+        assertThat(acrossTwoGroupsResult.completedBytes()).isLessThan(wholeTwoGroupsResult.completedBytes());
+        assertThat(wholeTwoGroupsResult.completedBytes()).isLessThan(fullResult.completedBytes());
+
+        // Limit larger than total rows: reads all row groups
+        ReadResult largeLimitResult = readParquetRows(provider, session, ImmutableList.of(idHandle, payloadHandle), tableSchema, dataInputFile, totalRows, ImmutableList.of(), DynamicFilter.EMPTY, TupleDomain.all(), OptionalLong.of(totalRows + 100));
+        assertThat(largeLimitResult.rowCount()).isEqualTo(totalRows);
+
+        // Limit 0: returns EmptyPageSource immediately with 0 bytes read
+        try (ConnectorPageSource zeroLimitPageSource = provider.createPageSource(
+                session,
+                ImmutableList.of(idHandle, payloadHandle),
+                tableSchema,
+                PartitionSpec.unpartitioned(),
+                new PartitionData(new Object[] {}),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                TupleDomain.all(),
+                TupleDomain.all(),
+                OptionalLong.of(0),
+                dataInputFile.location().toString(),
+                0,
+                dataInputFile.length(),
+                dataInputFile.length(),
+                totalRows,
+                PARQUET,
+                new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                OptionalLong.of(0),
+                OptionalLong.empty(),
+                Optional.empty(),
+                newSimpleAggregatedMemoryContext(),
+                Optional.empty())) {
+            assertThat(zeroLimitPageSource).isInstanceOf(EmptyPageSource.class);
+        }
+    }
+
+    @Test
+    void testParquetLimitPruningDisabledWithDeletesAndFilters(@TempDir Path tempDir)
+            throws IOException
+    {
+        ColumnIdentity idIdentity = new ColumnIdentity(1, "id", PRIMITIVE, ImmutableList.of());
+        IcebergColumnHandle idHandle = IcebergColumnHandle.optional(idIdentity).columnType(BIGINT).build();
+        ColumnIdentity payloadIdentity = new ColumnIdentity(2, "payload", PRIMITIVE, ImmutableList.of());
+        IcebergColumnHandle payloadHandle = IcebergColumnHandle.optional(payloadIdentity).columnType(VARCHAR).build();
+        Schema tableSchema = new Schema(
+                optional(idIdentity.getId(), "id", Types.LongType.get()),
+                optional(payloadIdentity.getId(), "payload", Types.StringType.get()));
+
+        Path dataFilePath = tempDir.resolve("multi_row_group_guarded.parquet");
+        long totalRows = 4_000;
+        byte[] parquetBytes = writeMultiRowGroupIcebergParquetFile(dataFilePath, tableSchema, totalRows, 32 * 1024);
+
+        ParquetMetadata metadata = MetadataReader.readFooter(
+                new RecordingParquetDataSource(Slices.wrappedBuffer(parquetBytes)),
+                PARQUET_READER_CONFIG.toParquetReaderOptions(),
+                Optional.empty(),
+                Optional.empty());
+        assertThat(metadata.getBlocks().size()).isGreaterThanOrEqualTo(4);
+        long firstRowGroupRows = metadata.getBlocks().get(0).rowCount();
+        long lastRowGroupRows = metadata.getBlocks().getLast().rowCount();
+
+        // Write equality delete file (with Iceberg field IDs) deleting every row in the first row group
+        Path deleteFilePath = tempDir.resolve("delete_first_group.parquet");
+        Schema deleteSchema = new Schema(optional(idIdentity.getId(), "id", Types.LongType.get()));
+        writeIcebergParquetFileToDisk(
+                deleteFilePath,
+                deleteSchema,
+                LongStream.range(0, firstRowGroupRows)
+                        .mapToObj(id -> GenericRecord.create(deleteSchema).copy("id", id))
+                        .toList(),
+                32 * 1024);
+
+        LocalInputFile dataInputFile = new LocalInputFile(dataFilePath.toFile());
+        LocalInputFile deleteInputFile = new LocalInputFile(deleteFilePath.toFile());
+        DeleteFile equalityDelete = new DeleteFile(
+                FileContent.EQUALITY_DELETES,
+                deleteInputFile.location().toString(),
+                FileFormat.PARQUET,
+                firstRowGroupRows,
+                deleteInputFile.length(),
+                ImmutableList.of(idIdentity.getId()),
+                OptionalLong.empty(),
+                OptionalLong.empty(),
+                1L,
+                OptionalLong.empty(),
+                Optional.empty(),
+                Optional.empty());
+
+        IcebergPageSourceProvider provider = createPageSourceProvider(MemoryContext.NO_LIMIT);
+        TestingConnectorSession session = createSession(ImmutableMap.of("parquet_small_file_threshold", "0B"));
+
+        // With deletes: row groups must NOT be pruned by limit, so rows after the deleted first group are returned
+        ReadResult deletedResult = readParquetRows(
+                provider,
+                session,
+                ImmutableList.of(idHandle, payloadHandle),
+                tableSchema,
+                dataInputFile,
+                totalRows,
+                ImmutableList.of(equalityDelete),
+                DynamicFilter.EMPTY,
+                TupleDomain.all(),
+                OptionalLong.of(1));
+        assertThat(deletedResult.rowCount()).isEqualTo(totalRows - firstRowGroupRows);
+
+        // With unenforced predicate targeting only the last row: must NOT prune by limit, so the last row group is read
+        TupleDomain<IcebergColumnHandle> lastRowPredicate = TupleDomain.withColumnDomains(
+                ImmutableMap.of(idHandle, Domain.singleValue(BIGINT, totalRows - 1)));
+        ReadResult predicateResult = readParquetRows(
+                provider,
+                session,
+                ImmutableList.of(idHandle, payloadHandle),
+                tableSchema,
+                dataInputFile,
+                totalRows,
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                lastRowPredicate,
+                OptionalLong.of(1));
+        assertThat(predicateResult.rowCount()).isEqualTo(lastRowGroupRows);
+
+        // With dynamic filter targeting only the last row: must NOT prune by limit, so the last row group is read
+        DynamicFilter lastRowDynamicFilter = new StaticDynamicFilter(
+                TupleDomain.withColumnDomains(ImmutableMap.of(idHandle, Domain.singleValue(BIGINT, totalRows - 1))));
+        ReadResult dynamicFilterResult = readParquetRows(
+                provider,
+                session,
+                ImmutableList.of(idHandle, payloadHandle),
+                tableSchema,
+                dataInputFile,
+                totalRows,
+                ImmutableList.of(),
+                lastRowDynamicFilter,
+                TupleDomain.all(),
+                OptionalLong.of(1));
+        assertThat(dynamicFilterResult.rowCount()).isEqualTo(lastRowGroupRows);
+    }
+
+    @Test
+    void testPartitionOnlyScanCapsRowsWithLimit(@TempDir Path tempDir)
+            throws IOException
+    {
+        ColumnIdentity regionkeyIdentity = new ColumnIdentity(1, "regionkey", PRIMITIVE, ImmutableList.of());
+        IcebergColumnHandle regionkeyHandle = IcebergColumnHandle.optional(regionkeyIdentity).columnType(BIGINT).build();
+        Schema tableSchema = new Schema(optional(regionkeyIdentity.getId(), "regionkey", Types.LongType.get()));
+
+        Path dataFilePath = tempDir.resolve("partition_only.parquet");
+        writeParquetFileToDisk(dataFilePath, ImmutableList.of(BIGINT), ImmutableList.of("regionkey"), new Page(createBigintBlock(1L, 1L, 1L)));
+        LocalInputFile dataInputFile = new LocalInputFile(dataFilePath.toFile());
+
+        IcebergPageSourceProvider provider = createPageSourceProvider(MemoryContext.NO_LIMIT);
+        try (ConnectorPageSource pageSource = provider.createPageSource(
+                createSession(),
+                ImmutableList.of(regionkeyHandle),
+                tableSchema,
+                PartitionSpec.builderFor(tableSchema).identity("regionkey").build(),
+                new PartitionData(new Object[] {1L}),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                TupleDomain.all(),
+                TupleDomain.all(),
+                OptionalLong.of(7),
+                dataInputFile.location().toString(),
+                0,
+                dataInputFile.length(),
+                dataInputFile.length(),
+                100,
+                PARQUET,
+                new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                OptionalLong.of(0),
+                OptionalLong.empty(),
+                Optional.empty(),
+                newSimpleAggregatedMemoryContext(),
+                Optional.empty())) {
+            assertThat(pageSource).isInstanceOf(FixedPageSource.class);
+            long rowCount = 0;
+            while (!pageSource.isFinished()) {
+                SourcePage page = pageSource.getNextSourcePage();
+                if (page != null) {
+                    rowCount += page.getPositionCount();
+                }
+            }
+            assertThat(rowCount).isEqualTo(7);
+        }
+    }
+
+    private record ReadResult(long rowCount, long completedBytes) {}
+
+    private static ReadResult readParquetRows(
+            IcebergPageSourceProvider provider,
+            TestingConnectorSession session,
+            List<IcebergColumnHandle> columns,
+            Schema tableSchema,
+            LocalInputFile dataInputFile,
+            long fileRecordCount,
+            List<DeleteFile> deletes,
+            DynamicFilter dynamicFilter,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            OptionalLong limit)
+            throws IOException
+    {
+        try (ConnectorPageSource pageSource = provider.createPageSource(
+                session,
+                columns,
+                tableSchema,
+                PartitionSpec.unpartitioned(),
+                new PartitionData(new Object[] {}),
+                deletes,
+                dynamicFilter,
+                unenforcedPredicate,
+                TupleDomain.all(),
+                limit,
+                dataInputFile.location().toString(),
+                0,
+                dataInputFile.length(),
+                dataInputFile.length(),
+                fileRecordCount,
+                PARQUET,
+                new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                OptionalLong.of(0),
+                OptionalLong.empty(),
+                Optional.empty(),
+                newSimpleAggregatedMemoryContext(),
+                Optional.empty())) {
+            long rowCount = 0;
+            while (!pageSource.isFinished()) {
+                SourcePage page = pageSource.getNextSourcePage();
+                if (page != null) {
+                    page.getPage();
+                    rowCount += page.getPositionCount();
+                }
+            }
+            return new ReadResult(rowCount, pageSource.getCompletedBytes());
+        }
+    }
+
+    private static class StaticDynamicFilter
+            implements DynamicFilter
+    {
+        private final TupleDomain<ColumnHandle> predicate;
+
+        public StaticDynamicFilter(TupleDomain<ColumnHandle> predicate)
+        {
+            this.predicate = predicate;
+        }
+
+        @Override
+        public Set<ColumnHandle> getColumnsCovered()
+        {
+            return predicate.getDomains().orElseThrow().keySet();
+        }
+
+        @Override
+        public CompletableFuture<?> isBlocked()
+        {
+            return NOT_BLOCKED;
+        }
+
+        @Override
+        public boolean isComplete()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean isAwaitable()
+        {
+            return false;
+        }
+
+        @Override
+        public TupleDomain<ColumnHandle> getCurrentPredicate()
+        {
+            return predicate;
+        }
+    }
+
+    private static byte[] writeMultiRowGroupIcebergParquetFile(Path path, Schema schema, long rowCount, int rowGroupSizeBytes)
+            throws IOException
+    {
+        List<Record> records = new ArrayList<>(toIntExact(rowCount));
+        for (long id = 0; id < rowCount; id++) {
+            Record record = GenericRecord.create(schema);
+            record.setField("id", id);
+            record.setField("payload", "payload-" + id + "-" + "x".repeat(120));
+            records.add(record);
+        }
+        return writeIcebergParquetFileToDisk(path, schema, records, rowGroupSizeBytes);
+    }
+
+    private static byte[] writeIcebergParquetFileToDisk(Path path, Schema schema, List<Record> records, int rowGroupSizeBytes)
+            throws IOException
+    {
+        InMemoryOutputFile outputFile = new InMemoryOutputFile();
+        try (FileAppender<Record> writer = Parquet.write(outputFile)
+                .schema(schema)
+                .createWriterFunc(GenericParquetWriter::create)
+                .set(PARQUET_COMPRESSION, "uncompressed")
+                .set(PARQUET_ROW_GROUP_SIZE_BYTES, Integer.toString(rowGroupSizeBytes))
+                .set(PARQUET_PAGE_SIZE_BYTES, "4096")
+                .set(PARQUET_PAGE_ROW_LIMIT, "64")
+                .build()) {
+            writer.addAll(records);
+        }
+        byte[] bytes = outputFile.toByteArray();
+        Files.write(path, bytes);
+        return bytes;
+    }
+
     private static void writeParquetFileToDisk(Path path, List<Type> types, List<String> columnNames, Page page)
             throws IOException
     {
@@ -389,6 +755,11 @@ class TestIcebergPageSourceProvider
 
     private static TestingConnectorSession createSession()
     {
+        return createSession(ImmutableMap.of());
+    }
+
+    private static TestingConnectorSession createSession(Map<String, Object> propertyValues)
+    {
         return TestingConnectorSession.builder()
                 .setPropertyMetadata(new IcebergSessionProperties(
                         new IcebergConfig(),
@@ -397,6 +768,7 @@ class TestIcebergPageSourceProvider
                         new OrcWriterConfig(),
                         PARQUET_READER_CONFIG,
                         new ParquetWriterConfig()).getSessionProperties())
+                .setPropertyValues(propertyValues)
                 .build();
     }
 

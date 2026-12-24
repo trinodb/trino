@@ -600,6 +600,54 @@ public class TestIcebergSplitSource
         }
     }
 
+    @Test
+    public void testLimitAvoidsSplittingParquetFile()
+            throws Exception
+    {
+        assertUpdate(
+                withSmallRowGroups(getSession()),
+                "CREATE TABLE test_limit_avoids_splitting WITH (format = 'PARQUET', parquet_writer_row_group_size = '1kB') AS SELECT * FROM tpch.tiny.nation",
+                25);
+        try {
+            SchemaTableName schemaTableName = new SchemaTableName("tpch", "test_limit_avoids_splitting");
+            Table table = catalog.loadTable(SESSION, schemaTableName);
+            IcebergColumnHandle nationKey = IcebergColumnHandle.optional(
+                            new ColumnIdentity(1, "nationkey", ColumnIdentity.TypeCategory.PRIMITIVE, ImmutableList.of()))
+                    .columnType(BIGINT)
+                    .build();
+
+            // Choose a split size small enough to split the file into multiple row-group splits,
+            // yet larger than the estimated bytes for a small LIMIT
+            ConnectorSession smallSplitSession = getSessionWithSplitSize("500B");
+
+            IcebergTableHandle unlimitedHandle = createTableHandle(schemaTableName, table, TupleDomain.all(), ImmutableSet.of(nationKey), OptionalLong.empty());
+            List<IcebergSplit> unlimitedSplits = generateSplits(smallSplitSession, table, unlimitedHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            assertThat(unlimitedSplits.size()).isGreaterThan(1);
+
+            // Small limit fits within one target split size -> emitted as a single unsplit file for Parquet row-group/page pruning
+            IcebergTableHandle smallLimitHandle = createTableHandle(schemaTableName, table, TupleDomain.all(), ImmutableSet.of(nationKey), OptionalLong.of(1));
+            List<IcebergSplit> smallLimitSplits = generateSplits(smallSplitSession, table, smallLimitHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            assertThat(smallLimitSplits).hasSize(1);
+            assertThat(smallLimitSplits.getFirst().start()).isZero();
+            assertThat(smallLimitSplits.getFirst().length()).isEqualTo(smallLimitSplits.getFirst().fileSize());
+
+            // Large limit exceeding target split size -> still splits for parallel execution
+            IcebergTableHandle largeLimitHandle = createTableHandle(schemaTableName, table, TupleDomain.all(), ImmutableSet.of(nationKey), OptionalLong.of(24));
+            List<IcebergSplit> largeLimitSplits = generateSplits(smallSplitSession, table, largeLimitHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            assertThat(largeLimitSplits.size()).isGreaterThan(1);
+
+            // Non-trivial dynamic filter with small limit -> still splits
+            DynamicFilterSnapshot dynamicFilter = new DynamicFilterSnapshot(
+                    TupleDomain.withColumnDomains(ImmutableMap.of(nationKey, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 0L)), false))),
+                    true);
+            List<IcebergSplit> dynamicFilterSplits = generateSplits(smallSplitSession, table, smallLimitHandle, ImmutableSet.of(nationKey), dynamicFilter);
+            assertThat(dynamicFilterSplits.size()).isGreaterThan(1);
+        }
+        finally {
+            assertUpdate("DROP TABLE test_limit_avoids_splitting");
+        }
+    }
+
     private static TestingConnectorSession getSessionWithSplitSize(String splitSize)
     {
         return TestingConnectorSession.builder()
@@ -1000,6 +1048,16 @@ public class TestIcebergSplitSource
             TupleDomain<IcebergColumnHandle> unenforcedPredicate,
             Set<IcebergColumnHandle> projectedColumns)
     {
+        return createTableHandle(schemaTableName, nationTable, unenforcedPredicate, projectedColumns, OptionalLong.empty());
+    }
+
+    private static IcebergTableHandle createTableHandle(
+            SchemaTableName schemaTableName,
+            Table nationTable,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            Set<IcebergColumnHandle> projectedColumns,
+            OptionalLong limit)
+    {
         return new IcebergTableHandle(
                 schemaTableName.getSchemaName(),
                 schemaTableName.getTableName(),
@@ -1012,7 +1070,7 @@ public class TestIcebergSplitSource
                 1,
                 unenforcedPredicate,
                 TupleDomain.all(),
-                OptionalLong.empty(),
+                limit,
                 projectedColumns,
                 Optional.empty(),
                 nationTable.location(),
