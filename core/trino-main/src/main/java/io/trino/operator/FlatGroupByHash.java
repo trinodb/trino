@@ -49,6 +49,7 @@ public class FlatGroupByHash
     private final InterpretedHashGenerator hashGenerator;
     private final int groupByChannelCount;
 
+    private final boolean borrowedInput;
     private final boolean processDictionary;
 
     // null when the keys have other types, after findDenseSlots has dropped it, or once the output is being released
@@ -87,7 +88,8 @@ public class FlatGroupByHash
         this.currentBlocks = new Block[totalChannels];
         this.currentBlockBuilders = new BlockBuilder[totalChannels];
 
-        this.processDictionary = processDictionary && hashTypes.size() == 1;
+        this.borrowedInput = checkMemoryReservation.isInputBorrowed();
+        this.processDictionary = !borrowedInput && processDictionary && hashTypes.size() == 1;
         this.denseLookup = DenseCombinationLookup.isSupported(hashTypes) ? new DenseCombinationLookup(totalChannels) : null;
     }
 
@@ -96,6 +98,7 @@ public class FlatGroupByHash
         this.flatHash = other.flatHash.copy();
         this.hashGenerator = other.hashGenerator;
         groupByChannelCount = other.groupByChannelCount;
+        borrowedInput = other.borrowedInput;
         processDictionary = other.processDictionary;
         denseLookup = other.denseLookup == null ? null : other.denseLookup.copy();
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
@@ -183,7 +186,7 @@ public class FlatGroupByHash
             return new CompletedWork<>(new int[0]);
         }
 
-        currentPageSizeInBytes = page.getRetainedSizeInBytes();
+        currentPageSizeInBytes = borrowedInput ? 0 : page.getRetainedSizeInBytes();
         Block[] blocks = getBlocksFromPage(page);
 
         if (isRunLengthEncoded(blocks)) {
@@ -207,7 +210,8 @@ public class FlatGroupByHash
         }
 
         // the page and the group ids it returns are reserved until the caller takes the group ids
-        currentPageSizeInBytes = page.getRetainedSizeInBytes() + sizeOfIntArray(page.getPositionCount());
+        // the caller reserves a borrowed page, but the work owns the group ids
+        currentPageSizeInBytes = (borrowedInput ? 0 : page.getRetainedSizeInBytes()) + sizeOfIntArray(page.getPositionCount());
         Block[] blocks = getBlocksFromPage(page);
 
         if (isRunLengthEncoded(blocks)) {
@@ -306,12 +310,33 @@ public class FlatGroupByHash
      */
     private int[] updateDictionaryCombinationLookBack(Block[] blocks)
     {
+        if (borrowedInput) {
+            return createBorrowedCombinationGroupIds(blocks);
+        }
         if (dictionaryCombinationLookBack == null || !dictionaryCombinationLookBack.hasSameDictionaries(blocks)) {
             dictionaryCombinationLookBack = new DictionaryCombinationLookBack(blocks);
         }
         // the look-back already accounts for the dictionaries
         currentPageSizeInBytes -= dictionaryCombinationLookBack.getDictionariesRetainedSizeInBytes();
         return dictionaryCombinationLookBack.getRawGroupIds();
+    }
+
+    /**
+     * The caller owns the dictionaries and may reuse them after this page, so their group ids are known only for the page. The map is
+     * reserved until the page is processed.
+     */
+    private int[] createBorrowedCombinationGroupIds(Block[] blocks)
+    {
+        int combinationCount = 1;
+        for (Block block : blocks) {
+            if (block instanceof DictionaryBlock dictionaryBlock) {
+                combinationCount = multiplyExact(combinationCount, dictionaryBlock.getDictionary().getPositionCount());
+            }
+        }
+        int[] groupIds = new int[combinationCount];
+        Arrays.fill(groupIds, -1);
+        currentPageSizeInBytes += sizeOf(groupIds);
+        return groupIds;
     }
 
     private short[] getCombinationIdsBufferArray(int positionCount)

@@ -23,4 +23,11 @@ public interface UpdateMemory
      * @return false if the caller should yield because requested memory reservation cannot be satisfied
      */
     boolean update();
+
+    /// A borrowed input is charged by the caller and may be reused once the
+    /// work is complete. Do not charge its backing or cache its dictionary.
+    default boolean isInputBorrowed()
+    {
+        return false;
+    }
 }
