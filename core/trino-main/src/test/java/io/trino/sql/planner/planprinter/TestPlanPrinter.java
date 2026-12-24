@@ -49,6 +49,10 @@ import java.util.Optional;
 
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.execution.TestingV2Tasks.spans;
 import static io.trino.operator.OperatorContext.CPU_TIME_DISTRIBUTION_METRIC;
 import static io.trino.operator.OperatorContext.SCHEDULED_TIME_DISTRIBUTION_METRIC;
@@ -136,6 +140,35 @@ final class TestPlanPrinter
                         "'Input rows distribution' = {count=1,",
                         "min=25.00, max=25.00}");
                 assertEngine(runner, query, v2, 2);
+            }
+        }
+    }
+
+    @Test
+    void testExplainAnalyzeJoinLabels()
+    {
+        Session session = Session.builder(TEST_SESSION)
+                .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
+                .setSystemProperty(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
+                .build();
+        String sql = "EXPLAIN ANALYZE SELECT count(*) FROM orders o JOIN customer c ON o.custkey = c.custkey";
+        for (boolean v2 : new boolean[] {false, true}) {
+            try (StandaloneQueryRunner runner = new StandaloneQueryRunner(session, builder -> builder.addProperty("experimental.v2-execution-enabled", Boolean.toString(v2)))) {
+                runner.installPlugin(new TpchPlugin());
+                runner.createCatalog(session.getCatalog().orElseThrow(), "tpch", ImmutableMap.of("tpch.splits-per-node", "1"));
+                // V2 stages a build that the task partitions locally, and builds one from a single driver directly
+                for (String distribution : List.of("PARTITIONED", "BROADCAST")) {
+                    Session distributed = Session.builder(session)
+                            .setSystemProperty(JOIN_DISTRIBUTION_TYPE, distribution)
+                            .setSystemProperty(TASK_CONCURRENCY, distribution.equals("PARTITIONED") ? "4" : "1")
+                            .build();
+                    MaterializedResultWithPlan query = runner.executeWithPlan(distributed, sql);
+                    assertThat((String) query.result().getOnlyValue())
+                            .containsOnlyOnce("Left (probe) Input avg.:")
+                            .containsOnlyOnce("Right (build) Input avg.:");
+                    // A broadcast join runs in the probe scan's task
+                    assertEngine(runner, query, v2, distribution.equals("PARTITIONED") ? 5 : 4);
+                }
             }
         }
     }
