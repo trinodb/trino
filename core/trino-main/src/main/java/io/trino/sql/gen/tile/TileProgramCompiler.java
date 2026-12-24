@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import io.trino.operator.project.InputChannels;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.tile.TileKernel.NullRule;
 import io.trino.sql.gen.tile.TileProgram.GuardCondition;
@@ -39,6 +40,7 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 
+import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
@@ -65,8 +67,10 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Decimals.MAX_SHORT_PRECISION;
+import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.sql.gen.tile.TileKernel.NullRule.ANY_NULL;
 import static io.trino.sql.gen.tile.TileProgram.ALL_ROWS;
 import static io.trino.sql.gen.tile.TileProgram.GuardCondition.IS_NOT_FALSE;
 import static io.trino.sql.gen.tile.TileProgram.GuardCondition.IS_NOT_NULL;
@@ -192,9 +196,6 @@ public final class TileProgramCompiler
         if (storage.isEmpty()) {
             return OptionalInt.empty();
         }
-        if (storage.orElseThrow() == TileStorage.INT128 && (expression instanceof Reference || expression instanceof Constant)) {
-            return OptionalInt.empty();
-        }
         if (expression instanceof Reference reference) {
             Integer channel = layout.get(Symbol.from(reference));
             if (channel == null) {
@@ -203,10 +204,7 @@ public final class TileProgramCompiler
             return OptionalInt.of(loadRegister(channel));
         }
         if (expression instanceof Constant constant) {
-            int register = registerCount++;
-            Object values = storage.orElseThrow().allocateFilled(TILE_SIZE, storedValue(constant));
-            constants.add(new TileProgram.Constant(register, storage.orElseThrow(), values, constant.value() == null ? new long[wordsForBits(TILE_SIZE)] : null));
-            return OptionalInt.of(register);
+            return OptionalInt.of(constantRegister(storage.orElseThrow(), storedValue(constant), constant.value() == null));
         }
         if (expression instanceof Cast cast && cast.kind() == Cast.Kind.REINTERPRET) {
             if (!storageOf(cast.expression().type()).equals(storage)) {
@@ -243,6 +241,16 @@ public final class TileProgramCompiler
         CatalogSchemaFunctionName name = call.function().name();
         Expression left = call.arguments().getFirst();
         Expression right = call.arguments().getLast();
+        if (call.type() instanceof DecimalType resultType && !resultType.isShort() &&
+                left.type() instanceof DecimalType leftType &&
+                right.type() instanceof DecimalType rightType) {
+            if (name.equals(builtinFunctionName(ADD)) || name.equals(builtinFunctionName(SUBTRACT))) {
+                return compileLongDecimalSum(name.equals(builtinFunctionName(ADD)), left, right, resultType, guard);
+            }
+            if (name.equals(builtinFunctionName(MULTIPLY)) && !(leftType.isShort() && rightType.isShort())) {
+                return compileLongDecimalProduct(left, right, resultType, guard);
+            }
+        }
         if ((name.equals(builtinFunctionName(ADD)) || name.equals(builtinFunctionName(SUBTRACT))) &&
                 call.type() instanceof DecimalType resultType && resultType.isShort() &&
                 left.type() instanceof DecimalType leftType && leftType.isShort() &&
@@ -259,6 +267,94 @@ public final class TileProgramCompiler
             return Optional.empty();
         }
         return compileOperation(kernel.orElseThrow(), left, right, guard);
+    }
+
+    /// Adds or subtracts after scaling both operands to the larger of their scales. The scale of the result can be smaller,
+    /// but an intermediate value that does not fit in 128 bits is an error even if the result would fit.
+    private Optional<Operation> compileLongDecimalSum(boolean add, Expression left, Expression right, DecimalType resultType, int guard)
+    {
+        int scale = Math.max(((DecimalType) left.type()).getScale(), ((DecimalType) right.type()).getScale());
+        if (resultType.getScale() > scale) {
+            return Optional.empty();
+        }
+        OptionalInt leftRegister = compileScaledOperand(left, scale, guard);
+        if (leftRegister.isEmpty()) {
+            return Optional.empty();
+        }
+        int rightGuard = guardRightOperand(ANY_NULL, leftRegister.orElseThrow(), right, guard);
+        OptionalInt rightRegister = compileScaledOperand(right, scale, rightGuard);
+        if (rightRegister.isEmpty()) {
+            return Optional.empty();
+        }
+        Int128 limit = resultType.getScale() < scale ? Int128.MAX_VALUE : maxUnscaledValue(resultType);
+        TileKernel kernel = add ? new LongDecimalAddKernel(limit) : new LongDecimalSubtractKernel(limit);
+        return Optional.of(scaleDown(new KernelOperation(kernel, leftRegister.orElseThrow(), rightRegister.orElseThrow(), guard, rightGuard), scale, resultType));
+    }
+
+    /// Returns the register with the value of a decimal expression as a long decimal with the given scale.
+    private OptionalInt compileScaledOperand(Expression expression, int scale, int guard)
+    {
+        DecimalType type = (DecimalType) expression.type();
+        int scaleIncrease = scale - type.getScale();
+        if (expression instanceof Constant constant && constant.value() != null) {
+            BigInteger unscaledValue = type.isShort() ? BigInteger.valueOf((long) constant.value()) : ((Int128) constant.value()).toBigInteger();
+            BigInteger scaledValue = unscaledValue.multiply(bigIntegerTenToNth(scaleIncrease));
+            if (scaledValue.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) > 0) {
+                return OptionalInt.empty();
+            }
+            return OptionalInt.of(constantRegister(TileStorage.INT128, Int128.valueOf(scaledValue), false));
+        }
+
+        OptionalInt operand = compileOperand(expression, guard);
+        if (operand.isEmpty()) {
+            return OptionalInt.empty();
+        }
+        if (type.isShort()) {
+            return OptionalInt.of(addIntermediateStep(new LongScaleUpToLongDecimalKernel(scaleIncrease, Int128.MAX_VALUE), operand.orElseThrow(), TileStorage.INT128, guard));
+        }
+        if (scaleIncrease > 0) {
+            return OptionalInt.of(addIntermediateStep(new LongDecimalScaleUpKernel(scaleIncrease, Int128.MAX_VALUE), operand.orElseThrow(), TileStorage.INT128, guard));
+        }
+        return operand;
+    }
+
+    /// Multiplies two decimals, of which at least one is long.
+    private Optional<Operation> compileLongDecimalProduct(Expression left, Expression right, DecimalType resultType, int guard)
+    {
+        DecimalType leftType = (DecimalType) left.type();
+        DecimalType rightType = (DecimalType) right.type();
+        int scale = leftType.getScale() + rightType.getScale();
+        if (resultType.getScale() > scale) {
+            return Optional.empty();
+        }
+        OptionalInt leftRegister = compileOperand(left, guard);
+        if (leftRegister.isEmpty()) {
+            return Optional.empty();
+        }
+        // The row-wise code evaluates the left operand first, so the operands stay in this order
+        int rightGuard = guardRightOperand(ANY_NULL, leftRegister.orElseThrow(), right, guard);
+        OptionalInt rightRegister = compileOperand(right, rightGuard);
+        if (rightRegister.isEmpty()) {
+            return Optional.empty();
+        }
+        Int128 limit = resultType.getScale() < scale ? Int128.MAX_VALUE : maxUnscaledValue(resultType);
+        TileKernel kernel = leftType.isShort() || rightType.isShort() ? new LongDecimalMultiplyShortKernel(limit, leftType.isShort()) : new LongDecimalMultiplyKernel(limit);
+        return Optional.of(scaleDown(new KernelOperation(kernel, leftRegister.orElseThrow(), rightRegister.orElseThrow(), guard, rightGuard), scale, resultType));
+    }
+
+    /// Rounds the long decimal result of an operation if its scale is larger than that of the result type.
+    private KernelOperation scaleDown(KernelOperation operation, int scale, DecimalType resultType)
+    {
+        if (resultType.getScale() == scale) {
+            return operation;
+        }
+        int register = addIntermediateStep(operation, TileStorage.INT128);
+        return new KernelOperation(new LongDecimalScaleDownKernel(scale - resultType.getScale(), maxUnscaledValue(resultType)), register, register, operation.guard(), operation.guard());
+    }
+
+    private static Int128 maxUnscaledValue(DecimalType type)
+    {
+        return Int128.valueOf(bigIntegerTenToNth(type.getPrecision()).subtract(BigInteger.ONE));
     }
 
     /// Three operands are evaluated as `COALESCE(COALESCE(a, b), c)`, and so on.
@@ -387,6 +483,12 @@ public final class TileProgramCompiler
 
     private Optional<Operation> compileCast(Cast cast, int guard)
     {
+        Type source = cast.expression().type();
+        if (cast.type() instanceof DecimalType target &&
+                (source.equals(BIGINT) || source instanceof DecimalType || (source.equals(INTEGER) && !target.isShort()))) {
+            return compileDecimalCast(cast.expression(), target, guard);
+        }
+
         Optional<TileKernel> kernel = castKernel(cast.expression().type(), cast.type());
         if (kernel.isEmpty()) {
             return Optional.empty();
@@ -403,14 +505,56 @@ public final class TileProgramCompiler
         return Optional.of(new KernelOperation(kernel, operand.orElseThrow(), operand.orElseThrow(), guard, guard));
     }
 
-    private static long storedValue(Constant constant)
+    private static Object storedValue(Constant constant)
     {
         return switch (constant.value()) {
-            case null -> 0;
-            case Boolean value -> value ? -1 : 0;
+            case null -> constant.type() instanceof DecimalType type && !type.isShort() ? Int128.ZERO : 0L;
+            case Boolean value -> value ? -1L : 0L;
             case Long value -> value;
+            case Int128 value -> value;
             default -> throw new IllegalArgumentException("Unsupported constant: " + constant);
         };
+    }
+
+    private Optional<Operation> compileDecimalCast(Expression expression, DecimalType target, int guard)
+    {
+        Type source = expression.type();
+        boolean isLongDecimalSource = source instanceof DecimalType decimalType && !decimalType.isShort();
+        int sourceScale = source instanceof DecimalType decimalType ? decimalType.getScale() : 0;
+        int scaleIncrease = target.getScale() - sourceScale;
+        if (!isLongDecimalSource && target.isShort() && scaleIncrease < 0) {
+            return Optional.empty();
+        }
+
+        OptionalInt operand = compileOperand(expression, guard);
+        if (operand.isEmpty()) {
+            return Optional.empty();
+        }
+        int register = operand.orElseThrow();
+        if (source.equals(INTEGER)) {
+            register = addIntermediateStep(new IntegerToBigintKernel(), register, TileStorage.LONG, guard);
+        }
+        if (!isLongDecimalSource && target.isShort()) {
+            return Optional.of(new KernelOperation(new LongScaleUpToShortDecimalKernel(scaleIncrease, target), register, register, guard, guard));
+        }
+
+        Int128 limit = maxUnscaledValue(target);
+        TileKernel kernel;
+        if (scaleIncrease >= 0) {
+            kernel = isLongDecimalSource ? new LongDecimalScaleUpKernel(scaleIncrease, limit) : new LongScaleUpToLongDecimalKernel(scaleIncrease, limit);
+        }
+        else {
+            if (!isLongDecimalSource) {
+                register = addIntermediateStep(new LongScaleUpToLongDecimalKernel(0, Int128.MAX_VALUE), register, TileStorage.INT128, guard);
+            }
+            kernel = new LongDecimalScaleDownKernel(-scaleIncrease, limit);
+        }
+
+        if (target.isShort()) {
+            register = addIntermediateStep(kernel, register, TileStorage.INT128, guard);
+            kernel = new LongDecimalToShortKernel();
+        }
+        return Optional.of(new KernelOperation(kernel, register, register, guard, guard));
     }
 
     /// Scales a constant operand of a short decimal sum once, instead of for every row. The scaled value fits in a long,
@@ -530,6 +674,13 @@ public final class TileProgramCompiler
         return register;
     }
 
+    private int constantRegister(TileStorage storage, Object storedValue, boolean isNull)
+    {
+        int register = registerCount++;
+        constants.add(new TileProgram.Constant(register, storage, storage.allocateFilled(TILE_SIZE, storedValue), isNull ? new long[wordsForBits(TILE_SIZE)] : null));
+        return register;
+    }
+
     private int scratchRegister(TileStorage storage)
     {
         for (Scratch free : freeScratch) {
@@ -541,6 +692,19 @@ public final class TileProgramCompiler
         int register = registerCount++;
         scratch.add(new Scratch(register, storage));
         return register;
+    }
+
+    /// Adds a step with one operand for an operation that needs several steps, and returns the register with its result.
+    private int addIntermediateStep(TileKernel kernel, int operand, TileStorage resultStorage, int guard)
+    {
+        return addIntermediateStep(new KernelOperation(kernel, operand, operand, guard, guard), resultStorage);
+    }
+
+    private int addIntermediateStep(Operation operation, TileStorage resultStorage)
+    {
+        int output = scratchRegister(resultStorage);
+        addStep(operation, output);
+        return output;
     }
 
     private void addStep(Operation operation, int output)

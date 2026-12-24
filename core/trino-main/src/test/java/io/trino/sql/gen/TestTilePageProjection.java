@@ -27,6 +27,8 @@ import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.Int128ArrayBlock;
+import io.trino.spi.block.Int128ArrayBlockEncoding;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockEncoding;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -35,6 +37,7 @@ import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.TilePageProjection;
@@ -50,14 +53,20 @@ import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigInteger;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
+import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 import java.util.function.IntToLongFunction;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
@@ -74,6 +83,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
@@ -85,6 +95,9 @@ import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
+import static java.math.BigInteger.ONE;
+import static java.math.BigInteger.TWO;
+import static java.math.BigInteger.ZERO;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -478,6 +491,48 @@ final class TestTilePageProjection
         }
     }
 
+    @Test
+    void testLongDecimalAddAndSubtract()
+    {
+        for (List<DecimalType> types : ImmutableList.of(
+                ImmutableList.of(createDecimalType(18, 2), createDecimalType(18, 2)),
+                ImmutableList.of(createDecimalType(18, 0), createDecimalType(18, 18)),
+                ImmutableList.of(createDecimalType(37, 2), createDecimalType(37, 2)),
+                ImmutableList.of(createDecimalType(18, 4), createDecimalType(30, 2)),
+                ImmutableList.of(createDecimalType(30, 2), createDecimalType(18, 4)),
+                ImmutableList.of(createDecimalType(25, 0), createDecimalType(25, 12)))) {
+            Reference left = new Reference(types.getFirst(), "left");
+            Reference right = new Reference(types.getLast(), "right");
+            assertAllPairs(TILES.operator(ADD, left, right), left, extremes(types.getFirst()), right, extremes(types.getLast()));
+            assertAllPairs(TILES.operator(SUBTRACT, left, right), left, extremes(types.getFirst()), right, extremes(types.getLast()));
+        }
+
+        // Constants with a smaller scale
+        Reference fraction = new Reference(createDecimalType(36, 4), "fraction");
+        Input fractions = decimalInput(fraction, position -> position % 7 == 3, extremes(createDecimalType(36, 4)));
+        assertEvaluatedInTiles(TILES.operator(ADD, fraction, new Constant(createDecimalType(3, 1), -995L)), fractions);
+        assertEvaluatedInTiles(TILES.operator(SUBTRACT, new Constant(createDecimalType(20, 0), Int128.valueOf(TWO.pow(64))), fraction), fractions);
+
+        // The largest precision has no room for a carry
+        DecimalType maxType = createDecimalType(38, 2);
+        Reference left = new Reference(maxType, "left");
+        Reference right = new Reference(maxType, "right");
+        BigInteger max = maxUnscaledValue(maxType);
+        Input extremes = decimalInput(left, position -> position % 7 == 3, extremes(maxType));
+        assertEvaluatedInTiles(TILES.operator(SUBTRACT, left, left), extremes);
+        assertEvaluatedInTiles(TILES.operator(ADD, left, new Constant(maxType, Int128.ZERO)), extremes);
+        assertEvaluatedInTiles(TILES.operator(SUBTRACT, new Constant(createDecimalType(1, 0), 0L), left), extremes);
+        assertAllPairs(TILES.operator(ADD, left, right), left, positiveAndNegative(max.subtract(ONE)), right, positiveAndNegative(ONE));
+        assertAllPairs(TILES.operator(SUBTRACT, left, right), left, positiveAndNegative(max.subtract(ONE)), right, positiveAndNegative(ONE));
+        for (BigInteger sign : positiveAndNegative(ONE)) {
+            // One more than the limit, and a sum that does not fit in 128 bits
+            for (BigInteger value : ImmutableList.of(sign, max.multiply(sign))) {
+                TILES.assertSameFailure(TILES.operator(ADD, left, right), decimalInput(left, max.multiply(sign)), decimalInput(right, value));
+                TILES.assertSameFailure(TILES.operator(SUBTRACT, left, right), decimalInput(left, max.multiply(sign)), decimalInput(right, value.negate()));
+            }
+        }
+    }
+
     /// Loading a column can be expensive, so a column that the row-wise code does not read must not be loaded.
     @Test
     void testUnusedColumnIsNotLoaded()
@@ -492,6 +547,17 @@ final class TestTilePageProjection
         assertProjection(sumOrFallback, withNulls, withNulls, withNulls, null);
         Block allNull = RunLengthEncodedBlock.create(INTEGER, null, POSITIONS);
         assertProjection(sumOrFallback, allNull, allNull, allNull, null);
+        // The left operand of a long decimal operation decides whether the right one is loaded, also when the left one is short
+        DecimalType shortType = createDecimalType(10, 0);
+        for (OperatorType operator : ImmutableList.of(ADD, SUBTRACT, MULTIPLY)) {
+            Expression operation = TILES.operator(operator, TILES.cast(B, shortType), TILES.cast(X, createDecimalType(20, 0)));
+            assertProjection(
+                    new Coalesce(TILES.cast(A, shortType), TILES.cast(operation, shortType)),
+                    block(shortType, POSITIONS, isNull, position -> position),
+                    withNulls,
+                    withNulls,
+                    null);
+        }
         // One row in the last tile needs both columns
         assertProjection(
                 sumOrFallback,
@@ -536,6 +602,212 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testLongDecimalSumWithSmallerScale()
+    {
+        // The right side is multiplied by 10, and the sum is divided by 10
+        Reference left = new Reference(createDecimalType(38, 3), "left");
+        Reference right = new Reference(createDecimalType(38, 2), "right");
+        Expression sum = TILES.operator(ADD, left, right);
+        Expression difference = TILES.operator(SUBTRACT, left, right);
+        assertThat(sum.type()).isEqualTo(createDecimalType(38, 2));
+        List<BigInteger> addends = positiveAndNegative(ZERO, ONE, TWO.pow(64), BigInteger.TEN.pow(36));
+        List<BigInteger> smallValues = roundingValues(30, 1);
+        assertAllPairs(sum, left, smallValues, right, addends);
+        assertAllPairs(difference, left, smallValues, right, addends);
+
+        // The sum has to fit in 128 bits, although the result is ten times smaller
+        BigInteger maxIntermediate = TWO.pow(127).subtract(ONE);
+        BigInteger maxRight = maxIntermediate.divide(BigInteger.TEN);
+        BigInteger maxLeft = maxIntermediate.mod(BigInteger.TEN);
+        for (BigInteger sign : positiveAndNegative(ONE)) {
+            Input addend = decimalInput(right, maxRight.multiply(sign));
+            assertEvaluatedInTiles(sum, decimalInput(left, maxLeft.multiply(sign)), addend);
+            TILES.assertSameFailure(sum, decimalInput(left, maxLeft.add(ONE).multiply(sign)), addend);
+            TILES.assertSameFailure(difference, decimalInput(left, maxLeft.add(ONE).multiply(sign).negate()), addend);
+            // These wrap to a value that is far from the limit
+            Input largest = decimalInput(left, maxUnscaledValue(createDecimalType(38, 3)).multiply(sign));
+            TILES.assertSameFailure(sum, largest, addend);
+            TILES.assertSameFailure(difference, largest, decimalInput(right, maxRight.multiply(sign).negate()));
+            TILES.assertSameFailure(sum, decimalInput(left, ZERO), decimalInput(right, maxRight.add(ONE).multiply(sign)));
+        }
+        // This constant cannot be scaled
+        TILES.assertGenerated(TILES.operator(ADD, left, new Constant(right.type(), Int128.valueOf(maxRight.add(ONE)))), decimalInput(left, ZERO));
+    }
+
+    @Test
+    void testLongDecimalMultiply()
+    {
+        for (List<DecimalType> types : ImmutableList.of(
+                ImmutableList.of(createDecimalType(18, 9), createDecimalType(20, 9)),
+                ImmutableList.of(createDecimalType(20, 9), createDecimalType(18, 9)),
+                ImmutableList.of(createDecimalType(30, 2), createDecimalType(8, 2)),
+                ImmutableList.of(createDecimalType(20, 2), createDecimalType(8, 2)),
+                ImmutableList.of(createDecimalType(19, 0), createDecimalType(19, 0)))) {
+            Reference left = new Reference(types.getFirst(), "left");
+            Reference right = new Reference(types.getLast(), "right");
+            assertAllPairs(TILES.operator(MULTIPLY, left, right), left, extremes(types.getFirst()), right, extremes(types.getLast()));
+        }
+
+        DecimalType maxType = createDecimalType(38, 0);
+        Reference left = new Reference(maxType, "left");
+        for (DecimalType type : ImmutableList.of(createDecimalType(1, 0), maxType)) {
+            Reference right = new Reference(type, "right");
+            Expression product = TILES.operator(MULTIPLY, left, right);
+            assertAllPairs(product, left, extremes(maxType), right, positiveAndNegative(ZERO, ONE));
+            BigInteger half = BigInteger.TEN.pow(38).shiftRight(1);
+            assertAllPairs(product, left, positiveAndNegative(half.subtract(ONE)), right, positiveAndNegative(TWO));
+            for (BigInteger sign : positiveAndNegative(ONE)) {
+                TILES.assertSameFailure(product, decimalInput(left, NO_NULLS, position -> position == 2100 ? half.multiply(sign) : ONE), decimalInput(right, TWO));
+                TILES.assertSameFailure(product, decimalInput(left, maxUnscaledValue(maxType)), decimalInput(right, sign.multiply(BigInteger.valueOf(9))));
+            }
+        }
+        // The low 128 bits of these products are zero
+        Reference right = new Reference(maxType, "right");
+        for (int bits : new int[] {4, 63, 64, 65, 124}) {
+            TILES.assertSameFailure(TILES.operator(MULTIPLY, left, right), decimalInput(left, TWO.pow(bits)), decimalInput(right, TWO.pow(128 - bits)));
+        }
+        Reference shortRight = new Reference(createDecimalType(18, 0), "shortRight");
+        TILES.assertSameFailure(TILES.operator(MULTIPLY, left, shortRight), decimalInput(left, TWO.pow(124)), decimalInput(shortRight, TWO.pow(4)));
+
+        // price * (1 - discount) * (1 + tax)
+        DecimalType priceType = createDecimalType(12, 2);
+        Reference price = new Reference(priceType, "price");
+        Reference discount = new Reference(priceType, "discount");
+        Reference tax = new Reference(priceType, "tax");
+        Constant one = new Constant(createDecimalType(10, 0), 1L);
+        assertEvaluatedInTiles(
+                TILES.operator(
+                        MULTIPLY,
+                        TILES.operator(MULTIPLY, price, TILES.operator(SUBTRACT, one, discount)),
+                        TILES.operator(ADD, one, tax)),
+                decimalInput(price, position -> position % 7 == 3),
+                decimalInput(discount, position -> position % 11 == 5),
+                decimalInput(tax, position -> position % 13 == 6));
+    }
+
+    @Test
+    void testLongDecimalProductWithSmallerScale()
+    {
+        Reference left = new Reference(createDecimalType(38, 2), "left");
+        for (DecimalType type : ImmutableList.of(createDecimalType(17, 6), createDecimalType(38, 6))) {
+            Reference right = new Reference(type, "right");
+            Expression product = TILES.operator(MULTIPLY, left, right);
+            assertThat(product.type()).isEqualTo(createDecimalType(38, 6));
+            assertAllPairs(product, left, roundingValues(38, 2), right, positiveAndNegative(ONE));
+
+            // The product has to fit in 128 bits, although the result is a hundred times smaller
+            BigInteger maxValue = TWO.pow(127).subtract(ONE).divide(BigInteger.TEN);
+            assertAllPairs(product, left, positiveAndNegative(maxValue), right, positiveAndNegative(BigInteger.TEN));
+            for (BigInteger sign : positiveAndNegative(ONE)) {
+                TILES.assertSameFailure(product, decimalInput(left, maxValue.add(ONE).multiply(sign)), decimalInput(right, BigInteger.TEN));
+            }
+        }
+        Input values = decimalInput(left, position -> position % 7 == 3, roundingValues(30, 2));
+        assertEvaluatedInTiles(TILES.operator(MULTIPLY, left, new Constant(createDecimalType(17, 6), 1L)), values);
+        assertEvaluatedInTiles(TILES.operator(MULTIPLY, new Constant(createDecimalType(38, 6), Int128.valueOf(-950_001)), left), values);
+    }
+
+    @Test
+    void testCastToLongDecimal()
+    {
+        Input integers = input(A, position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> Integer.MIN_VALUE;
+            case 1 -> Integer.MAX_VALUE;
+            default -> position - 1000;
+        });
+        assertEvaluatedInTiles(TILES.cast(A, createDecimalType(19, 9)), integers);
+        assertEvaluatedInTiles(TILES.cast(A, createDecimalType(38, 28)), integers);
+        TILES.assertSameFailure(TILES.cast(A, createDecimalType(38, 29)), integers);
+
+        Reference bigint = new Reference(BIGINT, "bigint");
+        Input bigints = input(bigint, position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> Long.MIN_VALUE;
+            case 1 -> Long.MAX_VALUE;
+            default -> position - 1000;
+        });
+        for (int scale : new int[] {0, 18, 19}) {
+            assertEvaluatedInTiles(TILES.cast(bigint, createDecimalType(38, scale)), bigints);
+        }
+        TILES.assertSameFailure(TILES.cast(bigint, createDecimalType(38, 20)), bigints);
+        // The magnitude of the smallest value does not fit in a signed number
+        Reference whole = new Reference(createDecimalType(38, 0), "whole");
+        TILES.assertSameFailure(TILES.cast(bigint, createDecimalType(38, 20)), input(bigint, NO_NULLS, _ -> Long.MIN_VALUE));
+        TILES.assertSameFailure(TILES.cast(whole, createDecimalType(38, 20)), decimalInput(whole, TWO.pow(63).negate()));
+
+        // Without a scale change, with a larger scale, and with a smaller scale
+        assertCast(createDecimalType(18, 2), createDecimalType(19, 2));
+        assertCast(createDecimalType(18, 2), createDecimalType(38, 22));
+        assertCast(createDecimalType(18, 18), createDecimalType(19, 0));
+        assertCast(createDecimalType(28, 2), createDecimalType(38, 12));
+        assertCast(createDecimalType(19, 0), createDecimalType(38, 19));
+        assertCastLimit(createDecimalType(18, 2), createDecimalType(19, 4), BigInteger.TEN.pow(17));
+        assertCastLimit(createDecimalType(38, 2), createDecimalType(37, 2), BigInteger.TEN.pow(37));
+        assertCastLimit(createDecimalType(38, 2), createDecimalType(38, 4), BigInteger.TEN.pow(36));
+        assertCastLimit(createDecimalType(38, 0), createDecimalType(38, 20), BigInteger.TEN.pow(18));
+        assertCastLimit(createDecimalType(38, 0), createDecimalType(38, 32), BigInteger.TEN.pow(6));
+        // Only zero fits
+        assertCastLimit(BIGINT, createDecimalType(19, 19), ONE);
+        assertCastLimit(createDecimalType(38, 0), createDecimalType(38, 38), ONE);
+
+        for (int scale : new int[] {1, 9, 18, 19, 20, 29, 37, 38}) {
+            assertCast(createDecimalType(38, scale), createDecimalType(38, 0));
+        }
+        // Rounding up adds a digit
+        assertCastLimit(createDecimalType(38, 1), createDecimalType(37, 0), BigInteger.TEN.pow(38).subtract(BigInteger.valueOf(5)));
+    }
+
+    @Test
+    void testCastToShortDecimal()
+    {
+        Reference bigint = new Reference(BIGINT, "bigint");
+        assertCastLimit(BIGINT, createDecimalType(18, 2), BigInteger.TEN.pow(16));
+        TILES.assertSameFailure(TILES.cast(bigint, createDecimalType(18, 0)), input(bigint, NO_NULLS, _ -> Long.MIN_VALUE));
+
+        assertCast(createDecimalType(7, 2), createDecimalType(18, 13));
+        assertCastLimit(createDecimalType(18, 2), createDecimalType(16, 2), BigInteger.TEN.pow(16));
+        assertCastLimit(createDecimalType(18, 0), createDecimalType(18, 9), BigInteger.TEN.pow(9));
+        // The product wraps to a value that fits the precision
+        Reference wide = new Reference(createDecimalType(18, 0), "wide");
+        TILES.assertSameFailure(TILES.cast(wide, createDecimalType(18, 9)), input(wide, NO_NULLS, _ -> 18_446_744_074L));
+
+        assertCastLimit(createDecimalType(38, 2), createDecimalType(18, 2), BigInteger.TEN.pow(18));
+        assertCastLimit(createDecimalType(20, 2), createDecimalType(18, 4), BigInteger.TEN.pow(16));
+        assertCast(createDecimalType(38, 21), createDecimalType(18, 0));
+        assertCast(createDecimalType(38, 38), createDecimalType(1, 0));
+        // 999.995 rounds to 1000.00, and 9.5 rounds to 10
+        assertCastLimit(createDecimalType(20, 3), createDecimalType(5, 2), BigInteger.valueOf(999_995));
+        assertCastLimit(createDecimalType(38, 37), createDecimalType(1, 0), BigInteger.TEN.pow(36).multiply(BigInteger.valueOf(95)));
+        // The low half would fit
+        Reference tooLarge = new Reference(createDecimalType(38, 0), "tooLarge");
+        TILES.assertSameFailure(TILES.cast(tooLarge, createDecimalType(18, 0)), decimalInput(tooLarge, TWO.pow(64)));
+    }
+
+    @Test
+    void testRandomLongDecimals()
+    {
+        Random random = new Random(42);
+        for (int scale : new int[] {1, 7, 18, 19, 24, 38}) {
+            Reference value = new Reference(createDecimalType(38, scale), "value");
+            assertEvaluatedInTiles(TILES.cast(value, createDecimalType(38, 0)), randomInput(value, random, 126));
+        }
+
+        // The scale of a product is reduced by 0, 2, and 34 digits
+        for (List<DecimalType> types : ImmutableList.of(
+                ImmutableList.of(createDecimalType(38, 2), createDecimalType(38, 3)),
+                ImmutableList.of(createDecimalType(38, 2), createDecimalType(38, 6)),
+                ImmutableList.of(createDecimalType(38, 20), createDecimalType(38, 20)),
+                ImmutableList.of(createDecimalType(38, 2), createDecimalType(18, 3)),
+                ImmutableList.of(createDecimalType(38, 2), createDecimalType(18, 6)))) {
+            Reference left = new Reference(types.getFirst(), "left");
+            Reference right = new Reference(types.getLast(), "right");
+            for (int leftBits : new int[] {30, 67, 110}) {
+                int rightBits = Math.min(125 - leftBits, types.getLast().isShort() ? 59 : 126);
+                assertEvaluatedInTiles(TILES.operator(MULTIPLY, left, right), randomInput(left, random, leftBits), randomInput(right, random, rightBits));
+            }
+        }
+    }
+
+    @Test
     void testInputEncodings()
     {
         // The assertions encode the first input, and the second input does not start at the first position of its arrays
@@ -549,6 +821,21 @@ final class TestTilePageProjection
                 IntStream.range(0, POSITIONS).map(position -> position % 50).toArray())));
         TILES.assertEquivalent(sum, a, new Input("b", INTEGER, dictionaryOverRegion(INTEGER, values)));
         TILES.assertEquivalent(sum, a, new Input("b", INTEGER, RunLengthEncodedBlock.create(INTEGER, null, POSITIONS)));
+
+        // Every value of a long decimal has two elements in its array
+        DecimalType type = createDecimalType(37, 2);
+        Reference left = new Reference(type, "left");
+        Reference right = new Reference(type, "right");
+        Expression difference = TILES.operator(SUBTRACT, left, right);
+        Input leftInput = decimalInput(left, position -> position % 7 == 3, position -> TWO.pow(100).add(BigInteger.valueOf(position)));
+        Block decimals = decimalInput(right, position -> position % 11 == 5, position -> TWO.pow(64).multiply(BigInteger.valueOf(position)).subtract(ONE)).block();
+        assertEvaluatedInTiles(difference, leftInput, new Input("right", type, region(type, decimals)));
+        assertEvaluatedInTiles(difference, leftInput, new Input("right", type, DictionaryBlock.create(
+                POSITIONS,
+                decimals.getRegion(100, 50),
+                IntStream.range(0, POSITIONS).map(position -> position % 50).toArray())));
+        assertEvaluatedInTiles(difference, leftInput, new Input("right", type, dictionaryOverRegion(type, decimals)));
+        assertEvaluatedInTiles(difference, leftInput, new Input("right", type, RunLengthEncodedBlock.create(type, null, POSITIONS)));
     }
 
     @Test
@@ -727,11 +1014,8 @@ final class TestTilePageProjection
         TILES.assertGenerated(new Coalesce(product, product), decimalInput(max, NO_NULLS));
         TILES.assertGenerated(caseWhen(TILES.operator(LESS_THAN, max, max), product, new Constant(product.type(), null)), decimalInput(max, NO_NULLS));
         TILES.assertGenerated(TILES.operator(EQUAL, product, product), decimalInput(max, NO_NULLS));
-        // Tiles cannot load a long decimal, not even to read its nulls
-        Reference longDecimal = new Reference(product.type(), "longDecimal");
-        TILES.assertGenerated(
-                caseWhen(new IsNull(longDecimal), integer(1), integer(0)),
-                new Input("longDecimal", longDecimal.type(), RunLengthEncodedBlock.create(longDecimal.type(), null, POSITIONS)));
+        // Reducing the scale of a short decimal
+        TILES.assertGenerated(TILES.cast(left, right.type()), decimalInput(left, NO_NULLS));
     }
 
     /// Both limits count every level of the expression.
@@ -841,6 +1125,48 @@ final class TestTilePageProjection
                 maxIfUnneeded);
     }
 
+    /// The null rows of a long decimal column can have bits that are not a decimal.
+    @Test
+    void testArbitraryLongDecimalsUnderNulls()
+    {
+        DecimalType type = createDecimalType(38, 20);
+        Reference value = new Reference(type, "value");
+        int positionCount = POSITIONS / 2;
+        // The encoding stores the values without the nulls, and the reader leaves the value of row 2n under the null at row n.
+        // Rows after the position count only provide such values.
+        Block block = decimalInput(value, position -> position % 2 == 1, position -> {
+            if (position < positionCount) {
+                return BigInteger.valueOf(position);
+            }
+            return position % 8 == 2 ? Int128.MIN_VALUE.toBigInteger() : ONE.negate();
+        }).block();
+        Int128ArrayBlockEncoding encoding = new Int128ArrayBlockEncoding();
+        DynamicSliceOutput output = new DynamicSliceOutput(0);
+        encoding.writeBlock(TESTING_BLOCK_ENCODING_SERDE, output, block);
+        Int128ArrayBlock exchanged = encoding.readBlock(TESTING_BLOCK_ENCODING_SERDE, output.slice().getInput());
+        for (int position : new int[] {1001, 1003}) {
+            assertThat(exchanged.isNull(position)).isTrue();
+        }
+        assertThat(Arrays.copyOfRange(exchanged.getRawValues(), 2 * 1001, 2 * 1002)).containsExactly(Long.MIN_VALUE, 0);
+        assertThat(Arrays.copyOfRange(exchanged.getRawValues(), 2 * 1003, 2 * 1004)).containsExactly(-1, -1);
+
+        Input input = new Input("value", type, exchanged.getRegion(0, positionCount));
+        assertEvaluatedInTiles(TILES.cast(value, createDecimalType(38, 0)), input);
+        assertEvaluatedInTiles(TILES.cast(value, createDecimalType(38, 19)), input);
+        assertEvaluatedInTiles(TILES.operator(ADD, value, value), input);
+        assertEvaluatedInTiles(TILES.operator(MULTIPLY, value, value), input);
+
+        // The other operand has different nulls, and one or two elements for each value
+        for (DecimalType otherType : ImmutableList.of(createDecimalType(5, 0), createDecimalType(38, 20))) {
+            Reference other = new Reference(otherType, "other");
+            Input otherInput = new Input("other", otherType, decimalInput(other, position -> position % 7 == 3, position -> BigInteger.valueOf(3L * position - 5000)).block().getRegion(0, positionCount));
+            for (OperatorType operator : ImmutableList.of(SUBTRACT, MULTIPLY)) {
+                assertEvaluatedInTiles(TILES.operator(operator, value, other), input, otherInput);
+                assertEvaluatedInTiles(TILES.operator(operator, other, value), otherInput, input);
+            }
+        }
+    }
+
     public static final class DecimalFunction
     {
         private DecimalFunction() {}
@@ -899,6 +1225,90 @@ final class TestTilePageProjection
         return new Case(ImmutableList.of(new WhenClause(condition, result)), defaultValue);
     }
 
+    /// Tiles also return the correct result if they report a row that did not fail, because the generated projection then
+    /// evaluates the page again. This fails instead of doing that.
+    private static void assertEvaluatedInTiles(Expression expression, Input... inputs)
+    {
+        TILES.assertEquivalent(expression, inputs);
+
+        ImmutableMap.Builder<Symbol, Integer> layout = ImmutableMap.builder();
+        for (int channel = 0; channel < inputs.length; channel++) {
+            layout.put(new Symbol(inputs[channel].type(), inputs[channel].name()), channel);
+        }
+        new TilePageProjection(
+                expression,
+                compileTileProgram(expression, layout.buildOrThrow()).orElseThrow(),
+                new InputChannels(IntStream.range(0, inputs.length).toArray()),
+                () -> {
+                    throw new AssertionError("Unexpected replay: " + expression);
+                })
+                .project(SESSION, SourcePage.create(new Page(Stream.of(inputs).map(Input::block).toArray(Block[]::new))), SelectedPositions.positionsRange(0, inputs[0].block().getPositionCount()));
+    }
+
+    private static void assertAllPairs(Expression expression, Reference left, List<BigInteger> leftValues, Reference right, List<BigInteger> rightValues)
+    {
+        assertEvaluatedInTiles(
+                expression,
+                decimalInput(left, position -> position % 7 == 3, leftValues),
+                decimalInput(right, position -> position % 11 == 5, position -> rightValues.get(position / leftValues.size() % rightValues.size())));
+    }
+
+    private static void assertCast(DecimalType source, DecimalType target)
+    {
+        Reference value = new Reference(source, "value");
+        assertEvaluatedInTiles(TILES.cast(value, target), decimalInput(value, position -> position % 7 == 3, extremes(source)));
+        if (source.getScale() > target.getScale()) {
+            List<BigInteger> values = roundingValues(source.getPrecision(), source.getScale() - target.getScale());
+            assertEvaluatedInTiles(TILES.cast(value, target), decimalInput(value, position -> position % 7 == 3, values));
+        }
+    }
+
+    /// Asserts that this is the smallest magnitude for which the cast fails.
+    private static void assertCastLimit(Type source, DecimalType target, BigInteger firstFailure)
+    {
+        Reference value = new Reference(source, "value");
+        Expression cast = TILES.cast(value, target);
+        assertEvaluatedInTiles(cast, decimalInput(value, position -> position % 7 == 3, positiveAndNegative(firstFailure.subtract(ONE))));
+        for (BigInteger failure : positiveAndNegative(firstFailure)) {
+            TILES.assertSameFailure(cast, decimalInput(value, NO_NULLS, position -> position == 2100 ? failure : ZERO));
+        }
+    }
+
+    private static List<BigInteger> positiveAndNegative(BigInteger... values)
+    {
+        return Stream.of(values)
+                .flatMap(value -> Stream.of(value, value.negate()))
+                .collect(toImmutableList());
+    }
+
+    /// Values at the limit of the type, and values around the limits of signed and unsigned 64-bit numbers.
+    private static List<BigInteger> extremes(DecimalType type)
+    {
+        BigInteger max = maxUnscaledValue(type);
+        return positiveAndNegative(Stream.of(ZERO, ONE, TWO.pow(63).subtract(ONE), TWO.pow(63), TWO.pow(63).add(ONE), TWO.pow(64).subtract(ONE), TWO.pow(64), max)
+                .filter(value -> value.compareTo(max) <= 0)
+                .toArray(BigInteger[]::new));
+    }
+
+    /// Values just below, at, and just above half of the last digit that is left after the scale is reduced.
+    private static List<BigInteger> roundingValues(int precision, int removedDigits)
+    {
+        BigInteger unit = bigIntegerTenToNth(removedDigits);
+        BigInteger half = unit.shiftRight(1);
+        BigInteger maxQuotient = bigIntegerTenToNth(precision - removedDigits).subtract(ONE);
+        // The largest low half carries into the high half when it is rounded up
+        return positiveAndNegative(Stream.of(ZERO, ONE, TWO.pow(64).subtract(ONE), maxQuotient)
+                .filter(quotient -> quotient.compareTo(maxQuotient) <= 0)
+                .map(unit::multiply)
+                .flatMap(value -> Stream.of(ZERO, half.subtract(ONE), half, half.add(ONE), unit.subtract(ONE)).map(value::add))
+                .toArray(BigInteger[]::new));
+    }
+
+    private static BigInteger maxUnscaledValue(DecimalType type)
+    {
+        return bigIntegerTenToNth(type.getPrecision()).subtract(ONE);
+    }
+
     private static Constant integer(int value)
     {
         return new Constant(INTEGER, (long) value);
@@ -929,6 +1339,44 @@ final class TestTilePageProjection
             case 1 -> -maxValue;
             default -> position - 1000;
         });
+    }
+
+    private static Input decimalInput(Reference reference, BigInteger value)
+    {
+        return decimalInput(reference, NO_NULLS, _ -> value);
+    }
+
+    private static Input decimalInput(Reference reference, IntPredicate isNull, List<BigInteger> values)
+    {
+        return decimalInput(reference, isNull, position -> values.get(position % values.size()));
+    }
+
+    /// The number of bits varies, so values of every size are equally likely.
+    private static Input randomInput(Reference reference, Random random, int maxBits)
+    {
+        return decimalInput(reference, NO_NULLS, _ -> {
+            BigInteger magnitude = new BigInteger(random.nextInt(maxBits + 1), random);
+            return random.nextBoolean() ? magnitude : magnitude.negate();
+        });
+    }
+
+    /// @param value the unscaled value of a short or long decimal, or a `bigint`
+    private static Input decimalInput(Reference reference, IntPredicate isNull, IntFunction<BigInteger> value)
+    {
+        Type type = reference.type();
+        if (type.getJavaType() == long.class) {
+            return input(reference, isNull, position -> value.apply(position).longValueExact());
+        }
+        BlockBuilder builder = type.createBlockBuilder(null, POSITIONS);
+        for (int position = 0; position < POSITIONS; position++) {
+            if (isNull.test(position)) {
+                builder.appendNull();
+            }
+            else {
+                type.writeObject(builder, Int128.valueOf(value.apply(position)));
+            }
+        }
+        return new Input(reference.name(), type, builder.build());
     }
 
     private static Block block(Type type, int positionCount, IntPredicate isNull, IntToLongFunction value)

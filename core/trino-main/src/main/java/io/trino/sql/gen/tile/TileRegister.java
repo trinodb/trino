@@ -30,6 +30,7 @@ final class TileRegister
     private long[] validity;
     private int validityOffset;
 
+    /// The layout of the values, which the type of the array does not tell.
     public TileStorage storage()
     {
         return storage;

@@ -17,6 +17,7 @@ import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -89,7 +90,7 @@ interface TileLoader
                 };
             }
             case ValueBlock _ -> (start, _) -> {
-                register.setValues(source.storage(), source.values(), source.offset() + offset + start);
+                register.setValues(source.storage(), source.values(), (source.offset() + offset + start) * source.storage().elementsPerValue());
                 register.setValidity(source.validity(), source.offset() + offset + start);
             };
         };
@@ -101,6 +102,7 @@ interface TileLoader
             case IntArrayBlock ints -> new RawValues(TileStorage.INT, ints.getRawValues(), ints.getRawValuesOffset(), ints.getRawValueIsValid());
             case LongArrayBlock longs -> new RawValues(TileStorage.LONG, longs.getRawValues(), longs.getRawValuesOffset(), longs.getRawValueIsValid());
             case BitArrayBlock booleans -> new RawValues(TileStorage.BOOLEAN, booleans.getRawValues(), booleans.getRawValuesOffset(), booleans.getRawValueIsValid());
+            case Int128ArrayBlock int128s -> new RawValues(TileStorage.INT128, int128s.getRawValues(), int128s.getRawOffset(), int128s.getRawValueIsValid());
             default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
         };
     }
@@ -135,6 +137,15 @@ interface TileLoader
         }
     }
 
+    private static void gatherInt128s(long[] values, int valuesOffset, int[] positions, int positionsOffset, long[] output, int length)
+    {
+        for (int row = 0; row < length; row++) {
+            int index = 2 * (valuesOffset + positions[positionsOffset + row]);
+            output[2 * row] = values[index];
+            output[2 * row + 1] = values[index + 1];
+        }
+    }
+
     /// Builds each word before it is stored, and does not branch on the data, because nulls are often unpredictable.
     private static void gatherValidity(long[] validity, int validityOffset, int[] positions, int positionsOffset, long[] output, int length)
     {
@@ -149,6 +160,7 @@ interface TileLoader
         }
     }
 
+    /// @param offset the first position, which is not the index of its first element if a value has two
     record RawValues(TileStorage storage, Object values, int offset, @Nullable long[] validity) {}
 
     final class Gatherer
@@ -180,7 +192,7 @@ interface TileLoader
                 case INT -> gatherInts((int[]) source.values(), source.offset(), positions, positionsOffset, (int[]) values, length);
                 case LONG -> gatherLongs((long[]) source.values(), source.offset(), positions, positionsOffset, (long[]) values, length);
                 case BOOLEAN -> gatherBooleans((long[]) source.values(), source.offset(), positions, positionsOffset, (int[]) values, length);
-                case INT128 -> throw new UnsupportedOperationException();
+                case INT128 -> gatherInt128s((long[]) source.values(), source.offset(), positions, positionsOffset, (long[]) values, length);
             }
             if (validity != null) {
                 gatherValidity(source.validity(), source.offset(), positions, positionsOffset, validity, length);
