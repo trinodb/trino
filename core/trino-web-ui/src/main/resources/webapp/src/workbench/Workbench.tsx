@@ -35,6 +35,7 @@ import BookmarkBorderIcon from '@mui/icons-material/BookmarkBorder'
 import BrightnessAutoOutlinedIcon from '@mui/icons-material/BrightnessAutoOutlined'
 import DarkModeOutlinedIcon from '@mui/icons-material/DarkModeOutlined'
 import HistoryIcon from '@mui/icons-material/History'
+import TableChartOutlinedIcon from '@mui/icons-material/TableChartOutlined'
 import LightModeOutlinedIcon from '@mui/icons-material/LightModeOutlined'
 import LogoutIcon from '@mui/icons-material/Logout'
 import SettingsOutlinedIcon from '@mui/icons-material/SettingsOutlined'
@@ -48,7 +49,14 @@ import { metadataCache } from './metadataCache'
 import { History, SavedQueries } from './QueryLists'
 import { QueryArea } from './QueryArea'
 import { Splitter } from './Splitter'
-import { cancelAllRuns, DEFAULT_PREFERENCES, executeStatement, Preferences, useWorkbenchStore } from './store'
+import {
+    cancelAllRuns,
+    DEFAULT_PREFERENCES,
+    executeStatement,
+    openEditor,
+    Preferences,
+    useWorkbenchStore,
+} from './store'
 
 const MIN_SIDEBAR_WIDTH = 200
 const MAX_SIDEBAR_WIDTH = 640
@@ -195,6 +203,7 @@ const THEMES = [
 
 const PANELS = [
     ['explorer', 'Data explorer', <StorageIcon fontSize="small" key="explorer" />],
+    ['recent', 'Recent tables', <TableChartOutlinedIcon fontSize="small" key="recent" />],
     ['saved', 'Saved queries', <BookmarkBorderIcon fontSize="small" key="saved" />],
     ['history', 'Query history', <HistoryIcon fontSize="small" key="history" />],
 ] as const
@@ -365,8 +374,19 @@ export const Workbench = () => {
                     >
                         {PANELS.find(([value]) => value === sidebar)![1].toUpperCase()}
                     </Typography>
-                    <Box sx={{ display: sidebar === 'explorer' ? 'block' : 'none', flex: 1, minHeight: 0 }}>
-                        <Explorer onOpenQuery={openQuery} />
+                    <Box
+                        sx={{
+                            display: sidebar === 'explorer' || sidebar === 'recent' ? 'block' : 'none',
+                            flex: 1,
+                            minHeight: 0,
+                        }}
+                    >
+                        <Explorer
+                            onOpenQuery={openQuery}
+                            onAppendQuery={(name, sql) => openEditor.append?.(sql) || openQuery(name, sql, true)}
+                            recentOnly={sidebar === 'recent'}
+                            onShowTree={() => setSidebar('explorer')}
+                        />
                     </Box>
                     {sidebar === 'saved' && (
                         <SavedQueries items={saved} onRun={(name, sql) => openQuery(name, sql, true)} />

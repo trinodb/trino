@@ -45,6 +45,11 @@ import { useViewport } from './virtual'
 
 interface ExplorerProps {
     onOpenQuery: (name: string, sql: string, run: boolean) => void
+    // adds the statement on a new line of the open tab and runs it
+    onAppendQuery: (name: string, sql: string) => void
+    // shows the recently used tables in place of the catalog tree
+    recentOnly: boolean
+    onShowTree: () => void
 }
 
 type Access = 'queryable' | 'refused' | 'unknown'
@@ -93,7 +98,7 @@ interface MenuState {
  * Catalog → schema → table → column tree. Each level is fetched only when its parent is
  * expanded, with the statements any Trino client would use, so it works with every connector.
  */
-export const Explorer = ({ onOpenQuery }: ExplorerProps) => {
+export const Explorer = ({ onOpenQuery, onAppendQuery, recentOnly, onShowTree }: ExplorerProps) => {
     const { showSnackbar } = useSnackbar()
     const checkTableAccess = useWorkbenchStore((state) => state.preferences.checkTableAccess)
     const favorites = useWorkbenchStore((state) => state.favorites)
@@ -171,6 +176,7 @@ export const Explorer = ({ onOpenQuery }: ExplorerProps) => {
 
     // expands the ancestors of a table and scrolls to it once it is listed
     const revealTable = (path: string[]) => {
+        onShowTree()
         setSearch('')
         expand(path.slice(0, 1))
         expand(path.slice(0, 2))
@@ -237,7 +243,7 @@ export const Explorer = ({ onOpenQuery }: ExplorerProps) => {
             action()
         }
         return [
-            ['Preview data', used(() => onOpenQuery(table, `SELECT * FROM ${name} LIMIT 100`, true))],
+            ['Preview data', used(() => onAppendQuery(table, `SELECT * FROM ${name} LIMIT 100`))],
             ['Describe table', used(() => onOpenQuery(`${table} columns`, `DESCRIBE ${name}`, true))],
             [
                 'Show DDL',
@@ -313,25 +319,32 @@ export const Explorer = ({ onOpenQuery }: ExplorerProps) => {
         setMenu({ path: row.path, type: row.type, anchor: { left: event.clientX, top: event.clientY } })
     }
 
-    const shortcuts = (title: string, icon: ReactNode, paths: string[][]) =>
+    // with a title the list is a section above the tree, without one it fills the panel
+    const shortcuts = (icon: ReactNode, paths: string[][], title?: string) =>
         paths.length > 0 && (
             <Box
-                sx={{
-                    borderBottom: 1,
-                    borderColor: 'divider',
-                    py: 0.5,
-                    flexShrink: 0,
-                    maxHeight: 132,
-                    overflow: 'auto',
-                }}
+                sx={
+                    title
+                        ? {
+                              borderBottom: 1,
+                              borderColor: 'divider',
+                              py: 0.5,
+                              flexShrink: 0,
+                              maxHeight: 132,
+                              overflow: 'auto',
+                          }
+                        : { flex: 1, minHeight: 0, overflow: 'auto' }
+                }
             >
-                <Typography
-                    variant="caption"
-                    color="text.secondary"
-                    sx={{ px: 1, fontWeight: 600, letterSpacing: 0.4 }}
-                >
-                    {title.toUpperCase()}
-                </Typography>
+                {title && (
+                    <Typography
+                        variant="caption"
+                        color="text.secondary"
+                        sx={{ px: 1, fontWeight: 600, letterSpacing: 0.4 }}
+                    >
+                        {title.toUpperCase()}
+                    </Typography>
+                )}
                 {paths.map((path) => (
                     <Stack
                         key={keyOf(path)}
@@ -370,140 +383,160 @@ export const Explorer = ({ onOpenQuery }: ExplorerProps) => {
 
     return (
         <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
-            <Stack direction="row" spacing={0.5} sx={{ px: 1, py: 0.5, alignItems: 'center', flexShrink: 0 }}>
-                <TextField
-                    size="small"
-                    fullWidth
-                    variant="standard"
-                    placeholder="Search loaded objects"
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                    slotProps={{
-                        htmlInput: { 'aria-label': 'Search data explorer' },
-                        input: {
-                            startAdornment: (
-                                <InputAdornment position="start">
-                                    <SearchIcon sx={{ fontSize: 16 }} />
-                                </InputAdornment>
-                            ),
-                        },
-                    }}
-                />
-                <Tooltip title="Refresh all metadata">
-                    <IconButton size="small" aria-label="Refresh all metadata" onClick={() => refresh([])}>
-                        <RefreshIcon sx={{ fontSize: 18 }} />
-                    </IconButton>
-                </Tooltip>
-            </Stack>
-            {shortcuts('Favorites', <StarIcon sx={{ fontSize: 14, color: 'warning.main' }} />, favorites)}
-            {shortcuts('Recent', <HistoryIcon sx={{ fontSize: 14, color: 'text.secondary' }} />, recents)}
-            <Box
-                ref={viewport.ref}
-                role="tree"
-                aria-label="Catalogs"
-                onScroll={viewport.onScroll}
-                sx={{ flex: 1, minHeight: 0, overflow: 'auto' }}
-            >
-                <Box sx={{ position: 'relative', height: rows.length * ROW_HEIGHT }}>
-                    {rows.slice(first, last).map((row, offset) => {
-                        const position = {
-                            position: 'absolute',
-                            top: (first + offset) * ROW_HEIGHT,
-                            height: ROW_HEIGHT,
-                            left: 0,
-                            right: 0,
-                        }
-                        const indent = 6 + row.depth * 14
-                        if (row.message !== undefined) {
-                            return (
-                                <Typography
-                                    key={row.key}
-                                    noWrap
-                                    variant="caption"
-                                    title={row.message}
-                                    color={row.error ? 'error' : 'text.secondary'}
-                                    sx={{ ...position, pl: `${indent + 20}px`, pr: 1, lineHeight: `${ROW_HEIGHT}px` }}
-                                >
-                                    {row.message}
-                                </Typography>
-                            )
-                        }
-                        const leaf = row.path.length === LEVELS.length
-                        return (
-                            <Stack
-                                key={row.key}
-                                direction="row"
-                                spacing={0.5}
-                                role="treeitem"
-                                aria-expanded={leaf ? undefined : row.expanded}
-                                aria-level={row.depth + 1}
-                                tabIndex={0}
-                                title={row.type ? `${row.name} · ${row.type.toLowerCase()}` : row.name}
-                                onClick={() => !leaf && toggle(row)}
-                                onDoubleClick={() => row.path.length === 3 && tableActions(row.path, row.type)[0][1]()}
-                                onContextMenu={(event) => openMenu(event, row)}
-                                onKeyDown={(event) => {
-                                    if (event.key === 'Enter' && !leaf) toggle(row)
-                                    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
-                                        const box = event.currentTarget.getBoundingClientRect()
-                                        event.preventDefault()
-                                        setMenu({
-                                            path: row.path,
-                                            type: row.type,
-                                            anchor: { left: box.left + 40, top: box.bottom },
-                                        })
-                                    }
-                                }}
-                                sx={{
-                                    ...position,
-                                    pl: `${indent}px`,
-                                    pr: 0.5,
-                                    alignItems: 'center',
-                                    cursor: leaf ? 'default' : 'pointer',
-                                    '&:hover, &:focus-visible': { bgcolor: 'action.hover', outline: 'none' },
-                                    '& .row-menu': { visibility: 'hidden' },
-                                    '&:hover .row-menu, &:focus-within .row-menu': { visibility: 'visible' },
-                                }}
-                            >
-                                {leaf ? (
-                                    <Box sx={{ width: 16, flexShrink: 0 }} />
-                                ) : row.expanded ? (
-                                    <ExpandMoreIcon sx={{ fontSize: 16, flexShrink: 0 }} />
-                                ) : (
-                                    <ChevronRightIcon sx={{ fontSize: 16, flexShrink: 0 }} />
-                                )}
-                                {iconOf(row)}
-                                <Typography noWrap sx={{ fontSize: 13, flexGrow: 1, minWidth: 40 }}>
-                                    {row.name}
-                                </Typography>
-                                {row.path.length === 3 && isFavorite(row.path) && (
-                                    <StarIcon
-                                        aria-label="Favorite"
-                                        sx={{ fontSize: 13, color: 'warning.main', flexShrink: 0 }}
-                                    />
-                                )}
-                                {(leaf || isView(row.type)) && (
+            {recentOnly &&
+                (shortcuts(<HistoryIcon sx={{ fontSize: 14, color: 'text.secondary' }} />, recents) || (
+                    <Typography variant="body2" color="text.secondary" sx={{ p: 1.5 }}>
+                        Tables you preview or describe are listed here.
+                    </Typography>
+                ))}
+            {/* the tree stays mounted so that it keeps its expanded nodes and scroll position */}
+            <Box sx={{ display: recentOnly ? 'none' : 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+                <Stack direction="row" spacing={0.5} sx={{ px: 1, py: 0.5, alignItems: 'center', flexShrink: 0 }}>
+                    <TextField
+                        size="small"
+                        fullWidth
+                        variant="standard"
+                        placeholder="Search loaded objects"
+                        value={search}
+                        onChange={(event) => setSearch(event.target.value)}
+                        slotProps={{
+                            htmlInput: { 'aria-label': 'Search data explorer' },
+                            input: {
+                                startAdornment: (
+                                    <InputAdornment position="start">
+                                        <SearchIcon sx={{ fontSize: 16 }} />
+                                    </InputAdornment>
+                                ),
+                            },
+                        }}
+                    />
+                    <Tooltip title="Refresh all metadata">
+                        <IconButton size="small" aria-label="Refresh all metadata" onClick={() => refresh([])}>
+                            <RefreshIcon sx={{ fontSize: 18 }} />
+                        </IconButton>
+                    </Tooltip>
+                </Stack>
+                {shortcuts(<StarIcon sx={{ fontSize: 14, color: 'warning.main' }} />, favorites, 'Favorites')}
+                <Box
+                    ref={viewport.ref}
+                    role="tree"
+                    aria-label="Catalogs"
+                    onScroll={viewport.onScroll}
+                    sx={{ flex: 1, minHeight: 0, overflow: 'auto' }}
+                >
+                    <Box sx={{ position: 'relative', height: rows.length * ROW_HEIGHT }}>
+                        {rows.slice(first, last).map((row, offset) => {
+                            const position = {
+                                position: 'absolute',
+                                top: (first + offset) * ROW_HEIGHT,
+                                height: ROW_HEIGHT,
+                                left: 0,
+                                right: 0,
+                            }
+                            const indent = 6 + row.depth * 14
+                            if (row.message !== undefined) {
+                                return (
                                     <Typography
+                                        key={row.key}
                                         noWrap
                                         variant="caption"
-                                        color="text.secondary"
-                                        sx={{ fontFamily: 'monospace', fontSize: 11, maxWidth: '50%', flexShrink: 1 }}
+                                        title={row.message}
+                                        color={row.error ? 'error' : 'text.secondary'}
+                                        sx={{
+                                            ...position,
+                                            pl: `${indent + 20}px`,
+                                            pr: 1,
+                                            lineHeight: `${ROW_HEIGHT}px`,
+                                        }}
                                     >
-                                        {row.type?.toLowerCase()}
+                                        {row.message}
                                     </Typography>
-                                )}
-                                <IconButton
-                                    className="row-menu"
-                                    size="small"
-                                    aria-label={`Actions for ${row.name}`}
-                                    onClick={(event) => openMenu(event, row)}
-                                    sx={{ p: 0, flexShrink: 0 }}
+                                )
+                            }
+                            const leaf = row.path.length === LEVELS.length
+                            return (
+                                <Stack
+                                    key={row.key}
+                                    direction="row"
+                                    spacing={0.5}
+                                    role="treeitem"
+                                    aria-expanded={leaf ? undefined : row.expanded}
+                                    aria-level={row.depth + 1}
+                                    tabIndex={0}
+                                    title={row.type ? `${row.name} · ${row.type.toLowerCase()}` : row.name}
+                                    onClick={() => !leaf && toggle(row)}
+                                    onDoubleClick={() =>
+                                        row.path.length === 3 && tableActions(row.path, row.type)[0][1]()
+                                    }
+                                    onContextMenu={(event) => openMenu(event, row)}
+                                    onKeyDown={(event) => {
+                                        if (event.key === 'Enter' && !leaf) toggle(row)
+                                        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                                            const box = event.currentTarget.getBoundingClientRect()
+                                            event.preventDefault()
+                                            setMenu({
+                                                path: row.path,
+                                                type: row.type,
+                                                anchor: { left: box.left + 40, top: box.bottom },
+                                            })
+                                        }
+                                    }}
+                                    sx={{
+                                        ...position,
+                                        pl: `${indent}px`,
+                                        pr: 0.5,
+                                        alignItems: 'center',
+                                        cursor: leaf ? 'default' : 'pointer',
+                                        '&:hover, &:focus-visible': { bgcolor: 'action.hover', outline: 'none' },
+                                        '& .row-menu': { visibility: 'hidden' },
+                                        '&:hover .row-menu, &:focus-within .row-menu': { visibility: 'visible' },
+                                    }}
                                 >
-                                    <MoreVertIcon sx={{ fontSize: 16 }} />
-                                </IconButton>
-                            </Stack>
-                        )
-                    })}
+                                    {leaf ? (
+                                        <Box sx={{ width: 16, flexShrink: 0 }} />
+                                    ) : row.expanded ? (
+                                        <ExpandMoreIcon sx={{ fontSize: 16, flexShrink: 0 }} />
+                                    ) : (
+                                        <ChevronRightIcon sx={{ fontSize: 16, flexShrink: 0 }} />
+                                    )}
+                                    {iconOf(row)}
+                                    <Typography noWrap sx={{ fontSize: 13, flexGrow: 1, minWidth: 40 }}>
+                                        {row.name}
+                                    </Typography>
+                                    {row.path.length === 3 && isFavorite(row.path) && (
+                                        <StarIcon
+                                            aria-label="Favorite"
+                                            sx={{ fontSize: 13, color: 'warning.main', flexShrink: 0 }}
+                                        />
+                                    )}
+                                    {(leaf || isView(row.type)) && (
+                                        <Typography
+                                            noWrap
+                                            variant="caption"
+                                            color="text.secondary"
+                                            sx={{
+                                                fontFamily: 'monospace',
+                                                fontSize: 11,
+                                                maxWidth: '50%',
+                                                flexShrink: 1,
+                                            }}
+                                        >
+                                            {row.type?.toLowerCase()}
+                                        </Typography>
+                                    )}
+                                    <IconButton
+                                        className="row-menu"
+                                        size="small"
+                                        aria-label={`Actions for ${row.name}`}
+                                        onClick={(event) => openMenu(event, row)}
+                                        sx={{ p: 0, flexShrink: 0 }}
+                                    >
+                                        <MoreVertIcon sx={{ fontSize: 16 }} />
+                                    </IconButton>
+                                </Stack>
+                            )
+                        })}
+                    </Box>
                 </Box>
             </Box>
             <Menu
