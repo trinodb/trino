@@ -18,6 +18,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.exchange.LocalExchange;
+import io.trino.operator.exchange.LocalExchange.IndexedSource;
 import io.trino.operator.exchange.LocalExchange.LocalExchangeSinkFactory;
 import io.trino.operator.exchange.LocalExchangeSink;
 import io.trino.operator.exchange.LocalExchangeSource;
@@ -26,6 +27,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.concurrent.Future;
 import java.util.function.Function;
 import java.util.stream.IntStream;
@@ -42,9 +44,9 @@ public final class LocalExchangeEndpoints
     public static EndpointFactory<Source> source(int operatorId, PlanNodeId id, LocalExchange exchange)
     {
         return new EndpointFactory<>(operatorId, id, "LocalExchangeSource", context -> {
-            LocalExchangeSource source = exchange.getNextSource();
-            context.setInfoSupplier(source::getBufferInfo);
-            return new Reader(context, source);
+            IndexedSource claim = exchange.claimSource();
+            context.setInfoSupplier(claim.source()::getBufferInfo);
+            return new Reader(context, claim.source(), OptionalInt.of(claim.index()));
         }, exchange::closeUnusedSources);
     }
 
@@ -78,7 +80,7 @@ public final class LocalExchangeEndpoints
         });
     }
 
-    private record Reader(ExecutionContext context, LocalExchangeSource source)
+    private record Reader(ExecutionContext context, LocalExchangeSource source, OptionalInt localPartition)
             implements Source
     {
         @Override

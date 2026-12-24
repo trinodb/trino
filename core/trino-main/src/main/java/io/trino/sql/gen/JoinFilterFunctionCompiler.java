@@ -130,7 +130,7 @@ public class JoinFilterFunctionCompiler
         return new IsolatedJoinFilterFunctionFactory(internalJoinFilterFunction);
     }
 
-    private Class<? extends InternalJoinFilterFunction> compileInternalJoinFilterFunction(Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
+    public Class<? extends InternalJoinFilterFunction> compileInternalJoinFilterFunction(Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
     {
         Map<Symbol, Integer> canonicalLayout = canonicalizeLayout(layout);
         try {
@@ -299,7 +299,7 @@ public class JoinFilterFunctionCompiler
      * Replaces Reference names with their layout field positions, except names bound by an
      * enclosing lambda or LET, so cache keys depend on field positions, not symbol names.
      */
-    private static Expression canonicalizeReferences(Expression expression, Map<Symbol, Integer> layout)
+    public static Expression canonicalizeReferences(Expression expression, Map<Symbol, Integer> layout)
     {
         return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<Set<String>>()
         {

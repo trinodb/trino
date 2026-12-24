@@ -223,12 +223,18 @@ public class LocalExchange
         return newFactory;
     }
 
-    public synchronized LocalExchangeSource getNextSource()
+    public LocalExchangeSource getNextSource()
+    {
+        return claimSource().source();
+    }
+
+    public record IndexedSource(int index, LocalExchangeSource source) {}
+
+    public synchronized IndexedSource claimSource()
     {
         checkState(nextSourceIndex < sources.size(), "All operators already created");
-        LocalExchangeSource result = sources.get(nextSourceIndex);
-        nextSourceIndex++;
-        return result;
+        int index = nextSourceIndex++;
+        return new IndexedSource(index, sources.get(index));
     }
 
     /**
