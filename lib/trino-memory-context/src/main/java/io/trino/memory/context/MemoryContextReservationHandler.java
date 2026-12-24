@@ -59,6 +59,13 @@ final class MemoryContextReservationHandler
         return NOT_BLOCKED;
     }
 
+    @Override
+    public void waitForMemory()
+    {
+        // not synchronized, so the wait holds no lock
+        memoryContext.waitForMemory();
+    }
+
     private static long roundUpToGranularity(long bytes)
     {
         long masked = bytes & GRANULARITY_MASK;

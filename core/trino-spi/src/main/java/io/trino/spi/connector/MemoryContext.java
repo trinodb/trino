@@ -28,4 +28,11 @@ public interface MemoryContext
     /// @throws IllegalArgumentException when `currentBytes < 0`
     /// @throws RuntimeException if the memory usage exceeds a limit
     void setBytes(long currentBytes);
+
+    /// Waits until the engine can grant the memory reported so far. Report
+    /// growth first and call this before allocating it, on the thread the
+    /// engine called and with no lock held. An engine that cannot wait returns
+    /// at once, so callers must not depend on waiting. If this throws, release
+    /// the reported growth and propagate the exception.
+    default void waitForMemory() {}
 }
