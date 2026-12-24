@@ -1,0 +1,33 @@
+{
+  "rootGroups": [
+    {
+      "name": "global",
+      "softMemoryLimit": "100%",
+      "hardConcurrencyLimit": 10,
+      "maxQueued": 10,
+      "subGroups": [
+        {
+          "name": "pool",
+          "softMemoryLimit": "100%",
+          "hardConcurrencyLimit": 10,
+          "maxQueued": 10
+        },
+        {
+          "name": "gated",
+          "softMemoryLimit": "2MB",
+          "hardConcurrencyLimit": 10,
+          "maxQueued": 10
+        }
+      ]
+    }
+  ],
+  "selectors": [
+    {
+      "source": "gated",
+      "group": "global.gated"
+    },
+    {
+      "group": "global.pool"
+    }
+  ]
+}
