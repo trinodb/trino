@@ -16,14 +16,23 @@ package io.trino.sql.planner;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.connector.CatalogHandle;
 import io.trino.execution.QueryInfo;
 import io.trino.memory.MemoryPool;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TaskContext;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
+import io.trino.spi.function.FunctionId;
+import io.trino.spi.function.Signature;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
+import io.trino.sql.planner.plan.FrameBoundType;
+import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.WindowNode;
+import io.trino.sql.planner.plan.WindowNode.Frame;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
@@ -35,6 +44,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -43,12 +53,21 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.planner.LocalExecutionPlanner.shouldUseMinMaxWindowFunction;
 import static io.trino.sql.planner.SchedulingOrderVisitor.scheduleOrder;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
+import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -81,6 +100,60 @@ public class TestLocalExecutionPlanner
     {
         closeAllRuntimeException(runner);
         runner = null;
+    }
+
+    @Test
+    public void testShouldUseMinMaxWindowFunction()
+    {
+        // query results rarely show a wrong choice, as the aggregation returns the same values, only slower
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution();
+        ResolvedFunction min = functionResolution.resolveFunction("min", fromTypes(BIGINT));
+        ResolvedFunction max = functionResolution.resolveFunction("max", fromTypes(BIGINT));
+        Frame sliding = frameToPartitionEnd(CURRENT_ROW, NO_OTHERS);
+
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, sliding))).isTrue();
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(max, sliding))).isTrue();
+
+        // when the frame start does not move, the aggregation is only slower if rows are excluded
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, frameToPartitionEnd(UNBOUNDED_PRECEDING, NO_OTHERS)))).isFalse();
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, frameToPartitionEnd(UNBOUNDED_PRECEDING, FrameExclusion.CURRENT_ROW)))).isTrue();
+
+        Symbol symbol = new Symbol(BIGINT, "symbol");
+        OrderingScheme orderingScheme = new OrderingScheme(ImmutableList.of(symbol), ImmutableMap.of(symbol, ASC_NULLS_LAST));
+        assertThat(shouldUseMinMaxWindowFunction(new WindowNode.Function(min, ImmutableList.of(), Optional.empty(), sliding, false, true))).isFalse();
+        assertThat(shouldUseMinMaxWindowFunction(new WindowNode.Function(min, ImmutableList.of(), Optional.of(orderingScheme), sliding, false, false))).isFalse();
+
+        // plugins can add overloads to the system catalog, and a function in another catalog can have the same id
+        FunctionId overloadId = FunctionId.toFunctionId("min", Signature.builder()
+                .returnType(BIGINT)
+                .argumentType(BIGINT)
+                .build());
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(withIdentity(min, min.catalogHandle(), overloadId), sliding))).isFalse();
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(withIdentity(min, TEST_CATALOG_HANDLE, min.functionId()), sliding))).isFalse();
+    }
+
+    private static Frame frameToPartitionEnd(FrameBoundType startType, FrameExclusion exclusion)
+    {
+        return new Frame(ROWS, startType, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), exclusion);
+    }
+
+    private static WindowNode.Function windowFunction(ResolvedFunction function, Frame frame)
+    {
+        return new WindowNode.Function(function, ImmutableList.of(), Optional.empty(), frame, false, false);
+    }
+
+    private static ResolvedFunction withIdentity(ResolvedFunction function, CatalogHandle catalogHandle, FunctionId functionId)
+    {
+        return new ResolvedFunction(
+                function.signature(),
+                catalogHandle,
+                functionId,
+                function.functionKind(),
+                function.deterministic(),
+                function.neverFails(),
+                function.functionNullability(),
+                function.typeDependencies(),
+                function.functionDependencies());
     }
 
     @ParameterizedTest

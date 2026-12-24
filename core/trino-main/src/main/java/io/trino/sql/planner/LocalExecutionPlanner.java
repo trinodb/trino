@@ -13,6 +13,7 @@
  */
 package io.trino.sql.planner;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ContiguousSet;
@@ -34,6 +35,7 @@ import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.cache.NonEvictableCache;
+import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.exchange.ExchangeEncryptionKey;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
@@ -143,6 +145,7 @@ import io.trino.operator.unnest.UnnestOperator;
 import io.trino.operator.window.AggregateWindowFunction;
 import io.trino.operator.window.AggregationWindowFunctionSupplier;
 import io.trino.operator.window.FrameInfo;
+import io.trino.operator.window.MinMaxWindowFunction;
 import io.trino.operator.window.PartitionerSupplier;
 import io.trino.operator.window.PatternRecognitionPartitionerSupplier;
 import io.trino.operator.window.RegularPartitionerSupplier;
@@ -182,6 +185,7 @@ import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionKind;
+import io.trino.spi.function.Signature;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowFunctionSupplier;
@@ -285,6 +289,7 @@ import io.trino.sql.planner.rowpattern.MatchNumberValuePointer;
 import io.trino.sql.planner.rowpattern.ScalarValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import io.trino.type.BlockTypeOperators;
+import io.trino.type.BlockTypeOperators.ValueBlockPositionComparison;
 
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
@@ -370,6 +375,7 @@ import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.TypeTemplates.typeVariable;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -394,6 +400,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
@@ -422,6 +429,13 @@ import static java.util.stream.IntStream.range;
 public class LocalExecutionPlanner
 {
     private static final Logger log = Logger.get(LocalExecutionPlanner.class);
+    private static final Signature MIN_MAX_SIGNATURE = Signature.builder()
+            .orderableTypeParameter("T")
+            .returnType(typeVariable("T"))
+            .argumentType(typeVariable("T"))
+            .build();
+    private static final FunctionId MAX_FUNCTION_ID = FunctionId.toFunctionId("max", MIN_MAX_SIGNATURE);
+    private static final FunctionId MIN_FUNCTION_ID = FunctionId.toFunctionId("min", MIN_MAX_SIGNATURE);
 
     private final PlannerContext plannerContext;
     private final Metadata metadata;
@@ -1208,7 +1222,12 @@ public class LocalExecutionPlanner
                         .collect(toImmutableList());
 
                 WindowFunctionSupplier windowFunctionSupplier;
-                if (resolvedFunction.functionKind() == FunctionKind.AGGREGATE) {
+                if (shouldUseMinMaxWindowFunction(function)) {
+                    // The aggregation computes the whole frame again whenever the frame start moves. A WindowAccumulator that keeps
+                    // candidate rows could remove rows from the start of the frame, but not from the middle, as EXCLUDE requires.
+                    windowFunctionSupplier = minMaxWindowFunctionSupplier(resolvedFunction);
+                }
+                else if (resolvedFunction.functionKind() == FunctionKind.AGGREGATE) {
                     AggregationWindowFunctionSupplier targetFunction = getAggregationWindowFunctionSupplier(resolvedFunction);
                     List<Class<?>> lambdaInterfaces = targetFunction.getLambdaInterfaces();
                     Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier = targetFunction::createWindowAccumulator;
@@ -1304,6 +1323,26 @@ public class LocalExecutionPlanner
                     new RegularPartitionerSupplier());
 
             return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), source);
+        }
+
+        private WindowFunctionSupplier minMaxWindowFunctionSupplier(ResolvedFunction resolvedFunction)
+        {
+            boolean min = resolvedFunction.functionId().equals(MIN_FUNCTION_ID);
+            ValueBlockPositionComparison comparison = MinMaxWindowFunction.selectComparison(blockTypeOperators, resolvedFunction.signature().getReturnType(), min);
+            return new WindowFunctionSupplier()
+            {
+                @Override
+                public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
+                {
+                    return new MinMaxWindowFunction(comparison, min);
+                }
+
+                @Override
+                public List<Class<?>> getLambdaInterfaces()
+                {
+                    return ImmutableList.of();
+                }
+            };
         }
 
         private WindowFunctionSupplier windowAggregationFunctionSupplier(ResolvedFunction resolvedFunction, List<Class<?>> lambdaInterfaces, Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier)
@@ -4233,6 +4272,23 @@ public class LocalExecutionPlanner
     private int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
     {
         return min(partitionedWriterCount, previousPowerOfTwo(getMaxWritersBasedOnMemory(session)));
+    }
+
+    @VisibleForTesting
+    static boolean shouldUseMinMaxWindowFunction(WindowNode.Function function)
+    {
+        ResolvedFunction resolvedFunction = function.getResolvedFunction();
+        FunctionId functionId = resolvedFunction.functionId();
+        Frame frame = function.getFrame();
+        if (frame.getStartType() == UNBOUNDED_PRECEDING && frame.getExclusion() == FrameExclusion.NO_OTHERS) {
+            // the frame start never moves, so the aggregation does no extra work, and it is a little faster
+            return false;
+        }
+        // plugins can add overloads of the built-in functions, and function ids are only unique within a catalog
+        return resolvedFunction.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE) &&
+                (functionId.equals(MIN_FUNCTION_ID) || functionId.equals(MAX_FUNCTION_ID)) &&
+                !function.isDistinct() &&
+                function.getOrderingScheme().isEmpty();
     }
 
     private static Optional<PartialAggregationController> createPartialAggregationController(Optional<DataSize> maxPartialAggregationMemorySize, AggregationNode.Step step, Session session)

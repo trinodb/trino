@@ -13,6 +13,7 @@
  */
 package io.trino.sql.query;
 
+import io.trino.Session;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.math.BigInteger;
 
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static java.lang.String.format;
 import static java.math.BigInteger.ONE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -144,5 +146,48 @@ public class TestWindowFrameRows
         assertThat(assertions.query("SELECT p, a, array_agg(a) OVER(PARTITION BY p ORDER BY a ROWS BETWEEN start_offset FOLLOWING AND UNBOUNDED FOLLOWING) " +
                 "FROM (VALUES (1, 1, 2), (1, 2, 0), (2, 10, 0), (2, 20, 2), (2, 30, 0)) t(p, a, start_offset)"))
                 .matches("VALUES (1, 2, ARRAY[2]), (1, 1, null), (2, 10, ARRAY[10, 20, 30]), (2, 20, null), (2, 30, ARRAY[30])");
+    }
+
+    @Test
+    public void testSlidingMinMax()
+    {
+        assertThat(assertions.query("SELECT a, min(b) OVER(ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), max(b) OVER(ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) " +
+                "FROM (VALUES (1, 5), (2, 3), (3, 4), (4, null), (5, null), (6, null), (7, 1), (8, 2)) t(a, b)"))
+                .matches("VALUES (1, 3, 5), (2, 3, 5), (3, 3, 4), (4, 4, 4), (5, null, null), (6, 1, 1), (7, 1, 2), (8, 1, 2)");
+
+        // NaN is the result only when the frame has no other value
+        assertThat(assertions.query("SELECT a, min(b) OVER(ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), max(b) OVER(ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) " +
+                "FROM (VALUES (1, 1e0), (2, nan()), (3, 2e0), (4, nan()), (5, nan()), (6, nan())) t(a, b)"))
+                .matches("VALUES (1, 1e0, 1e0), (2, 1e0, 2e0), (3, 2e0, 2e0), (4, 2e0, 2e0), (5, nan(), nan()), (6, nan(), nan())");
+
+        // null elements and fields are the last choice for both min and max
+        assertThat(assertions.query("SELECT a, min(b) OVER w, max(b) OVER w, min(c) OVER w, max(c) OVER w " +
+                "FROM (VALUES " +
+                "    (1, ARRAY[1, null], ROW(1, null)), " +
+                "    (2, ARRAY[1, 2], ROW(1, 2)), " +
+                "    (3, ARRAY[null, 3], ROW(null, 3)), " +
+                "    (4, ARRAY[1, null], ROW(1, null)), " +
+                "    (5, null, null)) t(a, b, c) " +
+                "WINDOW w AS (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)"))
+                .matches("VALUES " +
+                        "(1, ARRAY[1, 2], ARRAY[1, 2], ROW(1, 2), ROW(1, 2)), " +
+                        "(2, ARRAY[1, 2], ARRAY[1, 2], ROW(1, 2), ROW(1, 2)), " +
+                        "(3, ARRAY[1, 2], ARRAY[1, 2], ROW(1, 2), ROW(1, 2)), " +
+                        "(4, ARRAY[1, null], ARRAY[1, null], ROW(1, null), ROW(1, null)), " +
+                        "(5, ARRAY[1, null], ARRAY[1, null], ROW(1, null), ROW(1, null))");
+
+        // A single driver processes both partitions, so the second one does not start at the first row of the index.
+        // With GROUPS, the frames do not depend on the order of peers.
+        Session singleDriver = assertions.sessionBuilder()
+                .setSystemProperty(TASK_CONCURRENCY, "1")
+                .build();
+        assertThat(assertions.query(singleDriver, "SELECT b, " +
+                "min(b) OVER (w GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING), " +
+                "min(b) OVER (w GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), " +
+                "min(b) OVER (w GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP), " +
+                "min(b) OVER (w GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES) " +
+                "FROM (VALUES (1, 1, 7), (1, 2, 2), (2, 1, 5), (2, 2, 3), (2, 2, 1), (2, 3, 4), (2, 4, 6)) t(p, a, b) " +
+                "WINDOW w AS (PARTITION BY p ORDER BY a)"))
+                .matches("VALUES (7, 2, 2, 2, 2), (2, 2, 7, 7, 2), (5, 1, 1, 1, 1), (3, 1, 1, 4, 3), (1, 1, 3, 4, 1), (4, 1, 1, 1, 1), (6, 4, 4, 4, 4)");
     }
 }
