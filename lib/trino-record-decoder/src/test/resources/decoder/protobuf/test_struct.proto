@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+import "google/protobuf/struct.proto";
+
+message schema {
+    google.protobuf.Struct object = 1;
+    google.protobuf.Value value = 2;
+    google.protobuf.ListValue list = 3;
+    repeated google.protobuf.Struct objects = 4;
+    map<string, google.protobuf.Value> values = 5;
+    message Detail {
+        google.protobuf.Struct object = 1;
+        google.protobuf.ListValue list = 2;
+    }
+    Detail detail = 6;
+}
