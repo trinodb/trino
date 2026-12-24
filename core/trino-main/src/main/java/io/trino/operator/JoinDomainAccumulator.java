@@ -21,6 +21,7 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.DynamicFilterSourceConsumer;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import jakarta.annotation.Nullable;
@@ -37,7 +38,7 @@ import static java.util.Objects.requireNonNull;
  * describe or when there are no channels, a domain that allows no value when it has no rows,
  * and nothing once the consumer already has its result.
  */
-final class JoinDomainAccumulator
+public final class JoinDomainAccumulator
 {
     private final LocalMemoryContext userMemoryContext;
     private final DynamicFilterSourceConsumer dynamicPredicateConsumer;
@@ -57,7 +58,7 @@ final class JoinDomainAccumulator
     /**
      * Charges the collected values to the memory context, which the operator owns and clears.
      */
-    JoinDomainAccumulator(
+    public JoinDomainAccumulator(
             DynamicFilterSourceConsumer dynamicPredicateConsumer,
             List<Channel> channels,
             int maxDistinctValues,
@@ -75,7 +76,36 @@ final class JoinDomainAccumulator
         this.maxFilterSize = requireNonNull(maxFilterSize, "maxFilterSize is null");
     }
 
-    void add(Page page)
+    /**
+     * Resolves the type operators of each channel once, so the accumulators of a task's build drivers can share them.
+     */
+    public static JoinDomainBuilder.Operators[] createChannelOperators(List<Channel> channels, TypeOperators typeOperators)
+    {
+        requireNonNull(channels, "channels is null");
+        JoinDomainBuilder.Operators[] operators = new JoinDomainBuilder.Operators[channels.size()];
+        for (int i = 0; i < channels.size(); i++) {
+            operators[i] = JoinDomainBuilder.Operators.create(channels.get(i).type(), typeOperators);
+        }
+        return operators;
+    }
+
+    /**
+     * Creates the domain builders before the first page, so their initial memory is charged up front.
+     */
+    public void allocate()
+    {
+        if (collectionStopped || channels.isEmpty() || joinDomainBuilders != null || stopIfConsumerComplete()) {
+            return;
+        }
+        allocateBuilders();
+        long retainedSize = 0;
+        for (JoinDomainBuilder builder : joinDomainBuilders) {
+            retainedSize += builder.getRetainedSizeInBytes();
+        }
+        userMemoryContext.setBytes(retainedSize);
+    }
+
+    public void add(Page page)
     {
         checkState(!finished, "already finished");
         if (collectionStopped || channels.isEmpty() || page.getPositionCount() == 0 || stopIfConsumerComplete()) {
@@ -83,16 +113,7 @@ final class JoinDomainAccumulator
         }
 
         if (joinDomainBuilders == null) {
-            boolean minMaxEnabled = minMaxCollectionLimit > 0;
-            joinDomainBuilders = new JoinDomainBuilder[channels.size()];
-            for (int channelIndex = 0; channelIndex < channels.size(); channelIndex++) {
-                joinDomainBuilders[channelIndex] = new JoinDomainBuilder(
-                        channelOperators[channelIndex],
-                        maxDistinctValues,
-                        maxFilterSize,
-                        minMaxEnabled,
-                        this::finishDomainCollectionIfNecessary);
-            }
+            allocateBuilders();
         }
 
         if (minMaxCollectionLimit >= 0) {
@@ -124,7 +145,7 @@ final class JoinDomainAccumulator
     /**
      * Publishes the partition's domains to the consumer, unless collection already stopped.
      */
-    void finish()
+    public void finish()
     {
         checkState(!finished, "already finished");
         finished = true;
@@ -147,6 +168,29 @@ final class JoinDomainAccumulator
         }
         dynamicPredicateConsumer.addPartition(TupleDomain.withColumnDomains(domainsBuilder.buildOrThrow()));
         releaseCollectedState();
+    }
+
+    /**
+     * Drops the collected values without contributing them.
+     */
+    public void release()
+    {
+        collectionStopped = true;
+        releaseCollectedState();
+    }
+
+    private void allocateBuilders()
+    {
+        boolean minMaxEnabled = minMaxCollectionLimit > 0;
+        joinDomainBuilders = new JoinDomainBuilder[channels.size()];
+        for (int channelIndex = 0; channelIndex < channels.size(); channelIndex++) {
+            joinDomainBuilders[channelIndex] = new JoinDomainBuilder(
+                    channelOperators[channelIndex],
+                    maxDistinctValues,
+                    maxFilterSize,
+                    minMaxEnabled,
+                    this::finishDomainCollectionIfNecessary);
+        }
     }
 
     private void finishDomainCollectionIfNecessary()
