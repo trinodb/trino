@@ -23,6 +23,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.ArrayType;
@@ -48,6 +49,7 @@ import org.openjdk.jmh.runner.RunnerException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
+import java.util.function.IntFunction;
 import java.util.function.Predicate;
 
 import static io.trino.jmh.Benchmarks.benchmark;
@@ -147,6 +149,13 @@ public class BenchmarkFlatSortBuffer
         // BIGINT key, ARRAY(INTEGER), ARRAY(BOOLEAN) and ARRAY(DECIMAL(38, 2)) of 0-4 elements; about 5% null arrays and
         // 5% null elements
         ARRAY_MIXED,
+        // DICT_VARCHAR with new strings in every page
+        DICT_VARCHAR_PER_PAGE,
+        // BIGINT key, run-length encoded VARCHAR payload of one 40-80 byte string, BIGINT payload
+        CONSTANT_VARCHAR,
+        // DICT_VARCHAR_PER_PAGE near the fewest rows per value and the shortest strings that are stored once: four rows
+        // per value, and strings of 4-8 bytes
+        DICT_VARCHAR_SMALL_VALUES,
     }
 
     private record SortData(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders, List<Page> pages) {}
@@ -302,7 +311,10 @@ public class BenchmarkFlatSortBuffer
             case WIDE30_FIXED -> createWide(random, rows, type -> type == BIGINT || type == DOUBLE);
             case WIDE30_VARCHAR -> createWide(random, rows, type -> type == VARCHAR);
             case WIDE30_COMPLEX -> createWide(random, rows, type -> type instanceof ArrayType || type instanceof RowType);
-            case DICT_VARCHAR -> createDictionaryVarchar(random, rows);
+            case DICT_VARCHAR -> {
+                Block dictionary = createRandomStrings(random, 64, 40, 80);
+                yield createVarcharPayload(random, rows, count -> randomDictionaryBlock(random, dictionary, count));
+            }
             case NULLS -> withNulls(random, createLineitem(random, rows));
             case ROW_FIXED -> createRows(random, rows, DOUBLE, false);
             // a _FIELDS shape draws from its ROW shape's seed, so both hold the same values
@@ -315,6 +327,12 @@ public class BenchmarkFlatSortBuffer
             case MAP_VARCHAR -> createVarcharMaps(random, rows);
             case ARRAY_ROW -> createRowArrays(random, rows);
             case ARRAY_MIXED -> createMixedArrays(random, rows);
+            case DICT_VARCHAR_PER_PAGE -> createVarcharPayload(random, rows, count -> randomDictionaryBlock(random, createRandomStrings(random, 64, 40, 80), count));
+            case CONSTANT_VARCHAR -> {
+                Block constant = createRandomStrings(random, 1, 40, 80);
+                yield createVarcharPayload(random, rows, count -> RunLengthEncodedBlock.create(constant, count));
+            }
+            case DICT_VARCHAR_SMALL_VALUES -> createVarcharPayload(random, rows, count -> randomDictionaryBlock(random, createRandomStrings(random, max(1, count / 4), 4, 8), count));
         };
     }
 
@@ -338,29 +356,41 @@ public class BenchmarkFlatSortBuffer
         return pages.build(ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST));
     }
 
-    private static SortData createDictionaryVarchar(Random random, int rows)
+    private static Block createRandomStrings(Random random, int count, int minLength, int maxLength)
     {
-        BlockBuilder dictionaryBuilder = VARCHAR.createBlockBuilder(null, 64);
-        for (int i = 0; i < 64; i++) {
-            writeRandomString(dictionaryBuilder, random, 40, 80);
+        BlockBuilder builder = VARCHAR.createBlockBuilder(null, count);
+        for (int i = 0; i < count; i++) {
+            writeRandomString(builder, random, minLength, maxLength);
         }
-        Block dictionary = dictionaryBuilder.build();
+        return builder.build();
+    }
+
+    private static Block randomDictionaryBlock(Random random, Block dictionary, int positionCount)
+    {
+        int[] ids = new int[positionCount];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = random.nextInt(dictionary.getPositionCount());
+        }
+        return DictionaryBlock.create(positionCount, dictionary, ids);
+    }
+
+    /**
+     * A BIGINT key, a VARCHAR payload with a block per page from {@code strings}, given the number of rows, and a BIGINT
+     * payload.
+     */
+    private static SortData createVarcharPayload(Random random, int rows, IntFunction<Block> strings)
+    {
         PagesBuilder pages = new PagesBuilder(ImmutableList.of(BIGINT, BIGINT));
         for (int row = 0; row < rows; row++) {
             BIGINT.writeLong(pages.column(0), random.nextLong());
             BIGINT.writeLong(pages.column(1), random.nextLong());
             pages.endRow();
         }
-        ImmutableList.Builder<Page> dictionaryPages = ImmutableList.builder();
+        ImmutableList.Builder<Page> stringPages = ImmutableList.builder();
         for (Page page : pages.build(ImmutableList.of(), ImmutableList.of()).pages()) {
-            int[] ids = new int[page.getPositionCount()];
-            for (int i = 0; i < ids.length; i++) {
-                ids[i] = random.nextInt(dictionary.getPositionCount());
-            }
-            Block strings = DictionaryBlock.create(ids.length, dictionary, ids);
-            dictionaryPages.add(new Page(page.getPositionCount(), page.getBlock(0), strings, page.getBlock(1)));
+            stringPages.add(new Page(page.getPositionCount(), page.getBlock(0), strings.apply(page.getPositionCount()), page.getBlock(1)));
         }
-        return new SortData(ImmutableList.of(BIGINT, VARCHAR, BIGINT), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST), dictionaryPages.build());
+        return new SortData(ImmutableList.of(BIGINT, VARCHAR, BIGINT), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST), stringPages.build());
     }
 
     /**

@@ -29,12 +29,14 @@ import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.DictionaryId;
 import io.trino.spi.block.LongArrayBlockBuilder;
 import io.trino.spi.block.MapBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Int128;
@@ -67,7 +69,9 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.FlatSortBuffer.TILE_ROWS;
@@ -77,6 +81,7 @@ import static io.trino.operator.FlatSortRadixSorter.INSERTION_SORT_MAX_ENTRIES;
 import static io.trino.operator.FlatSortRadixSorter.SMALL_SORT_MAX_ENTRIES;
 import static io.trino.operator.FlatSortRowLayout.SHORT_STRING_MAX_LENGTH;
 import static io.trino.operator.PagesIndex.TestingFactory.TYPE_OPERATORS;
+import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
@@ -652,14 +657,31 @@ public class TestFlatSortBuffer
             }
             pages.add(pageBuilder.build());
 
-            TestPages data = new TestPages(pageTypes, pages);
-            for (Variant variant : VARIANTS) {
-                List<Page> output = assertSortsLikePagesIndex(data, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST), variant);
-                for (Page page : output.subList(0, output.size() - 1)) {
-                    assertThat(page.getRegion(0, page.getPositionCount() - 1).getSizeInBytes()).describedAs("page of %s", pageTypes).isLessThan(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
-                }
-                assertThat(output.size()).describedAs("pages of %s", pageTypes).isLessThanOrEqualTo(maxPages);
+            assertPagesEndAtSizeLimit(new TestPages(pageTypes, pages), maxPages);
+        }
+
+        // the same strings with the large rows as a constant, whose bytes are stored once but are in every output row
+        List<Long> smallKeys = keys.stream()
+                .filter(key -> key < smallRows / 2 || key >= smallRows / 2 + largeRows)
+                .map(Integer::longValue)
+                .collect(toImmutableList());
+        assertPagesEndAtSizeLimit(
+                new TestPages(
+                        ImmutableList.of(BIGINT, VARCHAR),
+                        ImmutableList.of(
+                                new Page(createLongsBlock(smallKeys), createStringsBlock(nCopies(smallRows, "small"))),
+                                new Page(createLongSequenceBlock(smallRows / 2, smallRows / 2 + largeRows), RunLengthEncodedBlock.create(VARCHAR, wrappedBuffer(largeString), largeRows)))),
+                maxPages);
+    }
+
+    private static void assertPagesEndAtSizeLimit(TestPages data, int maxPages)
+    {
+        for (Variant variant : VARIANTS) {
+            List<Page> output = assertSortsLikePagesIndex(data, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST), variant);
+            for (Page page : output.subList(0, output.size() - 1)) {
+                assertThat(page.getRegion(0, page.getPositionCount() - 1).getSizeInBytes()).describedAs("page of %s", data.types()).isLessThan(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
             }
+            assertThat(output.size()).describedAs("pages of %s", data.types()).isLessThanOrEqualTo(maxPages);
         }
     }
 
@@ -777,6 +799,146 @@ public class TestFlatSortBuffer
         int[] ids = new int[positionCount];
         Arrays.setAll(ids, i -> positionCount - 1 - i);
         return DictionaryBlock.create(positionCount, block.copyPositions(ids, 0, positionCount), ids);
+    }
+
+    @Test
+    public void testRepeatedStrings()
+    {
+        // string columns that mix the pages whose strings are stored once with pages of plain strings, with nulls and
+        // strings short enough for their slots in each. The two columns take the page forms in a different order, and
+        // each is also a sort key, whose strings are never shared.
+        Random random = new Random(16);
+        int rowsPerPage = 700;
+        Supplier<Object> string = () -> utf8Slice("abcdefghijklmnopqrst".substring(0, MIXED_STRING_LENGTHS[random.nextInt(MIXED_STRING_LENGTHS.length)]) + random.nextInt(10));
+        List<Object> shortStrings = ImmutableList.of(utf8Slice(""), utf8Slice("xyz"), utf8Slice("\u00e9"));
+        Supplier<Block> strings = () -> columnPages(ImmutableList.of(VARCHAR), ImmutableList.of(values(random, rowsPerPage, shortStrings, string)), rowsPerPage).pages().getFirst().getBlock(0);
+        // dictionaries can start past the first position of their blocks
+        Block sharedDictionary = strings.get().getRegion(5, 40);
+        // one page has too few rows per value to share its strings, but two pages have enough
+        Block laterSharedDictionary = strings.get().getRegion(5, 300);
+        Block oversizedDictionary = strings.get().getRegion(5, rowsPerPage - 5);
+        // the second value of a block over a slice that starts past the beginning of its array
+        Block constant = new VariableWidthBlock(2, utf8Slice("unused, other, a constant string").slice(8, 24), new int[] {0, 7, 24}, Optional.empty()).getRegion(1, 1);
+        // blocks with one source id can still have different dictionaries
+        DictionaryId sourceId = randomDictionaryId();
+        List<Supplier<Block>> forms = ImmutableList.of(
+                strings,
+                // each page uses part of the dictionary, so later pages use values the first did not
+                () -> randomDictionary(random, sharedDictionary, 20, rowsPerPage, sourceId),
+                () -> randomDictionary(random, sharedDictionary, 40, rowsPerPage, sourceId),
+                () -> RunLengthEncodedBlock.create(constant, rowsPerPage),
+                () -> randomDictionary(random, strings.get().getRegion(5, 40), 40, rowsPerPage, sourceId),
+                () -> randomDictionary(random, strings.get().getRegion(5, 40), 40, rowsPerPage, sourceId),
+                () -> RunLengthEncodedBlock.create(VARCHAR, utf8Slice("\u00e9"), rowsPerPage),
+                () -> randomDictionary(random, laterSharedDictionary, 300, rowsPerPage, sourceId),
+                () -> randomDictionary(random, laterSharedDictionary, 300, rowsPerPage, sourceId),
+                () -> randomDictionary(random, oversizedDictionary, rowsPerPage - 5, rowsPerPage, sourceId),
+                () -> RunLengthEncodedBlock.create(VARCHAR, null, rowsPerPage));
+        checkArgument(forms.size() * rowsPerPage > SMALL_SORT_MAX_ENTRIES, "too few rows for the radix sort");
+        ImmutableList.Builder<Page> pages = ImmutableList.builder();
+        for (int i = 0; i < forms.size(); i++) {
+            List<Long> keys = random.longs(rowsPerPage, 0, 1000).boxed().collect(toImmutableList());
+            pages.add(new Page(createLongsBlock(keys), forms.get(i).get(), forms.get((i * 3 + 1) % forms.size()).get()));
+        }
+        TestPages data = new TestPages(ImmutableList.of(BIGINT, VARCHAR, VARBINARY), pages.build());
+        assertSortsLikePagesIndex(data, ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST));
+        assertSortsLikePagesIndex(data, ImmutableList.of(1), ImmutableList.of(DESC_NULLS_FIRST));
+        assertSortsLikePagesIndex(data, ImmutableList.of(2, 0), ImmutableList.of(ASC_NULLS_LAST, DESC_NULLS_LAST));
+
+        // two columns over one dictionary block, each of which adds the strings that its rows refer to
+        Page oneDictionaryPage = new Page(
+                createLongSequenceBlock(0, rowsPerPage),
+                randomDictionary(random, sharedDictionary, 40, rowsPerPage, sourceId),
+                randomDictionary(random, sharedDictionary, 40, rowsPerPage, sourceId));
+        assertSortsLikePagesIndex(new TestPages(data.types(), ImmutableList.of(oneDictionaryPage)), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST));
+    }
+
+    /**
+     * A block of {@code rows} random positions among the first {@code usedValues} of the dictionary, itself a region that
+     * starts past the first of its ids.
+     */
+    private static Block randomDictionary(Random random, Block dictionary, int usedValues, int rows, DictionaryId sourceId)
+    {
+        int[] ids = random.ints(rows + 1, 0, usedValues).toArray();
+        return DictionaryBlock.createProjectedDictionaryBlock(rows + 1, dictionary, ids, sourceId).getRegion(1, rows);
+    }
+
+    @Test
+    public void testRetainedSizeOfRepeatedStrings()
+    {
+        int rows = 8192;
+        Block keys = createLongSequenceBlock(0, rows);
+        CompiledSort compiledSort = COMPILER.compile(ImmutableList.of(BIGINT, VARCHAR), ImmutableList.of(0), ImmutableList.of(ASC_NULLS_LAST)).orElseThrow();
+        Page nullStrings = new Page(keys, RunLengthEncodedBlock.create(VARCHAR, null, rows));
+        long rowBytes = retainedSize(compiledSort, nullStrings);
+
+        // a string that every row repeats costs its bytes once, 100 KB rather than 800 MB
+        int constantBytes = 100_000;
+        String constant = "x".repeat(constantBytes);
+        assertThat(retainedSize(compiledSort, new Page(keys, RunLengthEncodedBlock.create(VARCHAR, utf8Slice(constant), rows))))
+                .isBetween(rowBytes + constantBytes, rowBytes + 2L * constantBytes);
+
+        // that takes at least four rows
+        assertThat(retainedSize(compiledSort, stringsPage(RunLengthEncodedBlock.create(VARCHAR, utf8Slice(constant), 3))))
+                .isEqualTo(retainedSize(compiledSort, stringsPage(createStringsBlock(nCopies(3, constant)))));
+        long fourRowBytes = retainedSize(compiledSort, stringsPage(RunLengthEncodedBlock.create(VARCHAR, null, 4)));
+        assertThat(retainedSize(compiledSort, stringsPage(RunLengthEncodedBlock.create(VARCHAR, utf8Slice(constant), 4))))
+                .isBetween(fourRowBytes + constantBytes, fourRowBytes + 2L * constantBytes);
+
+        // consecutive pages over a dictionary store its values once
+        int valueBytes = 1000;
+        Block dictionary = createStringsBlock(nCopies(100, "x".repeat(valueBytes)));
+        int[] ids = new int[rows];
+        Arrays.setAll(ids, row -> row % 100);
+        Page dictionaryPage = new Page(keys, DictionaryBlock.create(rows, dictionary, ids));
+        long twoPageRowBytes = retainedSize(compiledSort, nullStrings, nullStrings);
+        assertThat(retainedSize(compiledSort, dictionaryPage, dictionaryPage))
+                .isBetween(twoPageRowBytes + 100L * valueBytes, twoPageRowBytes + 150L * valueBytes);
+
+        // pages of two rows per value store the values once from the second page on, when the pages together have four
+        Page twoRowsPerValue = stringsPage(DictionaryBlock.create(200, dictionary, ids));
+        Page twoRowsPerValuePlain = stringsPage(createStringsBlock(nCopies(200, "x".repeat(valueBytes))));
+        Page constantPage = stringsPage(RunLengthEncodedBlock.create(VARCHAR, null, 200));
+        long onePlainPageBytes = retainedSize(compiledSort, twoRowsPerValuePlain, constantPage);
+        assertThat(retainedSize(compiledSort, twoRowsPerValue, twoRowsPerValue))
+                .isBetween(onePlainPageBytes + 100L * valueBytes, onePlainPageBytes + 150L * valueBytes);
+        // but not when a page without the dictionary comes between them
+        for (Page otherPage : ImmutableList.of(twoRowsPerValuePlain, constantPage)) {
+            long plainPagesBytes = retainedSize(compiledSort, twoRowsPerValuePlain, otherPage, twoRowsPerValuePlain);
+            assertThat(retainedSize(compiledSort, twoRowsPerValue, otherPage, twoRowsPerValue))
+                    .isBetween(plainPagesBytes, plainPagesBytes + 200);
+        }
+
+        // small pages over a large dictionary cost what their strings cost in plain pages, but for a small object that
+        // remembers the dictionary
+        int fewRows = 20;
+        String value = "a payload string";
+        Page plainPage = stringsPage(createStringsBlock(nCopies(fewRows, value)));
+        Page largeDictionaryPage = stringsPage(DictionaryBlock.create(fewRows, createStringsBlock(nCopies(100_000, value)), ids));
+        long plainBytes = retainedSize(compiledSort, plainPage, plainPage);
+        assertThat(retainedSize(compiledSort, largeDictionaryPage, largeDictionaryPage))
+                .isBetween(plainBytes, plainBytes + 200);
+    }
+
+    private static Page stringsPage(Block strings)
+    {
+        return new Page(createLongSequenceBlock(0, strings.getPositionCount()), strings);
+    }
+
+    /**
+     * The retained size of a buffer of the pages, which its release takes back to that of an empty one.
+     */
+    private static long retainedSize(CompiledSort compiledSort, Page... pages)
+    {
+        FlatSortBuffer buffer = new FlatSortBuffer(compiledSort);
+        long emptyRetainedSize = buffer.retainedSizeInBytes();
+        for (Page page : pages) {
+            buffer.addPage(page);
+        }
+        long retainedSize = buffer.retainedSizeInBytes();
+        buffer.release();
+        assertThat(buffer.retainedSizeInBytes()).isEqualTo(emptyRetainedSize);
+        return retainedSize;
     }
 
     @Test

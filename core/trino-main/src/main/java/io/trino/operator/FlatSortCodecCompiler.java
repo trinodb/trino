@@ -88,6 +88,7 @@ import static io.trino.operator.FlatSortEntries.CHUNK_SHIFT;
 import static io.trino.operator.FlatSortRowLayout.HAS_NULLS;
 import static io.trino.operator.FlatSortRowLayout.OUTPUT_ARRAY_ROW_VALID;
 import static io.trino.operator.FlatSortRowLayout.OUTPUT_BYTES;
+import static io.trino.operator.FlatSortRowLayout.OUTPUT_SHARED_STRINGS;
 import static io.trino.operator.FlatSortRowLayout.OUTPUT_VALID;
 import static io.trino.operator.FlatSortRowLayout.OUTPUT_VALUES;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
@@ -120,6 +121,10 @@ import static java.util.Objects.requireNonNull;
  * page markedly slower, by a different amount in each JVM. They are public because they are looked up by name: the
  * class compiler keeps public methods in the primary class when it splits a codec, but may move private ones into a
  * companion class.
+ * <p>
+ * The generated loops never meet a reference to a shared string: a page stored that way skips the measure and ingest
+ * loops of the column, and the gather method of a column with references hands the whole tile to
+ * {@link FlatSortSharedStrings#gatherStrings}.
  */
 public final class FlatSortCodecCompiler
 {
@@ -179,6 +184,22 @@ public final class FlatSortCodecCompiler
             byte[].class,
             int.class);
     private static final MethodHandle COPY_STRING = methodHandle(FlatSortRowLayout.class, "copyString", int.class, byte[].class, int.class, int.class, byte[].class, int.class, byte[].class, int.class);
+    private static final MethodHandle GATHER_SHARED_STRINGS = methodHandle(
+            FlatSortSharedStrings.class,
+            "gatherStrings",
+            void.class,
+            Object[].class,
+            int.class,
+            int.class,
+            int[].class,
+            int[].class,
+            int.class,
+            byte[][].class,
+            byte[][].class,
+            int[].class,
+            int.class,
+            int.class,
+            int.class);
     private static final MethodHandle SET_PACKED_HEADER = methodHandle(FlatSortRowLayout.class, "setPackedHeader", void.class, byte[].class, int.class, int.class, boolean.class);
     private static final MethodHandle PACKED_HAS_NULL = methodHandle(FlatSortRowLayout.class, "packedHasNull", boolean.class, byte[].class, int.class);
     private static final MethodHandle PACKED_LENGTH = methodHandle(FlatSortRowLayout.class, "packedLength", int.class, byte[].class, int.class);
@@ -1354,7 +1375,8 @@ public final class FlatSortCodecCompiler
         /**
          * Gathers a string column in two passes over the tile, so a page of strings is built without a block builder:
          * the first writes each value's end offset and the nulls, and the second copies the bytes, after the output
-         * bytes are grown once for the whole tile.
+         * bytes are grown once for the whole tile. A column with references to shared strings takes the same passes in
+         * {@link FlatSortSharedStrings#gatherStrings}.
          */
         private static void generateGatherStrings(
                 CodeBlock.Builder body,
@@ -1364,6 +1386,27 @@ public final class FlatSortCodecCompiler
                 GatherLoop gather)
         {
             int slot = column.outputSlot();
+            if (column.shareable()) {
+                body.append(IfStatement.builder()
+                        .condition(gather.outputs().getElement(slot + OUTPUT_SHARED_STRINGS).isNotNull())
+                        .then(blockBuilder()
+                                .append(boundMethodHandle(GATHER_SHARED_STRINGS).invoke(
+                                        gather.outputs(),
+                                        constantInt(slot),
+                                        gather.outputPosition(),
+                                        gather.tileSlabs(),
+                                        gather.tileOffsets(),
+                                        gather.count(),
+                                        gather.slabs(),
+                                        gather.tileChunks(),
+                                        gather.tileCursors(),
+                                        constantInt(column.fixedOffset()),
+                                        constantInt(column.nullByte()),
+                                        constantInt(column.nullMask())))
+                                .ret()
+                                .build())
+                        .build());
+            }
             Variable offsets = body.declare("offsets", gather.outputs().getElement(slot + OUTPUT_VALUES).cast(int[].class));
             Variable valid = body.declare("valid", gather.outputs().getElement(slot + OUTPUT_VALID).cast(long[].class));
             Variable size = body.declare("size", offsets.getElement(gather.outputPosition()));
