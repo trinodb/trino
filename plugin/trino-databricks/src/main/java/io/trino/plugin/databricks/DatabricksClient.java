@@ -151,6 +151,8 @@ public class DatabricksClient
     private static final DateTimeFormatter TIMESTAMP_WITH_OFFSET_FORMATTER = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSxxx");
     // Value of the Statistics row of DESCRIBE TABLE EXTENDED, for example "1109 bytes, 3 rows"
     private static final Pattern ROW_COUNT = Pattern.compile("(\\d+) rows");
+    // The parameters of a type name, for example (10,2) of DECIMAL(10,2) or <INT> of ARRAY<INT>
+    private static final Pattern TYPE_PARAMETERS = Pattern.compile("[(<].*");
 
     private final boolean statisticsEnabled;
     private final ConnectorExpressionRewriter<ParameterizedExpression> connectorExpressionRewriter;
@@ -274,8 +276,8 @@ public class DatabricksClient
 
     private static String baseTypeName(JdbcTypeHandle typeHandle)
     {
-        // for example DECIMAL(10,2) or ARRAY<INT>
-        return typeHandle.jdbcTypeName().orElse("").toLowerCase(ENGLISH).replaceAll("[(<].*", "").trim();
+        // Called for every column of every pushdown decision, so the pattern is compiled once
+        return TYPE_PARAMETERS.matcher(typeHandle.jdbcTypeName().orElse("").toLowerCase(ENGLISH)).replaceAll("").trim();
     }
 
     // The driver has no setters for java.time values, and renders java.sql values in the time zone of the JVM.
