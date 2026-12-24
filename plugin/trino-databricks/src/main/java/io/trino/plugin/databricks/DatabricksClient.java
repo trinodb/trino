@@ -135,6 +135,7 @@ import static java.lang.Long.parseLong;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
 import static java.util.Locale.ENGLISH;
+import static java.util.stream.Collectors.joining;
 
 public class DatabricksClient
         extends BaseJdbcClient
@@ -424,7 +425,16 @@ public class DatabricksClient
     @Override
     protected Optional<TopNFunction> topNFunction()
     {
-        return Optional.of(TopNFunction.sqlStandard(this::quoted));
+        // Databricks SQL has no OFFSET ... FETCH NEXT clause, which TopNFunction.sqlStandard renders
+        return Optional.of((query, sortItems, limit) -> {
+            String orderBy = sortItems.stream()
+                    .map(sortItem -> "%s %s %s".formatted(
+                            quoted(sortItem.column().getColumnName()),
+                            sortItem.sortOrder().isAscending() ? "ASC" : "DESC",
+                            sortItem.sortOrder().isNullsFirst() ? "NULLS FIRST" : "NULLS LAST"))
+                    .collect(joining(", "));
+            return "%s ORDER BY %s LIMIT %s".formatted(query, orderBy, limit);
+        });
     }
 
     @Override

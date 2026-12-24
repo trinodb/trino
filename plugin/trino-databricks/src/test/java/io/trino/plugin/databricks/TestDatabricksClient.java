@@ -13,10 +13,13 @@
  */
 package io.trino.plugin.databricks;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.plugin.base.mapping.DefaultIdentifierMapping;
 import io.trino.plugin.jdbc.BaseJdbcConfig;
 import io.trino.plugin.jdbc.ColumnMapping;
 import io.trino.plugin.jdbc.DefaultQueryBuilder;
+import io.trino.plugin.jdbc.JdbcColumnHandle;
+import io.trino.plugin.jdbc.JdbcSortItem;
 import io.trino.plugin.jdbc.JdbcStatisticsConfig;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.TypeHandlingJdbcConfig;
@@ -24,6 +27,7 @@ import io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties;
 import io.trino.plugin.jdbc.UnsupportedTypeHandling;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.testing.TestingConnectorSession;
 import org.junit.jupiter.api.Test;
@@ -136,6 +140,20 @@ final class TestDatabricksClient
     {
         // that operations on such columns stay in Trino is verified by TestDatabricksPushdown
         assertThat(mapping(jdbcType, typeName).getType()).isEqualTo(VARCHAR);
+    }
+
+    @Test
+    void testTopNIsRenderedWithLimit()
+    {
+        // Databricks SQL rejects the OFFSET ... FETCH NEXT clause of the SQL standard
+        JdbcTypeHandle bigint = typeHandle(Types.BIGINT, "BIGINT", Optional.empty(), Optional.empty());
+        String sql = CLIENT.topNFunction().orElseThrow().apply(
+                "SELECT * FROM t",
+                ImmutableList.of(
+                        new JdbcSortItem(new JdbcColumnHandle("a`b", bigint, BIGINT), SortOrder.ASC_NULLS_LAST),
+                        new JdbcSortItem(new JdbcColumnHandle("c", bigint, BIGINT), SortOrder.DESC_NULLS_FIRST)),
+                5);
+        assertThat(sql).isEqualTo("SELECT * FROM t ORDER BY `a``b` ASC NULLS LAST, `c` DESC NULLS FIRST LIMIT 5");
     }
 
     private static ColumnMapping mapping(int jdbcType, String typeName)
