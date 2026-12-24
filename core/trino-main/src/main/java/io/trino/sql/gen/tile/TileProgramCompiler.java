@@ -17,6 +17,7 @@ import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.tile.TileProgram.Load;
+import io.trino.sql.gen.tile.TileProgram.Part;
 import io.trino.sql.gen.tile.TileProgram.Scratch;
 import io.trino.sql.gen.tile.TileProgram.Step;
 import io.trino.sql.ir.Call;
@@ -24,6 +25,7 @@ import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.Symbol;
 
 import java.util.ArrayList;
@@ -32,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
@@ -45,26 +48,81 @@ import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
 import static io.trino.sql.gen.tile.TileStorage.storageOf;
 import static java.util.Objects.requireNonNull;
 
-/// Translates an expression to a [TileProgram], if there is a kernel for every operation in it.
+/// Translates an expression to a [TileProgram], if there is a kernel for every operation in it, or for every operation outside
+/// one [Part].
 public final class TileProgramCompiler
 {
+    /// Every attempt with another part compiles the whole expression again, and generated SQL can nest thousands of operations.
+    private static final int MAX_PART_CANDIDATES = 10;
+
     private final Map<Symbol, Integer> layout;
     private final List<Load> loads = new ArrayList<>();
     private final List<TileProgram.Constant> constants = new ArrayList<>();
     private final List<Scratch> scratch = new ArrayList<>();
     private final List<Scratch> freeScratch = new ArrayList<>();
     private final List<Step> steps = new ArrayList<>();
+    private final Optional<Part> part;
     private int registerCount;
 
-    private TileProgramCompiler(Map<Symbol, Integer> layout)
+    private TileProgramCompiler(Map<Symbol, Integer> layout, Optional<Expression> part)
     {
         this.layout = requireNonNull(layout, "layout is null");
+        this.part = part.map(expression -> new Part(expression, registerCount++));
     }
 
-    /// Returns empty if any part of the expression is not supported, because a program evaluates the whole expression.
+    /// Returns a program without a part if there is one, and otherwise the program with the smallest part among the candidates.
     public static Optional<TileProgram> compileTileProgram(Expression expression, Map<Symbol, Integer> layout)
     {
-        return new TileProgramCompiler(layout).compile(expression);
+        Optional<TileProgram> program = new TileProgramCompiler(layout, Optional.empty()).compile(expression);
+        if (program.isPresent()) {
+            return program;
+        }
+        for (Expression part : partCandidates(expression)) {
+            program = new TileProgramCompiler(layout, Optional.of(part)).compile(expression);
+            if (program.isPresent()) {
+                return program;
+            }
+        }
+        return Optional.empty();
+    }
+
+    /// Returns operations below the root that row-wise code evaluates for every row, the innermost first. No other operation
+    /// can be the part, because row-wise code stops at the first null argument, and only a constant is known not to be null.
+    private static List<Expression> partCandidates(Expression root)
+    {
+        List<Expression> candidates = new ArrayList<>();
+        Optional<Expression> operand = firstEvaluatedOperand(root);
+        while (operand.isPresent()) {
+            Expression expression = operand.orElseThrow();
+            if (!(expression instanceof Reference) && !(expression instanceof Constant) && storageOf(expression.type()).isPresent()) {
+                candidates.add(expression);
+            }
+            operand = firstEvaluatedOperand(expression);
+        }
+        return candidates.reversed().stream()
+                .limit(MAX_PART_CANDIDATES)
+                .filter(DeterminismEvaluator::isDeterministic)
+                .collect(toImmutableList());
+    }
+
+    private static Optional<Expression> firstEvaluatedOperand(Expression expression)
+    {
+        return switch (expression) {
+            case Call call -> call.arguments().stream()
+                    .filter(argument -> !isNonNullConstant(argument))
+                    .findFirst();
+            case Cast cast -> Optional.of(cast.expression());
+            default -> Optional.empty();
+        };
+    }
+
+    private static boolean isNonNullConstant(Expression expression)
+    {
+        return switch (expression) {
+            case Constant constant -> constant.value() != null;
+            case Cast cast when cast.kind() == Cast.Kind.REINTERPRET -> isNonNullConstant(cast.expression());
+            default -> false;
+        };
     }
 
     private Optional<TileProgram> compile(Expression expression)
@@ -74,16 +132,19 @@ public final class TileProgramCompiler
             return Optional.empty();
         }
         Optional<Operation> operation = compileOperation(expression);
-        if (operation.isEmpty() || loads.isEmpty()) {
+        if (operation.isEmpty() || (loads.isEmpty() && part.isEmpty())) {
             return Optional.empty();
         }
         addStep(operation.orElseThrow(), registerCount++);
-        return Optional.of(new TileProgram(registerCount, loads, constants, scratch, steps, outputStorage.orElseThrow()));
+        return Optional.of(new TileProgram(registerCount, part, loads, constants, scratch, steps, outputStorage.orElseThrow()));
     }
 
     /// Returns the register with the value of the expression.
     private OptionalInt compileOperand(Expression expression)
     {
+        if (part.isPresent() && part.orElseThrow().expression().equals(expression)) {
+            return OptionalInt.of(part.orElseThrow().register());
+        }
         Optional<TileStorage> storage = storageOf(expression.type());
         if (storage.isEmpty()) {
             return OptionalInt.empty();

@@ -39,6 +39,7 @@ import io.trino.operator.project.CoalescePageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection.Argument;
 import io.trino.operator.project.ConstantPageProjection;
+import io.trino.operator.project.DictionaryAwarePageProjection;
 import io.trino.operator.project.GeneratedPageProjection;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.InputPageProjection;
@@ -109,6 +110,7 @@ import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
+import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.InputReferenceCompiler.generateInputReference;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
@@ -355,8 +357,18 @@ public class PageFunctionCompiler
             Optional<String> classNameSuffix)
     {
         PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
-        Optional<TileProgram> program = compileTileProgram(projection, result.compactLayout());
-        if (program.isEmpty()) {
+        Optional<TileProgram> tileProgram = compileTileProgram(projection, result.compactLayout());
+        if (tileProgram.isEmpty()) {
+            return Optional.empty();
+        }
+        TileProgram program = tileProgram.orElseThrow();
+        // Tiles load a column even if no row needs it
+        if (!program.loads().stream().allMatch(load -> result.inputChannels().isEagerlyLoaded(load.channel()))) {
+            return Optional.empty();
+        }
+        Optional<Supplier<PageProjection>> part = program.part()
+                .flatMap(tilePart -> compileTilePart(tilePart.expression(), program.steps().size(), result, charVarcharCoercion, classNameSuffix));
+        if (part.isEmpty() && program.part().isPresent()) {
             return Optional.empty();
         }
 
@@ -365,9 +377,43 @@ public class PageFunctionCompiler
                 compileProjection(projection, result.compactLayout(), charVarcharCoercion, classNameSuffix, true, false));
         return Optional.of(() -> new TilePageProjection(
                 projection,
-                program.orElseThrow(),
+                program,
+                part.map(Supplier::get),
                 result.inputChannels(),
                 () -> generatedProjection.get().get()));
+    }
+
+    /// Compiles the part of a tile projection that has no kernel. Returns empty if tiles would save too little to pay for a
+    /// separate block and loop.
+    private Optional<Supplier<PageProjection>> compileTilePart(
+            Expression part,
+            int operationsInTiles,
+            PageFieldsToInputParametersRewriter.Result projectionInputs,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix)
+    {
+        Map<Symbol, Integer> layout = projectionInputs.compactLayout();
+        Optional<Supplier<PageProjection>> columnarPart = switch (part) {
+            case Call call -> compileColumnarProjection(call, call.function(), call.arguments(), layout);
+            case Cast cast when cast.kind() == Cast.Kind.CONVERT -> compileCastProjection(cast, layout, charVarcharCoercion, classNameSuffix, false);
+            case Coalesce coalesce -> compileColumnarCoalesceProjection(coalesce, layout);
+            case FieldReference fieldReference -> compileRowFieldProjection(fieldReference, layout);
+            default -> Optional.empty();
+        };
+        // One operation in tiles is worth it if it keeps a columnar part out of row-wise code, but not if the part needs that anyway
+        if (columnarPart.isEmpty() && operationsInTiles < 2) {
+            return Optional.empty();
+        }
+        Supplier<PageProjection> compiledPart = columnarPart.orElseGet(() -> compileProjection(part, layout, charVarcharCoercion, classNameSuffix, true, false));
+
+        // The page processor only evaluates a dictionary once if the whole projection reads one column. A column that the part
+        // may not need is left out, because the dictionary-aware projection always loads it.
+        InputChannels partChannels = rewritePageFieldsToInputParameters(part, layout).inputChannels();
+        if (projectionInputs.inputChannels().size() > 1 && partChannels.size() == 1 && partChannels.isEagerlyLoaded(0)) {
+            // The ids of the result are only read inside the tile projection, so they need no relation to other blocks
+            return Optional.of(() -> new DictionaryAwarePageProjection(compiledPart.get(), _ -> randomDictionaryId()));
+        }
+        return Optional.of(compiledPart);
     }
 
     private Optional<Supplier<PageProjection>> compileColumnarProjection(

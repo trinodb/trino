@@ -27,11 +27,13 @@ import io.trino.sql.gen.tile.TileProgram.Step;
 import io.trino.sql.ir.Expression;
 import jakarta.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
@@ -43,11 +45,14 @@ import static java.util.Objects.requireNonNull;
 
 /// Evaluates an expression one operation at a time over tiles of rows, instead of one row at a time.
 ///
-/// Kernels do not raise errors. When one reports that a row may have failed, the output is discarded, and the generated
-/// projection evaluates the same positions. It either raises the error of the first row that fails, or returns the correct
-/// block, because a null argument kept it from evaluating the reported failure. Values under a null are arbitrary, so the
-/// second case can repeat for every page. After [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated
-/// projection.
+/// If one [part][TileProgram.Part] of the expression has no kernel, another projection evaluates it for all selected rows first,
+/// and the tiles read its result like a column. The result is only kept until the call returns.
+///
+/// Kernels do not raise errors. When one reports that a row may have failed, or when the part fails, the output is discarded,
+/// and the generated projection evaluates the same positions. It either raises the error of the first row that fails, or
+/// returns the correct block, because a null argument kept it from evaluating the reported failure. Values under a null are
+/// arbitrary, so the second case can repeat for every page. After [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only
+/// uses the generated projection.
 ///
 /// Scratch space is not kept between calls, as a query can have many projections in every driver.
 @NotThreadSafe
@@ -58,6 +63,7 @@ public final class TilePageProjection
 
     private final Expression projection;
     private final TileProgram program;
+    private final Optional<PageProjection> part;
     private final InputChannels inputChannels;
     private final Supplier<PageProjection> generatedProjectionSupplier;
 
@@ -65,11 +71,14 @@ public final class TilePageProjection
     private PageProjection generatedProjection;
     private int successfulReplays;
 
+    /// @param part evaluates the part of the program, and its input channels are channels of the page passed to this projection
     /// @param generatedProjectionSupplier creates the projection for replays, which must have the same input channels
-    public TilePageProjection(Expression projection, TileProgram program, InputChannels inputChannels, Supplier<PageProjection> generatedProjectionSupplier)
+    public TilePageProjection(Expression projection, TileProgram program, Optional<PageProjection> part, InputChannels inputChannels, Supplier<PageProjection> generatedProjectionSupplier)
     {
         this.projection = requireNonNull(projection, "projection is null");
         this.program = requireNonNull(program, "program is null");
+        this.part = requireNonNull(part, "part is null");
+        checkArgument(part.isPresent() == program.part().isPresent(), "part does not match the program");
         this.inputChannels = requireNonNull(inputChannels, "inputChannels is null");
         this.generatedProjectionSupplier = requireNonNull(generatedProjectionSupplier, "generatedProjectionSupplier is null");
     }
@@ -94,7 +103,7 @@ public final class TilePageProjection
         }
 
         if (successfulReplays < MAX_SUCCESSFUL_REPLAYS) {
-            Optional<Block> result = evaluate(page, selectedPositions);
+            Optional<Block> result = evaluate(session, page, selectedPositions);
             if (result.isPresent()) {
                 return result.orElseThrow();
             }
@@ -111,8 +120,20 @@ public final class TilePageProjection
     }
 
     /// Returns empty if a row may have failed.
-    private Optional<Block> evaluate(SourcePage page, SelectedPositions selectedPositions)
+    private Optional<Block> evaluate(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
     {
+        Block partResult = null;
+        if (part.isPresent()) {
+            PageProjection partProjection = part.orElseThrow();
+            try {
+                partResult = partProjection.project(session, partProjection.getInputChannels().getInputChannels(page), selectedPositions);
+            }
+            catch (RuntimeException _) {
+                // An earlier row may fail in a later operation, and its error comes first
+                return Optional.empty();
+            }
+        }
+
         int positionCount = selectedPositions.size();
         int capacity = Math.min(TILE_SIZE, positionCount);
 
@@ -127,11 +148,14 @@ public final class TilePageProjection
             registers[scratch.register()].setValues(scratch.storage().allocate(capacity), 0);
         }
 
-        List<Load> loads = program.loads();
-        TileLoader[] loaders = new TileLoader[loads.size()];
-        for (int index = 0; index < loaders.length; index++) {
-            Load load = loads.get(index);
-            loaders[index] = createTileLoader(registers[load.register()], page.getBlock(load.channel()), selectedPositions, capacity);
+        List<TileLoader> loaders = new ArrayList<>(program.loads().size() + 1);
+        if (partResult != null) {
+            // The result has only the selected rows
+            TileRegister register = registers[program.part().orElseThrow().register()];
+            loaders.add(createTileLoader(register, partResult, SelectedPositions.positionsRange(0, positionCount), capacity));
+        }
+        for (Load load : program.loads()) {
+            loaders.add(createTileLoader(registers[load.register()], page.getBlock(load.channel()), selectedPositions, capacity));
         }
 
         List<Step> steps = program.steps();

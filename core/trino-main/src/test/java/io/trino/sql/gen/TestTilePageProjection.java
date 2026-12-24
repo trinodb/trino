@@ -13,28 +13,36 @@
  */
 package io.trino.sql.gen;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.DynamicSliceOutput;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.TestingSourcePage;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockEncoding;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
@@ -50,6 +58,7 @@ import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
+import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
@@ -219,6 +228,88 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testColumnarPart()
+    {
+        Input a = input(A, position -> position % 7 == 3, position -> position);
+        Input b = input(B, position -> position % 11 == 5, position -> 3L * position);
+        TILES.assertEquivalent(TILES.cast(new Coalesce(A, integer(0)), BIGINT), a);
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, integer(1), new Coalesce(A, B)), a, b);
+
+        // The part reads one of the two columns, and only that column is encoded
+        FieldReference field = new FieldReference(new Reference(RowType.anonymous(ImmutableList.of(INTEGER)), "row"), 0);
+        Input row = new Input("row", field.base().type(), RowBlock.fromFieldBlocks(POSITIONS, new Block[] {a.block()}));
+        TILES.assertEquivalent(TILES.operator(ADD, TILES.operator(SUBTRACT, field, B), field), row, b);
+
+        // item.price * (1 - discount)
+        DecimalType type = createDecimalType(7, 2);
+        FieldReference price = new FieldReference(new Reference(RowType.anonymous(ImmutableList.of(type)), "item"), 0);
+        Reference discount = new Reference(type, "discount");
+        TILES.assertEquivalent(
+                TILES.operator(MULTIPLY, price, TILES.operator(SUBTRACT, new Constant(createDecimalType(10, 0), 1L), discount)),
+                new Input("item", price.base().type(), RowBlock.fromFieldBlocks(POSITIONS, new Block[] {decimalInput(new Reference(type, "price"), position -> position % 7 == 3).block()})),
+                decimalInput(discount, position -> position % 11 == 5));
+    }
+
+    @Test
+    void testGeneratedPart()
+    {
+        Input a = input(A, position -> position % 7 == 3, position -> position);
+        Input b = input(B, position -> position % 11 == 5, position -> 3L * position);
+        Expression product = TILES.operator(MULTIPLY, A, B);
+        TILES.assertEquivalent(TILES.cast(TILES.operator(SUBTRACT, integer(1), product), BIGINT), a, b);
+        TILES.assertEquivalent(TILES.operator(ADD, TILES.operator(SUBTRACT, product, B), product), a, b);
+
+        Reference array = new Reference(new ArrayType(INTEGER), "array");
+        TILES.assertEquivalent(
+                TILES.cast(TILES.operator(ADD, TILES.operator(SUBSCRIPT, array, new Constant(BIGINT, 1L)), B), BIGINT),
+                new Input("array", array.type(), ArrayBlock.fromElementBlock(POSITIONS, Optional.empty(), IntStream.rangeClosed(0, POSITIONS).toArray(), a.block())),
+                b);
+
+        // COALESCE is not evaluated for every row, but the sum that contains it is
+        Expression sum = TILES.operator(ADD, product, new Coalesce(B, integer(0)));
+        TILES.assertEquivalent(TILES.operator(ADD, TILES.operator(SUBTRACT, sum, integer(3)), integer(1)), a, b);
+    }
+
+    @Test
+    void testPartFailures()
+    {
+        Expression projection = TILES.cast(TILES.operator(ADD, TILES.operator(MULTIPLY, A, B), X), BIGINT);
+        IntPredicate overflows = position -> position == 1500 || position == 2100;
+        Input a = input(A, NO_NULLS, position -> overflows.test(position) ? Integer.MAX_VALUE - position : position);
+        Input b = input(B, NO_NULLS, position -> overflows.test(position) ? Integer.MAX_VALUE : 1);
+        Input zeros = input(X, NO_NULLS, _ -> 0);
+        Input overflowsEarlier = input(X, NO_NULLS, position -> position == 1400 ? Integer.MAX_VALUE : 0);
+
+        TILES.assertSameFailure(projection, a, b, zeros);
+        TILES.assertEquivalentForValidPositions(projection, overflows, NUMERIC_VALUE_OUT_OF_RANGE, a, b, zeros);
+        // The addition fails for an earlier row than the part
+        TILES.assertSameFailure(projection, a, b, overflowsEarlier);
+        // Only the addition fails
+        TILES.assertSameFailure(projection, input(A, NO_NULLS, position -> position), input(B, NO_NULLS, _ -> 1), overflowsEarlier);
+    }
+
+    @Test
+    void testPartSkipsConditionalColumn()
+    {
+        for (Expression sum : ImmutableList.of(
+                // The first part is columnar, and the second one is generated
+                TILES.operator(ADD, new Coalesce(A, B), integer(1)),
+                TILES.operator(ADD, new Coalesce(A, TILES.operator(MULTIPLY, A, B)), integer(1)),
+                // The part reads only the conditional column
+                TILES.operator(ADD, new Coalesce(integer(0), B), A))) {
+            PageProjection projection = FUNCTIONS.getPageFunctionCompiler()
+                    .compileProjection(TILES.cast(sum, BIGINT), ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1), SQL_STANDARD, Optional.empty(), true, true)
+                    .get();
+            assertThat(projection).isInstanceOf(TilePageProjection.class);
+
+            Block values = block(INTEGER, POSITIONS, NO_NULLS, position -> position);
+            TestingSourcePage page = new TestingSourcePage(POSITIONS, values, values);
+            projection.project(SESSION, projection.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, POSITIONS));
+            assertThat(page.wasLoaded(1)).isFalse();
+        }
+    }
+
+    @Test
     void testGeneratedProjection()
     {
         Input a = input(A, NO_NULLS, position -> position);
@@ -235,6 +326,13 @@ final class TestTilePageProjection
         decimalFunction.assertGenerated(decimalFunction.function("second_decimal", new Constant(left.type(), 12345L), right), decimalInput(right, NO_NULLS));
 
         TILES.assertGenerated(TILES.operator(ADD, right, new Constant(createDecimalType(3, 1), null)), decimalInput(right, NO_NULLS));
+
+        // The part needs generated code, and only one operation would run in tiles
+        TILES.assertGenerated(TILES.cast(TILES.operator(MULTIPLY, A, B), BIGINT), a, b);
+        // Row-wise code does not evaluate the second argument if the first one is null
+        TILES.assertGenerated(TILES.operator(SUBTRACT, A, new Coalesce(B, integer(0))), a, b);
+        // A replay would evaluate a different random number
+        TILES.assertGenerated(TILES.cast(TILES.operator(ADD, TILES.function("random", A), integer(1)), BIGINT), a);
     }
 
     /// Generating the class is the cost that a tile projection avoids, so it must wait until a row fails.
@@ -245,6 +343,7 @@ final class TestTilePageProjection
         PageProjection projection = new TilePageProjection(
                 sum,
                 compileTileProgram(sum, ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1)).orElseThrow(),
+                Optional.empty(),
                 new InputChannels(0, 1),
                 () -> {
                     throw new AssertionError("Unexpected replay");

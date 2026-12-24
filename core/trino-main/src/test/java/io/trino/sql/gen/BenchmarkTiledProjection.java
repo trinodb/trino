@@ -25,13 +25,18 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.gen.tile.TileProgram;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
@@ -134,6 +139,48 @@ public class BenchmarkTiledProjection
             {
                 return operator(MULTIPLY, new Cast(input(0), createDecimalType(11, 0)), input(1));
             }
+        },
+        /// A part that needs generated code, as no kernel multiplies integers
+        PRODUCT_ADD_TO_BIGINT(INTEGER, INTEGER) {
+            @Override
+            Expression create()
+            {
+                return new Cast(operator(ADD, operator(MULTIPLY, input(0), input(1)), new Constant(INTEGER, 1L)), BIGINT);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return new Cast(operator(ADD, new Constant(INTEGER, 2L), operator(MULTIPLY, input(0), input(1))), BIGINT);
+            }
+        },
+        /// A part that takes the field block out of the row block
+        ROW_FIELD_ADD_TO_BIGINT(RowType.anonymous(ImmutableList.of(INTEGER))) {
+            @Override
+            Expression create()
+            {
+                return new Cast(operator(ADD, new FieldReference(input(0), 0), new Constant(INTEGER, 1L)), BIGINT);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return new Cast(operator(ADD, new Constant(INTEGER, 2L), new FieldReference(input(0), 0)), BIGINT);
+            }
+        },
+        /// A part that copies the values one row at a time if there are nulls
+        COALESCE_TO_BIGINT(INTEGER) {
+            @Override
+            Expression create()
+            {
+                return new Cast(new Coalesce(input(0), new Constant(INTEGER, 0L)), BIGINT);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return new Cast(new Coalesce(input(0), new Constant(INTEGER, 1L)), BIGINT);
+            }
         };
 
         private final List<Type> inputTypes;
@@ -165,9 +212,11 @@ public class BenchmarkTiledProjection
 
             // A replay would measure the generated projection
             Map<Symbol, Integer> layout = createLayout();
+            TileProgram program = compileTileProgram(expression, layout).orElseThrow();
             new TilePageProjection(
                     expression,
-                    compileTileProgram(expression, layout).orElseThrow(),
+                    program,
+                    program.part().map(part -> compile(createCompiler(), part.expression(), false)),
                     new InputChannels(ImmutableList.copyOf(layout.values())),
                     () -> {
                         throw new AssertionError("Tiles replay the page: " + expression);
@@ -339,6 +388,11 @@ public class BenchmarkTiledProjection
 
     private static Block createBlock(Type type, Random random, int valueBound, double nullRate)
     {
+        if (type instanceof RowType rowType) {
+            return RowBlock.fromFieldBlocks(POSITIONS, rowType.getFieldTypes().stream()
+                    .map(fieldType -> createBlock(fieldType, random, valueBound, nullRate))
+                    .toArray(Block[]::new));
+        }
         BlockBuilder builder = type.createBlockBuilder(null, POSITIONS);
         for (int position = 0; position < POSITIONS; position++) {
             if (random.nextDouble() < nullRate) {
