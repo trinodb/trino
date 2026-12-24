@@ -15,9 +15,23 @@ package io.trino.plugin.hive.parquet;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.metastore.HiveType;
+import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveColumnProjectionInfo;
+import io.trino.plugin.hive.HiveConfig;
+import io.trino.plugin.hive.HiveStorageFormat;
+import io.trino.plugin.hive.Schema;
+import io.trino.spi.Page;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
@@ -26,16 +40,23 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicLong;
 
+import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
+import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
+import static io.trino.plugin.hive.HiveTestUtils.SESSION;
 import static io.trino.plugin.hive.TestHiveReaderProjectionsUtil.ROWTYPE_OF_PRIMITIVES;
 import static io.trino.plugin.hive.TestHiveReaderProjectionsUtil.ROWTYPE_OF_ROW_AND_PRIMITIVES;
 import static io.trino.plugin.hive.TestHiveReaderProjectionsUtil.createProjectedColumnHandle;
 import static io.trino.plugin.hive.TestHiveReaderProjectionsUtil.createTestFullColumns;
+import static io.trino.plugin.hive.acid.AcidTransaction.NO_ACID_TRANSACTION;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.projectSufficientColumns;
 import static io.trino.plugin.hive.util.HiveTypeTranslator.toHiveType;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -127,5 +148,59 @@ public class TestParquetPageSourceFactory
         assertThat(sufficientColumns.get(1)).isEqualTo(columns.get(1));
         assertThat(sufficientColumns.get(2)).isEqualTo(columns.get(2));
         assertThat(sufficientColumns.get(3)).isEqualTo(columns.get(4));
+    }
+
+    @Test
+    void testPrunedSplitReleasesReaderAtOpen()
+            throws IOException
+    {
+        BlockBuilder values = BIGINT.createBlockBuilder(null, 1_000);
+        for (long value = 0; value < 1_000; value++) {
+            BIGINT.writeLong(values, value);
+        }
+        byte[] file = writeParquetFile(ParquetWriterOptions.builder().build(), ImmutableList.of(BIGINT), ImmutableList.of("value"), ImmutableList.of(new Page(values.build()))).getBytes();
+        MemoryFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        Location location = Location.of("memory:///pruned.parquet");
+        fileSystemFactory.create(ConnectorIdentity.ofUser("test")).newOutputFile(location).createOrOverwrite(file);
+        HiveColumnHandle value = createBaseColumn("value", 0, toHiveType(BIGINT), BIGINT, REGULAR, Optional.empty());
+        TupleDomain<HiveColumnHandle> outsideFile = TupleDomain.withColumnDomains(ImmutableMap.of(value, Domain.singleValue(BIGINT, 1_000L)));
+
+        AtomicLong splitBytes = new AtomicLong(-1);
+        try (ConnectorPageSource pageSource = createPageSource(fileSystemFactory, location, file.length, ImmutableList.of(value), outsideFile, splitBytes::set)) {
+            // No row group can match, so the reader closes and releases its split memory before the first read
+            assertThat(pageSource.isFinished()).isTrue();
+            assertThat(splitBytes).hasValue(0);
+            assertThat(pageSource.getNextSourcePage()).isNull();
+            assertThat(pageSource.getCompletedPositions()).hasValue(0);
+            // The file footer was still read
+            assertThat(pageSource.getCompletedBytes()).isPositive();
+        }
+    }
+
+    private static ConnectorPageSource createPageSource(
+            MemoryFileSystemFactory fileSystemFactory,
+            Location location,
+            long length,
+            List<HiveColumnHandle> columns,
+            TupleDomain<HiveColumnHandle> effectivePredicate,
+            MemoryContext memoryContext)
+    {
+        return new ParquetPageSourceFactory(fileSystemFactory, new FileFormatDataSourceStats(), Optional.empty(), new ParquetReaderConfig(), new HiveConfig())
+                .createPageSource(
+                        SESSION,
+                        location,
+                        0,
+                        length,
+                        length,
+                        0,
+                        new Schema(HiveStorageFormat.PARQUET.getSerde(), false, ImmutableMap.of()),
+                        columns,
+                        effectivePredicate,
+                        Optional.empty(),
+                        OptionalInt.empty(),
+                        false,
+                        NO_ACID_TRANSACTION,
+                        memoryContext)
+                .orElseThrow();
     }
 }

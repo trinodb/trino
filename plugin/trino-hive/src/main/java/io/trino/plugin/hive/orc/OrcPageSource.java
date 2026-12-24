@@ -36,6 +36,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_CURSOR_ERROR;
@@ -107,6 +108,16 @@ public class OrcPageSource
     public boolean isFinished()
     {
         return closed;
+    }
+
+    /// The caller discarded a non-null page. Advance only to release its
+    /// final stripe. A delete yield can still own a page and need more input.
+    public void finishIfLastPageDiscarded()
+    {
+        if (!closed && outstandingPage.isEmpty() && isBlocked().isDone() && recordReader.hasReadLastPage()) {
+            SourcePage last = getNextSourcePage();
+            checkState(last == null && isFinished(), "Expected end of ORC split");
+        }
     }
 
     @Override

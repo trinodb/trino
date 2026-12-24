@@ -16,6 +16,7 @@ package io.trino.plugin.hive;
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.errorprone.annotations.CheckReturnValue;
+import io.trino.plugin.hive.orc.OrcPageSource;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -92,11 +93,29 @@ public final class TransformConnectorPageSource
             if (page == null) {
                 return null;
             }
-            return transform.apply(page);
+            SourcePage result = transform.apply(page);
+            if (result == null) {
+                // Only a discarded page is safe to invalidate here. A returned
+                // page can still load lazy blocks even if it has no positions.
+                finishDiscardedOrcPage();
+            }
+            return result;
         }
         catch (Throwable e) {
             closeAllSuppress(e, connectorPageSource);
             throw e;
+        }
+    }
+
+    private void finishDiscardedOrcPage()
+    {
+        // These transforms delegate readiness and finish, and skip null inputs.
+        ConnectorPageSource source = connectorPageSource;
+        while (source instanceof TransformConnectorPageSource transformSource) {
+            source = transformSource.connectorPageSource;
+        }
+        if (source.getClass() == OrcPageSource.class) {
+            ((OrcPageSource) source).finishIfLastPageDiscarded();
         }
     }
 

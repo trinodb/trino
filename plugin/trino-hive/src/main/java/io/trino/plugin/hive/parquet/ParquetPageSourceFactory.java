@@ -46,6 +46,7 @@ import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveColumnProjectionInfo;
 import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.HivePageSourceFactory;
+import io.trino.plugin.hive.PrunedPageSource;
 import io.trino.plugin.hive.Schema;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.acid.AcidTransaction;
@@ -207,7 +208,8 @@ public class ParquetPageSourceFactory
                 fileDecryptionProperties,
                 domainCompactionThreshold,
                 OptionalLong.of(estimatedFileSize),
-                memoryContext));
+                memoryContext,
+                true));
     }
 
     /**
@@ -229,12 +231,49 @@ public class ParquetPageSourceFactory
             OptionalLong estimatedFileSize,
             MemoryContext externalMemoryContext)
     {
+        // Direct callers outside Hive retain their existing reader lifecycle.
+        return createPageSource(
+                inputFile,
+                start,
+                length,
+                columns,
+                disjunctTupleDomains,
+                useColumnNames,
+                timeZone,
+                stats,
+                options,
+                parquetWriteValidation,
+                fileDecryptionProperties,
+                domainCompactionThreshold,
+                estimatedFileSize,
+                externalMemoryContext,
+                false);
+    }
+
+    private static ConnectorPageSource createPageSource(
+            TrinoInputFile inputFile,
+            long start,
+            long length,
+            List<HiveColumnHandle> columns,
+            List<TupleDomain<HiveColumnHandle>> disjunctTupleDomains,
+            boolean useColumnNames,
+            DateTimeZone timeZone,
+            FileFormatDataSourceStats stats,
+            ParquetReaderOptions options,
+            Optional<ParquetWriteValidation> parquetWriteValidation,
+            Optional<FileDecryptionProperties> fileDecryptionProperties,
+            int domainCompactionThreshold,
+            OptionalLong estimatedFileSize,
+            MemoryContext externalMemoryContext,
+            boolean finishPrunedSplit)
+    {
         MessageType fileSchema;
         MessageType requestedSchema;
         MessageColumnIO messageColumn;
         ParquetDataSource dataSource = null;
+        AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(externalMemoryContext);
+        ConnectorPageSource prunedSource;
         try {
-            AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(externalMemoryContext);
             dataSource = createDataSource(inputFile, estimatedFileSize, options, memoryContext, stats);
 
             ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, parquetWriteValidation, fileDecryptionProperties);
@@ -292,7 +331,11 @@ public class ParquetPageSourceFactory
                     parquetPredicates,
                     parquetWriteValidation,
                     parquetMetadata.getDecryptionContext());
-            return createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
+            ConnectorPageSource source = createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
+            if (!finishPrunedSplit || !rowGroups.isEmpty()) {
+                return source;
+            }
+            prunedSource = source;
         }
         catch (Exception e) {
             try {
@@ -311,6 +354,9 @@ public class ParquetPageSourceFactory
             String message = format("Error opening Hive split %s (offset=%s, length=%s): %s", inputFile.location(), start, length, e.getMessage());
             throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, message, e);
         }
+
+        // The page source owns the input now. Do not retry a failed close in the setup handler.
+        return PrunedPageSource.finish(prunedSource, memoryContext);
     }
 
     public static ParquetDataSource createDataSource(

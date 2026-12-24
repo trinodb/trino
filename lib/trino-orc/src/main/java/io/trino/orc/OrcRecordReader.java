@@ -423,6 +423,17 @@ public class OrcRecordReader
         }
     }
 
+    /// The next call will only advance past the last stripe. Use the reader's
+    /// actual group cursor, as filters and splits can skip rows in the file.
+    public boolean hasReadLastPage()
+    {
+        return currentBatchSize > 0 &&
+                nextRowInGroup == currentGroupRowCount &&
+                !rowGroups.hasNext() &&
+                currentStripe == stripes.size() - 1 &&
+                writeValidation.isEmpty();
+    }
+
     public SourcePage nextPage()
             throws IOException
     {
