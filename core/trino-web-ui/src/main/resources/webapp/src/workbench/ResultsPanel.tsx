@@ -39,6 +39,7 @@ import TableRowsOutlinedIcon from '@mui/icons-material/TableRowsOutlined'
 import { formatCount, formatDataSize, formatDuration } from '../utils/utils'
 import { PlanView } from './PlanView'
 import { rowsText } from './sql'
+import { StatementStats } from './statementClient'
 import { ResultGrid } from './ResultGrid'
 import { PlanState, Preferences, Run, RunStatus } from './store'
 
@@ -95,6 +96,13 @@ const State = ({ icon, title, detail, action }: StateProps) => (
         {action && <Box sx={{ pl: 3 }}>{action}</Box>}
     </Stack>
 )
+
+// Connectors that read through a driver, such as the JDBC ones, cannot tell how many bytes they read and
+// report 0. Showing that as "0B scanned" for a query that read rows would be wrong. The processed bytes of
+// the client protocol are no substitute: they are the scanned bytes plus the bytes sent between stages.
+const reportsScannedBytes = (stats: StatementStats) => stats.physicalInputBytes > 0 || stats.processedRows === 0
+const scannedText = (stats: StatementStats) =>
+    reportsScannedBytes(stats) ? formatDataSize(stats.physicalInputBytes) : 'not reported by the connector'
 
 // links to the query in the cluster monitoring UI, which shares this page's origin and session
 const queryLink = (queryId: string, tab = '') => `./#/queries/${queryId}${tab}`
@@ -223,7 +231,7 @@ export const ResultsPanel = ({
             ['Wall time', stats ? formatDuration(stats.wallTimeMillis) : undefined],
             ['Processed rows', stats ? formatCount(stats.processedRows) : undefined],
             ['Processed data', stats ? formatDataSize(stats.processedBytes) : undefined],
-            ['Scanned data', stats ? formatDataSize(stats.physicalInputBytes) : undefined],
+            ['Scanned data', stats ? scannedText(stats) : undefined],
             ['Written data', stats ? formatDataSize(stats.physicalWrittenBytes) : undefined],
             ['Peak memory', stats ? formatDataSize(stats.peakMemoryBytes) : undefined],
             ['Spilled data', stats ? formatDataSize(stats.spilledBytes) : undefined],
@@ -434,8 +442,17 @@ export const ResultsPanel = ({
                             {rowsText(run.rowCount)}
                         </Typography>
                         {stats && (
-                            <Typography variant="caption" title="Data scanned">
-                                {formatDataSize(stats.physicalInputBytes)} scanned
+                            <Typography
+                                variant="caption"
+                                title={
+                                    reportsScannedBytes(stats)
+                                        ? 'Data scanned'
+                                        : 'The connector read rows but does not report how many bytes it scanned. The Profile tab shows the rows and their size.'
+                                }
+                            >
+                                {reportsScannedBytes(stats)
+                                    ? `${formatDataSize(stats.physicalInputBytes)} scanned`
+                                    : 'scan size not reported'}
                             </Typography>
                         )}
                         {running && stats && (
