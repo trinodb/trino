@@ -823,7 +823,7 @@ public class TestHttpPageBufferClient
         TestingClientCallback callback = new TestingClientCallback(requestComplete)
         {
             @Override
-            public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+            public boolean addPages(PageBufferClient client, List<Slice> pages)
             {
                 addPagesCalled.set(true);
                 throw expectedException;
@@ -945,7 +945,7 @@ public class TestHttpPageBufferClient
         }
 
         @Override
-        public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+        public boolean addPages(PageBufferClient client, List<Slice> pages)
         {
             this.pages.addAll(pages);
             return true;
@@ -959,14 +959,14 @@ public class TestHttpPageBufferClient
         }
 
         @Override
-        public void clientFinished(HttpPageBufferClient client)
+        public void clientFinished(PageBufferClient client)
         {
             finishedBuffers.getAndIncrement();
             awaitDone();
         }
 
         @Override
-        public void clientFailed(HttpPageBufferClient client, Throwable cause)
+        public void clientFailed(PageBufferClient client, Throwable cause)
         {
             failedBuffers.getAndIncrement();
             failure.compareAndSet(null, cause);

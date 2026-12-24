@@ -17,7 +17,6 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
-import io.trino.execution.buffer.ExchangeStreamFrameDecoder.ChecksumVerificationException;
 import io.trino.execution.buffer.ExchangeStreamFrameDecoder.ClientFrameListener;
 import io.trino.execution.buffer.ExchangeStreamFrameDecoder.ProducerFrameListener;
 import io.trino.execution.buffer.ExchangeStreamFrameDecoder.ProtocolViolationException;

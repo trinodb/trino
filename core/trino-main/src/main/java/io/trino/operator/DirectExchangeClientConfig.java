@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import io.airlift.configuration.Config;
+import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.http.client.HttpClientConfig;
 import io.airlift.units.DataSize;
@@ -38,6 +39,20 @@ public class DirectExchangeClientConfig
     private int pageBufferClientMaxCallbackThreads = 25;
     private boolean acknowledgePages = true;
     private DataSize deduplicationBufferSize = DataSize.of(32, Unit.MEGABYTE);
+    private ExchangeProtocol protocol = ExchangeProtocol.PULL;
+
+    public enum ExchangeProtocol
+    {
+        /**
+         * Each client pulls pages from a remote output buffer with a request at a time.
+         */
+        PULL,
+        /**
+         * Each client streams pages from a remote output buffer over one HTTP/2 request,
+         * with credit that bounds the exchange buffer.
+         */
+        STREAM,
+    }
 
     @NotNull
     public DataSize getMaxBufferSize()
@@ -141,6 +156,20 @@ public class DirectExchangeClientConfig
     public DirectExchangeClientConfig setDeduplicationBufferSize(DataSize deduplicationBufferSize)
     {
         this.deduplicationBufferSize = deduplicationBufferSize;
+        return this;
+    }
+
+    @NotNull
+    public ExchangeProtocol getProtocol()
+    {
+        return protocol;
+    }
+
+    @Config("exchange.protocol")
+    @ConfigDescription("Protocol used by the exchange client to transfer data between nodes")
+    public DirectExchangeClientConfig setProtocol(ExchangeProtocol protocol)
+    {
+        this.protocol = protocol;
         return this;
     }
 }

@@ -27,7 +27,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 /**
  * The frames a client sends to an exchange stream producer, which reads them as the request body.
  */
-final class TestingClientFrameInput
+public final class TestingClientFrameInput
         extends InputStream
 {
     private static final byte[] END = new byte[0];
@@ -37,7 +37,7 @@ final class TestingClientFrameInput
     private ByteBuffer current = ByteBuffer.allocate(0);
     private boolean ended;
 
-    void send(Slice frame)
+    public void send(Slice frame)
     {
         chunks.add(frame.getBytes());
     }
@@ -45,7 +45,7 @@ final class TestingClientFrameInput
     /**
      * Ends the request body after the frames sent.
      */
-    void end()
+    public void end()
     {
         chunks.add(END);
     }

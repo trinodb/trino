@@ -631,7 +631,8 @@
             <dependency>
                 <groupId>io.airlift</groupId>
                 <artifactId>http-client</artifactId>
-                <version>${dep.airlift.version}</version>
+                <!-- TODO: temporary, replaced by the airlift release that has AsyncBodyGenerator -->
+                <version>468-rx32-91247da-SNAPSHOT</version>
                 <exclusions>
                     <!-- HTTP client response compression is not enabled, so leave out the codecs and their native libraries -->
                     <exclusion>
@@ -647,6 +648,13 @@
                         <artifactId>jetty-compression-zstandard</artifactId>
                     </exclusion>
                 </exclusions>
+            </dependency>
+
+            <dependency>
+                <groupId>io.airlift</groupId>
+                <artifactId>http-server</artifactId>
+                <!-- TODO: temporary, matches the http-client build until the airlift release -->
+                <version>468-rx32-91247da-SNAPSHOT</version>
             </dependency>
 
             <dependency>

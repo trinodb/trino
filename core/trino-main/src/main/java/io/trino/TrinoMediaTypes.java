@@ -21,6 +21,7 @@ public final class TrinoMediaTypes
     public static final MediaType TRINO_PAGES_TYPE = MediaType.create("application", "x-trino-pages");
 
     public static final String TRINO_EXCHANGE_STREAM = "application/x-trino-exchange-stream";
+    public static final MediaType TRINO_EXCHANGE_STREAM_TYPE = MediaType.create("application", "x-trino-exchange-stream");
 
     private TrinoMediaTypes() {}
 }
