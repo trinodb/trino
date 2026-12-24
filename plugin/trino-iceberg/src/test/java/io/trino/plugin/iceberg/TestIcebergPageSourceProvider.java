@@ -63,6 +63,7 @@ import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metric;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -81,13 +82,12 @@ import org.apache.iceberg.avro.Avro;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.avro.DataWriter;
-import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.io.FileWriter;
 import org.apache.iceberg.mapping.MappedField;
 import org.apache.iceberg.mapping.MappingUtil;
 import org.apache.iceberg.mapping.NameMapping;
-import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.LongType;
 import org.apache.iceberg.types.Types.StringType;
@@ -112,6 +112,7 @@ import java.util.function.Function;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
@@ -136,6 +137,8 @@ import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static org.apache.iceberg.Files.localOutput;
 import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
+import static org.apache.iceberg.encryption.EncryptedFiles.plainAsEncryptedOutput;
+import static org.apache.iceberg.formats.FormatModelRegistry.dataWriteBuilder;
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -397,6 +400,52 @@ class TestIcebergPageSourceProvider
         assertThat(labels).hasSize(ROWS / 8 * 7).doesNotContain("label-3");
     }
 
+    @ParameterizedTest
+    @EnumSource(names = {"ORC", "PARQUET"})
+    void testPrunedSplitReleasesReaderAtOpen(IcebergFileFormat format, @TempDir Path directory)
+            throws IOException
+    {
+        Split split = writeSplit(directory, format);
+        TupleDomain<IcebergColumnHandle> absent = TupleDomain.withColumnDomains(ImmutableMap.of(NAME, Domain.singleValue(VARCHAR, utf8Slice("absent"))));
+        AtomicLong splitBytes = new AtomicLong();
+        // Other callers keep the reader open until the first read, as every split did before
+        try (ConnectorPageSource pruned = openSplit(split, ImmutableList.of(NAME), false, absent, splitBytes::set);
+                ConnectorPageSource unfinished = createPageSourceProvider(MemoryContext.NO_LIMIT).createPageSource(
+                        createSession(),
+                        ImmutableList.of(NAME),
+                        SCHEMA,
+                        SPEC,
+                        new PartitionData(new Object[] {PARTITION}),
+                        ImmutableList.of(),
+                        DynamicFilter.EMPTY,
+                        absent,
+                        ImmutableSet.of(),
+                        TupleDomain.all(),
+                        split.data(),
+                        0,
+                        split.dataSize(),
+                        split.dataSize(),
+                        ROWS,
+                        split.format(),
+                        new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                        OptionalLong.of(0),
+                        OptionalLong.empty(),
+                        Optional.empty(),
+                        newSimpleAggregatedMemoryContext(),
+                        Optional.empty())) {
+            assertThat(splitBytes.get()).isZero();
+            assertThat(pruned.isFinished()).isTrue();
+            assertThat(unfinished.isFinished()).isFalse();
+            assertThat(pruned.getNextSourcePage()).isNull();
+            assertThat(unfinished.getNextSourcePage()).isNull();
+            assertThat(unfinished.isFinished()).isTrue();
+            // The split reads the same rows and input
+            assertThat(pruned.getCompletedPositions()).isEqualTo(unfinished.getCompletedPositions()).hasValue(0);
+            assertThat(pruned.getCompletedBytes()).isPositive().isEqualTo(unfinished.getCompletedBytes());
+            assertThat(pruned.getMetrics()).isEqualTo(unfinished.getMetrics());
+        }
+    }
+
     @Test
     void testAvroDuplicateFieldIdFromNameMapping(@TempDir Path tempDir)
             throws IOException
@@ -597,32 +646,38 @@ class TestIcebergPageSourceProvider
         }
     }
 
-    private record Split(String data, long dataSize, String delete, long deleteSize) {}
+    private record Split(IcebergFileFormat format, String data, long dataSize, String delete, long deleteSize) {}
 
     private static Split writeSplit(Path directory)
             throws IOException
     {
-        Path data = directory.resolve("data.parquet");
-        write(data, SCHEMA, row -> GenericRecord.create(SCHEMA).copy(ImmutableMap.of(
+        return writeSplit(directory, PARQUET);
+    }
+
+    private static Split writeSplit(Path directory, IcebergFileFormat format)
+            throws IOException
+    {
+        Path data = directory.resolve("data");
+        write(data, format, SCHEMA, row -> GenericRecord.create(SCHEMA).copy(ImmutableMap.of(
                 "name", "name-%02d-%s".formatted(row % 16, "x".repeat(64)),
                 "label", "label-" + row % 8,
                 "nested", GenericRecord.create(SCHEMA.findType("nested").asStructType()).copy("value", "value-" + row % 4),
                 "part", PARTITION)), ROWS);
         Schema deleteSchema = SCHEMA.select("label");
         Path delete = directory.resolve("delete.parquet");
-        write(delete, deleteSchema, _ -> GenericRecord.create(deleteSchema).copy("label", "label-3"), 1);
-        return new Split(location(data), data.toFile().length(), location(delete), delete.toFile().length());
+        write(delete, PARQUET, deleteSchema, _ -> GenericRecord.create(deleteSchema).copy("label", "label-3"), 1);
+        return new Split(format, location(data), data.toFile().length(), location(delete), delete.toFile().length());
     }
 
-    private static void write(Path path, Schema schema, Function<Integer, Record> rows, int count)
+    private static void write(Path path, IcebergFileFormat format, Schema schema, Function<Integer, Record> rows, int count)
             throws IOException
     {
-        try (FileAppender<Record> writer = Parquet.write(localOutput(path.toFile()))
+        try (FileWriter<Record, ?> writer = dataWriteBuilder(format.toIceberg(), Record.class, plainAsEncryptedOutput(localOutput(path.toFile())))
                 .schema(schema)
-                .createWriterFunc(GenericParquetWriter::create)
+                .spec(PartitionSpec.unpartitioned())
                 .build()) {
             for (int row = 0; row < count; row++) {
-                writer.add(rows.apply(row));
+                writer.write(rows.apply(row));
             }
         }
     }
@@ -656,7 +711,7 @@ class TestIcebergPageSourceProvider
                 split.dataSize(),
                 split.dataSize(),
                 ROWS,
-                PARQUET,
+                split.format(),
                 SPEC.specId(),
                 ImmutableList.of(writeNativeValue(BIGINT, PARTITION)),
                 deletes,
