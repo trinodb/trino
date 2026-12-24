@@ -44,6 +44,12 @@
         </artifact>
     </artifactSet>
 
+    <artifactSet to="plugin/databricks">
+        <artifact id="${project.groupId}:trino-databricks:zip:${project.version}">
+            <unpack />
+        </artifact>
+    </artifactSet>
+
     <artifactSet to="plugin/clickhouse">
         <artifact id="${project.groupId}:trino-clickhouse:zip:${project.version}">
             <unpack />
