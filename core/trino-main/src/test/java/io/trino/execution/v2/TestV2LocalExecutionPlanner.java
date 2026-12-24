@@ -16,20 +16,31 @@ package io.trino.execution.v2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.Session;
+import io.trino.connector.TestingColumnHandle;
 import io.trino.cost.StatsAndCosts;
 import io.trino.execution.SplitRunner.BlockedReason;
+import io.trino.execution.StageId;
+import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.TaskStateMachine;
 import io.trino.execution.TestingPageSourceProvider;
 import io.trino.execution.buffer.OutputBufferStateMachine;
 import io.trino.execution.buffer.PartitionedOutputBuffer;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Declined;
+import io.trino.execution.v2.V2LocalExecutionPlanner.JoinBinding;
+import io.trino.execution.v2.V2LocalExecutionPlanner.JoinDynamicFilters;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
+import io.trino.execution.v2.scheduler.DriverScheduler;
+import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedException;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.Split;
@@ -39,10 +50,13 @@ import io.trino.operator.TestScanFilterAndProjectOperator.SinglePagePageSource;
 import io.trino.operator.TestingSourcePage;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.util.Lazy;
+import io.trino.plugin.tpch.TpchPartitioningHandle;
+import io.trino.plugin.tpch.TpchTransactionHandle;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
@@ -56,13 +70,16 @@ import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.split.EmptySplit;
+import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
@@ -91,6 +108,9 @@ import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.GroupIdNode;
+import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.JoinNode.DistributionType;
+import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
@@ -101,15 +121,19 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.RowNumberNode;
+import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.testing.MaterializedRow;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -117,8 +141,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -126,22 +153,28 @@ import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED;
 import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD;
 import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLED;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_ROW_FILTERING;
+import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
+import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.SPILL_ENABLED;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getExchangeCompressionCodec;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createCharsBlock;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
+import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongDecimalsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createShortDecimalsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.block.BlockAssertions.createTypedLongsBlock;
 import static io.trino.execution.TaskTestUtils.DYNAMIC_FILTER_SOURCE_ID;
 import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
 import static io.trino.execution.TaskTestUtils.SPLIT;
@@ -152,6 +185,9 @@ import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSer
 import static io.trino.execution.v2.TestingV2LocalExecutionPlanner.createTestingV2Planner;
 import static io.trino.execution.v2.TestingV2Plans.assertClosed;
 import static io.trino.execution.v2.V2DriverHarness.v2TaskContext;
+import static io.trino.execution.v2.V2LocalExecutionPlanner.StreamRequirement.FIXED;
+import static io.trino.execution.v2.V2LocalExecutionPlanner.StreamRequirement.SINGLE;
+import static io.trino.execution.v2.V2LocalExecutionPlanner.joinBindings;
 import static io.trino.execution.v2.V2LocalExecutionPlanner.prepare;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
@@ -160,13 +196,16 @@ import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
 import static io.trino.spi.StandardErrorCode.SUBQUERY_MULTIPLE_ROWS;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_FIRST;
+import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SqlDecimal.decimal;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -174,8 +213,12 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
+import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -194,12 +237,14 @@ import static io.trino.sql.planner.plan.ExchangeNode.gatheringExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.mergingExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.partitionedExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.replicatedExchange;
+import static io.trino.sql.planner.plan.ExchangeNode.roundRobinExchange;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
@@ -366,6 +411,382 @@ final class TestV2LocalExecutionPlanner
                 assertClosed(task, buffer, List.of(pipeline));
                 assertThat(driver.getMemoryUsage()).isZero();
             }
+        }
+    }
+
+    private static JoinNode batchJoinWithStackedProjects()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var columns = ImmutableList.of(SYMBOL, FIRST, SECOND);
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(columns).setAssignmentsForSymbols(columns));
+        var filter = new FilterNode(new PlanNodeId("filter"), scan, comparison(LESS_THAN, new Constant(BIGINT, 0L), SYMBOL.toSymbolReference()));
+        var divisor = new Symbol(BIGINT, "divisor");
+        var payload = new Symbol(BIGINT, "payload");
+        var lower = new ProjectNode(new PlanNodeId("lower"), filter, Assignments.of(
+                divisor,
+                new Coalesce(FIRST.toSymbolReference(), new Constant(BIGINT, 6L)),
+                payload,
+                new Coalesce(SECOND.toSymbolReference(), new Constant(BIGINT, -1L))));
+        var divide = PLANNER_CONTEXT.getMetadata().resolveOperator(getCharVarcharCoercion(TEST_SESSION), DIVIDE, ImmutableList.of(BIGINT, BIGINT));
+        var key = new Symbol(BIGINT, "key");
+        var upper = new ProjectNode(new PlanNodeId("upper"), lower, Assignments.of(
+                payload,
+                payload.toSymbolReference(),
+                key,
+                new Call(divide, ImmutableList.of(new Constant(BIGINT, 42L), divisor.toSymbolReference()))));
+
+        var buildKey = new Symbol(BIGINT, "build_key");
+        var value = new Symbol(BIGINT, "value");
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("build"), ImmutableList.of(buildKey, value), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        return builder.join(
+                INNER,
+                upper,
+                build,
+                ImmutableList.of(new EquiJoinClause(key, buildKey)),
+                ImmutableList.of(payload),
+                ImmutableList.of(value),
+                Optional.empty(),
+                Optional.of(DistributionType.REPLICATED),
+                ImmutableMap.of());
+    }
+
+    @Test
+    void testBatchJoinProjectPreflight()
+    {
+        var join = batchJoinWithStackedProjects();
+        var upper = (ProjectNode) join.getLeft();
+        var lower = (ProjectNode) upper.getSource();
+        var filter = (FilterNode) lower.getSource();
+        var fragment = fragment(join, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        assertThat(prepare(TEST_SESSION, fragment)).isInstanceOf(Prepared.class);
+
+        // An inner projection still needs full validation, even for an unused expression.
+        var invalid = new ProjectNode(lower.getId(), filter, Assignments.builder()
+                .putAll(lower.getAssignments())
+                .put(new Symbol(BOOLEAN, "marker"), marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL))
+                .build());
+        var probe = upper.replaceChildren(ImmutableList.of(invalid));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, join.getRight())))))
+                .isEqualTo(new Declined("Unsupported ProjectNode at lower"));
+
+        // The scan's original channels are no longer visible above the lower project.
+        var missing = new ProjectNode(upper.getId(), lower, Assignments.builder().putAll(upper.getAssignments()).putIdentity(FIRST).build());
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(missing, join.getRight())))))
+                .isEqualTo(new Declined("Unsupported ProjectNode at upper"));
+
+        // Shapes outside the batch join probe the batch pipeline with the page join.
+        var unfiltered = upper.replaceChildren(ImmutableList.of(lower.replaceChildren(ImmutableList.of(filter.getSource()))));
+        assertThat(probeOperators(fragment.withRoot(join.replaceChildren(ImmutableList.of(unfiltered, join.getRight())))))
+                .containsExactly("ProjectOperator", "ProjectOperator", "HashJoinOperator");
+        assertThat(probeOperators(fragment.withRoot(join.withDistributionType(DistributionType.PARTITIONED)))).endsWith("HashJoinOperator");
+        assertThat(probeOperators(fragment.withRoot(join.withSpillable(true)))).endsWith("HashJoinOperator");
+    }
+
+    private static List<String> probeOperators(PlanFragment fragment)
+    {
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            try {
+                var probe = createTestingV2Planner().bind(task, prepared(task, fragment), buffer).pipelines().getLast();
+                return probe.operators().stream().map(OperatorFactory::name).toList();
+            }
+            finally {
+                buffer.destroy();
+            }
+        }
+    }
+
+    private static JoinNode batchPartitionedJoin(Type probeKeyType, Type buildKeyType)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var key = new Symbol(probeKeyType, "key");
+        var payload = new Symbol(BIGINT, "payload");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(key, payload), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var buildKey = new Symbol(buildKeyType, "build_key");
+        var value = new Symbol(BIGINT, "value");
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("build"), ImmutableList.of(buildKey, value), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        return builder.join(
+                INNER,
+                probe,
+                gatheringExchange(new PlanNodeId("gather"), LOCAL, remote),
+                ImmutableList.of(new EquiJoinClause(key, buildKey)),
+                ImmutableList.of(payload),
+                ImmutableList.of(value),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testBatchPartitionedJoinPreflight(boolean integer)
+    {
+        Type type = integer ? INTEGER : BIGINT;
+        var join = batchPartitionedJoin(type, type);
+        assertThat(prepare(TEST_SESSION, fragment(join))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(join.withoutDynamicFilters()))).isInstanceOf(Prepared.class);
+
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var probe = join.getLeft();
+        var gather = (ExchangeNode) join.getRight();
+        var clause = getOnlyElement(join.getCriteria());
+        var payload = getOnlyElement(join.getLeftOutputSymbols());
+        var value = getOnlyElement(join.getRightOutputSymbols());
+        var distribution = Optional.of(DistributionType.PARTITIONED);
+        var filters = join.getDynamicFilters();
+        var left = builder.join(LEFT, probe, gather, join.getCriteria(), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.empty(), distribution, ImmutableMap.of());
+        // Shapes outside the batch join probe with the page join.
+        var pageJoins = ImmutableList.<PlanNode>builder()
+                .add(builder.join(
+                        INNER,
+                        probe,
+                        gather,
+                        join.getCriteria(),
+                        join.getLeftOutputSymbols(),
+                        join.getRightOutputSymbols(),
+                        Optional.of(comparison(LESS_THAN, payload.toSymbolReference(), value.toSymbolReference())),
+                        distribution,
+                        filters))
+                .add(join.replaceChildren(ImmutableList.of(probe, partitionedExchange(gather.getId(), LOCAL, getOnlyElement(gather.getSources()), ImmutableList.of(clause.getRight())))))
+                .add(join.withSpillable(true))
+                // A partitioned VARCHAR key publishes its domains only to the coordinator
+                .add(batchPartitionedJoin(VARCHAR, VARCHAR))
+                // Multi-key joins with or without dynamic filters probe with the page join.
+                .add(builder.join(INNER, probe, gather, ImmutableList.of(clause, new EquiJoinClause(payload, value)), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.empty(), distribution, filters))
+                .add(builder.join(INNER, probe, gather, ImmutableList.of(clause, new EquiJoinClause(payload, value)), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.empty(), distribution, ImmutableMap.of()))
+                .add(left);
+        var unsupported = ImmutableList.<PlanNode>builder()
+                // The planner coerces both keys to one type. A mismatch must still decline.
+                .add(batchPartitionedJoin(type, integer ? BIGINT : INTEGER));
+        for (PlanNode node : pageJoins.build()) {
+            assertThat(probeOperators(fragment(node))).containsExactly("HashJoinOperator");
+        }
+        for (PlanNode node : unsupported.build()) {
+            assertThat(prepare(TEST_SESSION, fragment(node))).isEqualTo(new Declined("Unsupported JoinNode at " + node.getId()));
+        }
+        var values = join.replaceChildren(ImmutableList.of(new ValuesNode(new PlanNodeId("values"), probe.getOutputSymbols(), ImmutableList.of()), gather));
+        assertThat(prepare(TEST_SESSION, fragment(values))).isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+    }
+
+    private enum PartitionedProbe
+    {
+        MATCH,
+        EMPTY_BUILD,
+        EMPTY_PROBE,
+        STOP,
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, MATCH", "true, MATCH", "true, EMPTY_BUILD", "true, EMPTY_PROBE", "true, STOP"})
+    void testBatchPartitionedJoin(boolean integer, PartitionedProbe outcome)
+            throws Exception
+    {
+        Type type = integer ? INTEGER : BIGINT;
+        var join = batchPartitionedJoin(type, type);
+        // The partial limit stops the probe after its first row.
+        PlanNode root = outcome == PartitionedProbe.STOP ? new LimitNode(new PlanNodeId("limit"), join, 1, true) : join;
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment(root)), buffer).pipelines();
+            assertThat(pipelines).hasSize(3);
+            var probe = pipelines.getLast();
+            assertThat(probe.operators()).extracting(OperatorFactory::name).startsWith("HashJoinOperator");
+
+            // Both sides have duplicate and null keys.
+            boolean empty = outcome == PartitionedProbe.EMPTY_BUILD;
+            Page[] build = empty ? new Page[0] : new Page[] {new Page(createTypedLongsBlock(type, 7L, 7L, null, 9L), createLongsBlock(20, 21, 22, 23))};
+            runRemoteInput(task, pipelines.getFirst(), build);
+            assertThat(run(task, pipelines.get(1))).containsExactly(empty ? 0 : 4);
+            Domain domain = empty ? Domain.none(type) : Domain.multipleValues(type, ImmutableList.of(7L, 9L), true);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, domain));
+
+            // The exchange can send a task's partition no probe rows.
+            Page[] input = outcome == PartitionedProbe.EMPTY_PROBE ? new Page[0] : new Page[] {new Page(createTypedLongsBlock(type, 7L, null, 9L, 8L, 7L), createLongsBlock(10, 11, 12, 13, 14))};
+            runRemoteInput(task, probe, input);
+            List<List<?>> rows = toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), pages(buffer)).getMaterializedRows().stream().<List<?>>map(MaterializedRow::getFields).toList();
+            List<List<?>> matches = ImmutableList.of(List.of(10L, 20L), List.of(10L, 21L), List.of(12L, 23L), List.of(14L, 20L), List.of(14L, 21L));
+            switch (outcome) {
+                case MATCH -> assertEqualsIgnoreOrder(rows, matches);
+                case EMPTY_BUILD, EMPTY_PROBE -> assertThat(rows).isEmpty();
+                case STOP -> assertThat(rows).hasSize(1).isSubsetOf(matches);
+            }
+            assertClosed(task, buffer, pipelines);
+        }
+    }
+
+    private enum PageJoin
+    {
+        LEFT_OUTER,
+        TWO_KEYS,
+        JOIN_FILTER,
+    }
+
+    @ParameterizedTest
+    @EnumSource(PageJoin.class)
+    void testBatchPageJoin(PageJoin shape)
+            throws Exception
+    {
+        var join = batchPartitionedJoin(BIGINT, BIGINT);
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var clause = getOnlyElement(join.getCriteria());
+        var payload = getOnlyElement(join.getLeftOutputSymbols());
+        var value = getOnlyElement(join.getRightOutputSymbols());
+        var distribution = Optional.of(DistributionType.PARTITIONED);
+        var node = switch (shape) {
+            case LEFT_OUTER -> builder.join(LEFT, join.getLeft(), join.getRight(), join.getCriteria(), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.empty(), distribution, ImmutableMap.of());
+            case TWO_KEYS -> builder.join(
+                    INNER,
+                    join.getLeft(),
+                    join.getRight(),
+                    ImmutableList.of(clause, new EquiJoinClause(payload, value)),
+                    join.getLeftOutputSymbols(),
+                    join.getRightOutputSymbols(),
+                    Optional.empty(),
+                    distribution,
+                    ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, clause.getRight(), new DynamicFilterId("value"), value));
+            case JOIN_FILTER -> builder.join(
+                    INNER,
+                    join.getLeft(),
+                    join.getRight(),
+                    join.getCriteria(),
+                    join.getLeftOutputSymbols(),
+                    join.getRightOutputSymbols(),
+                    Optional.of(comparison(LESS_THAN, payload.toSymbolReference(), value.toSymbolReference())),
+                    distribution,
+                    join.getDynamicFilters());
+        };
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment(node)), buffer).pipelines();
+            var probe = pipelines.getLast();
+            assertThat(probe.operators()).extracting(OperatorFactory::name).containsExactly("HashJoinOperator");
+
+            // Each shape has build rows that match the first key alone.
+            int[] values = switch (shape) {
+                case LEFT_OUTER -> new int[] {20, 21, 22, 23};
+                case TWO_KEYS -> new int[] {10, 21, 22, 12};
+                case JOIN_FILTER -> new int[] {20, 9, 22, 23};
+            };
+            runRemoteInput(task, pipelines.getFirst(), new Page(createLongsBlock(7L, 7L, null, 9L), createLongsBlock(values)));
+            assertThat(run(task, pipelines.get(1))).containsExactly(4);
+            runRemoteInput(task, probe, new Page(createLongsBlock(7L, null, 9L, 8L, 7L), createLongsBlock(10, 11, 12, 13, 14)));
+            List<List<?>> rows = toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), pages(buffer)).getMaterializedRows().stream().<List<?>>map(MaterializedRow::getFields).toList();
+            List<List<?>> expected = switch (shape) {
+                case LEFT_OUTER -> ImmutableList.of(
+                        List.of(10L, 20L),
+                        List.of(10L, 21L),
+                        Arrays.asList(11L, null),
+                        List.of(12L, 23L),
+                        Arrays.asList(13L, null),
+                        List.of(14L, 20L),
+                        List.of(14L, 21L));
+                case TWO_KEYS -> ImmutableList.of(List.of(10L, 10L), List.of(12L, 12L));
+                case JOIN_FILTER -> ImmutableList.of(List.of(10L, 20L), List.of(12L, 23L), List.of(14L, 20L));
+            };
+            assertEqualsIgnoreOrder(rows, expected);
+            assertClosed(task, buffer, pipelines);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false", "false, false", "true, true"})
+    void testBatchJoinWithStackedProjects(boolean acceptFilter, boolean cancel)
+            throws Exception
+    {
+        var join = batchJoinWithStackedProjects();
+        var fragment = fragment(join, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        // Filter out the zero divisor. The remaining computed keys are 7, 14, 6, 7.
+        var offers = new AtomicInteger();
+        var page = new TestingSourcePage(
+                5,
+                createLongsBlock(1, 0, 1, 1, 1),
+                createLongsBlock(6L, 0L, 3L, 7L, null),
+                createLongsBlock(10L, 11L, 12L, 13L, null))
+        {
+            @Override
+            public boolean trySelectPositions(int[] positions, int offset, int size)
+            {
+                int[] selected = Arrays.copyOfRange(positions, offset, offset + size);
+                if (offers.incrementAndGet() == 1) {
+                    assertThat(selected).containsExactly(0, 2, 3, 4);
+                    if (!acceptFilter) {
+                        return false;
+                    }
+                }
+                else {
+                    assertThat(selected).containsExactly(0, acceptFilter ? 3 : 4);
+                }
+                selectPositions(selected, 0, size);
+                return true;
+            }
+        };
+        var planner = pageSourcePlanner((_, _, _) -> new SinglePagePageSource(page));
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var credit = SettableFuture.<Void>create();
+        try (var executor = newSingleThreadScheduledExecutor();
+                var scheduler = FairScheduler.newInstance(1)) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var pipelines = planner.bind(task, prepared(task, fragment), buffer).pipelines();
+            var input = pipelines.getFirst();
+            var build = pipelines.get(1);
+            var probe = pipelines.getLast();
+            assertThat(input.getDriverInstances()).hasValue(4);
+            assertThat(build.getDriverInstances()).hasValue(1);
+            assertThat(probe.getDriverInstances()).isEmpty();
+            assertThat(probe.getSourceId()).contains(TABLE_SCAN_NODE_ID);
+
+            var driver = task.addPipelineContext(probe.getPipelineId(), true, true, true).addDriverContext(1);
+            try (var sink = new EndpointFactory<Sink>(probe.sink().operatorId(), join.getId(), "verify", context -> batch -> {
+                context.await(credit, BlockedReason.OUTPUT);
+                // One build driver returns a key's matches in build order.
+                assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(TestingBatches.copy(batch))).getMaterializedRows()).satisfiesExactly(
+                        row -> assertThat(row.getFields()).containsExactly(10L, 20L),
+                        row -> assertThat(row.getFields()).containsExactly(10L, 22L),
+                        row -> assertThat(row.getFields()).containsExactly(-1L, 20L),
+                        row -> assertThat(row.getFields()).containsExactly(-1L, 22L));
+                return true;
+            })) {
+                var reader = TestingExchangeDriver.submit(scheduler, driver, probe.source(), probe.operators(), sink, Optional.of(SPLIT.split()), probe::noMoreDrivers);
+                reader.assertBlocked(BlockedReason.OPERATOR);
+                assertThat(driver.getV2Accounting().operators()).extracting(V2OperatorStats::operatorType)
+                        .containsExactly("TableScanBatchSource", "FilterOperator", "ProjectOperator", "ProjectOperator", "HashJoinOperator", "verify");
+                assertThat(offers).hasValue(1);
+                assertThat(page.getPositionCount()).isEqualTo(acceptFilter ? 4 : 5);
+                assertThat(page.wasLoaded(1)).isTrue();
+                assertThat(page.wasLoaded(2)).isFalse();
+                runRemoteInput(task, input, new Page(createLongsBlock(7L, null, 7L), createLongsBlock(20, 21, 22)));
+                assertThat(run(task, build)).containsExactly(3);
+                reader.assertBlocked(BlockedReason.OUTPUT);
+                assertThat(offers).hasValue(2);
+                assertThat(page.getPositionCount()).isEqualTo(2);
+                assertThat(page.wasLoaded(2)).isFalse();
+                // Both the divisor and the computed key stay charged across the wait.
+                assertThat(driver.getV2Accounting().operators().get(2).operatorMemory().usedBytesOpaque()).isPositive();
+                assertThat(driver.getV2Accounting().operators().get(3).operatorMemory().usedBytesOpaque()).isPositive();
+                if (cancel) {
+                    reader.owner().get(10, SECONDS).cancel();
+                    assertThatThrownBy(() -> reader.done().get(10, SECONDS)).hasCauseInstanceOf(CancellationException.class);
+                }
+                else {
+                    credit.set(null);
+                    reader.awaitSuccess();
+                }
+                assertThat(page.wasLoaded(2)).isEqualTo(!cancel);
+                assertThat(driver.getV2Accounting().operators()).extracting(V2OperatorStats::inputPositions).containsExactly(5L, 5L, 4L, 4L, 4L, 4L);
+            }
+            finally {
+                credit.set(null);
+                assertClosed(task, buffer, pipelines);
+            }
+            assertThat(pipelines).allMatch(PipelinePlan::isNoMoreDrivers);
+            assertThat(driver.getMemoryUsage()).isZero();
+            assertThat(task.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
+            assertThat(task.getQueryContext().getMemoryPool().getReservedRevocableBytes()).isZero();
         }
     }
 
@@ -2717,6 +3138,713 @@ final class TestV2LocalExecutionPlanner
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1, 4})
+    void testIntegerBuildWidthAndDomain(int width)
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var left = new Symbol(INTEGER, "left");
+        var right = new Symbol(INTEGER, "right");
+        var probe = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("child"), ImmutableList.of(left), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var rows = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST, right), ImmutableList.of(
+                new Row(ImmutableList.of(new Constant(BIGINT, 1L), new Constant(INTEGER, 7L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 2L), new Constant(INTEGER, 11L)))));
+        var id = new PlanNodeId("build");
+        var build = width == 1 ? gatheringExchange(id, LOCAL, rows) : partitionedExchange(id, LOCAL, rows, ImmutableList.of(right));
+        var clause = new EquiJoinClause(left, right);
+        var join = builder.join(INNER, probe, build, ImmutableList.of(clause), ImmutableList.of(), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.PARTITIONED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, right));
+        assertThat(prepare(session, fragment(join.withDistributionType(DistributionType.REPLICATED)))).isInstanceOf(Declined.class);
+        var replicated = new RemoteSourceNode(new PlanNodeId("replicated"), new PlanFragmentId("build"), rows.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var replicatedJoin = (JoinNode) join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(replicated))));
+        var declined = new Declined("Unsupported replicated INTEGER join at " + join.getId());
+        assertThat(prepare(session, fragment(replicatedJoin))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(replicatedJoin.withoutDynamicFilters()))).isEqualTo(declined);
+        var mixed = builder.join(INNER, DistributionType.PARTITIONED, probe, build, new EquiJoinClause(left, FIRST));
+        assertThat(prepare(session, fragment(mixed))).isInstanceOf(Declined.class);
+        var wrong = partitionedExchange(id, LOCAL, rows, ImmutableList.of(FIRST));
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, wrong))))).isEqualTo(new Declined("Single stream required above exchange build"));
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join)), buffer);
+            assertThat(run(task, plan.pipelines().getFirst())).containsExactly(2);
+            assertThat(run(task, plan.pipelines().get(1))).hasSize(width);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains())
+                    .containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.multipleValues(INTEGER, ImmutableList.of(7L, 11L))));
+            var readers = plan.pipelines().getLast();
+            readers.remoteSplitReceiver().orElseThrow().noMoreSplits();
+            readers.noMoreDrivers();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    // As in Q06, a replicated join builds its own filter in a hash-distributed fragment whose
+    // probe reads no scan, so only other stages consume it. Task partition zero collects the
+    // replicated build's domain for the coordinator as stock does: its values, admitting NULL once
+    // the build holds one, or NONE for an empty build. The other tasks collect nothing. An INTEGER
+    // key takes the route a BIGINT key takes.
+    @ParameterizedTest
+    @CsvSource({
+            "INTEGER, 0",
+            "INTEGER, 1",
+            "BIGINT, 0",
+            "BIGINT, 1",
+    })
+    void testReplicatedJoinDynamicFilter(String typeName, int partition)
+            throws Exception
+    {
+        boolean integer = typeName.equals("INTEGER");
+        Type type = integer ? INTEGER : BIGINT;
+        Function<List<Integer>, Block> keys = values -> integer
+                ? createIntsBlock(values)
+                : createLongsBlock(values.stream().map(value -> value == null ? null : value.longValue()).toList());
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var left = new Symbol(type, "left");
+        var right = new Symbol(type, "right");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe_stage"), ImmutableList.of(left), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build_stage"), ImmutableList.of(right), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var clause = new EquiJoinClause(left, right);
+        var replicated = Optional.of(DistributionType.REPLICATED);
+        var join = builder.join(INNER, probe, build, ImmutableList.of(clause), ImmutableList.of(left), ImmutableList.of(), Optional.empty(), replicated, ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, right));
+        var hashFragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        assertThat(prepare(session, hashFragment)).isInstanceOf(Prepared.class);
+        // The join runs without a filter of its own too
+        assertThat(prepare(session, fragment(join.withoutDynamicFilters(), FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        // A probe that reads a scan, and a build gathered from two stages, take no new route.
+        var scanProbe = builder.tableScan(ImmutableList.of(left), false);
+        var twoStages = build.replaceChildren(ImmutableList.of(new RemoteSourceNode(remote.getId(), ImmutableList.of(new PlanFragmentId("a"), new PlanFragmentId("b")), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE)));
+        for (var invalid : ImmutableList.of(join.replaceChildren(ImmutableList.of(scanProbe, build)), join.replaceChildren(ImmutableList.of(probe, twoStages)))) {
+            assertThat(prepare(session, fragment(invalid, FIXED_HASH_DISTRIBUTION, ImmutableList.of(scanProbe.getId()))))
+                    .isEqualTo(new Declined("Unsupported replicated dynamic filter at " + join.getId()));
+        }
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            for (boolean empty : ImmutableList.of(false, true)) {
+                var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), partition, 0), executor);
+                var task = v2TaskContext(executor, executor, session, state);
+                var buffer = outputBuffer(task);
+                var pipelines = createTestingV2Planner().bind(task, prepared(task, hashFragment), buffer).pipelines();
+                assertThat(pipelines).hasSize(3);
+                assertThat(pipelines.get(1).sink().name()).isEqualTo("HashBuilderSink");
+                if (empty) {
+                    runRemoteInput(task, pipelines.getFirst());
+                }
+                else {
+                    runRemoteInput(task, pipelines.getFirst(), new Page(keys.apply(Arrays.asList(7, null, 11, 7))));
+                }
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+                run(task, pipelines.get(1));
+                Map<DynamicFilterId, Domain> expected = partition != 0
+                        ? ImmutableMap.of()
+                        : ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, empty ? Domain.none(type) : Domain.create(ValueSet.of(type, 7L, 11L), true));
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyEntriesOf(expected);
+                runRemoteInput(task, pipelines.getLast(), new Page(keys.apply(Arrays.asList(7, null, 3, 11))));
+                var joined = assertThat(toMaterializedResult(ImmutableList.of(type), pages(buffer)).getMaterializedRows())
+                        .extracting(row -> ((Number) row.getField(0)).longValue());
+                if (empty) {
+                    joined.isEmpty();
+                }
+                else {
+                    joined.containsExactlyInAnyOrder(7L, 7L, 11L);
+                }
+                assertClosed(task, buffer, pipelines);
+            }
+        }
+    }
+
+    // As in Q58, the scan probing a replicated INTEGER join in a source-distributed fragment
+    // consumes the join's own filter, and waits before it reads until the build delivered it,
+    // here NONE for an empty build. This is the route a BIGINT key takes.
+    @Test
+    void testReplicatedIntegerJoinWaitsForItsBuild()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var key = new Symbol(INTEGER, "key");
+        var buildKey = new Symbol(INTEGER, "build_key");
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(key)).setAssignmentsForSymbols(ImmutableList.of(key)));
+        var local = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, INTEGER, key.toSymbolReference());
+        var filter = new FilterNode(new PlanNodeId("filter"), scan, local);
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("build"), ImmutableList.of(buildKey), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var join = builder.join(INNER, filter, build, ImmutableList.of(new EquiJoinClause(key, buildKey)), ImmutableList.of(key), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        var sourceFragment = fragment(join, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        assertThat(prepare(session, sourceFragment)).isInstanceOf(Prepared.class);
+        // A scan that does not consume the join's filter leaves it with no consumer here
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(scan, build)), SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID))))
+                .isEqualTo(new Declined("Unsupported replicated dynamic filter at " + join.getId()));
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, sourceFragment), buffer);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).containsExactly(DYNAMIC_FILTER_SOURCE_ID);
+            var input = plan.pipelines().getFirst();
+            var publisher = plan.pipelines().get(1);
+            var reader = plan.pipelines().getLast();
+            assertThat(publisher.sink().name()).isEqualTo("HashBuilderSink");
+            assertThat(reader.source().name()).isEqualTo("TableScanBatchSource");
+            assertThat(reader.operators()).extracting(OperatorFactory::name).endsWith("HashJoinOperator");
+            var driver = task.addPipelineContext(reader.getPipelineId(), true, true, true).addDriverContext(1);
+            var waits = new AtomicInteger();
+            var control = new TestingControl()
+            {
+                @Override
+                public void await(ListenableFuture<?> future, BlockedReason reason)
+                {
+                    if (reason == BlockedReason.OPERATOR && !future.isDone()) {
+                        waits.incrementAndGet();
+                        // The scan waits before it reads
+                        assertThat(driver.getOperatorStats().getFirst().getInputPositions()).isZero();
+                        assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+                        // Publish an empty build
+                        input.remoteSplitReceiver().orElseThrow().noMoreSplits();
+                        assertThat(run(task, input)).containsOnly(0);
+                        assertThat(run(task, publisher)).containsExactly(0);
+                    }
+                    super.await(future, reason);
+                }
+            };
+            Driver.run(driver, control, reader.source(), reader.operators(), reader.sink(), Optional.of(SPLIT.split()), reader::noMoreDrivers);
+            assertThat(waits).hasValue(1);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains())
+                    .containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.none(INTEGER)));
+            assertThat(driver.getOperatorStats().getFirst().getInputPositions()).isZero();
+            assertThat(pages(buffer)).isEmpty();
+            driver.finished();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testReplicatedMultiKeyJoinWaitsForNestedBuilds()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var v0 = new Symbol(INTEGER, "v0");
+        var v2 = new Symbol(INTEGER, "v2");
+        var innerId = new DynamicFilterId("inner");
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(SYMBOL, v0)).setAssignmentsForSymbols(ImmutableList.of(SYMBOL, v0)));
+        var innerBuild = gatheringExchange(new PlanNodeId("inner_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("inner_remote"), new PlanFragmentId("b1"), ImmutableList.of(FIRST), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        var inner = builder.join(INNER, new FilterNode(new PlanNodeId("filter"), scan, and(marker(innerId, SYMBOL), marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL))), innerBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, FIRST)), ImmutableList.of(SYMBOL, v0), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(innerId, FIRST));
+        var project = new ProjectNode(new PlanNodeId("project"), inner, Assignments.identity(SYMBOL, v0));
+        var outerBuild = gatheringExchange(new PlanNodeId("outer_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("outer_remote"), new PlanFragmentId("b2"), ImmutableList.of(SECOND, v2), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        var outer = builder.join(INNER, project, outerBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND), new EquiJoinClause(v0, v2)), ImmutableList.of(SYMBOL), ImmutableList.of(SECOND), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        var sourceFragment = fragment(outer, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        assertThat(prepare(TEST_SESSION, sourceFragment)).isInstanceOf(Prepared.class);
+        ImmutableList.of(outer.withDistributionType(DistributionType.PARTITIONED), outer.replaceChildren(ImmutableList.of(project, gatheringExchange(outerBuild.getId(), LOCAL, new RemoteSourceNode(new PlanNodeId("outer_remote"), new PlanFragmentId("b2"), ImmutableList.of(SECOND, v2), Optional.empty(), REPARTITION, RetryPolicy.NONE))))).forEach(invalid -> assertThat(prepare(TEST_SESSION, fragment(invalid, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID)))).isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId())));
+        assertThat(prepare(TEST_SESSION, fragment(builder.join(INNER, project, outerBuild, outer.getCriteria(), outer.getLeftOutputSymbols(), outer.getRightOutputSymbols(), Optional.of(comparison(LESS_THAN, new Constant(BIGINT, 0L), SYMBOL.toSymbolReference())), outer.getDistributionType(), outer.getDynamicFilters()), SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID)))).isInstanceOf(Prepared.class);
+        var coordOnly = fragment(outer.replaceChildren(ImmutableList.of(project.replaceChildren(ImmutableList.of(inner.replaceChildren(ImmutableList.of(new FilterNode(new PlanNodeId("filter"), scan, marker(innerId, SYMBOL)), innerBuild)))), outerBuild)), SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        assertThat(prepare(TEST_SESSION, coordOnly)).isInstanceOf(Prepared.class);
+        assertThat(joinBindings(TEST_SESSION, coordOnly).get(outer.getId()).dynamicFilters().orElseThrow().localFilters()).isEmpty();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            for (int partition : ImmutableList.of(0, 1)) {
+                var task = v2TaskContext(executor, executor, TEST_SESSION, new TaskStateMachine(new TaskId(new StageId("test_query", 0), partition, 0), executor));
+                var buffer = outputBuffer(task);
+                var pipelines = createTestingV2Planner().bind(task, prepared(task, sourceFragment), buffer).pipelines();
+                var reader = pipelines.getLast();
+                var driver = task.addPipelineContext(reader.getPipelineId(), true, true, true).addDriverContext(1);
+                var waits = new AtomicInteger();
+                Driver.run(driver, new TestingControl()
+                {
+                    @Override
+                    public void await(ListenableFuture<?> future, BlockedReason reason)
+                    {
+                        if (reason == BlockedReason.OPERATOR && !future.isDone()) {
+                            waits.incrementAndGet();
+                            runRemoteInput(task, pipelines.getFirst(), new Page(createLongsBlock(1L)));
+                            assertThat(run(task, pipelines.get(1))).containsExactly(1);
+                            assertThat(future.isDone()).isFalse();
+                            runRemoteInput(task, pipelines.get(2));
+                            assertThat(run(task, pipelines.get(3))).containsExactly(0);
+                        }
+                        super.await(future, reason);
+                    }
+                }, reader.source(), reader.operators(), reader.sink(), Optional.of(SPLIT.split()), reader::noMoreDrivers);
+                assertThat(waits).hasValue(1);
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyInAnyOrderEntriesOf(partition == 0 ? ImmutableMap.of(innerId, Domain.singleValue(BIGINT, 1L), DYNAMIC_FILTER_SOURCE_ID, Domain.none(BIGINT)) : ImmutableMap.of());
+                driver.finished();
+                assertClosed(task, buffer, pipelines);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "PARTIAL_AGG,          true",
+            "PROJECT_BUILD,        true",
+            "LEFT_JOIN,            true",
+            "ROUND_ROBIN_UNION,    true",
+            "OUTER_BUILD_SCAN,     false",
+            "NESTED_BUILD_SCAN,    false",
+            "UNION_MIXED_LEG,      false",
+    })
+    void testReplicatedDynamicFilterNestedProbes(String shape, boolean supported)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var scan1 = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(SYMBOL)).setAssignmentsForSymbols(ImmutableList.of(SYMBOL)));
+        var scan2 = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(new PlanNodeId("scan_2")).setSymbols(ImmutableList.of(SYMBOL)).setAssignmentsForSymbols(ImmutableList.of(SYMBOL)));
+        var buildScan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(new PlanNodeId("build_scan")).setSymbols(ImmutableList.of(FIRST)).setAssignmentsForSymbols(ImmutableList.of(FIRST)));
+        var filtered1 = new FilterNode(new PlanNodeId("filter_1"), scan1, marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL));
+        var filtered2 = new FilterNode(new PlanNodeId("filter_2"), scan2, marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL));
+        var remote = new RemoteSourceNode(new PlanNodeId("build_remote"), new PlanFragmentId("b"), ImmutableList.of(FIRST), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var buildGather = gatheringExchange(new PlanNodeId("build_gather"), LOCAL, remote);
+        PlanNode probe;
+        PlanNode build = buildGather;
+        List<PlanNodeId> sources = ImmutableList.of(TABLE_SCAN_NODE_ID);
+        switch (shape) {
+            case "PARTIAL_AGG" -> probe = new AggregationNode(new PlanNodeId("partial"), filtered1, ImmutableMap.of(), singleGroupingSet(ImmutableList.of(SYMBOL)), ImmutableList.of(), Step.PARTIAL, Optional.empty());
+            case "PROJECT_BUILD" -> {
+                probe = filtered1;
+                build = new ProjectNode(new PlanNodeId("build_project"), buildGather, Assignments.identity(FIRST));
+            }
+            case "LEFT_JOIN" -> probe = builder.join(LEFT, filtered1, gatheringExchange(new PlanNodeId("left_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("left_remote"), new PlanFragmentId("l"), ImmutableList.of(SECOND), Optional.empty(), REPLICATE, RetryPolicy.NONE)), ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of());
+            case "ROUND_ROBIN_UNION" -> {
+                probe = roundRobinExchange(new PlanNodeId("union"), LOCAL, ImmutableList.of(filtered1, filtered2), ImmutableList.of(SYMBOL));
+                sources = ImmutableList.of(TABLE_SCAN_NODE_ID, scan2.getId());
+            }
+            case "OUTER_BUILD_SCAN" -> {
+                probe = filtered1;
+                build = roundRobinExchange(new PlanNodeId("build_union"), LOCAL, ImmutableList.of(remote, buildScan), ImmutableList.of(FIRST));
+                sources = ImmutableList.of(TABLE_SCAN_NODE_ID, buildScan.getId());
+            }
+            case "NESTED_BUILD_SCAN" -> {
+                var nestedBuild = roundRobinExchange(new PlanNodeId("nested_build"), LOCAL, ImmutableList.of(new RemoteSourceNode(new PlanNodeId("l_rem"), new PlanFragmentId("l"), ImmutableList.of(FIRST), Optional.empty(), REPLICATE, RetryPolicy.NONE), buildScan), ImmutableList.of(FIRST));
+                probe = builder.join(LEFT, filtered1, nestedBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, FIRST)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of());
+                sources = ImmutableList.of(TABLE_SCAN_NODE_ID, buildScan.getId());
+            }
+            case "UNION_MIXED_LEG" -> probe = roundRobinExchange(new PlanNodeId("union"), LOCAL, ImmutableList.of(filtered1, new RemoteSourceNode(new PlanNodeId("r_leg"), new PlanFragmentId("r"), ImmutableList.of(SYMBOL), Optional.empty(), REPARTITION, RetryPolicy.NONE)), ImmutableList.of(SYMBOL));
+            default -> throw new AssertionError(shape);
+        }
+        var join = builder.join(INNER, probe, build, ImmutableList.of(new EquiJoinClause(SYMBOL, FIRST)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST));
+        var planFragment = fragment(join, SOURCE_DISTRIBUTION, sources);
+        if (supported) {
+            assertThat(prepare(TEST_SESSION, planFragment)).isInstanceOf(Prepared.class);
+            assertThat(joinBindings(TEST_SESSION, planFragment).get(join.getId()).dynamicFilters().orElseThrow().localProbes()).isEqualTo(ImmutableSet.copyOf(sources));
+        }
+        else {
+            assertThat(prepare(TEST_SESSION, planFragment)).isEqualTo(new Declined("Unsupported replicated dynamic filter at " + join.getId()));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "SCAN_CHAIN,               true",
+            "SCAN_CHAIN_LOCAL_FILTER,  true",
+            "REMOTE_PROBE_HASH_BUILD,  true",
+            "REMOTE_PROBE_NESTED_JOIN, true",
+            "VALUES_LEG,               true",
+            "OUTSIDE_CONSUMER,         false",
+            "NESTED_BUILD_SCAN,        false",
+    })
+    void testReplicatedDynamicFilterConsumers(String shape, boolean supported)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        DynamicFilterId innerId = new DynamicFilterId("df_inner");
+        DynamicFilterId coordId = new DynamicFilterId("df_coord");
+        Symbol innerKey = new Symbol(BIGINT, "inner_key");
+        Symbol buildKey1 = new Symbol(BIGINT, "build_key_1");
+        Symbol buildKey2 = new Symbol(BIGINT, "build_key_2");
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(SYMBOL)).setAssignmentsForSymbols(ImmutableList.of(SYMBOL)));
+        var innerBuild = gatheringExchange(new PlanNodeId("inner_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("inner_rem"), new PlanFragmentId("ib"), ImmutableList.of(innerKey), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        var remoteProbe = new RemoteSourceNode(new PlanNodeId("rem_probe"), new PlanFragmentId("rp"), ImmutableList.of(SYMBOL), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var buildRemote1 = new RemoteSourceNode(new PlanNodeId("outer_rem"), new PlanFragmentId("ob"), ImmutableList.of(buildKey1), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var buildRemote2 = new RemoteSourceNode(new PlanNodeId("outer_rem2"), new PlanFragmentId("ob"), ImmutableList.of(buildKey1, buildKey2), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        JoinNode join;
+        PlanNode root = null;
+        PartitioningHandle partitioning = shape.startsWith("SCAN_CHAIN") || shape.equals("OUTSIDE_CONSUMER") ? SOURCE_DISTRIBUTION : FIXED_HASH_DISTRIBUTION;
+        List<PlanNodeId> sources = partitioning.equals(SOURCE_DISTRIBUTION) ? ImmutableList.of(TABLE_SCAN_NODE_ID) : ImmutableList.of();
+        switch (shape) {
+            case "SCAN_CHAIN", "OUTSIDE_CONSUMER" -> {
+                var inner = builder.join(INNER, new FilterNode(new PlanNodeId("f"), scan, marker(innerId, SYMBOL)), innerBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, innerKey)), ImmutableList.of(SYMBOL), ImmutableList.of(innerKey), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(innerId, innerKey));
+                join = builder.join(INNER, inner, gatheringExchange(new PlanNodeId("og"), LOCAL, buildRemote1), ImmutableList.of(new EquiJoinClause(innerKey, buildKey1)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(coordId, buildKey1));
+                if (shape.equals("OUTSIDE_CONSUMER")) {
+                    var extraScan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(new PlanNodeId("scan_2")).setSymbols(ImmutableList.of(SYMBOL)).setAssignmentsForSymbols(ImmutableList.of(SYMBOL)));
+                    root = roundRobinExchange(new PlanNodeId("sib"), LOCAL, ImmutableList.of(join, new FilterNode(new PlanNodeId("f2"), extraScan, marker(coordId, SYMBOL))), ImmutableList.of(SYMBOL));
+                    sources = ImmutableList.of(TABLE_SCAN_NODE_ID, extraScan.getId());
+                }
+            }
+            case "SCAN_CHAIN_LOCAL_FILTER" -> {
+                var inner = builder.join(INNER, new FilterNode(new PlanNodeId("f"), scan, and(marker(innerId, SYMBOL), marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL))), innerBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, innerKey)), ImmutableList.of(SYMBOL), ImmutableList.of(innerKey), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(innerId, innerKey));
+                join = builder.join(INNER, inner, gatheringExchange(new PlanNodeId("og"), LOCAL, buildRemote2), ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey1), new EquiJoinClause(innerKey, buildKey2)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey1, coordId, buildKey2));
+            }
+            case "REMOTE_PROBE_HASH_BUILD", "VALUES_LEG" -> {
+                PlanNode probe = shape.equals("VALUES_LEG") ? roundRobinExchange(new PlanNodeId("vu"), LOCAL, ImmutableList.of(remoteProbe, new ValuesNode(new PlanNodeId("vals"), ImmutableList.of(SYMBOL), ImmutableList.of())), ImmutableList.of(SYMBOL)) : remoteProbe;
+                PlanNode build = shape.equals("VALUES_LEG") ? gatheringExchange(new PlanNodeId("og"), LOCAL, buildRemote1) : partitionedExchange(new PlanNodeId("bh"), LOCAL, buildRemote1, ImmutableList.of(buildKey1));
+                join = builder.join(INNER, probe, build, ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey1)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(coordId, buildKey1));
+            }
+            case "REMOTE_PROBE_NESTED_JOIN", "NESTED_BUILD_SCAN" -> {
+                PlanNode nestedBuild = partitionedExchange(new PlanNodeId("ibh"), LOCAL, new RemoteSourceNode(new PlanNodeId("ib_rem"), new PlanFragmentId("ib"), ImmutableList.of(innerKey), Optional.empty(), REPLICATE, RetryPolicy.NONE), ImmutableList.of(innerKey));
+                if (shape.equals("NESTED_BUILD_SCAN")) {
+                    var buildScan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(new PlanNodeId("b_scan")).setSymbols(ImmutableList.of(innerKey)).setAssignmentsForSymbols(ImmutableList.of(innerKey)));
+                    nestedBuild = roundRobinExchange(new PlanNodeId("ib_u"), LOCAL, ImmutableList.of(new RemoteSourceNode(new PlanNodeId("ib_rem"), new PlanFragmentId("ib"), ImmutableList.of(innerKey), Optional.empty(), REPLICATE, RetryPolicy.NONE), buildScan), ImmutableList.of(innerKey));
+                    sources = ImmutableList.of(buildScan.getId());
+                }
+                var inner = builder.join(INNER, remoteProbe, nestedBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, innerKey)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(innerId, innerKey));
+                join = builder.join(INNER, inner, partitionedExchange(new PlanNodeId("bh"), LOCAL, buildRemote1, ImmutableList.of(buildKey1)), ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey1)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(coordId, buildKey1));
+            }
+            default -> throw new AssertionError(shape);
+        }
+        var planFragment = fragment(root != null ? root : join, partitioning, sources);
+        if (!supported) {
+            assertThat(prepare(session, planFragment)).isEqualTo(new Declined(shape.equals("OUTSIDE_CONSUMER") ? "Unsupported local dynamic filter" : "Unsupported replicated dynamic filter at " + join.getId()));
+            return;
+        }
+        assertThat(prepare(session, planFragment)).isInstanceOf(Prepared.class);
+        var binding = joinBindings(session, planFragment).get(join.getId()).dynamicFilters().orElseThrow();
+        if (!shape.equals("SCAN_CHAIN_LOCAL_FILTER")) {
+            assertThat(binding.localFilters()).isEmpty();
+            assertThat(binding.localProbes()).isEmpty();
+            return;
+        }
+        assertThat(binding.localFilters()).containsExactly(DYNAMIC_FILTER_SOURCE_ID);
+        assertThat(binding.localProbes()).containsExactly(TABLE_SCAN_NODE_ID);
+        var col = new TestingColumnHandle("symbol");
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            for (int partition : ImmutableList.of(0, 1)) {
+                var task = v2TaskContext(executor, executor, session, new TaskStateMachine(new TaskId(new StageId("test_query", 0), partition, 0), executor));
+                var buffer = outputBuffer(task);
+                var pipelines = createTestingV2Planner().bind(task, prepared(task, planFragment), buffer).pipelines();
+                assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEqualTo(ImmutableSet.of(innerId, DYNAMIC_FILTER_SOURCE_ID));
+                var localFilter = task.getLocalDynamicFiltersCollector().createDynamicFilter(
+                        ImmutableList.of(new DynamicFilters.Descriptor(DYNAMIC_FILTER_SOURCE_ID, SYMBOL.toSymbolReference(), EQUAL, false)), ImmutableMap.of(SYMBOL, col), PLANNER_CONTEXT);
+                runRemoteInput(task, pipelines.get(2), new Page(createLongsBlock(7), createLongsBlock(11)));
+                run(task, pipelines.get(3));
+                assertThat(localFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(col, Domain.singleValue(BIGINT, 7L))));
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyInAnyOrderEntriesOf(
+                        partition == 0 ? ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.singleValue(BIGINT, 7L), coordId, Domain.singleValue(BIGINT, 11L)) : ImmutableMap.of());
+                runRemoteInput(task, pipelines.get(0));
+                run(task, pipelines.get(1));
+                pipelines.getLast().noMoreDrivers();
+                assertClosed(task, buffer, pipelines);
+            }
+        }
+    }
+
+    @Test
+    void testReplicatedJoinWithPartialAggregatedBuild()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var key = new Symbol(INTEGER, "key");
+        var buildKey = new Symbol(INTEGER, "build_key");
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(key)).setAssignmentsForSymbols(ImmutableList.of(key)));
+        var filter = new FilterNode(new PlanNodeId("f"), scan, createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, INTEGER, key.toSymbolReference()));
+        var remote = new RemoteSourceNode(new PlanNodeId("br"), new PlanFragmentId("b"), ImmutableList.of(buildKey), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var partial = new AggregationNode(new PlanNodeId("ba"), new ProjectNode(new PlanNodeId("bp"), remote, Assignments.identity(buildKey)), ImmutableMap.of(), singleGroupingSet(ImmutableList.of(buildKey)), ImmutableList.of(), Step.PARTIAL, Optional.empty());
+        var join = builder.join(INNER, filter, partitionedExchange(new PlanNodeId("bh"), LOCAL, partial, ImmutableList.of(buildKey)), ImmutableList.of(new EquiJoinClause(key, buildKey)), ImmutableList.of(key), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        var planFragment = fragment(join, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        assertThat(prepare(session, planFragment)).isInstanceOf(Prepared.class);
+        var df = joinBindings(session, planFragment).get(join.getId()).dynamicFilters().orElseThrow();
+        assertThat(df.replicated()).isFalse();
+        assertThat(df.localFilters()).containsExactly(DYNAMIC_FILTER_SOURCE_ID);
+        assertThat(df.localProbes()).containsExactly(TABLE_SCAN_NODE_ID);
+        var badBuild = partitionedExchange(new PlanNodeId("bh"), LOCAL, new AggregationNode(new PlanNodeId("ba"), new RemoteSourceNode(new PlanNodeId("br"), new PlanFragmentId("b"), ImmutableList.of(buildKey), Optional.empty(), REPARTITION, RetryPolicy.NONE), ImmutableMap.of(), singleGroupingSet(ImmutableList.of(buildKey)), ImmutableList.of(), Step.PARTIAL, Optional.empty()), ImmutableList.of(buildKey));
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(filter, badBuild)), SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID)))).isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "JOIN_FILTER,            true",
+            "PROBE_ONLY_FILTER,      true",
+            "MULTI_KEY_REMOTE_PROBE, true",
+            "MULTI_KEY_RANGE_DF,     true",
+            "NON_ORDERABLE_DF,       false",
+    })
+    void testReplicatedJoinFiltersAndRangeDynamicFilters(String shape, boolean supported)
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var k1 = new Symbol(INTEGER, "k1");
+        var k2 = new Symbol(INTEGER, "k2");
+        var qty = new Symbol(INTEGER, "qty");
+        var bk1 = new Symbol(INTEGER, "bk1");
+        var bk2 = new Symbol(INTEGER, "bk2");
+        var bqty = new Symbol(INTEGER, "bqty");
+        var key2Id = new DynamicFilterId("df_k2");
+        var rangeId = new DynamicFilterId("df_range");
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(k1, k2, qty)).setAssignmentsForSymbols(ImmutableList.of(k1, k2, qty)));
+        var df1 = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, INTEGER, k1.toSymbolReference());
+        boolean multiKey = shape.startsWith("MULTI_KEY") || shape.equals("NON_ORDERABLE_DF");
+        boolean rangeDf = shape.equals("MULTI_KEY_RANGE_DF") || shape.equals("NON_ORDERABLE_DF");
+        Symbol extra = shape.equals("NON_ORDERABLE_DF") ? new Symbol(new MapType(INTEGER, INTEGER, PLANNER_CONTEXT.getTypeOperators()), "bm") : bqty;
+        var repBuild = new RemoteSourceNode(new PlanNodeId("rb"), new PlanFragmentId("b"), shape.equals("NON_ORDERABLE_DF") ? ImmutableList.of(bk1, bk2, bqty, extra) : ImmutableList.of(bk1, bk2, bqty), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        PlanNode build = partitionedExchange(new PlanNodeId("bh"), LOCAL, repBuild, multiKey ? ImmutableList.of(bk1, bk2) : ImmutableList.of(bk1));
+        PlanNode probe = switch (shape) {
+            case "MULTI_KEY_REMOTE_PROBE" -> new RemoteSourceNode(new PlanNodeId("rp"), new PlanFragmentId("p"), ImmutableList.of(k1, k2, qty), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+            case "MULTI_KEY_RANGE_DF", "NON_ORDERABLE_DF" -> new FilterNode(new PlanNodeId("f"), scan, and(df1, createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), key2Id, INTEGER, k2.toSymbolReference()), createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), rangeId, INTEGER, qty.toSymbolReference(), LESS_THAN)));
+            default -> new FilterNode(new PlanNodeId("f"), scan, df1);
+        };
+        List<EquiJoinClause> criteria = multiKey ? ImmutableList.of(new EquiJoinClause(k1, bk1), new EquiJoinClause(k2, bk2)) : ImmutableList.of(new EquiJoinClause(k1, bk1));
+        Expression filter = shape.equals("PROBE_ONLY_FILTER") ? comparison(GREATER_THAN, qty.toSymbolReference(), new Constant(INTEGER, 0L)) : comparison(LESS_THAN, qty.toSymbolReference(), bqty.toSymbolReference());
+        Map<DynamicFilterId, Symbol> dfs = rangeDf ? ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, bk1, key2Id, bk2, rangeId, extra) : multiKey ? ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, bk1, key2Id, bk2) : ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, bk1);
+        var join = builder.join(INNER, probe, build, criteria, ImmutableList.of(k1), ImmutableList.of(), Optional.of(filter), Optional.of(DistributionType.REPLICATED), dfs);
+        var planFragment = fragment(join, shape.equals("MULTI_KEY_REMOTE_PROBE") ? FIXED_HASH_DISTRIBUTION : SOURCE_DISTRIBUTION, shape.equals("MULTI_KEY_REMOTE_PROBE") ? ImmutableList.of() : ImmutableList.of(TABLE_SCAN_NODE_ID));
+        if (supported) {
+            assertThat(prepare(session, planFragment)).isInstanceOf(Prepared.class);
+        }
+        else {
+            assertThat(prepare(session, planFragment)).isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+        }
+    }
+
+    @Test
+    void testRightDeepGroupedBuildAndNonStreamableUniqueAggregation()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").setSystemProperty(SPILL_ENABLED, "true").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var kA = new Symbol(BIGINT, "k_a");
+        var kB = new Symbol(BIGINT, "k_b");
+        var kC = new Symbol(BIGINT, "k_c");
+        var hashA = new AggregationNode(new PlanNodeId("agg_a"), partitionedExchange(new PlanNodeId("ex_a"), LOCAL, new RemoteSourceNode(new PlanNodeId("ra"), new PlanFragmentId("a"), ImmutableList.of(kA), Optional.empty(), REPARTITION, RetryPolicy.NONE), ImmutableList.of(kA)), ImmutableMap.of(), singleGroupingSet(ImmutableList.of(kA)), ImmutableList.of(), Step.FINAL, Optional.empty());
+        var hashB = new AggregationNode(new PlanNodeId("agg_b"), partitionedExchange(new PlanNodeId("ex_b"), LOCAL, new RemoteSourceNode(new PlanNodeId("rb"), new PlanFragmentId("b"), ImmutableList.of(kB), Optional.empty(), REPARTITION, RetryPolicy.NONE), ImmutableList.of(kB)), ImmutableMap.of(), singleGroupingSet(ImmutableList.of(kB)), ImmutableList.of(), Step.FINAL, Optional.empty());
+        var hashC = new AggregationNode(new PlanNodeId("agg_c"), partitionedExchange(new PlanNodeId("ex_c"), LOCAL, new RemoteSourceNode(new PlanNodeId("rc"), new PlanFragmentId("c"), ImmutableList.of(kC), Optional.empty(), REPARTITION, RetryPolicy.NONE), ImmutableList.of(kC)), ImmutableMap.of(), singleGroupingSet(ImmutableList.of(kC)), ImmutableList.of(), Step.FINAL, Optional.empty());
+        var inner = builder.join(INNER, hashB, hashC, ImmutableList.of(new EquiJoinClause(kB, kC)), ImmutableList.of(kB), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.PARTITIONED), ImmutableMap.of(new DynamicFilterId("df_in"), kC));
+        var outer = builder.join(INNER, hashA, inner, ImmutableList.of(new EquiJoinClause(kA, kB)), ImmutableList.of(kA), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.PARTITIONED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, kB));
+        assertThat(prepare(session, fragment(outer, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(joinBindings(session, fragment(outer, FIXED_HASH_DISTRIBUTION, ImmutableList.of())).get(outer.getId()).buildStreams()).isEqualTo(FIXED);
+        assertThat(prepare(session, fragment(outer.replaceChildren(ImmutableList.of(hashA, builder.join(LEFT, DistributionType.PARTITIONED, hashB, hashC, new EquiJoinClause(kB, kC)))), FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isEqualTo(new Declined("Single stream required above exchange ex_b"));
+        var unique = new Symbol(BIGINT, "unique");
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(SYMBOL)).setAssignmentsForSymbols(ImmutableList.of(SYMBOL)));
+        var repBuild = gatheringExchange(new PlanNodeId("rg"), LOCAL, new RemoteSourceNode(new PlanNodeId("rr"), new PlanFragmentId("r"), ImmutableList.of(FIRST), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        var p1Join = builder.join(INNER, new AssignUniqueId(new PlanNodeId("uid"), new FilterNode(new PlanNodeId("f"), scan, marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL)), unique), repBuild, ImmutableList.of(new EquiJoinClause(SYMBOL, FIRST)), ImmutableList.of(SYMBOL, unique), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST));
+        assertThat(prepare(session, fragment(new AggregationNode(new PlanNodeId("p1"), p1Join, ImmutableMap.of(), singleGroupingSet(ImmutableList.of(SYMBOL, unique)), ImmutableList.of(), Step.SINGLE, Optional.empty()), SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID)))).isInstanceOf(Prepared.class);
+    }
+
+    private static JoinNode distinctBuildJoin(Type type)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var left = new Symbol(type, "left");
+        var right = new Symbol(type, "right");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("left"), ImmutableList.of(FIRST, left), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("right"), ImmutableList.of(right), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var exchange = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(right));
+        var distinct = new AggregationNode(
+                new PlanNodeId("distinct"),
+                exchange,
+                ImmutableMap.of(),
+                singleGroupingSet(ImmutableList.of(right)),
+                ImmutableList.of(),
+                Step.FINAL,
+                Optional.empty());
+        return builder.join(INNER, probe, distinct, ImmutableList.of(new EquiJoinClause(left, right)), ImmutableList.of(FIRST), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.PARTITIONED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, right));
+    }
+
+    @ParameterizedTest
+    @MethodSource("distinctBuildHashReaders")
+    void testDistinctBuildHashReaders(int width, Domain domain, Block first, Block second, Block probeKeys)
+            throws Exception
+    {
+        assertDistinctBuildHashReaders(TEST_SESSION, width, domain, first, second, probeKeys);
+    }
+
+    private static void assertDistinctBuildHashReaders(Session base, int width, Domain domain, Block first, Block second, Block probeKeys)
+            throws Exception
+    {
+        var session = Session.builder(base).setSystemProperty(TASK_CONCURRENCY, Integer.toString(width)).build();
+        var join = distinctBuildJoin(domain.getType());
+        var fragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            // A replicated collector would not publish on task partition one.
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment), buffer);
+            var input = plan.pipelines().getFirst();
+            var builders = plan.pipelines().get(1);
+            var probe = plan.pipelines().getLast();
+            assertThat(plan.pipelines()).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(width, width, width);
+            assertThat(probe.operators()).extracting(OperatorFactory::name).containsExactly("HashJoinOperator");
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            runRemoteInput(task, input, new Page(first), new Page(second));
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            var counts = run(task, builders);
+            assertThat(counts).hasSize(width);
+            assertThat(counts.stream().mapToInt(Integer::intValue).sum()).isEqualTo(6);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains())
+                    .containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, domain));
+
+            // Publication alone cannot detect a builder reading the wrong partition.
+            runRemoteInput(task, probe, new Page(createLongsBlock(10, 11, 12, 13, 14, 15, 16, 17), probeKeys));
+            var output = getOnlyElement(pages(buffer));
+            assertThat(output.getChannelCount()).isOne();
+            assertThat(range(0, output.getPositionCount()).mapToLong(i -> BIGINT.getLong(output.getBlock(0), i))).containsExactly(10L, 11L, 12L, 13L, 14L, 15L);
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    private static List<Arguments> distinctBuildHashReaders()
+    {
+        var integerDomain = Domain.multipleValues(INTEGER, ImmutableList.of(2L, 5L, 7L, 9L, 11L), true);
+        var integerFirst = createIntsBlock(2, 5, 7, 9, 11, null);
+        var integerSecond = createIntsBlock(11, 9, 7, 5, 2, null);
+        var integerProbe = createIntsBlock(2, 5, 5, 7, 9, 11, null, 8);
+        var bigintDomain = Domain.multipleValues(BIGINT, ImmutableList.of(2L, 5L, 7L, 9L, 11L), true);
+        var bigintFirst = createLongsBlock(2L, 5L, 7L, 9L, 11L, null);
+        var bigintSecond = createLongsBlock(11L, 9L, 7L, 5L, 2L, null);
+        var bigintProbe = createLongsBlock(2L, 5L, 5L, 7L, 9L, 11L, null, 8L);
+        var charType = createCharType(16);
+        var charDomain = Domain.multipleValues(charType, ImmutableList.of(utf8Slice("A"), utf8Slice("A A"), utf8Slice("AA"), utf8Slice("B"), utf8Slice("1234567890123456")), true);
+        var charFirst = createCharsBlock(charType, Arrays.asList("A", "A A", "AA", "B", "1234567890123456", null));
+        var charSecond = createCharsBlock(charType, Arrays.asList("1234567890123456", "B", "AA", "A A", "A", null));
+        var charProbe = createCharsBlock(charType, Arrays.asList("A", "A A", "A A", "AA", "B", "1234567890123456", null, "1234567890123457"));
+        // A date shares the integer representation, but its domain carries the date type
+        var dateDomain = Domain.multipleValues(DATE, ImmutableList.of(2L, 5L, 7L, 9L, 11L), true);
+        var varcharType = createVarcharType(30);
+        var varcharDomain = Domain.multipleValues(varcharType, ImmutableList.of(utf8Slice(""), utf8Slice("A"), utf8Slice("A "), utf8Slice("AA"), utf8Slice("B")), true);
+        var varcharFirst = createStringsBlock("", "A", "A ", "AA", "B", null);
+        var varcharSecond = createStringsBlock("B", "AA", "A ", "A", "", null);
+        var varcharProbe = createStringsBlock("", "A", "A", "A ", "AA", "B", null, "BB");
+        return ImmutableList.of(
+                Arguments.of(1, integerDomain, integerFirst, integerSecond, integerProbe),
+                Arguments.of(4, integerDomain, integerFirst, integerSecond, integerProbe),
+                Arguments.of(1, bigintDomain, bigintFirst, bigintSecond, bigintProbe),
+                Arguments.of(4, bigintDomain, bigintFirst, bigintSecond, bigintProbe),
+                Arguments.of(1, charDomain, charFirst, charSecond, charProbe),
+                Arguments.of(4, charDomain, charFirst, charSecond, charProbe),
+                Arguments.of(1, dateDomain, integerFirst, integerSecond, integerProbe),
+                Arguments.of(4, dateDomain, integerFirst, integerSecond, integerProbe),
+                Arguments.of(1, varcharDomain, varcharFirst, varcharSecond, varcharProbe),
+                Arguments.of(4, varcharDomain, varcharFirst, varcharSecond, varcharProbe));
+    }
+
+    // TPC-DS Q83 joins counts grouped on the join key in the join's stage
+    private static JoinNode groupedBuildJoin(Type type)
+    {
+        return groupedBuildJoin(ImmutableList.of(type));
+    }
+
+    // A remote probe joins counts grouped on the build keys over an exchange hashing them,
+    // with one dynamic filter per key
+    private static JoinNode groupedBuildJoin(List<Type> types)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var left = ImmutableList.<Symbol>builder();
+        var right = ImmutableList.<Symbol>builder();
+        var criteria = ImmutableList.<EquiJoinClause>builder();
+        var filters = ImmutableMap.<DynamicFilterId, Symbol>builder();
+        for (int key = 0; key < types.size(); key++) {
+            String suffix = key == 0 ? "" : "_" + key;
+            var probeKey = new Symbol(types.get(key), "left" + suffix);
+            var buildKey = new Symbol(types.get(key), "right" + suffix);
+            left.add(probeKey);
+            right.add(buildKey);
+            criteria.add(new EquiJoinClause(probeKey, buildKey));
+            filters.put(key == 0 ? DYNAMIC_FILTER_SOURCE_ID : new DynamicFilterId("filter" + suffix), buildKey);
+        }
+        var buildKeys = right.build();
+        var partial = new Symbol(BIGINT, "partial");
+        var items = new Symbol(BIGINT, "items");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("left"), ImmutableList.<Symbol>builder().add(FIRST).addAll(left.build()).build(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("right"), ImmutableList.<Symbol>builder().addAll(buildKeys).add(partial).build(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var countFunction = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "count", ImmutableList.of());
+        var counts = new AggregationNode(
+                new PlanNodeId("counts"),
+                partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, buildKeys),
+                ImmutableMap.of(items, aggregate(countFunction, partial)),
+                singleGroupingSet(buildKeys),
+                ImmutableList.of(),
+                Step.FINAL,
+                Optional.empty());
+        return builder.join(
+                INNER,
+                probe,
+                counts,
+                criteria.build(),
+                ImmutableList.of(FIRST),
+                ImmutableList.of(items),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                filters.buildOrThrow());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "1, false, false",
+            "4, false, false",
+            "4, true, false",
+            "4, true, true",
+    })
+    void testGroupedBuildHashReaders(int width, boolean filtered, boolean emptyBuild)
+            throws Exception
+    {
+        // Each builder holds the whole groups of the keys that hash to its partition, so every probe finds its count,
+        // and a join filter over both sides, as in TPC-DS Q58, sees every pair with a matching key. The domain holds
+        // every build key, also those whose matches the filter rejects, as stock collects it before the join.
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, Integer.toString(width)).build();
+        var charType = createCharType(16);
+        var join = groupedBuildJoin(charType);
+        if (filtered) {
+            join = new JoinNode(
+                    join.getId(),
+                    INNER,
+                    join.getLeft(),
+                    join.getRight(),
+                    join.getCriteria(),
+                    join.getLeftOutputSymbols(),
+                    join.getRightOutputSymbols(),
+                    false,
+                    Optional.of(comparison(LESS_THAN, FIRST.toSymbolReference(), getOnlyElement(join.getRightOutputSymbols()).toSymbolReference())),
+                    join.getDistributionType(),
+                    join.isSpillable(),
+                    join.getDynamicFilters(),
+                    Optional.empty());
+        }
+        var fragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment), buffer);
+            var input = plan.pipelines().getFirst();
+            var builders = plan.pipelines().get(1);
+            var probe = plan.pipelines().getLast();
+            assertThat(plan.pipelines()).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(width, width, width);
+            if (emptyBuild) {
+                runRemoteInput(task, input);
+            }
+            else {
+                runRemoteInput(
+                        task,
+                        input,
+                        new Page(createCharsBlock(charType, Arrays.asList("A", "B", "1234567890123456", null)), createLongsBlock(1, 2, 3, 4)),
+                        new Page(createCharsBlock(charType, Arrays.asList("B", "1234567890123456", "D")), createLongsBlock(10, 20, 30)));
+            }
+            var counts = run(task, builders);
+            assertThat(counts).hasSize(width);
+            assertThat(counts.stream().mapToInt(Integer::intValue).sum()).isEqualTo(emptyBuild ? 0 : 5);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, emptyBuild
+                    ? Domain.none(charType)
+                    : Domain.multipleValues(charType, ImmutableList.of(utf8Slice("A"), utf8Slice("B"), utf8Slice("D"), utf8Slice("1234567890123456")), true)));
+
+            // Every key with a count has a match the filter rejects, and D only that
+            runRemoteInput(task, probe, new Page(
+                    createLongsBlock(0, 10, 11, 12, 13, 25, 31, 14, 15),
+                    createCharsBlock(charType, Arrays.asList("A", "A", "B", "B", "1234567890123456", "1234567890123456", "D", "E", null))));
+            var rows = pages(buffer).stream()
+                    .flatMap(page -> range(0, page.getPositionCount()).mapToObj(i -> ImmutableList.of(BIGINT.getLong(page.getBlock(0), i), BIGINT.getLong(page.getBlock(1), i))))
+                    .toList();
+            var matches = ImmutableList.of(
+                    ImmutableList.of(0L, 1L),
+                    ImmutableList.of(10L, 1L),
+                    ImmutableList.of(11L, 12L),
+                    ImmutableList.of(12L, 12L),
+                    ImmutableList.of(13L, 23L),
+                    ImmutableList.of(25L, 23L),
+                    ImmutableList.of(31L, 30L));
+            assertThat(rows).containsExactlyElementsOf(emptyBuild
+                    ? ImmutableList.of()
+                    : filtered ? ImmutableList.of(matches.get(0), matches.get(2), matches.get(4)) : matches);
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
     @Test
     void testSingleSumsOverHashedUnion()
     {
@@ -2769,9 +3897,3753 @@ final class TestV2LocalExecutionPlanner
         return new RemoteSourceNode(new PlanNodeId(channel), new PlanFragmentId(channel + "_stage"), inputs, Optional.empty(), REPARTITION, RetryPolicy.NONE);
     }
 
+    private static JoinNode leftJoin(JoinNode join, Optional<Expression> filter)
+    {
+        return new JoinNode(
+                join.getId(),
+                LEFT,
+                join.getLeft(),
+                join.getRight(),
+                join.getCriteria(),
+                join.getLeftOutputSymbols(),
+                join.getRightOutputSymbols(),
+                false,
+                filter,
+                join.getDistributionType(),
+                join.isSpillable(),
+                ImmutableMap.of(),
+                Optional.empty());
+    }
+
+    @ParameterizedTest
+    @MethodSource("singleKeyTypes")
+    void testSingleKeyJoinRouting(Type type, Type mismatchType)
+    {
+        // Every single key type plans the routes of the INTEGER key and nothing else
+        boolean integer = type.equals(INTEGER);
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var join = distinctBuildJoin(type);
+        var probe = (RemoteSourceNode) join.getLeft();
+        var distinct = (AggregationNode) join.getRight();
+        var keys = distinct.getGroupingKeys();
+        var key = getOnlyElement(keys);
+        var clause = getOnlyElement(join.getCriteria());
+        var exchange = (ExchangeNode) distinct.getSource();
+        var id = exchange.getId();
+        var remote = (RemoteSourceNode) getOnlyElement(exchange.getSources());
+        var output = join.getLeftOutputSymbols();
+        var distribution = join.getDistributionType();
+        var filters = join.getDynamicFilters();
+        assertThat(prepare(TEST_SESSION, fragment(join))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, exchange))))).isInstanceOf(Prepared.class);
+        // With one reader, a distinct build over a gather or a bare remote source is a single stream
+        var oneReader = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "1").build();
+        for (var source : ImmutableList.of(remote, gatheringExchange(id, LOCAL, remote))) {
+            assertThat(prepare(oneReader, fragment(join.replaceChildren(ImmutableList.of(probe, distinct.replaceChildren(ImmutableList.of(source)))))))
+                    .isInstanceOf(Prepared.class);
+        }
+        // A unique id between a single distinct and its exchange keeps each build row in the stream of its key
+        var uniqueIds = AggregationNode.builderFrom(distinct).setStep(Step.SINGLE).setSource(new AssignUniqueId(new PlanNodeId("uid"), exchange, new Symbol(BIGINT, "uid"))).build();
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, uniqueIds))))).isInstanceOf(Prepared.class);
+        // Without dynamic filters the join keeps its grouped build on every exchange reader, with nothing to publish
+        assertThat(prepare(TEST_SESSION, fragment(join.withoutDynamicFilters()))).isInstanceOf(Prepared.class);
+        assertThat(joinBindings(TEST_SESSION, fragment(join.withoutDynamicFilters()))).containsExactlyEntriesOf(ImmutableMap.of(join.getId(), new JoinBinding(FIXED, Optional.empty(), Optional.empty())));
+        var single = new Declined("Single stream required above exchange " + id);
+        // A join that may spill keeps its grouped build, and so does one with spill enabled
+        assertThat(prepare(TEST_SESSION, fragment(join.withSpillable(true)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(TEST_SESSION).setSystemProperty(SPILL_ENABLED, "true").build(), fragment(join))).isInstanceOf(Prepared.class);
+        var unsupported = new Declined("Unsupported JoinNode at " + join.getId());
+        assertThat(prepare(TEST_SESSION, fragment(join.withDistributionType(DistributionType.REPLICATED)))).isEqualTo(unsupported);
+
+        // Only both sides of one equality with the same type join
+        var mismatched = distinctBuildJoin(mismatchType);
+        var mismatch = builder.join(
+                INNER,
+                probe,
+                mismatched.getRight(),
+                ImmutableList.of(new EquiJoinClause(clause.getLeft(), getOnlyElement(mismatched.getCriteria()).getRight())),
+                output,
+                ImmutableList.of(),
+                Optional.empty(),
+                distribution,
+                mismatched.getDynamicFilters());
+        assertThat(prepare(TEST_SESSION, fragment(mismatch))).isEqualTo(new Declined("Unsupported JoinNode at " + mismatch.getId()));
+        var outer = builder.join(LEFT, probe, distinct, join.getCriteria(), output, ImmutableList.of(), Optional.empty(), distribution, filters);
+        assertThat(prepare(TEST_SESSION, fragment(outer))).isEqualTo(new Declined("Unsupported JoinNode at " + outer.getId()));
+        if (!integer) {
+            // Composite joins now accept DATE, CHAR, and VARCHAR keys on repartitioned inputs.
+            var second = new Symbol(type, "second");
+            var secondBuild = new Symbol(type, "second_build");
+            var pairProbe = new RemoteSourceNode(new PlanNodeId("pair_probe"), new PlanFragmentId("left"), ImmutableList.of(clause.getLeft(), second), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+            var pairRemote = new RemoteSourceNode(new PlanNodeId("pair_build"), new PlanFragmentId("right"), ImmutableList.of(key, secondBuild), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+            var pair = builder.join(
+                    INNER,
+                    pairProbe,
+                    gatheringExchange(new PlanNodeId("pair_gather"), LOCAL, pairRemote),
+                    ImmutableList.of(clause, new EquiJoinClause(second, secondBuild)),
+                    ImmutableList.of(),
+                    ImmutableList.of(),
+                    Optional.empty(),
+                    distribution,
+                    ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, key, new DynamicFilterId("second"), secondBuild));
+            assertThat(prepare(TEST_SESSION, fragment(pair))).isInstanceOf(Prepared.class);
+        }
+
+        // A residual over both sides or one side runs on every supported key type
+        var residual = comparison(LESS_THAN, clause.getLeft().toSymbolReference(), key.toSymbolReference());
+        var filtered = builder.join(INNER, probe, distinct, join.getCriteria(), output, join.getRightOutputSymbols(), Optional.of(residual), distribution, filters);
+        // Every exchange reader builds, and the probe reads on as many streams
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(filtered, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            assertThat(plan.pipelines()).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 4, 4);
+            buffer.destroy();
+        }
+        var hashed = builder.join(INNER, probe, exchange, join.getCriteria(), output, ImmutableList.of(), Optional.of(residual), distribution, filters);
+        assertThat(prepare(TEST_SESSION, fragment(hashed))).isInstanceOf(Prepared.class);
+        var buildOnly = builder.join(INNER, probe, exchange, join.getCriteria(), output, ImmutableList.of(), Optional.of(comparison(LESS_THAN, key.toSymbolReference(), key.toSymbolReference())), distribution, filters);
+        assertThat(prepare(TEST_SESSION, fragment(buildOnly))).isInstanceOf(Prepared.class);
+
+        // Each filter names the one build key
+        var other = new Symbol(type, "other");
+        var wider = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), ImmutableList.of(key, other), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var grouped = AggregationNode.builderFrom(distinct)
+                .setSource(partitionedExchange(id, LOCAL, wider, keys))
+                .setGroupingSets(singleGroupingSet(wider.getOutputSymbols()))
+                .build();
+        for (var invalid : ImmutableList.of(
+                builder.join(INNER, probe, grouped, join.getCriteria(), output, ImmutableList.of(), Optional.empty(), distribution, ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, other)),
+                builder.join(INNER, probe, distinct, join.getCriteria(), output, ImmutableList.of(), Optional.empty(), distribution, ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, key, new DynamicFilterId("extra"), key)))) {
+            assertThat(prepare(TEST_SESSION, fragment(invalid))).isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId()));
+        }
+
+        // A repartitioned probe from one fragment or several, which scans nothing here, takes the coordinator route
+        var union = new RemoteSourceNode(probe.getId(), ImmutableList.of(new PlanFragmentId("a"), new PlanFragmentId("b")), probe.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(union, distinct))))).isInstanceOf(Prepared.class);
+        var partitionedFilter = new Declined("Unsupported partitioned dynamic filter at " + join.getId());
+        var gatheredProbe = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(gatheredProbe, distinct))))).isEqualTo(partitionedFilter);
+        // So does an aggregation or a union that reads only repartitioned remote sources
+        var otherProbe = new RemoteSourceNode(new PlanNodeId("other_probe"), new PlanFragmentId("other"), probe.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var replicatedProbe = new RemoteSourceNode(otherProbe.getId(), otherProbe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var probeKeys = ImmutableList.of(clause.getLeft());
+        for (var sources : ImmutableList.of(ImmutableList.<PlanNode>of(probe), ImmutableList.<PlanNode>of(probe, otherProbe), ImmutableList.<PlanNode>of(probe, replicatedProbe), ImmutableList.<PlanNode>of(gatheredProbe))) {
+            boolean repartitioned = !sources.contains(replicatedProbe) && !sources.contains(gatheredProbe);
+            var probeExchange = partitionedExchange(new PlanNodeId("probe_hash"), LOCAL, sources, probeKeys, probe.getOutputSymbols());
+            var probeGroups = new AggregationNode(
+                    new PlanNodeId("probe_groups"),
+                    probeExchange,
+                    ImmutableMap.of(),
+                    singleGroupingSet(probe.getOutputSymbols()),
+                    ImmutableList.of(),
+                    Step.FINAL,
+                    Optional.empty());
+            for (var scanFree : ImmutableList.of(probeExchange, probeGroups)) {
+                var scanFreeJoin = join.replaceChildren(ImmutableList.of(scanFree, exchange));
+                if (repartitioned) {
+                    assertThat(prepare(TEST_SESSION, fragment(scanFreeJoin))).isInstanceOf(Prepared.class);
+                }
+                else {
+                    assertThat(prepare(TEST_SESSION, fragment(scanFreeJoin))).isEqualTo(partitionedFilter);
+                }
+            }
+        }
+        // A probe that reads no remote source stays out
+        var values = new ValuesNode(new PlanNodeId("probe_values"), probe.getOutputSymbols(), ImmutableList.of());
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(values, exchange))))).isEqualTo(partitionedFilter);
+        var scan = builder.tableScan(table -> table.setNodeId(TABLE_SCAN_NODE_ID).setSymbols(probe.getOutputSymbols()).setAssignmentsForSymbols(probe.getOutputSymbols()));
+        var consumer = new FilterNode(new PlanNodeId("consumer"), scan, marker(DYNAMIC_FILTER_SOURCE_ID, clause.getLeft()));
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(consumer, distinct)), FIXED_HASH_DISTRIBUTION, ImmutableList.of(scan.getId()))))
+                .isEqualTo(partitionedFilter);
+        // and a union with a scan, even one that consumes no filter
+        var scanUnion = partitionedExchange(new PlanNodeId("probe_hash"), LOCAL, ImmutableList.of(probe, scan), probeKeys, probe.getOutputSymbols());
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(scanUnion, exchange)), FIXED_HASH_DISTRIBUTION, ImmutableList.of(scan.getId()))))
+                .isEqualTo(partitionedFilter);
+        // A sibling scan that consumes the filter of a coordinator-only join
+        var project = new ProjectNode(new PlanNodeId("project"), consumer, Assignments.identity(output));
+        var siblings = ImmutableList.<PlanNode>of(join, project);
+        for (var sources : ImmutableList.of(siblings, siblings.reversed())) {
+            var sibling = partitionedExchange(new PlanNodeId("union"), LOCAL, sources, output, output);
+            assertThat(prepare(TEST_SESSION, fragment(sibling, FIXED_HASH_DISTRIBUTION, ImmutableList.of(scan.getId())))).isEqualTo(new Declined("Unsupported local dynamic filter"));
+        }
+
+        // The distinct route needs a key-only FINAL over a local hash of one repartitioned remote input
+        var renamed = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), ImmutableList.of(other), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), keys, Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        for (var invalid : ImmutableList.of(
+                roundRobinExchange(id, LOCAL, remote),
+                partitionedExchange(id, LOCAL, remote, ImmutableList.of(key, key)),
+                partitionedExchange(id, LOCAL, wider, ImmutableList.of(other)),
+                partitionedExchange(id, LOCAL, ImmutableList.of(renamed), keys, keys),
+                partitionedExchange(id, LOCAL, ImmutableList.of(remote, renamed), keys, keys),
+                exchange.replaceChildren(ImmutableList.of(wider)),
+                exchange.replaceChildren(ImmutableList.of(replicated)))) {
+            var build = distinct.replaceChildren(ImmutableList.of(invalid));
+            assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, build))))).isEqualTo(single);
+        }
+        // A FINAL with aggregates grouped on the key also builds on its exchange readers, under projections that
+        // pass the key through, and below a probe grouped in the same stage, as in TPC-DS Q83
+        var counted = groupedBuildJoin(type);
+        var counts = (AggregationNode) counted.getRight();
+        var countsRemote = (RemoteSourceNode) getOnlyElement(counts.getSource().getSources());
+        var passThrough = new ProjectNode(new PlanNodeId("pass"), counts, Assignments.identity(counts.getOutputSymbols()));
+        var groupedProbe = new AggregationNode(
+                new PlanNodeId("probe_groups"),
+                partitionedExchange(new PlanNodeId("probe_hash"), LOCAL, probe, ImmutableList.of(clause.getLeft())),
+                ImmutableMap.of(),
+                singleGroupingSet(probe.getOutputSymbols()),
+                ImmutableList.of(),
+                Step.FINAL,
+                Optional.empty());
+        for (var sources : ImmutableList.of(ImmutableList.<PlanNode>of(probe, counts), ImmutableList.<PlanNode>of(probe, passThrough), ImmutableList.<PlanNode>of(groupedProbe, counts))) {
+            assertThat(prepare(TEST_SESSION, fragment(counted.replaceChildren(sources)))).isInstanceOf(Prepared.class);
+        }
+        // Grouping on more columns keeps whole groups, but only a hash of the join key alone puts each on its builder
+        var wideRemote = new RemoteSourceNode(countsRemote.getId(), countsRemote.getSourceFragmentIds(), ImmutableList.of(key, other, countsRemote.getOutputSymbols().get(1)), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var keyed = AggregationNode.builderFrom(counts)
+                .setSource(partitionedExchange(id, LOCAL, wideRemote, keys))
+                .setGroupingSets(singleGroupingSet(ImmutableList.of(key, other)))
+                .build();
+        assertThat(prepare(TEST_SESSION, fragment(counted.replaceChildren(ImmutableList.of(probe, keyed))))).isInstanceOf(Prepared.class);
+        var otherKeyed = keyed.replaceChildren(ImmutableList.of(partitionedExchange(id, LOCAL, wideRemote, ImmutableList.of(other))));
+        assertThat(prepare(TEST_SESSION, fragment(counted.replaceChildren(ImmutableList.of(probe, otherKeyed))))).isEqualTo(single);
+        // as does an exchange that hashes the key but fills it from another input column
+        var keyedExchange = (ExchangeNode) keyed.getSource();
+        var swapped = new ExchangeNode(id, REPARTITION, LOCAL, keyedExchange.getPartitioningScheme(), keyedExchange.getSources(), ImmutableList.of(ImmutableList.of(other, key, countsRemote.getOutputSymbols().get(1))), Optional.empty());
+        assertThat(prepare(TEST_SESSION, fragment(counted.replaceChildren(ImmutableList.of(probe, keyed.replaceChildren(ImmutableList.of(swapped))))))).isEqualTo(single);
+        // and a projection that replaces the key is a different key
+        var replaced = new ProjectNode(new PlanNodeId("replaced"), keyed, Assignments.builder()
+                .put(key, other.toSymbolReference())
+                .putIdentities(counts.getAggregations().keySet())
+                .build());
+        assertThat(prepare(TEST_SESSION, fragment(counted.replaceChildren(ImmutableList.of(probe, replaced))))).isEqualTo(single);
+        var broadcastNulls = distinct.replaceChildren(ImmutableList.of(partitionedExchange(id, LOCAL, remote, keys, true)));
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, broadcastNulls)))))
+                .isEqualTo(new Declined("Unsupported local exchange at " + id));
+        var partial = AggregationNode.builderFrom(distinct).setStep(Step.PARTIAL).build();
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, partial))))).isEqualTo(single);
+        // A SINGLE distinct over the exchange also holds whole groups on each reader
+        var singleDistinct = AggregationNode.builderFrom(distinct).setStep(Step.SINGLE).build();
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, singleDistinct))))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, AggregationNode.builderFrom(distinct).setStep(Step.INTERMEDIATE).build())))))
+                .isEqualTo(single);
+        for (var invalid : ImmutableList.of(
+                AggregationNode.builderFrom(distinct).setPreGroupedSymbols(keys).build(),
+                AggregationNode.builderFrom(distinct).setGroupIdSymbol(Optional.of(key)).build(),
+                AggregationNode.builderFrom(distinct).setGroupingSets(groupingSets(keys, 2, ImmutableSet.of(1))).build())) {
+            assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe, invalid)))))
+                    .isEqualTo(new Declined("Unsupported AggregationNode at distinct"));
+        }
+    }
+
+    private static List<Arguments> singleKeyTypes()
+    {
+        return ImmutableList.of(
+                Arguments.of(INTEGER, BIGINT),
+                Arguments.of(createCharType(16), createCharType(15)),
+                Arguments.of(createCharType(10), createVarcharType(10)),
+                Arguments.of(DATE, INTEGER),
+                Arguments.of(createVarcharType(30), VARCHAR));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 4})
+    void testIntegerJoinFilter(int width)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var left = new Symbol(INTEGER, "left");
+        var right = new Symbol(INTEGER, "right");
+        var city = new Symbol(VARCHAR, "city");
+        var otherCity = new Symbol(VARCHAR, "other_city");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(left, city, FIRST), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("build"), ImmutableList.of(SECOND, right, otherCity), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var id = new PlanNodeId("local");
+        var build = width == 1 ? gatheringExchange(id, LOCAL, remote) : partitionedExchange(id, LOCAL, remote, ImmutableList.of(right));
+        var clause = new EquiJoinClause(left, right);
+        var residual = comparison(LESS_THAN, city.toSymbolReference(), otherCity.toSymbolReference());
+        var join = builder.join(
+                INNER,
+                probe,
+                build,
+                ImmutableList.of(clause),
+                ImmutableList.of(FIRST),
+                ImmutableList.of(SECOND),
+                Optional.of(residual),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, right));
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join)), buffer);
+            var builders = plan.pipelines().get(1);
+            var readers = plan.pipelines().getLast();
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createLongsBlock(20, 21, 22, 23, 24),
+                    createIntsBlock(7, 7, 7, null, 11),
+                    createStringsBlock("B", "Y", null, "Z", "Z")));
+            var domains = ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.multipleValues(INTEGER, ImmutableList.of(7L, 11L), true));
+            // Each finalizer finishes its partition's filter shard, so domains publish when finalizers run
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            assertThat(run(task, builders)).hasSize(width);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(domains);
+
+            // The four equal keys have two, one, zero and zero matches. Both city columns are hidden.
+            runRemoteInput(
+                    task,
+                    readers,
+                    new Page(createIntsBlock(null, 9), createStringsBlock("A", "A"), createLongsBlock(8, 9)),
+                    new Page(RunLengthEncodedBlock.create(INTEGER, 7L, 4), createStringsBlock("A", "M", "Z", null), createLongsBlock(10, 11, 12, 13)));
+            var page = getOnlyElement(pages(buffer));
+            assertThat(page.getChannelCount()).isEqualTo(2);
+            assertThat(range(0, page.getPositionCount())
+                    .mapToObj(i -> List.of(BIGINT.getLong(page.getBlock(0), i), BIGINT.getLong(page.getBlock(1), i))))
+                    .containsExactlyInAnyOrder(List.of(10L, 20L), List.of(10L, 21L), List.of(11L, 21L));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        // Probe-only deterministic filter keeps only matching rows satisfying the probe predicate,
+        // including on width=1 and width=4 without evaluating build columns.
+        var probeOnly = new IsNull(city.toSymbolReference());
+        var probeFiltered = builder.join(
+                INNER,
+                probe,
+                build,
+                ImmutableList.of(clause),
+                join.getLeftOutputSymbols(),
+                join.getRightOutputSymbols(),
+                Optional.of(probeOnly),
+                join.getDistributionType(),
+                join.getDynamicFilters());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(probeFiltered)), buffer);
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createLongsBlock(20, 21),
+                    createIntsBlock(7, 11),
+                    createStringsBlock("B", "Z")));
+            assertThat(run(task, plan.pipelines().get(1))).hasSize(width);
+            runRemoteInput(task, plan.pipelines().getLast(), new Page(
+                    createIntsBlock(7, 7, 9),
+                    createStringsBlock("A", null, null),
+                    createLongsBlock(10, 11, 12)));
+            var page = getOnlyElement(pages(buffer));
+            assertThat(range(0, page.getPositionCount())
+                    .mapToObj(i -> List.of(BIGINT.getLong(page.getBlock(0), i), BIGINT.getLong(page.getBlock(1), i))))
+                    .containsExactlyInAnyOrder(List.of(11L, 20L));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        var random = new Call(PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "random", ImmutableList.of()), ImmutableList.of());
+        var buildOnly = new IsNull(otherCity.toSymbolReference());
+        var nondeterministic = comparison(LESS_THAN, random, new Constant(DOUBLE, 0.5));
+        for (Expression filter : ImmutableList.of(
+                and(probeOnly, nondeterministic),
+                and(buildOnly, nondeterministic),
+                and(residual, nondeterministic))) {
+            var candidate = builder.join(
+                    INNER,
+                    probe,
+                    build,
+                    ImmutableList.of(clause),
+                    join.getLeftOutputSymbols(),
+                    join.getRightOutputSymbols(),
+                    Optional.of(filter),
+                    join.getDistributionType(),
+                    join.getDynamicFilters());
+            assertThat(prepare(session, fragment(candidate))).isInstanceOf(Prepared.class);
+        }
+        for (Expression filter : ImmutableList.of(
+                new Constant(BOOLEAN, true),
+                and(probeOnly, marker(DYNAMIC_FILTER_SOURCE_ID, left)),
+                and(buildOnly, marker(DYNAMIC_FILTER_SOURCE_ID, right)),
+                and(residual, marker(DYNAMIC_FILTER_SOURCE_ID, left)))) {
+            var unsupported = builder.join(
+                    INNER,
+                    probe,
+                    build,
+                    ImmutableList.of(clause),
+                    join.getLeftOutputSymbols(),
+                    join.getRightOutputSymbols(),
+                    Optional.of(filter),
+                    join.getDistributionType(),
+                    join.getDynamicFilters());
+            assertThat(prepare(session, fragment(unsupported))).isEqualTo(new Declined("Unsupported JoinNode at " + unsupported.getId()));
+        }
+        var filtered = builder.join(
+                INNER,
+                probe,
+                build,
+                join.getCriteria(),
+                join.getLeftOutputSymbols(),
+                join.getRightOutputSymbols(),
+                Optional.of(buildOnly),
+                join.getDistributionType(),
+                join.getDynamicFilters());
+        var replicated = new RemoteSourceNode(remote.getId(), new PlanFragmentId("build"), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var union = new RemoteSourceNode(probe.getId(), ImmutableList.of(new PlanFragmentId("a"), new PlanFragmentId("b")), probe.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        for (var candidate : ImmutableList.of(join, filtered, probeFiltered)) {
+            assertThat(prepare(session, fragment(candidate.withDistributionType(DistributionType.REPLICATED)))).isEqualTo(new Declined("Unsupported JoinNode at " + candidate.getId()));
+            assertThat(prepare(session, fragment(candidate.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(replicated))))))).isEqualTo(new Declined("Unsupported replicated INTEGER join at " + candidate.getId()));
+            assertThat(prepare(session, fragment(candidate.replaceChildren(ImmutableList.of(union, build))))).isInstanceOf(Prepared.class);
+        }
+        assertThat(prepare(session, fragment(join.withoutDynamicFilters()))).isInstanceOf(Prepared.class);
+        var values = new ValuesNode(new PlanNodeId("values"), probe.getOutputSymbols());
+        assertThat(prepare(session, fragment(join.withoutDynamicFilters().replaceChildren(ImmutableList.of(values, build))))).isInstanceOf(Prepared.class);
+        var wrong = partitionedExchange(id, LOCAL, remote, ImmutableList.of(SECOND));
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, wrong))))).isEqualTo(new Declined("Single stream required above exchange local"));
+
+        assertThat(prepare(session, fragment(filtered))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(filtered.withoutDynamicFilters()))).isInstanceOf(Prepared.class);
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(filtered.withoutDynamicFilters())), buffer);
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createLongsBlock(20, 21),
+                    createIntsBlock(7, 7),
+                    createStringsBlock("B", null)));
+            assertThat(run(task, plan.pipelines().get(1))).hasSize(width);
+            runRemoteInput(task, plan.pipelines().getLast(), new Page(
+                    createIntsBlock(7, 9),
+                    createStringsBlock("A", "A"),
+                    createLongsBlock(10, 11)));
+            var page = getOnlyElement(pages(buffer));
+            assertThat(range(0, page.getPositionCount())
+                    .mapToObj(i -> List.of(BIGINT.getLong(page.getBlock(0), i), BIGINT.getLong(page.getBlock(1), i))))
+                    .containsExactlyInAnyOrder(List.of(10L, 21L));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+        var bigint = builder.join(
+                INNER,
+                probe,
+                width == 1 ? build : partitionedExchange(id, LOCAL, remote, ImmutableList.of(SECOND)),
+                ImmutableList.of(new EquiJoinClause(FIRST, SECOND)),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                Optional.of(buildOnly),
+                join.getDistributionType(),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        assertThat(prepare(session, fragment(bigint))).isInstanceOf(Prepared.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testBuildFilterRunsOnlyOnMatchingPositions(boolean matchZero)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var left = new Symbol(INTEGER, "left");
+        var right = new Symbol(INTEGER, "right");
+        var numerator = new Symbol(INTEGER, "numerator");
+        var denominator = new Symbol(INTEGER, "denominator");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(FIRST, left), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("build"), ImmutableList.of(denominator, right, SECOND, numerator), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("local"), LOCAL, remote);
+        var divide = PLANNER_CONTEXT.getMetadata().resolveOperator(getCharVarcharCoercion(session), DIVIDE, ImmutableList.of(INTEGER, INTEGER));
+        var quotient = new Call(divide, ImmutableList.of(numerator.toSymbolReference(), denominator.toSymbolReference()));
+        var filter = comparison(LESS_THAN, new Constant(INTEGER, 0L), quotient);
+        var join = builder.join(
+                INNER,
+                probe,
+                build,
+                ImmutableList.of(new EquiJoinClause(left, right)),
+                ImmutableList.of(FIRST),
+                ImmutableList.of(SECOND),
+                Optional.of(filter),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, right));
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join)), buffer);
+            var readers = plan.pipelines().getLast();
+            assertThat(readers.getDriverInstances()).hasValue(4);
+            // The two zero divisors belong to key 11 and a null key. Neither
+            // can fail the build or an unrelated lookup.
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createIntsBlock(2, 2, 2, null, 2, 2, 0, 0),
+                    createIntsBlock(7, 7, 7, 7, 7, 9, 11, null),
+                    createLongsBlock(20, 21, 22, 23, 24, 25, 26, 27),
+                    createIntsBlock(3, 1, null, 4, 6, -1, 5, 6)));
+            assertThat(run(task, plan.pipelines().get(1))).containsExactly(8);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyEntriesOf(ImmutableMap.of(
+                    DYNAMIC_FILTER_SOURCE_ID, Domain.multipleValues(INTEGER, ImmutableList.of(7L, 9L, 11L), true)));
+            var repeated = new Page(createLongsBlock(10, 11), RunLengthEncodedBlock.create(INTEGER, 7L, 2));
+            var other = new Page(createLongsBlock(12, 13, 14), createIntsBlock(null, 9, matchZero ? 11 : 12));
+            if (matchZero) {
+                assertTrinoExceptionThrownBy(() -> runRemoteInput(task, readers, repeated, other))
+                        .hasErrorCode(DIVISION_BY_ZERO)
+                        .hasMessage("Division by zero");
+            }
+            else {
+                runRemoteInput(task, readers, repeated, other);
+                var page = getOnlyElement(pages(buffer));
+                assertThat(page.getChannelCount()).isEqualTo(2);
+                assertThat(range(0, page.getPositionCount())
+                        .mapToObj(i -> List.of(BIGINT.getLong(page.getBlock(0), i), BIGINT.getLong(page.getBlock(1), i))))
+                        .containsExactlyInAnyOrder(List.of(10L, 20L), List.of(10L, 24L), List.of(11L, 20L), List.of(11L, 24L));
+            }
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"2, false, false", "2, false, true", "3, false, false", "2, true, false", "3, true, false"})
+    void testCompositeJoinChannels(int keys, boolean bigint, boolean remap)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        Type type = bigint ? BIGINT : INTEGER;
+        long ticket = bigint ? (1L << 32) + 17 : 19;
+        var item = new Symbol(type, "item");
+        var buyer = new Symbol(type, "buyer");
+        var sale = new Symbol(type, "ticket");
+        var returnedItem = new Symbol(type, "returned_item");
+        var returnedBuyer = new Symbol(type, "returned_buyer");
+        var returnedTicket = new Symbol(type, "returned_ticket");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(item, FIRST, buyer, sale), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(returnedBuyer, returnedTicket, SECOND, returnedItem), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        if (remap) {
+            // The gather restores the original layout from renamed inputs in reverse order.
+            var inputs = remote.getOutputSymbols().stream()
+                    .map(symbol -> new Symbol(symbol.type(), "raw_" + symbol.name()))
+                    .collect(toImmutableList());
+            var source = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), inputs.reversed(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+            build = new ExchangeNode(build.getId(), GATHER, LOCAL, build.getPartitioningScheme(), ImmutableList.of(source), ImmutableList.of(inputs), Optional.empty());
+        }
+        // Criteria use build channels [1, 3, 0] and probe channels [3, 0, 2].
+        // The filter map puts item before ticket. Neither side projects any key.
+        var criteria = ImmutableList.of(new EquiJoinClause(sale, returnedTicket), new EquiJoinClause(item, returnedItem), new EquiJoinClause(buyer, returnedBuyer));
+        var itemId = new DynamicFilterId("item");
+        var ticketId = new DynamicFilterId("ticket");
+        var buyerId = new DynamicFilterId("buyer");
+        var filters = ImmutableMap.<DynamicFilterId, Symbol>builder().put(itemId, returnedItem).put(ticketId, returnedTicket);
+        var domains = ImmutableMap.<DynamicFilterId, Domain>builder()
+                .put(itemId, Domain.multipleValues(type, ImmutableList.of(2L, 4L), true))
+                .put(ticketId, Domain.multipleValues(type, ImmutableList.of(17L, ticket), true));
+        if (keys == 3) {
+            filters.put(buyerId, returnedBuyer);
+            domains.put(buyerId, Domain.multipleValues(type, ImmutableList.of(31L, 41L), true));
+        }
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var join = builder.join(
+                INNER,
+                probe,
+                build,
+                criteria.subList(0, keys),
+                ImmutableList.of(FIRST),
+                ImmutableList.of(SECOND),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                filters.buildOrThrow());
+        if (bigint || keys == 3) {
+            var buildKeys = join.getCriteria().stream().map(EquiJoinClause::getRight).toList();
+            var hash = partitionedExchange(build.getId(), LOCAL, remote, buildKeys);
+            assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, hash))))).isInstanceOf(Prepared.class);
+            var reversedHash = partitionedExchange(build.getId(), LOCAL, remote, buildKeys.reversed());
+            assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, reversedHash)))))
+                    .isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+        }
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join)), buffer);
+            var publisher = plan.pipelines().get(1);
+            var readers = plan.pipelines().getLast();
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            var buildPage = new Page(
+                    createTypedLongsBlock(type, 31L, 31L, 41L, 31L, 31L, 31L, null),
+                    createTypedLongsBlock(type, 17L, 17L, 17L, ticket, null, 17L, ticket),
+                    createLongsBlock(20, 21, 22, 23, 24, 25, 26),
+                    createTypedLongsBlock(type, 2L, 2L, 4L, 2L, 4L, null, 4L));
+            runRemoteInput(task, plan.pipelines().getFirst(), remap ? buildPage.getColumns(3, 2, 1, 0) : buildPage);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            assertThat(run(task, publisher)).containsExactly(7);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(domains.buildOrThrow());
+            runRemoteInput(task, readers, new Page(
+                    createTypedLongsBlock(type, 2L, 2L, 4L, 2L, 4L, null, 4L),
+                    createLongsBlock(10, 11, 12, 13, 14, 15, 16),
+                    createTypedLongsBlock(type, 31L, 41L, 41L, 31L, 31L, 31L, null),
+                    createTypedLongsBlock(type, 17L, 17L, 17L, ticket, null, 17L, ticket)));
+            var pairs = joinPairs(buffer);
+            assertClosed(task, buffer, plan.pipelines());
+            var expected = ImmutableList.<List<Long>>builder()
+                    .add(List.of(10L, 20L), List.of(10L, 21L), List.of(12L, 22L), List.of(13L, 23L));
+            if (keys == 2) {
+                expected.add(List.of(11L, 20L), List.of(11L, 21L), List.of(16L, 26L));
+            }
+            assertEqualsIgnoreOrder(pairs, expected.build());
+        }
+    }
+
+    private static List<List<Long>> joinPairs(PartitionedOutputBuffer buffer)
+            throws Exception
+    {
+        var pairs = ImmutableList.<List<Long>>builder();
+        for (Page page : pages(buffer)) {
+            assertThat(page.getChannelCount()).isEqualTo(2);
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                pairs.add(List.of(BIGINT.getLong(page.getBlock(0), position), BIGINT.getLong(page.getBlock(1), position)));
+            }
+        }
+        return pairs.build();
+    }
+
+    @Test
+    void testRemoteCompositeHashBuild()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var warehouse = new Symbol(INTEGER, "warehouse");
+        var item = new Symbol(INTEGER, "item");
+        var buildWarehouse = new Symbol(INTEGER, "build_warehouse");
+        var buildItem = new Symbol(INTEGER, "build_item");
+        var warehouseId = new DynamicFilterId("warehouse");
+        var itemId = new DynamicFilterId("item");
+        // Both layouts and the filter map put warehouse first. The hash and lookup must use item first.
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(warehouse, item, FIRST), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(buildWarehouse, buildItem, SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var keys = ImmutableList.of(buildItem, buildWarehouse);
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, keys);
+        var join = builder.join(
+                INNER,
+                probe,
+                hash,
+                ImmutableList.of(new EquiJoinClause(item, buildItem), new EquiJoinClause(warehouse, buildWarehouse)),
+                ImmutableList.of(FIRST),
+                ImmutableList.of(SECOND),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(warehouseId, buildWarehouse, itemId, buildItem));
+
+        var fragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        var declined = new Declined("Unsupported JoinNode at " + join.getId());
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var gathered = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var residual = comparison(LESS_THAN, FIRST.toSymbolReference(), SECOND.toSymbolReference());
+        assertThat(prepare(session, fragment.withRoot(
+                builder.join(join.getId(), INNER, probe, hash, join.getCriteria(), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.of(residual), join.getDistributionType(), join.getDynamicFilters()))))
+                .isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment.withRoot(join.withoutDynamicFilters()))).isInstanceOf(Prepared.class);
+        for (var invalid : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(probe, partitionedExchange(hash.getId(), LOCAL, remote, keys.reversed()))),
+                join.replaceChildren(ImmutableList.of(probe, partitionedExchange(hash.getId(), LOCAL, remote, ImmutableList.of(buildItem)))),
+                join.replaceChildren(ImmutableList.of(probe, hash.replaceChildren(ImmutableList.of(replicated)))),
+                join.replaceChildren(ImmutableList.of(gathered, hash)),
+                join.withDistributionType(DistributionType.REPLICATED))) {
+            assertThat(prepare(session, fragment.withRoot(invalid))).isEqualTo(declined);
+        }
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment), buffer);
+            var input = plan.pipelines().getFirst();
+            var builders = plan.pipelines().get(1);
+            var readers = plan.pipelines().getLast();
+            assertThat(plan.pipelines()).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 4, 4);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            runRemoteInput(task, input, new Page(
+                    createIntsBlock(101, 101, 103, 101, 107, null, 103),
+                    createIntsBlock(7, 7, 7, 13, 16, 13, null),
+                    createLongsBlock(20, 21, 22, 23, 24, 25, 26)));
+            // The remote readers stage the build, and each finalizer finishes its partition's filter shard and table
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            assertThat(run(task, builders)).hasSize(4);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
+                    warehouseId, Domain.multipleValues(INTEGER, ImmutableList.of(101L, 103L, 107L), true),
+                    itemId, Domain.multipleValues(INTEGER, ImmutableList.of(7L, 13L, 16L), true)));
+
+            // (103, 13) passes both domains but has no matching build row.
+            runRemoteInput(task, readers, new Page(
+                    createIntsBlock(101, 101, 103, 101, 107, null, 103, 103),
+                    createIntsBlock(7, 7, 7, 13, 16, 13, null, 13),
+                    createLongsBlock(10, 11, 12, 13, 14, 15, 16, 17)));
+            assertThat(joinPairs(buffer)).containsExactlyInAnyOrder(
+                    List.of(10L, 20L),
+                    List.of(10L, 21L),
+                    List.of(11L, 20L),
+                    List.of(11L, 21L),
+                    List.of(12L, 22L),
+                    List.of(13L, 23L),
+                    List.of(14L, 24L));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    private static JoinNode mixedKeyJoin(Type firstType, Type secondType, Type thirdType)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var demo = new Symbol(firstType, "demo");
+        var status = new Symbol(secondType, "status");
+        var education = new Symbol(thirdType, "education");
+        var buildDemo = new Symbol(firstType, "build_demo");
+        var buildStatus = new Symbol(secondType, "build_status");
+        var buildEducation = new Symbol(thirdType, "build_education");
+        // Probe [1, 0, 3], build [2, 3, 0]. The filter map follows neither layout.
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(status, demo, FIRST, education), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(buildEducation, SECOND, buildDemo, buildStatus), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(buildDemo, buildStatus, buildEducation));
+        return builder.join(
+                INNER,
+                probe,
+                hash,
+                ImmutableList.of(new EquiJoinClause(demo, buildDemo), new EquiJoinClause(status, buildStatus), new EquiJoinClause(education, buildEducation)),
+                ImmutableList.of(FIRST),
+                ImmutableList.of(SECOND),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(new DynamicFilterId("status"), buildStatus, new DynamicFilterId("education"), buildEducation, new DynamicFilterId("demo"), buildDemo));
+    }
+
+    @Test
+    void testMixedKeyJoinPreflight()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var join = mixedKeyJoin(INTEGER, createCharType(1), createCharType(20));
+        var probe = (RemoteSourceNode) join.getLeft();
+        var hash = (ExchangeNode) join.getRight();
+        var remote = (RemoteSourceNode) getOnlyElement(hash.getSources());
+        var criteria = join.getCriteria();
+        var demo = criteria.getFirst();
+        var status = criteria.get(1);
+        var education = criteria.getLast();
+        var distribution = join.getDistributionType();
+        var filters = join.getDynamicFilters();
+        var left = join.getLeftOutputSymbols();
+        var right = join.getRightOutputSymbols();
+        var fragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        assertThat(prepare(TEST_SESSION, fragment)).isInstanceOf(Prepared.class);
+
+        var wrongHash = partitionedExchange(hash.getId(), LOCAL, remote, ImmutableList.of(demo.getRight(), education.getRight(), status.getRight()));
+        var pair = ImmutableList.of(demo.getRight(), status.getRight());
+        var shortHash = partitionedExchange(hash.getId(), LOCAL, remote, pair);
+        var twoFilters = ImmutableMap.of(new DynamicFilterId("demo"), demo.getRight(), new DynamicFilterId("status"), status.getRight());
+        var duplicate = ImmutableMap.of(new DynamicFilterId("demo"), demo.getRight(), new DynamicFilterId("status"), status.getRight(), new DynamicFilterId("extra"), status.getRight());
+        var mismatch = ImmutableList.of(demo, new EquiJoinClause(education.getLeft(), status.getRight()), new EquiJoinClause(status.getLeft(), education.getRight()));
+        var gather = gatheringExchange(hash.getId(), LOCAL, remote);
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var gathered = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var nested = builder.join(INNER, probe, builder.values(SYMBOL), new EquiJoinClause(FIRST, SYMBOL));
+        var scan = builder.tableScan(probe.getOutputSymbols(), false);
+        var residual = comparison(LESS_THAN, FIRST.toSymbolReference(), SECOND.toSymbolReference());
+        for (var valid : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(probe, gather)),
+                builder.join(INNER, probe, hash, criteria, left, right, Optional.of(residual), distribution, filters),
+                builder.join(INNER, probe, hash, criteria, left, right, Optional.empty(), distribution, twoFilters),
+                builder.join(INNER, probe, shortHash, criteria.subList(0, 2), left, right, Optional.empty(), distribution, twoFilters),
+                mixedKeyJoin(INTEGER, INTEGER, INTEGER),
+                mixedKeyJoin(BIGINT, createCharType(1), createCharType(20)),
+                mixedKeyJoin(INTEGER, createCharType(20), createCharType(1)),
+                mixedKeyJoin(INTEGER, createCharType(1), createCharType(19)),
+                mixedKeyJoin(INTEGER, createCharType(1), VARCHAR),
+                mixedKeyJoin(DATE, createCharType(10), createVarcharType(20)),
+                mixedKeyJoin(DOUBLE, createCharType(1), createCharType(20)),
+                mixedKeyJoin(INTEGER, createDecimalType(10, 2), createCharType(20)),
+                mixedKeyJoin(INTEGER, BOOLEAN, createCharType(20)),
+                join.withoutDynamicFilters())) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(valid))).isInstanceOf(Prepared.class);
+        }
+        for (var invalid : ImmutableList.of(
+                join.withDistributionType(DistributionType.REPLICATED),
+                join.replaceChildren(ImmutableList.of(probe, wrongHash)),
+                join.replaceChildren(ImmutableList.of(probe, shortHash)),
+                join.replaceChildren(ImmutableList.of(probe, hash.replaceChildren(ImmutableList.of(replicated)))),
+                join.replaceChildren(ImmutableList.of(gathered, hash)),
+                join.replaceChildren(ImmutableList.of(scan, hash)),
+                builder.join(LEFT, probe, hash, criteria, left, right, Optional.empty(), distribution, filters),
+                builder.join(INNER, probe, hash, criteria, left, right, Optional.empty(), distribution, duplicate),
+                builder.join(INNER, probe, hash, mismatch, left, right, Optional.empty(), distribution, filters),
+                mixedKeyJoin(INTEGER, new ArrayType(BIGINT), createCharType(20)))) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(invalid))).isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId()));
+        }
+        // A scan-free nested join probe is accepted when its inner join is supported; a scan inside the probe declines.
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(nested, hash))))).isInstanceOf(Prepared.class);
+        var scannedNested = nested.replaceChildren(ImmutableList.of(scan, nested.getRight()));
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(scannedNested, hash)), FIXED_HASH_DISTRIBUTION, ImmutableList.of(scan.getId()))))
+                .isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+
+        // The third filter must remain external even when another scan is visited first.
+        var consumer = new FilterNode(new PlanNodeId("consumer"), scan, marker(new DynamicFilterId("education"), education.getLeft()));
+        var project = new ProjectNode(new PlanNodeId("project"), consumer, Assignments.of(FIRST, FIRST.toSymbolReference(), SECOND, new Constant(BIGINT, 0L)));
+        var siblings = ImmutableList.<PlanNode>of(join, project);
+        for (var sources : ImmutableList.of(siblings, siblings.reversed())) {
+            var union = partitionedExchange(new PlanNodeId("union"), LOCAL, sources, left, join.getOutputSymbols());
+            assertThat(prepare(TEST_SESSION, fragment(union, FIXED_HASH_DISTRIBUTION, ImmutableList.of(scan.getId())))).isEqualTo(new Declined("Unsupported local dynamic filter"));
+        }
+    }
+
+    @Test
+    void testMixedKeyJoinChannelsAndDomains()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var status = createCharType(1);
+        var education = createCharType(20);
+        var join = mixedKeyJoin(INTEGER, status, education);
+        var fragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment), buffer);
+            var input = plan.pipelines().getFirst();
+            var builders = plan.pipelines().get(1);
+            var readers = plan.pipelines().getLast();
+            assertThat(plan.pipelines()).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 4, 4);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            var build = new Page(
+                    createCharsBlock(education, Arrays.asList("Advanced Degree", "Advanced Degree", "Advanced Degree II", "Advanced Degree", "Advanced Degree", "Advanced Degree", "2 yr Degree", "College", "College", null)),
+                    createLongsBlock(20, 21, 22, 23, 24, 25, 26, 27, 28, 29),
+                    createIntsBlock(101, 101, 101, 101, 103, 205, 109, null, 113, 127),
+                    createCharsBlock(status, Arrays.asList("M", "M", "M", "S", "M", "M", "W", "S", null, "W")));
+            runRemoteInput(task, input, build);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            assertThat(run(task, builders)).hasSize(4);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
+                    new DynamicFilterId("demo"), Domain.multipleValues(INTEGER, ImmutableList.of(101L, 103L, 109L, 113L, 127L, 205L), true),
+                    new DynamicFilterId("status"), Domain.multipleValues(status, ImmutableList.of(utf8Slice("M"), utf8Slice("S"), utf8Slice("W")), true),
+                    new DynamicFilterId("education"), Domain.multipleValues(education, ImmutableList.of(utf8Slice("Advanced Degree"), utf8Slice("Advanced Degree II"), utf8Slice("College"), utf8Slice("2 yr Degree")), true)));
+
+            // Row 30 passes all three domains but the triple is absent. Rows 17-19
+            // each have the same null key as a build row and cannot match either.
+            runRemoteInput(
+                    task,
+                    readers,
+                    new Page(build.getBlock(3), build.getBlock(2), createLongsBlock(10, 11, 12, 13, 14, 15, 16, 17, 18, 19), build.getBlock(0)),
+                    new Page(createCharsBlock(status, List.of("S")), createIntsBlock(101), createLongsBlock(30), createCharsBlock(education, List.of("Advanced Degree II"))));
+            assertThat(joinPairs(buffer)).containsExactlyInAnyOrder(
+                    List.of(10L, 20L),
+                    List.of(10L, 21L),
+                    List.of(11L, 20L),
+                    List.of(11L, 21L),
+                    List.of(12L, 22L),
+                    List.of(13L, 23L),
+                    List.of(14L, 24L),
+                    List.of(15L, 25L),
+                    List.of(16L, 26L));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    private static JoinNode nestedProbeJoin(Type keyType)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var part = new Symbol(keyType, "part");
+        var supplier = new Symbol(keyType, "supplier");
+        var vendor = new Symbol(keyType, "vendor");
+        var buildPart = new Symbol(keyType, "build_part");
+        var buildSupplier = new Symbol(keyType, "build_supplier");
+        var cost = new Symbol(BIGINT, "cost");
+        var lines = new RemoteSourceNode(new PlanNodeId("lines"), new PlanFragmentId("6"), ImmutableList.of(part, FIRST, supplier), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var suppliers = new RemoteSourceNode(new PlanNodeId("suppliers"), new PlanFragmentId("9"), ImmutableList.of(vendor, SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var parts = new RemoteSourceNode(new PlanNodeId("parts"), new PlanFragmentId("10"), ImmutableList.of(buildPart, buildSupplier, cost), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var distribution = Optional.of(DistributionType.PARTITIONED);
+        var probe = builder.join(
+                INNER,
+                lines,
+                gatheringExchange(new PlanNodeId("supplier_gather"), LOCAL, suppliers),
+                ImmutableList.of(new EquiJoinClause(supplier, vendor)),
+                ImmutableList.of(FIRST, supplier, part),
+                ImmutableList.of(SECOND),
+                Optional.empty(),
+                distribution,
+                ImmutableMap.of(new DynamicFilterId("supplier"), vendor));
+        // The first join reorders the probe. Lookup uses [1, 2] against [1, 0].
+        return builder.join(
+                INNER,
+                probe,
+                gatheringExchange(new PlanNodeId("part_gather"), LOCAL, parts),
+                ImmutableList.of(new EquiJoinClause(supplier, buildSupplier), new EquiJoinClause(part, buildPart)),
+                ImmutableList.of(FIRST, SECOND),
+                ImmutableList.of(cost),
+                Optional.empty(),
+                distribution,
+                ImmutableMap.of(new DynamicFilterId("part"), buildPart, new DynamicFilterId("part_supplier"), buildSupplier));
+    }
+
+    @Test
+    void testNestedProbeChannelsAndDomains()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var join = nestedProbeJoin(BIGINT);
+        var probe = (JoinNode) join.getLeft();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var fragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment), buffer).pipelines();
+            var readers = pipelines.getLast();
+            assertThat(pipelines).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 1, 4, 1, 4);
+            assertThat(pipelines.get(1).sink().planNodeId()).isEqualTo(probe.getId());
+            assertThat(pipelines.get(3).sink().planNodeId()).isEqualTo(join.getId());
+            assertThat(readers.operators()).extracting(OperatorFactory::planNodeId).containsExactly(probe.getId(), join.getId());
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+
+            // Complete the inner build first. Only its domain can be published.
+            runRemoteInput(task, pipelines.getFirst(), new Page(createLongsBlock(7L, 7L, 11L, 13L, null, 17L), createLongsBlock(71, 72, 111, 131, 999, 171)));
+            assertThat(run(task, pipelines.get(1))).containsExactly(6);
+            var suppliers = Domain.multipleValues(BIGINT, ImmutableList.of(7L, 11L, 13L, 17L), true);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(new DynamicFilterId("supplier"), suppliers));
+            runRemoteInput(task, pipelines.get(2), new Page(
+                    createLongsBlock(101L, 101L, 103L, 101L, 107L, 109L, null),
+                    createLongsBlock(7L, 7L, 7L, 11L, 19L, null, 13L),
+                    createLongsBlock(301, 302, 303, 304, 305, 306, 307)));
+            assertThat(run(task, pipelines.get(3))).containsExactly(7);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
+                    new DynamicFilterId("supplier"), suppliers,
+                    new DynamicFilterId("part_supplier"), Domain.multipleValues(BIGINT, ImmutableList.of(7L, 11L, 13L, 19L), true),
+                    new DynamicFilterId("part"), Domain.multipleValues(BIGINT, ImmutableList.of(101L, 103L, 107L, 109L), true)));
+
+            // Using order instead of part still returns seven rows but changes the costs.
+            runRemoteInput(task, readers, new Page(
+                    createLongsBlock(101L, 103L, 101L, 103L, 107L, null, 101L, 107L),
+                    createLongsBlock(103, 101, 103, 101, 105, 106, 107, 108),
+                    createLongsBlock(7L, 7L, 11L, 11L, 13L, 13L, null, 19L)));
+            var page = getOnlyElement(pages(buffer));
+            assertThat(page.getChannelCount()).isEqualTo(3);
+            var rows = range(0, page.getPositionCount()).mapToObj(position -> List.of(
+                    BIGINT.getLong(page.getBlock(0), position),
+                    BIGINT.getLong(page.getBlock(1), position),
+                    BIGINT.getLong(page.getBlock(2), position)));
+            assertThat(rows).containsExactlyInAnyOrder(
+                    List.of(103L, 71L, 301L),
+                    List.of(103L, 71L, 302L),
+                    List.of(103L, 72L, 301L),
+                    List.of(103L, 72L, 302L),
+                    List.of(101L, 71L, 303L),
+                    List.of(101L, 72L, 303L),
+                    List.of(103L, 111L, 304L));
+            assertThat(pipelines).allMatch(PipelinePlan::isNoMoreDrivers);
+            assertClosed(task, buffer, pipelines);
+        }
+    }
+
+    @Test
+    void testNestedProbePreflight()
+    {
+        var join = nestedProbeJoin(BIGINT);
+        var probe = (JoinNode) join.getLeft();
+        var lines = (RemoteSourceNode) probe.getLeft();
+        var suppliers = (ExchangeNode) probe.getRight();
+        var parts = (ExchangeNode) join.getRight();
+        var remote = (RemoteSourceNode) getOnlyElement(parts.getSources());
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var shared = new RemoteSourceNode(remote.getId(), lines.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var residual = comparison(LESS_THAN, FIRST.toSymbolReference(), SECOND.toSymbolReference());
+        var filtered = builder.join(probe.getId(), INNER, lines, suppliers, probe.getCriteria(), probe.getLeftOutputSymbols(), probe.getRightOutputSymbols(), Optional.of(residual), probe.getDistributionType(), probe.getDynamicFilters());
+        var fromBuild = ImmutableList.of(join.getCriteria().getFirst(), new EquiJoinClause(SECOND, join.getCriteria().getLast().getRight()));
+        var swapped = builder.join(join.getId(), INNER, probe, parts, join.getCriteria().reversed(), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.empty(), join.getDistributionType(), join.getDynamicFilters());
+        var parallel = partitionedExchange(suppliers.getId(), LOCAL, getOnlyElement(suppliers.getSources()), ImmutableList.of(getOnlyElement(probe.getCriteria()).getRight()));
+        for (var valid : ImmutableList.of(
+                nestedProbeJoin(INTEGER),
+                swapped,
+                builder.join(join.getId(), INNER, probe, parts, fromBuild, join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.empty(), join.getDistributionType(), join.getDynamicFilters()),
+                join.replaceChildren(ImmutableList.of(probe, parts.replaceChildren(ImmutableList.of(shared)))),
+                join.replaceChildren(ImmutableList.of(probe.replaceChildren(ImmutableList.of(lines, parallel)), parts)),
+                join.replaceChildren(ImmutableList.of(probe.withoutDynamicFilters(), parts)),
+                join.replaceChildren(ImmutableList.of(filtered, parts)),
+                join.withoutDynamicFilters())) {
+            assertThat(prepare(TEST_SESSION, fragment(valid, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                    .isInstanceOf(Prepared.class);
+        }
+        for (var invalid : ImmutableList.of(
+                join.withDistributionType(DistributionType.REPLICATED),
+                join.replaceChildren(ImmutableList.of(probe, parts.replaceChildren(ImmutableList.of(replicated)))),
+                join.replaceChildren(ImmutableList.of(probe, roundRobinExchange(parts.getId(), LOCAL, remote))))) {
+            assertThat(prepare(TEST_SESSION, fragment(invalid, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                    .isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId()));
+        }
+        // A replicated build with its own filter on the nested probe, which scans nothing, publishes
+        // that filter only to other stages; spill declines the outer join.
+        var supplierRemote = (RemoteSourceNode) getOnlyElement(suppliers.getSources());
+        var replicatedSuppliers = suppliers.replaceChildren(ImmutableList.of(new RemoteSourceNode(
+                supplierRemote.getId(),
+                supplierRemote.getSourceFragmentIds(),
+                supplierRemote.getOutputSymbols(),
+                Optional.empty(),
+                REPLICATE,
+                RetryPolicy.NONE)));
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(probe.withDistributionType(DistributionType.REPLICATED).replaceChildren(ImmutableList.of(lines, replicatedSuppliers)), parts)), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isInstanceOf(Prepared.class);
+        // A nested join probe containing a TableScanNode declines at the outer join.
+        var scan = builder.tableScan(lines.getOutputSymbols(), false);
+        var scannedProbe = ((JoinNode) probe.replaceChildren(ImmutableList.of(scan, suppliers))).withoutDynamicFilters();
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(scannedProbe, parts)), FIXED_HASH_DISTRIBUTION, ImmutableList.of(scan.getId()))))
+                .isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+
+        var duplicate = new DynamicFilterId("part");
+        var repeated = builder.join(probe.getId(), INNER, lines, suppliers, probe.getCriteria(), probe.getLeftOutputSymbols(), probe.getRightOutputSymbols(), Optional.empty(), probe.getDistributionType(), ImmutableMap.of(duplicate, getOnlyElement(probe.getCriteria()).getRight()));
+        assertThat(prepare(TEST_SESSION, fragment(join.replaceChildren(ImmutableList.of(repeated, parts)), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Duplicate dynamic filter " + duplicate));
+    }
+
+    private static PlanFragment compositeScanJoin(Session session)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var inputs = ImmutableList.of(SYMBOL, FIRST);
+        var scan = builder.tableScan(table -> table
+                .setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(TABLE_SCAN_NODE_ID)
+                .setSymbols(inputs)
+                .setAssignmentsForSymbols(inputs)
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var supplierId = new DynamicFilterId("supplier");
+        var probe = new FilterNode(new PlanNodeId("probe"), scan, and(marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL), marker(supplierId, FIRST)));
+        var name = new Symbol(createVarcharType(25), "name");
+        var supplier = new Symbol(BIGINT, "supplier");
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("child"), ImmutableList.of(SECOND, name, supplier), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(SECOND, supplier));
+        // Neither build key is projected. The filter map reverses the criteria order.
+        var join = builder.join(
+                INNER,
+                probe,
+                build,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND), new EquiJoinClause(FIRST, supplier)),
+                inputs,
+                ImmutableList.of(name),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(supplierId, supplier, DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        return fragment(join, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID));
+    }
+
+    @Test
+    void testCompositeScanJoinPreflight()
+    {
+        var fragment = compositeScanJoin(TEST_SESSION);
+        var join = (JoinNode) fragment.getRoot();
+        var filter = (FilterNode) join.getLeft();
+        var scan = (TableScanNode) filter.getSource();
+        var build = (ExchangeNode) join.getRight();
+        var remote = (RemoteSourceNode) getOnlyElement(build.getSources());
+        var supplier = join.getCriteria().getLast().getRight();
+        var supplierId = new DynamicFilterId("supplier");
+        var order = marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL);
+        var other = marker(supplierId, FIRST);
+        var reversed = new FilterNode(filter.getId(), scan, and(other, order));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(reversed, build))))).isInstanceOf(Prepared.class);
+
+        var unsupported = new Declined("Unsupported JoinNode at " + join.getId());
+        var declined = new Declined("Unsupported partitioned dynamic filter build at " + join.getId());
+        var consumer = new Declined("Unsupported partitioned dynamic filter consumer at " + join.getId());
+        var metadata = PLANNER_CONTEXT.getMetadata();
+        var coercion = getCharVarcharCoercion(TEST_SESSION);
+        // Past the direct key filters, the colocated rule takes the join. Its scan consumes each
+        // filter of the join once, with any comparison, beside static conjuncts and other filters.
+        for (var predicate : ImmutableList.of(
+                order,
+                other,
+                and(order, order),
+                and(order, other, other),
+                and(order, marker(new DynamicFilterId("wrong"), FIRST)))) {
+            var probe = new FilterNode(filter.getId(), scan, predicate);
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, build))))).isEqualTo(consumer);
+        }
+        for (var predicate : ImmutableList.of(
+                and(order, other, marker(new DynamicFilterId("extra"), SYMBOL)),
+                and(order, other, new IsNull(FIRST.toSymbolReference())),
+                and(order, createDynamicFilterExpression(metadata, coercion, supplierId, BIGINT, new Cast(FIRST.toSymbolReference(), BIGINT))),
+                and(order, createDynamicFilterExpression(metadata, coercion, supplierId, BIGINT, FIRST.toSymbolReference(), LESS_THAN)),
+                and(order, createDynamicFilterExpression(metadata, coercion, supplierId, BIGINT, FIRST.toSymbolReference(), EQUAL, true)))) {
+            var probe = new FilterNode(filter.getId(), scan, predicate);
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, build))))).isInstanceOf(Prepared.class);
+        }
+        var cycle = new RemoteSourceNode(remote.getId(), fragment.getId(), remote.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var broadcast = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var reordered = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols().reversed(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        // A gathered build, or one whose remote source lists the columns in another order, makes the join a colocated one
+        for (var candidate : ImmutableList.of(gatheringExchange(build.getId(), LOCAL, remote), build.replaceChildren(ImmutableList.of(reordered)))) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(filter, candidate))))).isInstanceOf(Prepared.class);
+        }
+        for (var candidate : ImmutableList.of(
+                partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(supplier, SECOND)),
+                partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(SECOND)),
+                build.replaceChildren(ImmutableList.of(cycle)))) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(filter, candidate))))).isEqualTo(declined);
+        }
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(filter, build.replaceChildren(ImmutableList.of(broadcast))))))).isEqualTo(unsupported);
+        var unpartitioned = filter.replaceChildren(ImmutableList.of(scan.withUseConnectorNodePartitioning(false)));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(unpartitioned, build)))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter probe at " + join.getId()));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(scan, build))))).isEqualTo(consumer);
+        var projected = new ProjectNode(new PlanNodeId("project"), filter, Assignments.identity(filter.getOutputSymbols()));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(projected, build))))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.withDistributionType(DistributionType.REPLICATED)))).isEqualTo(unsupported);
+        assertThat(prepare(TEST_SESSION, fragment(join, SINGLE_DISTRIBUTION, fragment.getPartitionedSources()))).isEqualTo(unsupported);
+
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var residual = comparison(LESS_THAN, SYMBOL.toSymbolReference(), supplier.toSymbolReference());
+        var filtered = builder.join(join.getId(), INNER, filter, build, join.getCriteria(), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.of(residual), join.getDistributionType(), join.getDynamicFilters());
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(filtered))).isEqualTo(unsupported);
+
+        // A correctly hashed third key leaves the direct scan route for the colocated rule
+        var part = new Symbol(BIGINT, "part");
+        var partKey = new Symbol(BIGINT, "part_key");
+        var partId = new DynamicFilterId("part");
+        var inputs = ImmutableList.of(SYMBOL, FIRST, part);
+        var widerScan = builder.tableScan(table -> table.setNodeId(scan.getId()).setSymbols(inputs).setAssignmentsForSymbols(inputs).setUseConnectorNodePartitioning(Optional.of(true)));
+        var widerFilter = new FilterNode(filter.getId(), widerScan, and(order, other, marker(partId, part)));
+        var outputs = ImmutableList.<Symbol>builder().addAll(remote.getOutputSymbols()).add(partKey).build();
+        var widerRemote = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), outputs, Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var widerBuild = partitionedExchange(build.getId(), LOCAL, widerRemote, ImmutableList.of(SECOND, supplier, partKey));
+        var threeKeys = builder.join(
+                join.getId(),
+                INNER,
+                widerFilter,
+                widerBuild,
+                ImmutableList.<EquiJoinClause>builder().addAll(join.getCriteria()).add(new EquiJoinClause(part, partKey)).build(),
+                join.getLeftOutputSymbols(),
+                join.getRightOutputSymbols(),
+                Optional.empty(),
+                join.getDistributionType(),
+                ImmutableMap.<DynamicFilterId, Symbol>builder().putAll(join.getDynamicFilters()).put(partId, partKey).buildOrThrow());
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(threeKeys))).isInstanceOf(Prepared.class);
+    }
+
+    @Test
+    void testCompositeScanJoinDomains()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var fragment = compositeScanJoin(session);
+        var orders = Domain.multipleValues(BIGINT, List.of(7L, 13L, 16L));
+        var suppliers = Domain.multipleValues(BIGINT, List.of(101L, 103L, 107L));
+        var domains = ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, orders, new DynamicFilterId("supplier"), suppliers);
+        var opens = new AtomicInteger();
+        var planner = pageSourcePlanner((columns, dynamicFilter, memory) -> {
+            opens.incrementAndGet();
+            assertThat(dynamicFilter.isComplete()).isTrue();
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(columns.get(0), orders, columns.get(1), suppliers)));
+            // (13, 103) passes both domains but must fail the composite lookup.
+            return new FixedPageSource(ImmutableList.of(new Page(createLongsBlock(7, 13, 16), createLongsBlock(101, 103, 107))), memory);
+        });
+        try (var executor = newSingleThreadScheduledExecutor();
+                var scheduler = FairScheduler.newInstance(1)) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var prepared = prepared(task, fragment);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            var plan = planner.bind(task, prepared, buffer);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEqualTo(domains.keySet());
+            assertThat(plan.pipelines()).hasSize(3);
+            var build = plan.pipelines().get(1);
+            var probe = plan.pipelines().getLast();
+            var reader = submitScan(scheduler, task, probe);
+            reader.assertBlocked(BlockedReason.OPERATOR);
+            assertThat(opens).hasValue(0);
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createLongsBlock(7, 7, 7, 13, 16),
+                    createStringsBlock("alpha", "beta", "gamma", "delta", "omega"),
+                    createLongsBlock(101, 101, 103, 101, 107)));
+            assertThat(run(task, build)).hasSize(4);
+            reader.awaitSuccess();
+            assertThat(opens).hasValue(1);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(domains);
+            var result = getOnlyElement(pages(buffer));
+            assertThat(result.getPositionCount()).isEqualTo(3);
+            assertThat(range(0, result.getPositionCount()).mapToObj(position -> VARCHAR.getSlice(result.getBlock(2), position).toStringUtf8()))
+                    .containsExactlyInAnyOrder("alpha", "beta", "omega");
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testCompositeJoinPreflight()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var firstKey = new Symbol(BIGINT, "build_first");
+        var secondKey = new Symbol(BIGINT, "build_second");
+        var extra = new Symbol(BIGINT, "extra");
+        var fourth = new Symbol(BIGINT, "fourth");
+        var fourthKey = new Symbol(BIGINT, "build_fourth");
+        var probeInteger = new Symbol(INTEGER, "probe_integer");
+        var buildInteger = new Symbol(INTEGER, "build_integer");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(SYMBOL, FIRST, SECOND, fourth, probeInteger), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(firstKey, secondKey, extra, fourthKey, buildInteger), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var firstId = new DynamicFilterId("first");
+        var secondId = new DynamicFilterId("second");
+        var filters = ImmutableMap.of(firstId, firstKey, secondId, secondKey);
+        var first = new EquiJoinClause(FIRST, firstKey);
+        var criteria = ImmutableList.of(first, new EquiJoinClause(SECOND, secondKey));
+        var outputs = ImmutableList.of(SYMBOL);
+        var distribution = Optional.of(DistributionType.PARTITIONED);
+        var join = builder.join(INNER, probe, build, criteria, outputs, ImmutableList.of(), Optional.empty(), distribution, filters);
+        assertThat(prepare(session, fragment(join))).isInstanceOf(Prepared.class);
+        var parallel = partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(firstKey, secondKey));
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var nestedKey = new Symbol(BIGINT, "nested");
+        var nested = builder.join(INNER, probe, builder.values(nestedKey), new EquiJoinClause(SYMBOL, nestedKey));
+        var residual = comparison(LESS_THAN, FIRST.toSymbolReference(), secondKey.toSymbolReference());
+        var fourKeys = ImmutableList.of(first, criteria.getLast(), new EquiJoinClause(SYMBOL, extra), new EquiJoinClause(fourth, fourthKey));
+        var fourFilters = ImmutableMap.of(firstId, firstKey, secondId, secondKey, new DynamicFilterId("third"), extra, new DynamicFilterId("fourth"), fourthKey);
+        var unsupported = ImmutableList.<PlanNode>builder()
+                .add(join.withDistributionType(DistributionType.REPLICATED))
+                .add(join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(replicated)))))
+                .add(builder.join(LEFT, probe, build, criteria, outputs, ImmutableList.of(), Optional.empty(), distribution, filters));
+        for (var wrong : ImmutableList.of(
+                ImmutableMap.of(firstId, firstKey, secondId, extra),
+                ImmutableMap.of(firstId, firstKey, secondId, firstKey),
+                ImmutableMap.of(firstId, firstKey, secondId, secondKey, new DynamicFilterId("third"), firstKey))) {
+            unsupported.add(builder.join(INNER, probe, build, criteria, outputs, ImmutableList.of(), Optional.empty(), distribution, wrong));
+        }
+        for (var clause : ImmutableList.of(
+                new EquiJoinClause(FIRST, secondKey),
+                new EquiJoinClause(SECOND, firstKey),
+                new EquiJoinClause(probeInteger, secondKey),
+                new EquiJoinClause(SECOND, buildInteger))) {
+            var wrong = ImmutableMap.of(firstId, firstKey, secondId, clause.getRight());
+            unsupported.add(builder.join(INNER, probe, build, ImmutableList.of(first, clause), outputs, ImmutableList.of(), Optional.empty(), distribution, wrong));
+        }
+        for (PlanNode node : unsupported.build()) {
+            assertThat(prepare(session, fragment(node))).isEqualTo(new Declined("Unsupported JoinNode at " + node.getId()));
+        }
+        assertThat(prepare(session, fragment(join.withoutDynamicFilters()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(builder.join(INNER, probe, build, fourKeys, outputs, ImmutableList.of(), Optional.empty(), distribution, fourFilters))))
+                .isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(builder.join(INNER, probe, build, criteria, outputs, ImmutableList.of(), Optional.empty(), distribution, ImmutableMap.of(firstId, firstKey)))))
+                .isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, parallel))))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(builder.join(INNER, probe, build, criteria, outputs, ImmutableList.of(), Optional.of(residual), distribution, filters))))
+                .isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(builder.join(INNER, probe, build, ImmutableList.of(first, new EquiJoinClause(probeInteger, buildInteger)), outputs, ImmutableList.of(), Optional.empty(), distribution, ImmutableMap.of(firstId, firstKey, secondId, buildInteger)))))
+                .isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(nested, build))))).isInstanceOf(Prepared.class);
+        var nestedScan = builder.tableScan(probe.getOutputSymbols(), false);
+        var scannedNested = nested.replaceChildren(ImmutableList.of(nestedScan, nested.getRight()));
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(scannedNested, build)), FIXED_HASH_DISTRIBUTION, ImmutableList.of(nestedScan.getId()))))
+                .isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+
+        // The second ID must be reserved and checked across the whole fragment.
+        var marker = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), secondId, BIGINT, SYMBOL.toSymbolReference());
+        var consumer = new FilterNode(new PlanNodeId("consumer"), PLAN_FRAGMENT.getRoot(), marker);
+        var other = new RemoteSourceNode(new PlanNodeId("other"), new PlanFragmentId("other"), outputs, Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var duplicate = builder.join(INNER, other, builder.values(extra), ImmutableList.of(new EquiJoinClause(SYMBOL, extra)), outputs, ImmutableList.of(), Optional.empty(), ImmutableMap.of(secondId, extra));
+        for (boolean reverse : ImmutableList.of(false, true)) {
+            var siblings = ImmutableList.<PlanNode>of(join, consumer);
+            var union = partitionedExchange(new PlanNodeId("union"), LOCAL, reverse ? siblings.reversed() : siblings, outputs, outputs);
+            assertThat(prepare(session, PLAN_FRAGMENT.withRoot(union))).isEqualTo(new Declined("Unsupported local dynamic filter"));
+            var producers = ImmutableList.<PlanNode>of(join, duplicate);
+            assertThat(prepare(session, fragment(union.replaceChildren(reverse ? producers.reversed() : producers))))
+                    .isEqualTo(new Declined("Duplicate dynamic filter " + secondId));
+        }
+    }
+
+    @Test
+    void testMultiKeyScalarAndResidualJoinPreflightAndExecution()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var zipType = createCharType(10);
+        var shortZip = createCharType(5);
+        var countryType = createVarcharType(20);
+        var probeAddr = new Symbol(INTEGER, "probe_addr");
+        var probeZip = new Symbol(zipType, "probe_zip");
+        var probeCountry = new Symbol(countryType, "probe_country");
+        var probeId = new Symbol(BIGINT, "probe_id");
+        var probeShortZip = new Symbol(shortZip, "probe_short_zip");
+        var probeDouble = new Symbol(DOUBLE, "probe_double");
+        var buildAddr = new Symbol(INTEGER, "build_addr");
+        var buildZip = new Symbol(zipType, "build_zip");
+        var buildCountry = new Symbol(countryType, "build_country");
+        var buildId = new Symbol(BIGINT, "build_id");
+        var buildDouble = new Symbol(DOUBLE, "build_double");
+        var probe = new RemoteSourceNode(
+                new PlanNodeId("probe"),
+                new PlanFragmentId("probe_stage"),
+                ImmutableList.of(probeId, probeAddr, probeZip, probeCountry, probeShortZip, probeDouble),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var remoteBuild = new RemoteSourceNode(
+                new PlanNodeId("build"),
+                new PlanFragmentId("build_stage"),
+                ImmutableList.of(buildCountry, buildId, buildZip, buildAddr, buildDouble),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var hashBuild = partitionedExchange(new PlanNodeId("build_hash"), LOCAL, remoteBuild, ImmutableList.of(buildAddr, buildZip));
+        var wrongOrderBuild = partitionedExchange(new PlanNodeId("wrong_order"), LOCAL, remoteBuild, ImmutableList.of(buildZip, buildAddr));
+        var gatherBuild = gatheringExchange(new PlanNodeId("build_gather"), LOCAL, remoteBuild);
+        var addrFilterId = new DynamicFilterId("addr_df");
+        var zipFilterId = new DynamicFilterId("zip_df");
+        var filters = ImmutableMap.of(addrFilterId, buildAddr, zipFilterId, buildZip);
+        var criteria = ImmutableList.of(new EquiJoinClause(probeAddr, buildAddr), new EquiJoinClause(probeZip, buildZip));
+        var residual = comparison(NOT_EQUAL, probeCountry.toSymbolReference(), buildCountry.toSymbolReference());
+        var distribution = Optional.of(DistributionType.PARTITIONED);
+        var fixedJoin = builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.of(residual), distribution, filters);
+        var gatheredJoin = builder.join(INNER, probe, gatherBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.of(residual), distribution, filters);
+        assertThat(prepare(session, fragment(fixedJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(gatheredJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+
+        // A DOUBLE key is supported. Negative controls: wrong hash order, mismatched key types, constant/DF filter,
+        // 4-key LEFT (kept <= 3), non-key DF, duplicate DF target, empty DFs, scan/replicated build, scan probe.
+        assertThat(prepare(
+                session,
+                fragment(
+                        builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeAddr, buildAddr), new EquiJoinClause(probeDouble, buildDouble)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, ImmutableMap.of(addrFilterId, buildAddr, zipFilterId, buildDouble)),
+                        FIXED_HASH_DISTRIBUTION,
+                        ImmutableList.of())))
+                .isInstanceOf(Prepared.class);
+        var random = new Call(PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "random", ImmutableList.of()), ImmutableList.of());
+        var nondeterministic = and(residual, comparison(LESS_THAN, random, new Constant(DOUBLE, 0.5)));
+        assertThat(prepare(
+                session,
+                fragment(
+                        builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.of(nondeterministic), distribution, filters),
+                        FIXED_HASH_DISTRIBUTION,
+                        ImmutableList.of())))
+                .isInstanceOf(Prepared.class);
+        var dfInFilter = and(residual, marker(addrFilterId, probeAddr));
+        var scanProbe = builder.tableScan(ImmutableList.of(probeId, probeAddr, probeZip, probeCountry), false);
+        var scanFilter = new FilterNode(new PlanNodeId("scan_df"), scanProbe, and(marker(addrFilterId, probeAddr), marker(zipFilterId, probeZip)));
+        var scanBuild = partitionedExchange(new PlanNodeId("scan_build"), LOCAL, builder.tableScan(ImmutableList.of(buildCountry, buildId, buildZip, buildAddr, buildDouble), false), ImmutableList.of(buildAddr, buildZip));
+        var replicatedBuild = gatheringExchange(new PlanNodeId("repl_build"), LOCAL, new RemoteSourceNode(new PlanNodeId("rb"), new PlanFragmentId("rbs"), remoteBuild.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        var k3p = new Symbol(DATE, "k3p");
+        var k3b = new Symbol(DATE, "k3b");
+        var k4p = new Symbol(BIGINT, "k4p");
+        var k4b = new Symbol(BIGINT, "k4b");
+        var fourProbe = new RemoteSourceNode(new PlanNodeId("p4"), new PlanFragmentId("p4s"), ImmutableList.of(probeId, probeAddr, probeZip, k3p, k4p), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var fourBuildRemote = new RemoteSourceNode(new PlanNodeId("b4"), new PlanFragmentId("b4s"), ImmutableList.of(buildId, buildAddr, buildZip, k3b, k4b), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var fourGatherBuild = gatheringExchange(new PlanNodeId("g4"), LOCAL, fourBuildRemote);
+        var fourHashBuild = partitionedExchange(new PlanNodeId("h4"), LOCAL, fourBuildRemote, ImmutableList.of(buildAddr, buildZip, k3b, k4b));
+        var fourKeys = ImmutableList.of(
+                new EquiJoinClause(probeAddr, buildAddr),
+                new EquiJoinClause(probeZip, buildZip),
+                new EquiJoinClause(k3p, k3b),
+                new EquiJoinClause(k4p, k4b));
+        var probeOnlyMultiFilter = comparison(GREATER_THAN_OR_EQUAL, probeId.toSymbolReference(), new Constant(BIGINT, 1L));
+        assertThat(prepare(session, fragment(builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, ImmutableMap.of()), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isInstanceOf(Prepared.class);
+        for (var invalid : ImmutableList.of(
+                fixedJoin.replaceChildren(ImmutableList.of(probe, wrongOrderBuild)),
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeAddr, buildAddr), new EquiJoinClause(probeShortZip, buildZip)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, filters),
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeId, buildAddr), new EquiJoinClause(probeZip, buildZip)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, filters),
+                builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.of(dfInFilter), distribution, filters),
+                builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.of(new Constant(BOOLEAN, true)), distribution, filters),
+                builder.join(LEFT, fourProbe, fourGatherBuild, fourKeys, ImmutableList.of(probeAddr), ImmutableList.of(buildAddr), Optional.empty(), distribution, ImmutableMap.of()),
+                builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, ImmutableMap.of(addrFilterId, buildCountry)),
+                builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, ImmutableMap.of(addrFilterId, buildAddr, zipFilterId, buildAddr)),
+                builder.join(INNER, probe, scanBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, filters),
+                builder.join(INNER, probe, replicatedBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, filters),
+                builder.join(INNER, scanFilter, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, filters))) {
+            assertThat(prepare(session, fragment(invalid, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                    .isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId()));
+        }
+
+        // 4-key INNER join with subset DFs (3 of 4 keys) and probe-only residual filter executes on both FIXED and GATHER builds.
+        var k3Df = new DynamicFilterId("k3");
+        for (var build : ImmutableList.of(fourHashBuild, fourGatherBuild)) {
+            var fourJoin = builder.join(
+                    INNER,
+                    fourProbe,
+                    build,
+                    fourKeys,
+                    ImmutableList.of(probeId),
+                    ImmutableList.of(buildId),
+                    Optional.of(probeOnlyMultiFilter),
+                    distribution,
+                    ImmutableMap.of(addrFilterId, buildAddr, zipFilterId, buildZip, k3Df, k3b));
+            try (var executor = newSingleThreadScheduledExecutor()) {
+                var task = v2TaskContext(executor, executor, session);
+                var buffer = outputBuffer(task);
+                var plan = createTestingV2Planner().bind(task, prepared(task, fragment(fourJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+                assertThat(plan.pipelines().get(1).getDriverInstances()).hasValue(build == fourHashBuild ? 4 : 1);
+                runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                        createLongsBlock(500, 501),
+                        createIntsBlock(10, 20),
+                        createCharsBlock(zipType, Arrays.asList("a", "b")),
+                        createIntsBlock(100, 200),
+                        createLongsBlock(1, 2)));
+                run(task, plan.pipelines().get(1));
+                // Only the 3 filtered keys publish domains; the 4th key has no DF.
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
+                        addrFilterId, Domain.multipleValues(INTEGER, ImmutableList.of(10L, 20L)),
+                        zipFilterId, Domain.multipleValues(zipType, ImmutableList.of(utf8Slice("a"), utf8Slice("b"))),
+                        k3Df, Domain.multipleValues(DATE, ImmutableList.of(100L, 200L))));
+                runRemoteInput(task, plan.pipelines().getLast(), new Page(
+                        createLongsBlock(0, 1, 2),
+                        createIntsBlock(10, 10, 20),
+                        createCharsBlock(zipType, Arrays.asList("a", "a", "b")),
+                        createIntsBlock(100, 100, 200),
+                        createLongsBlock(1, 1, 3)));
+                // Row 0 filtered by probeId > 0, row 1 matches 500, row 2 mismatches 4th key (3 != 2).
+                assertThat(joinPairs(buffer)).containsExactlyInAnyOrder(List.of(1L, 500L));
+                assertClosed(task, buffer, plan.pipelines());
+            }
+        }
+
+        // Execute both 4-partition FIXED build and 1-partition GATHER build with NULL keys, NULL filter columns, and CHAR(10) matching.
+        for (var join : ImmutableList.of(fixedJoin, gatheredJoin)) {
+            try (var executor = newSingleThreadScheduledExecutor()) {
+                var task = v2TaskContext(executor, executor, session);
+                var buffer = outputBuffer(task);
+                var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+                var input = plan.pipelines().getFirst();
+                var builders = plan.pipelines().get(1);
+                var readers = plan.pipelines().getLast();
+                assertThat(builders.getDriverInstances()).hasValue(join == fixedJoin ? 4 : 1);
+                var buildPage = new Page(
+                        createStringsBlock("US", "US", null, "UK", "FR", "DE"),
+                        createLongsBlock(100, 101, 102, 103, 104, 105),
+                        createCharsBlock(zipType, Arrays.asList("a", "b", "a", null, "a", "c")),
+                        createIntsBlock(10, 20, 10, 10, null, 30),
+                        createDoublesBlock(0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+                runRemoteInput(task, input, buildPage);
+                run(task, builders);
+                // Each DynamicFilterId must collect from its own build channel.
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
+                        addrFilterId, Domain.multipleValues(INTEGER, ImmutableList.of(10L, 20L, 30L), true),
+                        zipFilterId, Domain.multipleValues(zipType, ImmutableList.of(utf8Slice("a"), utf8Slice("b"), utf8Slice("c")), true)));
+
+                // Probe rows:
+                // 10: (10, "a", "CA") matches build 100 ("US" <> "CA"), skips 102 (buildCountry null), 103 (zip null), 104 (addr null).
+                // 11: (10, "a", "US") filtered out by residual ("US" <> "US" is false).
+                // 12: (10, "a", null) filtered out by residual (null <> "US" is null).
+                // 13: (null, "a", "CA") and 14: (10, null, "CA") cannot match due to null keys.
+                // 15: (20, "b", "JP") matches build 101 ("US" <> "JP").
+                // 16: (30, "c", "US") matches build 105 ("DE" <> "US").
+                var probePage = new Page(
+                        createLongsBlock(10, 11, 12, 13, 14, 15, 16),
+                        createIntsBlock(10, 10, 10, null, 10, 20, 30),
+                        createCharsBlock(zipType, Arrays.asList("a", "a", "a", "a", null, "b", "c")),
+                        createStringsBlock("CA", "US", null, "CA", "CA", "JP", "US"),
+                        createCharsBlock(shortZip, Arrays.asList("a", "a", "a", "a", "a", "b", "c")),
+                        createDoublesBlock(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0));
+                runRemoteInput(task, readers, probePage);
+                assertThat(joinPairs(buffer)).containsExactlyInAnyOrder(
+                        List.of(10L, 100L),
+                        List.of(15L, 101L),
+                        List.of(16L, 105L));
+                assertClosed(task, buffer, plan.pipelines());
+            }
+        }
+
+        // Partitioning key-order check: asymmetric (INTEGER, INTEGER) pairs across 4 partitions fail if one side swaps key order.
+        var p1 = new Symbol(INTEGER, "p1");
+        var p2 = new Symbol(INTEGER, "p2");
+        var b1 = new Symbol(INTEGER, "b1");
+        var b2 = new Symbol(INTEGER, "b2");
+        var pairProbe = new RemoteSourceNode(new PlanNodeId("pp"), new PlanFragmentId("pps"), ImmutableList.of(probeId, p1, p2), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var pairBuildRemote = new RemoteSourceNode(new PlanNodeId("pb"), new PlanFragmentId("pbs"), ImmutableList.of(buildId, b1, b2), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var pairHash = partitionedExchange(new PlanNodeId("ph"), LOCAL, pairBuildRemote, ImmutableList.of(b1, b2));
+        var pairDf1 = new DynamicFilterId("pair1");
+        var pairDf2 = new DynamicFilterId("pair2");
+        var pairJoin = builder.join(
+                INNER,
+                pairProbe,
+                pairHash,
+                ImmutableList.of(new EquiJoinClause(p1, b1), new EquiJoinClause(p2, b2)),
+                ImmutableList.of(probeId),
+                ImmutableList.of(buildId),
+                Optional.empty(),
+                distribution,
+                ImmutableMap.of(pairDf1, b1, pairDf2, b2));
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(pairJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            assertThat(plan.pipelines().get(1).getDriverInstances()).hasValue(4);
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createLongsBlock(201, 202, 203, 204),
+                    createIntsBlock(11, 21, 31, 41),
+                    createIntsBlock(10, 20, 30, 40)));
+            run(task, plan.pipelines().get(1));
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
+                    pairDf1, Domain.multipleValues(INTEGER, ImmutableList.of(11L, 21L, 31L, 41L)),
+                    pairDf2, Domain.multipleValues(INTEGER, ImmutableList.of(10L, 20L, 30L, 40L))));
+            runRemoteInput(task, plan.pipelines().getLast(), new Page(
+                    createLongsBlock(101, 102, 103, 104, 105),
+                    createIntsBlock(11, 21, 31, 41, 10),
+                    createIntsBlock(10, 20, 30, 40, 11)));
+            assertThat(joinPairs(buffer)).containsExactlyInAnyOrder(
+                    List.of(101L, 201L),
+                    List.of(102L, 202L),
+                    List.of(103L, 203L),
+                    List.of(104L, 204L));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testRangeDynamicFilterJoinPreflightAndExecution()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var probeKey = new Symbol(INTEGER, "probe_key");
+        var probeQty = new Symbol(INTEGER, "probe_qty");
+        var buildKey = new Symbol(INTEGER, "build_key");
+        var buildQty = new Symbol(INTEGER, "build_qty");
+        var nonOrderable = new Symbol(HYPER_LOG_LOG, "hll");
+        var probe = new RemoteSourceNode(
+                new PlanNodeId("probe"),
+                new PlanFragmentId("probe_stage"),
+                ImmutableList.of(probeKey, probeQty),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var remoteBuild = new RemoteSourceNode(
+                new PlanNodeId("build"),
+                new PlanFragmentId("build_stage"),
+                ImmutableList.of(buildKey, buildQty),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var gatherBuild = gatheringExchange(new PlanNodeId("build_gather"), LOCAL, remoteBuild);
+        var hashBuild = partitionedExchange(new PlanNodeId("build_hash"), LOCAL, remoteBuild, ImmutableList.of(buildKey));
+        var partitioned = Optional.of(DistributionType.PARTITIONED);
+        var rangeFilter = comparison(LESS_THAN, buildQty.toSymbolReference(), probeQty.toSymbolReference());
+        var keyDf = new DynamicFilterId("key_df");
+        var qtyDf = new DynamicFilterId("qty_df");
+        var filters = ImmutableMap.of(keyDf, buildKey, qtyDf, buildQty);
+        var clause = new EquiJoinClause(probeKey, buildKey);
+        var join = builder.join(
+                INNER,
+                probe,
+                gatherBuild,
+                ImmutableList.of(clause),
+                ImmutableList.of(probeKey, probeQty),
+                ImmutableList.of(buildQty),
+                Optional.of(rangeFilter),
+                partitioned,
+                filters);
+        var hashedJoin = builder.join(
+                INNER,
+                probe,
+                hashBuild,
+                ImmutableList.of(clause),
+                ImmutableList.of(probeKey, probeQty),
+                ImmutableList.of(buildQty),
+                Optional.of(rangeFilter),
+                partitioned,
+                filters);
+
+        // Negative controls: no join filter, scan probe (INTEGER and BIGINT), REPLICATED, LEFT,
+        // spillable, duplicate target, non-orderable build column, and local consumer in same fragment.
+        var scanProbe = new FilterNode(
+                new PlanNodeId("scan_filter"),
+                builder.tableScan(ImmutableList.of(probeKey, probeQty), false),
+                createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), keyDf, INTEGER, probeKey.toSymbolReference()));
+        var bigintProbeKey = new Symbol(BIGINT, "bigint_probe_key");
+        var bigintBuildKey = new Symbol(BIGINT, "bigint_build_key");
+        var bigintScanProbe = new FilterNode(
+                new PlanNodeId("bigint_scan_filter"),
+                builder.tableScan(ImmutableList.of(bigintProbeKey, probeQty), false),
+                createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), keyDf, BIGINT, bigintProbeKey.toSymbolReference()));
+        var bigintGatherBuild = gatheringExchange(
+                new PlanNodeId("bigint_build_gather"),
+                LOCAL,
+                new RemoteSourceNode(new PlanNodeId("bigint_build"), new PlanFragmentId("bigint_stage"), ImmutableList.of(bigintBuildKey, buildQty), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        var replicatedBuild = gatheringExchange(
+                new PlanNodeId("rep_gather"),
+                LOCAL,
+                new RemoteSourceNode(new PlanNodeId("rep"), new PlanFragmentId("rep_stage"), remoteBuild.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        var nonOrderableBuild = gatheringExchange(
+                new PlanNodeId("hll_gather"),
+                LOCAL,
+                new RemoteSourceNode(new PlanNodeId("hll_remote"), new PlanFragmentId("hll_stage"), ImmutableList.of(buildKey, buildQty, nonOrderable), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        for (var invalid : ImmutableList.of(
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(clause), ImmutableList.of(probeKey, probeQty), ImmutableList.of(buildQty), Optional.empty(), partitioned, filters),
+                builder.join(INNER, scanProbe, gatherBuild, ImmutableList.of(clause), ImmutableList.of(probeKey, probeQty), ImmutableList.of(buildQty), Optional.of(rangeFilter), partitioned, filters),
+                builder.join(INNER, bigintScanProbe, bigintGatherBuild, ImmutableList.of(new EquiJoinClause(bigintProbeKey, bigintBuildKey)), ImmutableList.of(bigintProbeKey, probeQty), ImmutableList.of(buildQty), Optional.of(rangeFilter), partitioned, ImmutableMap.of(keyDf, bigintBuildKey, qtyDf, buildQty)),
+                join.withDistributionType(DistributionType.REPLICATED),
+                join.replaceChildren(ImmutableList.of(probe, replicatedBuild)),
+                builder.join(LEFT, probe, gatherBuild, ImmutableList.of(clause), ImmutableList.of(probeKey, probeQty), ImmutableList.of(buildQty), Optional.of(rangeFilter), partitioned, filters),
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(clause), ImmutableList.of(probeKey, probeQty), ImmutableList.of(buildQty), Optional.of(rangeFilter), partitioned, ImmutableMap.of(keyDf, buildQty, qtyDf, buildQty)),
+                builder.join(INNER, probe, nonOrderableBuild, ImmutableList.of(clause), ImmutableList.of(probeKey, probeQty), ImmutableList.of(buildQty), Optional.of(rangeFilter), partitioned, ImmutableMap.of(keyDf, buildKey, qtyDf, nonOrderable)))) {
+            assertThat(prepare(session, fragment(invalid, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                    .isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId()));
+        }
+        var localConsumer = new FilterNode(
+                new PlanNodeId("local_consumer"),
+                builder.tableScan(ImmutableList.of(probeKey, probeQty, buildQty), false),
+                createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), qtyDf, INTEGER, probeQty.toSymbolReference(), GREATER_THAN, false));
+        var unionWithLocal = partitionedExchange(new PlanNodeId("union_local"), LOCAL, ImmutableList.of(join, localConsumer), ImmutableList.of(probeKey), join.getOutputSymbols());
+        assertThat(prepare(session, fragment(unionWithLocal, SOURCE_DISTRIBUTION, ImmutableList.of(((TableScanNode) localConsumer.getSource()).getId()))))
+                .isEqualTo(new Declined("Unsupported local dynamic filter"));
+
+        // Consumer scan descriptors (stage 12 pattern in tpcds/q72): EQUAL on key, GREATER_THAN on qty.
+        var keyCol = new TestingColumnHandle("probe_key");
+        var qtyCol = new TestingColumnHandle("probe_qty");
+        var consumerScan = new TableScanNode(
+                new PlanNodeId("consumer_scan"),
+                TEST_TABLE_HANDLE,
+                ImmutableList.of(probeKey, probeQty),
+                ImmutableMap.of(probeKey, keyCol, probeQty, qtyCol),
+                TupleDomain.all(),
+                Optional.empty(),
+                false,
+                Optional.empty());
+        var descriptors = ImmutableList.of(
+                new DynamicFilters.Descriptor(keyDf, probeKey.toSymbolReference(), EQUAL, false),
+                new DynamicFilters.Descriptor(qtyDf, probeQty.toSymbolReference(), GREATER_THAN, false));
+        var probePage = new Page(
+                createIntsBlock(10, 10, 10, 20, 20, 30, null),
+                createIntsBlock(60, 50, null, 31, 30, 100, 200));
+
+        // 1. Mixed values and NULLs on both key and non-key build columns (gathered single builder).
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            assertThat(plan.pipelines().getLast().operators()).extracting(OperatorFactory::name).containsExactly("HashJoinOperator");
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createIntsBlock(10, 10, 20, null),
+                    createIntsBlock(50, null, 30, 100)));
+            run(task, plan.pipelines().get(1));
+            Map<DynamicFilterId, Domain> published = task.getCurrentDynamicFilterDomains().getDynamicFilterDomains();
+            assertThat(published).isEqualTo(ImmutableMap.of(
+                    keyDf, Domain.create(ValueSet.of(INTEGER, 10L, 20L), true),
+                    qtyDf, Domain.create(ValueSet.of(INTEGER, 30L, 50L, 100L), true)));
+            var consumerTask = v2TaskContext(executor, executor, session);
+            DynamicFilter consumerFilter = ScanDynamicFilters.create(consumerTask, consumerScan, descriptors, PLANNER_CONTEXT);
+            consumerTask.addDynamicFilter(published);
+            assertThat(consumerFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                    keyCol, Domain.multipleValues(INTEGER, ImmutableList.of(10L, 20L)),
+                    qtyCol, Domain.create(ValueSet.ofRanges(Range.greaterThan(INTEGER, 30L)), false))));
+            runRemoteInput(task, plan.pipelines().getLast(), probePage);
+            List<List<?>> rows = toMaterializedResult(ImmutableList.of(INTEGER, INTEGER, INTEGER), pages(buffer)).getMaterializedRows().stream()
+                    .<List<?>>map(MaterializedRow::getFields)
+                    .toList();
+            assertThat(rows).containsExactlyInAnyOrder(List.of(10, 60, 50), List.of(20, 31, 30));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        // 2. All-NULL non-key build column: publishes Domain.onlyNull, consumer GREATER_THAN prunes all rows.
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createIntsBlock(10, 20),
+                    createIntsBlock(null, null)));
+            run(task, plan.pipelines().get(1));
+            Map<DynamicFilterId, Domain> published = task.getCurrentDynamicFilterDomains().getDynamicFilterDomains();
+            assertThat(published).isEqualTo(ImmutableMap.of(
+                    keyDf, Domain.multipleValues(INTEGER, ImmutableList.of(10L, 20L)),
+                    qtyDf, Domain.onlyNull(INTEGER)));
+            var consumerTask = v2TaskContext(executor, executor, session);
+            DynamicFilter consumerFilter = ScanDynamicFilters.create(consumerTask, consumerScan, descriptors, PLANNER_CONTEXT);
+            consumerTask.addDynamicFilter(published);
+            assertThat(consumerFilter.getCurrentPredicate()).isEqualTo(TupleDomain.none());
+            runRemoteInput(task, plan.pipelines().getLast(), probePage);
+            assertThat(pages(buffer)).isEmpty();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        // 3. Empty build: publishes Domain.none for both DFs, consumer prunes all rows.
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            runRemoteInput(task, plan.pipelines().getFirst());
+            run(task, plan.pipelines().get(1));
+            Map<DynamicFilterId, Domain> published = task.getCurrentDynamicFilterDomains().getDynamicFilterDomains();
+            assertThat(published).isEqualTo(ImmutableMap.of(
+                    keyDf, Domain.none(INTEGER),
+                    qtyDf, Domain.none(INTEGER)));
+            var consumerTask = v2TaskContext(executor, executor, session);
+            DynamicFilter consumerFilter = ScanDynamicFilters.create(consumerTask, consumerScan, descriptors, PLANNER_CONTEXT);
+            consumerTask.addDynamicFilter(published);
+            assertThat(consumerFilter.getCurrentPredicate()).isEqualTo(TupleDomain.none());
+            runRemoteInput(task, plan.pipelines().getLast(), probePage);
+            assertThat(pages(buffer)).isEmpty();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        // 4. Multi-partition FIXED build (4 builders): unioned domains match across partitions including empty/NULL partitions.
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(hashedJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            assertThat(plan.pipelines().get(1).getDriverInstances()).hasValue(4);
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createIntsBlock(10, 20, 10),
+                    createIntsBlock(50, 30, null)));
+            run(task, plan.pipelines().get(1));
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
+                    keyDf, Domain.multipleValues(INTEGER, ImmutableList.of(10L, 20L)),
+                    qtyDf, Domain.create(ValueSet.of(INTEGER, 30L, 50L), true)));
+            runRemoteInput(task, plan.pipelines().getLast(), probePage);
+            List<List<?>> rows = toMaterializedResult(ImmutableList.of(INTEGER, INTEGER, INTEGER), pages(buffer)).getMaterializedRows().stream()
+                    .<List<?>>map(MaterializedRow::getFields)
+                    .toList();
+            assertThat(rows).containsExactlyInAnyOrder(List.of(10, 60, 50), List.of(20, 31, 30));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testAssignUniqueIdFilteredIntegerJoin()
+            throws Exception
+    {
+        // TPC-DS q16/q94 stage 2 JoinNode 338 pattern:
+        // StreamingAggregation(SINGLE, preGrouped=[all + unique]) > INNER PARTITIONED INTEGER join
+        // with filter NOT(probe_wh = build_wh) and 1 key DF over AssignUniqueId > Remote(REPARTITION).
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var orderKey = new Symbol(INTEGER, "cs_order_number");
+        var probeWh = new Symbol(INTEGER, "cs_warehouse_sk");
+        var unique = new Symbol(BIGINT, "unique");
+        var buildOrder = new Symbol(INTEGER, "cs_order_number_17");
+        var buildWh = new Symbol(INTEGER, "cs_warehouse_sk_14");
+        var probeRemote = new RemoteSourceNode(
+                new PlanNodeId("probe_remote"),
+                new PlanFragmentId("probe_stage"),
+                ImmutableList.of(orderKey, probeWh),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var assignUnique = new AssignUniqueId(new PlanNodeId("assign_unique"), probeRemote, unique);
+        var buildRemote = new RemoteSourceNode(
+                new PlanNodeId("build_remote"),
+                new PlanFragmentId("build_stage"),
+                ImmutableList.of(buildOrder, buildWh),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var buildGather = gatheringExchange(new PlanNodeId("build_gather"), LOCAL, buildRemote);
+        var partitioned = Optional.of(DistributionType.PARTITIONED);
+        var inequality = not(
+                PLANNER_CONTEXT.getMetadata(),
+                getCharVarcharCoercion(session),
+                comparison(EQUAL, probeWh.toSymbolReference(), buildWh.toSymbolReference()));
+        var filterId = new DynamicFilterId("df_1409");
+        var clause = new EquiJoinClause(orderKey, buildOrder);
+        var join = builder.join(
+                INNER,
+                assignUnique,
+                buildGather,
+                ImmutableList.of(clause),
+                ImmutableList.of(orderKey, probeWh, unique),
+                ImmutableList.of(),
+                Optional.of(inequality),
+                partitioned,
+                ImmutableMap.of(filterId, buildOrder));
+        var distinctKeys = ImmutableList.of(orderKey, probeWh, unique);
+        var streamingDistinct = new AggregationNode(
+                new PlanNodeId("streaming_distinct"),
+                join,
+                ImmutableMap.of(),
+                singleGroupingSet(distinctKeys),
+                distinctKeys,
+                Step.SINGLE,
+                Optional.empty());
+
+        // Unique-id filtered INTEGER joins over local exchanges, stacked unique ids, and probe-only
+        // filters now prepare; scan and non-REPARTITION remote probes still decline on dynamic filters.
+        var scanProbe = new AssignUniqueId(new PlanNodeId("assign_scan"), builder.tableScan(ImmutableList.of(orderKey, probeWh), false), unique);
+        var localHashProbe = new AssignUniqueId(new PlanNodeId("assign_local_hash"), partitionedExchange(new PlanNodeId("local_hash"), LOCAL, probeRemote, ImmutableList.of(orderKey)), unique);
+        var gatherRemoteProbe = new AssignUniqueId(new PlanNodeId("assign_gather_remote"), new RemoteSourceNode(new PlanNodeId("rg"), new PlanFragmentId("g"), ImmutableList.of(orderKey, probeWh), Optional.empty(), GATHER, RetryPolicy.NONE), unique);
+        var stackedUnique = new AssignUniqueId(new PlanNodeId("assign_stacked"), assignUnique, new Symbol(BIGINT, "unique2"));
+        var probeOnlyFilter = comparison(GREATER_THAN, probeWh.toSymbolReference(), new Constant(INTEGER, 0L));
+        for (var invalid : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(scanProbe, buildGather)),
+                join.replaceChildren(ImmutableList.of(gatherRemoteProbe, buildGather)))) {
+            assertThat(prepare(session, fragment(invalid, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                    .isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+        }
+        for (var valid : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(localHashProbe, buildGather)),
+                builder.join(INNER, stackedUnique, buildGather, ImmutableList.of(clause), ImmutableList.of(orderKey, probeWh, unique), ImmutableList.of(), Optional.of(inequality), partitioned, ImmutableMap.of(filterId, buildOrder)),
+                builder.join(INNER, assignUnique, buildGather, ImmutableList.of(clause), ImmutableList.of(orderKey, probeWh, unique), ImmutableList.of(), Optional.of(probeOnlyFilter), partitioned, ImmutableMap.of(filterId, buildOrder)))) {
+            assertThat(prepare(session, fragment(valid, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        }
+
+        // Execution:
+        // - Build: order=1 has wh={10, 20, 30} (1 rejected + 2 accepted for probe wh=10);
+        //          order=2 has wh={NULL, 10} (NULL yields NULL, 10 yields FALSE for probe wh=10 -> no match);
+        //          order=3 has wh={NULL} (NULL vs NULL -> no match);
+        //          order=4 has wh={99} (99 vs 99 -> FALSE -> no match).
+        // - Probe: two duplicate rows (1, 10) must get distinct unique IDs and both survive streaming distinct
+        //          (each collapsed from 2 matching build rows to 1 row); (1, NULL), (2, 10), (3, NULL), (4, 99) produce 0 rows.
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(streamingDistinct, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            assertThat(plan.pipelines().getLast().operators()).extracting(OperatorFactory::name)
+                    .containsExactly("AssignUniqueIdOperator", "HashJoinOperator", "StreamingAggregationOperator");
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                    createIntsBlock(1, 1, 1, 2, 2, 3, 4),
+                    createIntsBlock(10, 20, 30, null, 10, null, 99)));
+            run(task, plan.pipelines().get(1));
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains())
+                    .isEqualTo(ImmutableMap.of(filterId, Domain.create(ValueSet.ofRanges(Range.range(INTEGER, 1L, true, 4L, true)), false)));
+            runRemoteInput(task, plan.pipelines().getLast(), new Page(
+                    createIntsBlock(1, 1, 1, 2, 3, 4),
+                    createIntsBlock(10, 10, null, 10, null, 99)));
+            List<List<?>> rows = toMaterializedResult(ImmutableList.of(INTEGER, INTEGER, BIGINT), pages(buffer)).getMaterializedRows().stream()
+                    .<List<?>>map(MaterializedRow::getFields)
+                    .toList();
+            assertThat(rows).hasSize(2);
+            assertThat(rows).allSatisfy(row -> {
+                assertThat(row.get(0)).isEqualTo(1);
+                assertThat(row.get(1)).isEqualTo(10);
+                assertThat(row.get(2)).isInstanceOf(Long.class);
+            });
+            assertThat(rows.get(0).get(2)).isNotEqualTo(rows.get(1).get(2));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testNestedBuildJoinBindOrder()
+    {
+        // TPC-H q21 stage 2 shape: a nested join's build scans a table below the outer join's probe
+        // (across a local exchange or directly on the probe pipeline). The outer join's own probe
+        // pipeline does not scan, so probe inputs must bind before the outer build to match stock.
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var partitioned = Optional.of(DistributionType.PARTITIONED);
+        var probeKey = new Symbol(BIGINT, "probe_key");
+        var nestedBuildKey = new Symbol(BIGINT, "nested_build_key");
+        var topBuildKey = new Symbol(BIGINT, "top_build_key");
+
+        var probeRemote = new RemoteSourceNode(new PlanNodeId("probe_remote"), new PlanFragmentId("p"), ImmutableList.of(probeKey), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var nestedScan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(new PlanNodeId("scan_l2")).setSymbols(ImmutableList.of(nestedBuildKey)).setAssignmentsForSymbols(ImmutableList.of(nestedBuildKey)));
+        var topScan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(new PlanNodeId("scan_l3")).setSymbols(ImmutableList.of(topBuildKey)).setAssignmentsForSymbols(ImmutableList.of(topBuildKey)));
+        var nestedBuild = gatheringExchange(new PlanNodeId("gather_l2"), LOCAL, nestedScan);
+        var topScanBuild = gatheringExchange(new PlanNodeId("gather_l3"), LOCAL, topScan);
+        var nestedJoin = builder.join(INNER, probeRemote, nestedBuild, ImmutableList.of(new EquiJoinClause(probeKey, nestedBuildKey)), ImmutableList.of(probeKey), ImmutableList.of(), Optional.empty(), partitioned, ImmutableMap.of());
+        var probeExchange = partitionedExchange(new PlanNodeId("probe_hash"), LOCAL, nestedJoin, ImmutableList.of(probeKey));
+        var topLeftJoin = builder.join(LEFT, probeExchange, topScanBuild, ImmutableList.of(new EquiJoinClause(probeKey, topBuildKey)), ImmutableList.of(probeKey), ImmutableList.of(), Optional.empty(), partitioned, ImmutableMap.of());
+
+        String scanName = "TableScanBatchSource";
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(
+                    task,
+                    prepared(task, fragment(topLeftJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of(nestedScan.getId(), topScan.getId()))),
+                    buffer);
+            // Stock order: nested build (l2 scan, builder), nested probe, then outer build (l3 scan, builder), then outer probe.
+            assertThat(plan.pipelines()).extracting(PipelinePlan::getSourceId).containsExactly(
+                    Optional.of(nestedScan.getId()),
+                    Optional.empty(),
+                    Optional.of(probeRemote.getId()),
+                    Optional.of(topScan.getId()),
+                    Optional.empty(),
+                    Optional.empty());
+            assertThat(plan.pipelines()).extracting(pipeline -> pipeline.source().name()).containsExactly(
+                    scanName,
+                    "LocalExchangeSource",
+                    "RemoteExchangeSource",
+                    scanName,
+                    "LocalExchangeSource",
+                    "LocalExchangeSource");
+            assertThat(plan.pipelines().get(2).getDriverInstances()).hasValue(4);
+            assertThat(plan.pipelines().get(4).getDriverInstances()).hasValue(1);
+            buffer.destroy();
+        }
+
+        // Same-pipeline nested INNER join with scanned build under an outer INNER join with remote build.
+        var topRemoteBuild = gatheringExchange(
+                new PlanNodeId("gather_top_remote"),
+                LOCAL,
+                new RemoteSourceNode(new PlanNodeId("top_remote"), new PlanFragmentId("tb"), ImmutableList.of(topBuildKey), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        var topInnerJoin = builder.join(INNER, nestedJoin, topRemoteBuild, ImmutableList.of(new EquiJoinClause(probeKey, topBuildKey)), ImmutableList.of(probeKey), ImmutableList.of(), Optional.empty(), partitioned, ImmutableMap.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(
+                    task,
+                    prepared(task, fragment(topInnerJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of(nestedScan.getId()))),
+                    buffer);
+            assertThat(plan.pipelines()).extracting(PipelinePlan::getSourceId).containsExactly(
+                    Optional.of(nestedScan.getId()),
+                    Optional.empty(),
+                    Optional.of(new PlanNodeId("top_remote")),
+                    Optional.empty(),
+                    Optional.of(probeRemote.getId()));
+            buffer.destroy();
+        }
+
+        // When the probe's own pipeline scans directly beneath a nested join, the nested build also binds first to match stock.
+        var directProbeScan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(new PlanNodeId("probe_scan")).setSymbols(ImmutableList.of(probeKey)).setAssignmentsForSymbols(ImmutableList.of(probeKey)));
+        var nestedRemoteBuild = gatheringExchange(
+                new PlanNodeId("gather_nested_remote"),
+                LOCAL,
+                new RemoteSourceNode(new PlanNodeId("nested_remote"), new PlanFragmentId("nb"), ImmutableList.of(nestedBuildKey), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        var directScanNested = builder.join(INNER, directProbeScan, nestedRemoteBuild, ImmutableList.of(new EquiJoinClause(probeKey, nestedBuildKey)), ImmutableList.of(probeKey), ImmutableList.of(), Optional.empty(), partitioned, ImmutableMap.of());
+        var directScanJoin = builder.join(INNER, directScanNested, topRemoteBuild, ImmutableList.of(new EquiJoinClause(probeKey, topBuildKey)), ImmutableList.of(probeKey), ImmutableList.of(), Optional.empty(), partitioned, ImmutableMap.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(
+                    task,
+                    prepared(task, fragment(directScanJoin, SOURCE_DISTRIBUTION, ImmutableList.of(directProbeScan.getId()))),
+                    buffer);
+            assertThat(plan.pipelines()).extracting(PipelinePlan::getSourceId).containsExactly(
+                    Optional.of(new PlanNodeId("nested_remote")),
+                    Optional.empty(),
+                    Optional.of(new PlanNodeId("top_remote")),
+                    Optional.empty(),
+                    Optional.of(directProbeScan.getId()));
+            buffer.destroy();
+        }
+    }
+
+    @Test
+    void testDecimalReplicatedJoinPreflightAndExecution()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var longDecimal = createDecimalType(38, 4);
+        var shortDecimal = createDecimalType(10, 2);
+        var wrongScale = createDecimalType(38, 2);
+        var probeKey = new Symbol(longDecimal, "probe_rev");
+        var buildKey = new Symbol(longDecimal, "build_rev");
+        var shortProbeKey = new Symbol(shortDecimal, "short_probe");
+        var shortBuildKey = new Symbol(shortDecimal, "short_build");
+        var wrongScaleKey = new Symbol(wrongScale, "wrong_scale");
+        var probeId = new Symbol(BIGINT, "probe_id");
+        var buildId = new Symbol(BIGINT, "build_id");
+        var probe = new RemoteSourceNode(
+                new PlanNodeId("probe"),
+                new PlanFragmentId("probe_stage"),
+                ImmutableList.of(probeId, probeKey, shortProbeKey, wrongScaleKey),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var remoteBuild = new RemoteSourceNode(
+                new PlanNodeId("build"),
+                new PlanFragmentId("build_stage"),
+                ImmutableList.of(buildId, buildKey, shortBuildKey),
+                Optional.empty(),
+                REPLICATE,
+                RetryPolicy.NONE);
+        var gatherBuild = gatheringExchange(new PlanNodeId("build_gather"), LOCAL, remoteBuild);
+        var replicated = Optional.of(DistributionType.REPLICATED);
+        var longJoin = builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), replicated, ImmutableMap.of());
+        var shortJoin = builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(shortProbeKey, shortBuildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), replicated, ImmutableMap.of());
+
+        // A PARTITIONED or LEFT DECIMAL join, and a replicated one with its own filter, a filter over both sides, or a
+        // build from two stages, take the routes of the other supported key types. Negative controls: mismatched
+        // scale/precision, a filter over the probe alone, and a filter of its own on a build only labeled replicated.
+        var repartitionBuild = gatheringExchange(new PlanNodeId("rep_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("rb"), new PlanFragmentId("rbs"), remoteBuild.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        var multiFragBuild = gatheringExchange(new PlanNodeId("mf_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("mfb"), ImmutableList.of(new PlanFragmentId("a"), new PlanFragmentId("b")), remoteBuild.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        var residual = comparison(LESS_THAN, probeId.toSymbolReference(), buildId.toSymbolReference());
+        var probeOnly = comparison(LESS_THAN, probeId.toSymbolReference(), new Constant(BIGINT, 5L));
+        var ownFilter = ImmutableMap.of(new DynamicFilterId("df"), buildKey);
+        for (var supported : ImmutableList.of(
+                longJoin.withDistributionType(DistributionType.PARTITIONED),
+                builder.join(LEFT, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), replicated, ImmutableMap.of()),
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), replicated, ownFilter),
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.of(residual), replicated, ImmutableMap.of()),
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(probeKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.of(probeOnly), replicated, ImmutableMap.of()),
+                longJoin.replaceChildren(ImmutableList.of(probe, multiFragBuild)))) {
+            assertThat(prepare(session, fragment(supported, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        }
+        for (var invalid : ImmutableList.of(
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(wrongScaleKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), replicated, ImmutableMap.of()),
+                builder.join(INNER, probe, gatherBuild, ImmutableList.of(new EquiJoinClause(shortProbeKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), replicated, ImmutableMap.of()),
+                builder.join(INNER, probe, repartitionBuild, ImmutableList.of(new EquiJoinClause(probeKey, buildKey)), ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), replicated, ownFilter))) {
+            assertThat(prepare(session, fragment(invalid, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                    .isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId()));
+        }
+
+        // Execute long decimal (38,4) with positive, negative, duplicate, and NULL keys, plus empty build.
+        var longBuildRows = rowPagesBuilder(remoteBuild.getOutputSymbols().stream().map(Symbol::type).toList())
+                .row(100L, new BigDecimal("123456789012345678901234.5678"), new BigDecimal("12.34"))
+                .row(101L, new BigDecimal("-0.0001"), new BigDecimal("-5.00"))
+                .row(102L, null, null)
+                .row(103L, new BigDecimal("123456789012345678901234.5678"), new BigDecimal("12.34"))
+                .build();
+        var longProbeRows = rowPagesBuilder(probe.getOutputSymbols().stream().map(Symbol::type).toList())
+                .row(1L, new BigDecimal("123456789012345678901234.5678"), new BigDecimal("12.34"), new BigDecimal("1.00"))
+                .row(2L, new BigDecimal("-0.0001"), new BigDecimal("-5.00"), new BigDecimal("1.00"))
+                .row(3L, null, null, new BigDecimal("1.00"))
+                .row(4L, new BigDecimal("999.0000"), new BigDecimal("99.99"), new BigDecimal("1.00"))
+                .build();
+        for (var join : ImmutableList.of(longJoin, shortJoin)) {
+            try (var executor = newSingleThreadScheduledExecutor()) {
+                var task = v2TaskContext(executor, executor, session);
+                var buffer = outputBuffer(task);
+                var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+                assertThat(plan.pipelines().get(1).getDriverInstances()).hasValue(1);
+                runRemoteInput(task, plan.pipelines().getFirst(), getOnlyElement(longBuildRows));
+                run(task, plan.pipelines().get(1));
+                runRemoteInput(task, plan.pipelines().getLast(), getOnlyElement(longProbeRows));
+                assertThat(joinPairs(buffer)).containsExactlyInAnyOrder(
+                        List.of(1L, 100L),
+                        List.of(1L, 103L),
+                        List.of(2L, 101L));
+                assertClosed(task, buffer, plan.pipelines());
+            }
+        }
+        // Empty build produces zero rows cleanly.
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(longJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+            runRemoteInput(task, plan.pipelines().getFirst());
+            run(task, plan.pipelines().get(1));
+            runRemoteInput(task, plan.pipelines().getLast(), getOnlyElement(longProbeRows));
+            assertThat(joinPairs(buffer)).isEmpty();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testCompositeLeftJoinPreflight()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var item = new Symbol(INTEGER, "item");
+        var ticket = new Symbol(INTEGER, "ticket");
+        var buyer = new Symbol(INTEGER, "buyer");
+        var returnedItem = new Symbol(INTEGER, "returned_item");
+        var returnedTicket = new Symbol(INTEGER, "returned_ticket");
+        var returnedBuyer = new Symbol(INTEGER, "returned_buyer");
+        var store = new Symbol(INTEGER, "store");
+        var returnedStore = new Symbol(INTEGER, "returned_store");
+        var probeArray = new Symbol(new ArrayType(BIGINT), "probe_array");
+        var buildArray = new Symbol(new ArrayType(BIGINT), "build_array");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(item, ticket, buyer, FIRST, store, probeArray), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(returnedItem, returnedTicket, returnedBuyer, SECOND, returnedStore, buildArray), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var first = new EquiJoinClause(ticket, returnedTicket);
+        var second = new EquiJoinClause(item, returnedItem);
+        var distribution = DistributionType.PARTITIONED;
+        var join = builder.join(LEFT, distribution, probe, build, first, second);
+        assertThat(prepare(session, fragment(join))).isInstanceOf(Prepared.class);
+
+        var parallel = partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(returnedTicket, returnedItem));
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var gathered = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var ambiguous = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), ImmutableList.of(returnedItem, returnedTicket, returnedBuyer, SECOND, returnedStore, buildArray, returnedTicket), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var residual = comparison(LESS_THAN, FIRST.toSymbolReference(), SECOND.toSymbolReference());
+        var third = new EquiJoinClause(buyer, returnedBuyer);
+        // Three keys, a build hashed on the keys in order, and a filter, as TPC-DS Q78 plans them,
+        // two probe keys that compare with one build key, and keys of two types
+        for (var supported : ImmutableList.of(
+                builder.join(LEFT, distribution, probe, build, first, second, third),
+                join.replaceChildren(ImmutableList.of(probe, parallel)),
+                builder.join(LEFT, probe, build, residual, first, second).withDistributionType(distribution),
+                builder.join(LEFT, distribution, probe, build, first, new EquiJoinClause(item, returnedTicket)),
+                builder.join(LEFT, distribution, probe, build, first, new EquiJoinClause(FIRST, SECOND)),
+                builder.join(RIGHT, distribution, probe, build, first, second),
+                builder.join(INNER, distribution, probe, build, first, second))) {
+            assertThat(prepare(session, fragment(supported))).isInstanceOf(Prepared.class);
+        }
+        for (var unsupported : ImmutableList.of(
+                builder.join(LEFT, distribution, probe, build, first, second, third, new EquiJoinClause(store, returnedStore)),
+                builder.join(LEFT, distribution, probe, build, first, new EquiJoinClause(ticket, returnedItem)),
+                builder.join(LEFT, distribution, probe, build, first, new EquiJoinClause(item, SECOND)),
+                builder.join(LEFT, distribution, probe, build, first, new EquiJoinClause(FIRST, returnedItem)),
+                builder.join(LEFT, distribution, probe, build, first, new EquiJoinClause(probeArray, buildArray)),
+                builder.join(LEFT, probe, build, first, second),
+                builder.join(LEFT, probe, build, join.getCriteria(), join.getLeftOutputSymbols(), join.getRightOutputSymbols(), Optional.empty(), Optional.of(distribution), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, returnedTicket)),
+                join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(replicated)))),
+                join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(ambiguous)))),
+                join.replaceChildren(ImmutableList.of(gathered, build)))) {
+            assertThat(prepare(session, fragment(unsupported))).isEqualTo(new Declined("Unsupported JoinNode at " + unsupported.getId()));
+        }
+        assertThat(prepare(session, fragment(join.withDistributionType(DistributionType.REPLICATED), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+        // A build hashed on the keys in another order, or not at all, is not one stream
+        var reordered = partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(returnedItem, returnedTicket));
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, reordered)))))
+                .isEqualTo(new Declined("Single stream required above exchange " + build.getId()));
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, remote)))))
+                .isEqualTo(new Declined("Single stream required above remote source " + remote.getId()));
+        for (var inputs : ImmutableList.of(
+                ImmutableList.of(returnedItem, returnedItem, returnedBuyer, SECOND, returnedStore, buildArray),
+                ImmutableList.of(SECOND, returnedTicket, returnedBuyer, returnedItem, returnedStore, buildArray))) {
+            var invalid = new ExchangeNode(build.getId(), GATHER, LOCAL, build.getPartitioningScheme(), build.getSources(), ImmutableList.of(inputs), Optional.empty());
+            assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, invalid))))).isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCompositeLeftJoinChannels(boolean remap)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var amount = createDecimalType(7, 2);
+        var date = new Symbol(INTEGER, "date");
+        var warehouse = new Symbol(INTEGER, "warehouse");
+        var item = new Symbol(INTEGER, "item");
+        var ticket = new Symbol(INTEGER, "ticket");
+        var price = new Symbol(amount, "price");
+        var returnedItem = new Symbol(INTEGER, "returned_item");
+        var returnedTicket = new Symbol(INTEGER, "returned_ticket");
+        var refund = new Symbol(amount, "refund");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(date, warehouse, item, ticket, price), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var layout = ImmutableList.of(returnedItem, returnedTicket, refund);
+        var inputs = remap ? ImmutableList.of(new Symbol(INTEGER, "i"), new Symbol(INTEGER, "t"), new Symbol(amount, "r")) : layout;
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), remap ? inputs.reversed() : inputs, Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var single = new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), layout);
+        var build = new ExchangeNode(new PlanNodeId("gather"), GATHER, LOCAL, single, ImmutableList.of(remote), ImmutableList.of(inputs), Optional.empty());
+        // Lookup uses probe channels [3, 2] and build channels [1, 0] after the gather.
+        var join = builder.join(
+                LEFT,
+                probe,
+                build,
+                ImmutableList.of(new EquiJoinClause(ticket, returnedTicket), new EquiJoinClause(item, returnedItem)),
+                ImmutableList.of(warehouse, price),
+                ImmutableList.of(refund),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of());
+        var output = new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(warehouse)), join.getOutputSymbols());
+        var fragment = fragment(join, output, FIXED_HASH_DISTRIBUTION, ImmutableList.of())
+                .withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment), buffer).pipelines();
+            assertThat(pipelines).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 1, 4);
+            var input = pipelines.getFirst();
+            var publisher = pipelines.get(1);
+            var readers = pipelines.getLast();
+            assertThat(readers.sink().name()).isEqualTo("PartitionedOutputSink");
+            var returns = new Page(
+                    createIntsBlock(17, 17, 18, null, 17, 7),
+                    createIntsBlock(7, 7, 8, 7, null, 17),
+                    createShortDecimalsBlock("1.01", null, "2.03", "3.04", "3.05", "9.99"));
+            runRemoteInput(task, input, remap ? returns.getColumns(2, 1, 0) : returns);
+            assertThat(run(task, publisher)).containsExactly(6);
+            runRemoteInput(task, readers, new Page(
+                    createIntsBlock(1, 2, 3, 4, 5, 6, 7),
+                    createIntsBlock(11, 12, 13, 14, 15, 16, 17),
+                    createIntsBlock(17, 18, 17, 18, null, 17, 7),
+                    createIntsBlock(7, 7, 8, 8, 7, null, 17),
+                    createShortDecimalsBlock("10.00", "11.00", "12.00", "13.00", "14.00", "15.00", "16.00")));
+            var rows = toMaterializedResult(ImmutableList.of(INTEGER, amount, amount), pages(buffer)).getMaterializedRows();
+            assertClosed(task, buffer, pipelines);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            assertThat(task.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
+            assertThat(task.getQueryContext().getMemoryPool().getReservedRevocableBytes()).isZero();
+            assertThat(rows).satisfiesExactlyInAnyOrder(
+                    row -> assertThat(row.getFields()).containsExactly(11, decimal("10.00", amount), decimal("1.01", amount)),
+                    row -> assertThat(row.getFields()).containsExactly(11, decimal("10.00", amount), null),
+                    row -> assertThat(row.getFields()).containsExactly(12, decimal("11.00", amount), null),
+                    row -> assertThat(row.getFields()).containsExactly(13, decimal("12.00", amount), null),
+                    row -> assertThat(row.getFields()).containsExactly(14, decimal("13.00", amount), decimal("2.03", amount)),
+                    row -> assertThat(row.getFields()).containsExactly(15, decimal("14.00", amount), null),
+                    row -> assertThat(row.getFields()).containsExactly(16, decimal("15.00", amount), null),
+                    row -> assertThat(row.getFields()).containsExactly(17, decimal("16.00", amount), decimal("9.99", amount)));
+        }
+    }
+
+    @Test
+    void testZeroKeyJoinPreflight()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(FIRST), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(ImmutableList.of(FIRST)).setAssignmentsForSymbols(ImmutableList.of(FIRST)));
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var partitioned = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var replicated = gatheringExchange(new PlanNodeId("gather"), LOCAL, new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE));
+        // Without criteria or a filter, an outer join runs as stock's hash join on no keys. A LEFT join replicates
+        // its build to probe rows that each reach one task, a RIGHT or FULL join partitions both inputs on no keys,
+        // and one task holds every row of a single-task fragment.
+        var full = builder.join(FULL, DistributionType.PARTITIONED, probe, partitioned);
+        var values = builder.join(LEFT, DistributionType.REPLICATED, roundRobinExchange(new PlanNodeId("probe"), LOCAL, new ValuesNode(new PlanNodeId("left"), ImmutableList.of(FIRST))), new ValuesNode(new PlanNodeId("right"), ImmutableList.of(SECOND)));
+        for (var supported : ImmutableList.of(
+                fragment(builder.join(LEFT, DistributionType.REPLICATED, probe, replicated), FIXED_HASH_DISTRIBUTION, ImmutableList.of()),
+                fragment(builder.join(RIGHT, DistributionType.PARTITIONED, scan, partitioned), SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID)),
+                fragment(full, FIXED_HASH_DISTRIBUTION, ImmutableList.of()),
+                fragment(values),
+                fragment(builder.join(FULL, DistributionType.PARTITIONED, values.getLeft(), values.getRight())))) {
+            assertThat(prepare(session, supported)).isInstanceOf(Prepared.class);
+        }
+        // Its one builder reads the gathered build
+        assertThat(joinBindings(session, fragment(full, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .containsExactlyEntriesOf(ImmutableMap.of(full.getId(), new JoinBinding(SINGLE, Optional.empty(), Optional.empty())));
+        // A build that is not replicated or reaches every task of an outer join, probe rows that reach every task
+        // or not one, a filter holding a dynamic filter, and dynamic filters decline
+        var random = new Call(PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "random", ImmutableList.of()), ImmutableList.of());
+        var replicatedProbe = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var gatheredProbe = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var filter = or(comparison(GREATER_THAN, FIRST.toSymbolReference(), SECOND.toSymbolReference()), comparison(LESS_THAN, FIRST.toSymbolReference(), new Constant(BIGINT, 0L)));
+        for (var unsupported : ImmutableList.of(
+                builder.join(LEFT, DistributionType.PARTITIONED, probe, partitioned),
+                builder.join(LEFT, DistributionType.REPLICATED, probe, partitioned),
+                builder.join(LEFT, DistributionType.REPLICATED, replicatedProbe, replicated),
+                full.replaceChildren(ImmutableList.of(gatheredProbe, partitioned)),
+                builder.join(LEFT, probe, replicated, and(filter, marker(DYNAMIC_FILTER_SOURCE_ID, FIRST))).withDistributionType(DistributionType.REPLICATED),
+                builder.join(INNER, probe, replicated, ImmutableList.of(), ImmutableList.of(FIRST), ImmutableList.of(SECOND), Optional.of(filter), Optional.of(DistributionType.REPLICATED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND)))) {
+            assertThat(prepare(session, fragment(unsupported, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isEqualTo(new Declined("Unsupported JoinNode at " + unsupported.getId()));
+        }
+        // Any other filter decides each pair of the one bucket, a nondeterministic one too. An INNER join
+        // without criteria always has one, or it would be a cross join.
+        for (var filtered : ImmutableList.of(
+                builder.join(LEFT, probe, replicated, filter).withDistributionType(DistributionType.REPLICATED),
+                builder.join(INNER, probe, replicated, filter).withDistributionType(DistributionType.REPLICATED),
+                builder.join(LEFT, probe, replicated, comparison(LESS_THAN, random, new Constant(DOUBLE, 0.5))).withDistributionType(DistributionType.REPLICATED))) {
+            assertThat(prepare(session, fragment(filtered, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        }
+    }
+
+    @Test
+    void testSortedJoinBindings()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var add = PLANNER_CONTEXT.getMetadata().resolveOperator(getCharVarcharCoercion(session), ADD, ImmutableList.of(BIGINT, BIGINT));
+        var subtract = PLANNER_CONTEXT.getMetadata().resolveOperator(getCharVarcharCoercion(session), SUBTRACT, ImmutableList.of(BIGINT, BIGINT));
+        var decimal = createDecimalType(10, 2);
+        var rowType = RowType.anonymous(ImmutableList.of(BIGINT));
+        var arrayType = new ArrayType(BIGINT);
+
+        record Case(String name, JoinType type, Type sortType, Function<Symbol[], Expression> filter, boolean expectsSort) {}
+
+        List<Case> cases = ImmutableList.of(
+                new Case("inner_lt", INNER, BIGINT, s -> comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("inner_le", INNER, BIGINT, s -> comparison(LESS_THAN_OR_EQUAL, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("inner_gt", INNER, BIGINT, s -> comparison(GREATER_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("inner_ge_computed", INNER, BIGINT, s -> comparison(GREATER_THAN_OR_EQUAL, s[1].toSymbolReference(), new Call(add, ImmutableList.of(s[0].toSymbolReference(), new Constant(BIGINT, 10L)))), true),
+                new Case("inner_between", INNER, BIGINT, s -> and(
+                        comparison(GREATER_THAN_OR_EQUAL, s[1].toSymbolReference(), new Call(subtract, ImmutableList.of(s[0].toSymbolReference(), new Constant(BIGINT, 10L)))),
+                        comparison(LESS_THAN_OR_EQUAL, s[1].toSymbolReference(), new Call(add, ImmutableList.of(s[0].toSymbolReference(), new Constant(BIGINT, 10L))))), true),
+                new Case("varchar_sort", INNER, VARCHAR, s -> comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("decimal_sort", INNER, decimal, s -> comparison(LESS_THAN_OR_EQUAL, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("left_sort", LEFT, BIGINT, s -> comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("right_sort", RIGHT, BIGINT, s -> comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("full_sort", FULL, BIGINT, s -> comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), true),
+                new Case("or_unsorted", INNER, BIGINT, s -> or(comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), comparison(LESS_THAN, s[0].toSymbolReference(), new Constant(BIGINT, 0L))), false),
+                new Case("neq_unsorted", INNER, BIGINT, s -> comparison(NOT_EQUAL, s[1].toSymbolReference(), s[0].toSymbolReference()), false),
+                new Case("build_expr_unsorted", INNER, BIGINT, s -> comparison(LESS_THAN, new Call(add, ImmutableList.of(s[1].toSymbolReference(), new Constant(BIGINT, 1L))), s[0].toSymbolReference()), false),
+                new Case("row_excluded_d3", INNER, rowType, s -> comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), false),
+                new Case("array_excluded_d3", INNER, arrayType, s -> comparison(LESS_THAN, s[1].toSymbolReference(), s[0].toSymbolReference()), false));
+
+        for (Case testCase : cases) {
+            Symbol probeKey = new Symbol(BIGINT, "pk");
+            Symbol buildKey = new Symbol(BIGINT, "bk");
+            Symbol probeVal = new Symbol(testCase.sortType(), "pv");
+            Symbol buildVal = new Symbol(testCase.sortType(), "bv");
+            var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(probeKey, probeVal), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+            var buildRemote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(buildKey, buildVal), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+            var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, buildRemote);
+            var join = builder.join(
+                    testCase.type(),
+                    probe,
+                    build,
+                    ImmutableList.of(new EquiJoinClause(probeKey, buildKey)),
+                    ImmutableList.of(probeKey, probeVal),
+                    ImmutableList.of(buildKey, buildVal),
+                    Optional.of(testCase.filter().apply(new Symbol[] {probeVal, buildVal})),
+                    Optional.of(DistributionType.PARTITIONED),
+                    ImmutableMap.of());
+            PlanFragment planFragment = fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+            assertThat(prepare(session, planFragment)).as(testCase.name()).isInstanceOf(Prepared.class);
+            Optional<Symbol> expectedSort = testCase.expectsSort() ? Optional.of(buildVal) : Optional.empty();
+            assertThat(joinBindings(session, planFragment).get(join.getId()).sortSymbol())
+                    .as(testCase.name())
+                    .isEqualTo(expectedSort);
+        }
+    }
+
+    @Test
+    void testFullJoinOuterPipeline()
+            throws Exception
+    {
+        // A remote probe joins counts grouped on two INTEGER keys over an exchange hashing them, with a
+        // projection above. The one outer driver runs the probe pipeline's projection into its sink.
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var inner = groupedBuildJoin(ImmutableList.of(INTEGER, INTEGER));
+        var join = new JoinNode(
+                inner.getId(),
+                FULL,
+                inner.getLeft(),
+                inner.getRight(),
+                inner.getCriteria(),
+                inner.getLeftOutputSymbols(),
+                inner.getRightOutputSymbols(),
+                false,
+                Optional.empty(),
+                inner.getDistributionType(),
+                inner.isSpillable(),
+                ImmutableMap.of(),
+                Optional.empty());
+        var items = getOnlyElement(join.getRightOutputSymbols());
+        var project = new ProjectNode(new PlanNodeId("reorder"), join, Assignments.builder().putIdentity(items).putIdentity(FIRST).build());
+        var fragment = fragment(project, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment), buffer).pipelines();
+            assertThat(pipelines).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 4, 1, 4);
+            var outer = pipelines.get(2);
+            var probe = pipelines.getLast();
+            assertThat(outer.source().name()).isEqualTo("LookupOuterSource");
+            assertThat(outer.isInputDriver()).isFalse();
+            assertThat(outer.getSourceId()).isEmpty();
+            assertThat(probe.operators()).extracting(OperatorFactory::name).containsExactly("HashJoinOperator", "ProjectOperator");
+            assertThat(getOnlyElement(outer.operators())).isSameAs(probe.operators().getLast());
+            assertThat(outer.sink().name()).isEqualTo(probe.sink().name()).isEqualTo("TaskOutputSink");
+            buffer.destroy();
+        }
+    }
+
+    @Test
+    void testChainedFullJoinsBindMultipleBranches()
+            throws Exception
+    {
+        // Two FULL joins in one pipeline bind two branches and the main pipeline through three
+        // views of the sink. The first branch shares the second join's probe operator and keeps
+        // its probe factory alive after the main pipeline closes.
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var probeVal = new Symbol(BIGINT, "probe_val");
+        var b1Key = new Symbol(BIGINT, "b1_key");
+        var b1Val = new Symbol(BIGINT, "b1_val");
+        var b2Key = new Symbol(BIGINT, "b2_key");
+        var b2Val = new Symbol(BIGINT, "b2_val");
+        var probeSource = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(FIRST, probeVal), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var b1Remote = new RemoteSourceNode(new PlanNodeId("b1"), new PlanFragmentId("b1"), ImmutableList.of(b1Key, b1Val), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var b2Remote = new RemoteSourceNode(new PlanNodeId("b2"), new PlanFragmentId("b2"), ImmutableList.of(b2Key, b2Val), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var b1 = gatheringExchange(new PlanNodeId("b1_gather"), LOCAL, b1Remote);
+        var b2 = gatheringExchange(new PlanNodeId("b2_gather"), LOCAL, b2Remote);
+        var first = builder.join(FULL, DistributionType.PARTITIONED, probeSource, b1, new EquiJoinClause(FIRST, b1Key));
+        var second = builder.join(FULL, DistributionType.PARTITIONED, first, b2, new EquiJoinClause(b1Key, b2Key));
+        var project = new ProjectNode(new PlanNodeId("select"), second, Assignments.builder().putIdentity(probeVal).putIdentity(b1Val).putIdentity(b2Val).build());
+        var fragment = fragment(project, FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment), buffer).pipelines();
+            assertThat(pipelines).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 1, 4, 1, 1, 1, 4);
+            var firstBranch = pipelines.get(4);
+            var secondBranch = pipelines.get(5);
+            var main = pipelines.get(6);
+            assertThat(firstBranch.source().name()).isEqualTo("LookupOuterSource");
+            assertThat(secondBranch.source().name()).isEqualTo("LookupOuterSource");
+            assertThat(main.operators()).extracting(OperatorFactory::name).containsExactly("HashJoinOperator", "HashJoinOperator", "ProjectOperator");
+            assertThat(firstBranch.operators()).containsExactly(main.operators().get(1), main.operators().get(2));
+            assertThat(secondBranch.operators()).containsExactly(main.operators().get(2));
+            assertThat(firstBranch.sink().name()).isEqualTo(secondBranch.sink().name()).isEqualTo(main.sink().name()).isEqualTo("TaskOutputSink");
+
+            // Build both joins, then run and close main before either branch starts.
+            runRemoteInput(task, pipelines.get(0), new Page(createLongsBlock(1, 3), createLongsBlock(10, 30)));
+            assertThat(run(task, pipelines.get(1))).containsExactly(2);
+            runRemoteInput(task, pipelines.get(2), new Page(createLongsBlock(1, 3, 4), createLongsBlock(1000, 3000, 4000)));
+            assertThat(run(task, pipelines.get(3))).containsExactly(3);
+            runRemoteInput(task, main, new Page(createLongsBlock(1, 2), createLongsBlock(100, 200)));
+            // Key 3 from b1 matches b2 on firstBranch, leaving only key 4 unmatched for secondBranch.
+            assertThat(run(task, firstBranch)).containsExactly(1);
+            assertThat(run(task, secondBranch)).containsExactly(1);
+
+            List<List<Long>> rows = new ArrayList<>();
+            for (Page page : pages(buffer)) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    rows.add(Arrays.asList(
+                            (Long) BIGINT.getObjectValue(page.getBlock(0), position),
+                            (Long) BIGINT.getObjectValue(page.getBlock(1), position),
+                            (Long) BIGINT.getObjectValue(page.getBlock(2), position)));
+                }
+            }
+            assertThat(rows).containsExactlyInAnyOrder(
+                    Arrays.asList(100L, 10L, 1000L),
+                    Arrays.asList(200L, null, null),
+                    Arrays.asList(null, 30L, 3000L),
+                    Arrays.asList(null, null, 4000L));
+            assertClosed(task, buffer, pipelines);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPartitionedDynamicFilter(boolean outerDriver)
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var probe = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("child"), ImmutableList.of(SYMBOL), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var rows = new ValuesNode(new PlanNodeId("build"), ImmutableList.of(FIRST, SECOND), ImmutableList.of(row(1, 42L), row(2, 42L)));
+        // A second source of the exchange, a FULL join, holds its columns in the other order
+        var otherFirst = new Symbol(BIGINT, "other_first");
+        var otherSecond = new Symbol(BIGINT, "other_second");
+        var otherProbe = new RemoteSourceNode(new PlanNodeId("other_probe"), new PlanFragmentId("other_probe"), ImmutableList.of(otherSecond), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var otherRows = new RemoteSourceNode(new PlanNodeId("other_rows"), new PlanFragmentId("other_rows"), ImmutableList.of(otherFirst), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var others = builder.join(FULL, DistributionType.PARTITIONED, otherProbe, gatheringExchange(new PlanNodeId("other_gather"), LOCAL, otherRows), new EquiJoinClause(otherSecond, otherFirst));
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, rows, ImmutableList.of(SECOND));
+        var build = new ExchangeNode(hash.getId(), REPARTITION, LOCAL, hash.getPartitioningScheme(), ImmutableList.of(rows, others), ImmutableList.of(rows.getOutputSymbols(), ImmutableList.of(otherFirst, otherSecond)), Optional.empty());
+        var clause = new EquiJoinClause(SYMBOL, SECOND);
+        var join = builder.join(INNER, probe, build, ImmutableList.of(clause), probe.getOutputSymbols(), ImmutableList.of(), Optional.empty(), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join)), buffer);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            var outer = plan.pipelines().get(3);
+            // The FULL join stages its matched row from its probe pipeline, and its unmatched build
+            // row, whose null key the domain allows, from its outer driver
+            runRemoteInput(task, plan.pipelines().getFirst(), new Page(createLongsBlock(45, 46)));
+            assertThat(run(task, plan.pipelines().get(1))).containsExactly(2);
+            runRemoteInput(task, plan.pipelines().get(4), new Page(createLongsBlock(45)));
+            // Each source stages the exchange's columns of its rows, and each finalizer finishes
+            // its partition's filter shard and builds its partition once the last producer closes.
+            // The projected build is empty. The collected key is channel 1 of the exchange's output.
+            assertThat(run(task, plan.pipelines().get(2))).containsExactly(2);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            if (outerDriver) {
+                assertThat(run(task, outer)).containsExactly(1);
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+                assertThat(run(task, plan.pipelines().get(5))).hasSize(4);
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains())
+                        .containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.create(ValueSet.of(BIGINT, 42L, 45L), true)));
+            }
+            else {
+                // Without its outer driver, the FULL join's pipelines close with too few drivers, last,
+                // and abandon the build
+                outer.noMoreDrivers();
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+                plan.pipelines().get(5).noMoreDrivers();
+            }
+            var reader = plan.pipelines().getLast();
+            reader.remoteSplitReceiver().orElseThrow().noMoreSplits();
+            reader.noMoreDrivers();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        var wrong = builder.join(INNER, probe, build, ImmutableList.of(clause), probe.getOutputSymbols(), ImmutableList.of(), Optional.empty(), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST));
+        assertThat(prepare(session, fragment(wrong))).isInstanceOf(Declined.class);
+        var expression = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, SYMBOL.toSymbolReference());
+        var consumer = new FilterNode(new PlanNodeId("consumer"), PLAN_FRAGMENT.getRoot(), expression);
+        for (var sources : ImmutableList.of(ImmutableList.<PlanNode>of(consumer, join), ImmutableList.<PlanNode>of(join, consumer))) {
+            var exchange = partitionedExchange(new PlanNodeId("union"), LOCAL, sources, ImmutableList.of(SYMBOL), ImmutableList.of(SYMBOL));
+            assertThat(prepare(session, PLAN_FRAGMENT.withRoot(exchange))).isEqualTo(new Declined("Unsupported local dynamic filter"));
+        }
+    }
+
+    @Test
+    void testChainedJoinDynamicFilters()
+    {
+        // No scan in the chain consumes either filter
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var probe = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("child"), ImmutableList.of(SYMBOL), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var lowerFirst = new Symbol(BIGINT, "lower_first");
+        var lowerKey = new Symbol(BIGINT, "lower_key");
+        var lowerRows = new ValuesNode(new PlanNodeId("lower_rows"), ImmutableList.of(lowerFirst, lowerKey), ImmutableList.of(
+                new Row(ImmutableList.of(new Constant(BIGINT, 1L), new Constant(BIGINT, 7L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 2L), new Constant(BIGINT, 42L)))));
+        var lowerId = new DynamicFilterId("lower");
+        var lower = builder.join(
+                INNER,
+                probe,
+                partitionedExchange(new PlanNodeId("lower_hash"), LOCAL, lowerRows, ImmutableList.of(lowerKey)),
+                ImmutableList.of(new EquiJoinClause(SYMBOL, lowerKey)),
+                ImmutableList.of(SYMBOL),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(lowerId, lowerKey));
+        var upperRows = new ValuesNode(new PlanNodeId("upper_rows"), ImmutableList.of(FIRST, SECOND), ImmutableList.of(row(1, 42L), row(2, 45L)));
+        var upperBuild = partitionedExchange(new PlanNodeId("upper_hash"), LOCAL, upperRows, ImmutableList.of(SECOND));
+        var projected = new ProjectNode(new PlanNodeId("project"), lower, Assignments.identity(ImmutableList.of(SYMBOL)));
+        var upper = builder.join(
+                INNER,
+                projected,
+                upperBuild,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)),
+                ImmutableList.of(SYMBOL),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+
+        // The upper join probes the lower one, so no scan in this task waits for either build,
+        // and both publish their domains only to the coordinator
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(upper)), buffer);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            var pipelines = plan.pipelines();
+            assertThat(pipelines).hasSize(5);
+            for (var pipeline : pipelines.subList(0, 4)) {
+                assertThat(run(task, pipeline)).isNotEmpty();
+            }
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyInAnyOrderEntriesOf(ImmutableMap.of(
+                    lowerId, Domain.multipleValues(BIGINT, ImmutableList.of(7L, 42L)),
+                    DYNAMIC_FILTER_SOURCE_ID, Domain.multipleValues(BIGINT, ImmutableList.of(42L, 45L))));
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).isEmpty();
+            var reader = pipelines.getLast();
+            reader.remoteSplitReceiver().orElseThrow().noMoreSplits();
+            reader.noMoreDrivers();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        // A chain over a scan declines, even when the scan consumes none of its filters
+        var declined = new Declined("Unsupported partitioned dynamic filter at " + upper.getId());
+        var scanned = ((JoinNode) lower.replaceChildren(ImmutableList.of(PLAN_FRAGMENT.getRoot(), lower.getRight()))).withoutDynamicFilters();
+        assertThat(prepare(session, PLAN_FRAGMENT.withRoot(upper.replaceChildren(ImmutableList.of(scanned, upperBuild))))).isEqualTo(declined);
+        // and when the scan consumes the filter of the upper join
+        var consumer = new FilterNode(new PlanNodeId("consumer"), PLAN_FRAGMENT.getRoot(), marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL));
+        var consumed = ((JoinNode) lower.replaceChildren(ImmutableList.of(consumer, lower.getRight()))).withoutDynamicFilters();
+        assertThat(prepare(session, PLAN_FRAGMENT.withRoot(upper.replaceChildren(ImmutableList.of(consumed, upperBuild))))).isEqualTo(declined);
+    }
+
+    private static ExchangeNode remoteHashBuild()
+    {
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("build"), ImmutableList.of(FIRST, SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        return partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(SECOND));
+    }
+
+    private static JoinNode groupedProbeJoin(Session session)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var build = remoteHashBuild();
+        var marker = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, SYMBOL.toSymbolReference());
+        var filter = new FilterNode(new PlanNodeId("probe"), PLAN_FRAGMENT.getRoot(), marker);
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of());
+        var partial = new AggregationNode(
+                new PlanNodeId("partial"),
+                filter,
+                ImmutableMap.of(new Symbol(BIGINT, "count"), aggregate(count)),
+                singleGroupingSet(ImmutableList.of(SYMBOL)),
+                ImmutableList.of(),
+                Step.PARTIAL,
+                Optional.empty());
+        return builder.join(INNER, partial, build, ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)), partial.getOutputSymbols(), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.PARTITIONED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+    }
+
+    @Test
+    void testSingleAggregationRequiresSplitOwnership()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var date = new Symbol(DATE, "date");
+        var price = new Symbol(createDecimalType(25, 4), "price");
+        var columns = ImmutableList.of(SYMBOL, price, date);
+        var scan = builder.tableScan(table -> table.setNodeId(TABLE_SCAN_NODE_ID).setSymbols(columns).setAssignmentsForSymbols(columns).setUseConnectorNodePartitioning(Optional.of(true)));
+        var cutoff = new Constant(DATE, 9000L);
+        var after = comparison(LESS_THAN, cutoff, date.toSymbolReference());
+        var local = marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL);
+        var filter = new FilterNode(new PlanNodeId("filter"), scan, and(after, local));
+        var probe = new ProjectNode(new PlanNodeId("probe"), filter, Assignments.identity(SYMBOL, price));
+        var build = remoteHashBuild();
+        var join = builder.join(
+                INNER,
+                probe,
+                build,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)),
+                probe.getOutputSymbols(),
+                ImmutableList.of(FIRST),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        var project = new ProjectNode(new PlanNodeId("project"), join, Assignments.identity(price, SYMBOL, FIRST));
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "sum", ImmutableList.of(price.type()));
+        var total = new Symbol(sum.signature().getReturnType(), "total");
+        var single = new AggregationNode(
+                new PlanNodeId("single"),
+                project,
+                ImmutableMap.of(total, aggregate(sum, price)),
+                singleGroupingSet(ImmutableList.of(SYMBOL, FIRST)),
+                ImmutableList.of(),
+                Step.SINGLE,
+                Optional.empty());
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var sources = ImmutableList.of(TABLE_SCAN_NODE_ID);
+        var fragment = fragment(single, fixed, sources);
+        assertThat(prepare(TEST_SESSION, fragment)).isInstanceOf(Prepared.class);
+
+        var remapped = Assignments.builder().put(SYMBOL, FIRST.toSymbolReference()).putIdentity(FIRST).putIdentity(price).build();
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "count", ImmutableList.of());
+        var countSingle = AggregationNode.builderFrom(single).setAggregations(ImmutableMap.of(new Symbol(BIGINT, "count"), aggregate(count))).build();
+        assertThat(prepare(TEST_SESSION, fragment(countSingle, fixed, sources))).isInstanceOf(Prepared.class);
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(TEST_SESSION, fragment(countSingle, fixed, sources), countSingle)).isFalse();
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(TEST_SESSION, fragment, single)).isTrue();
+        var streamable = AggregationNode.builderFrom(single).setPreGroupedSymbols(single.getGroupingKeys()).build();
+        assertThat(prepare(TEST_SESSION, fragment(streamable, fixed, sources))).isInstanceOf(Prepared.class);
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(TEST_SESSION, fragment(streamable, fixed, sources), streamable)).isFalse();
+        for (var unsupported : ImmutableList.of(
+                AggregationNode.builderFrom(single).setGroupingSets(globalAggregation()).build(),
+                AggregationNode.builderFrom(single).setGroupingSets(singleGroupingSet(ImmutableList.of(FIRST))).build(),
+                single.replaceChildren(ImmutableList.of(new ProjectNode(project.getId(), join, remapped))),
+                single.replaceChildren(ImmutableList.of(project.replaceChildren(ImmutableList.of(join.withoutDynamicFilters())))),
+                single.replaceChildren(ImmutableList.of(roundRobinExchange(new PlanNodeId("shuffle"), LOCAL, project))))) {
+            assertThat(prepare(TEST_SESSION, fragment(unsupported, fixed, sources))).isInstanceOf(Declined.class);
+        }
+        assertThat(prepare(Session.builder(TEST_SESSION).setSystemProperty(SPILL_ENABLED, "true").build(), fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(TEST_SESSION).setSystemProperty(RETRY_POLICY, "TASK").build(), fragment)).isInstanceOf(Prepared.class);
+
+        var unsupportedProbe = new Declined("Unsupported split aggregation probe at " + join.getId());
+        var unsupportedBuild = new Declined("Unsupported partitioned dynamic filter build at " + join.getId());
+        var unsupportedConsumer = new Declined("Unsupported partitioned dynamic filter consumer at " + join.getId());
+        var remote = (RemoteSourceNode) getOnlyElement(build.getSources());
+        var cycle = new RemoteSourceNode(remote.getId(), fragment.getId(), remote.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var broadcast = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var cast = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), DYNAMIC_FILTER_SOURCE_ID, BIGINT, new Cast(SYMBOL.toSymbolReference(), BIGINT));
+        var changedKey = new ProjectNode(probe.getId(), filter, Assignments.of(SYMBOL, new Constant(BIGINT, 1L), price, price.toSymbolReference()));
+        var unpartitioned = filter.replaceChildren(ImmutableList.of(scan.withUseConnectorNodePartitioning(false)));
+        var probeExchange = roundRobinExchange(new PlanNodeId("probe_exchange"), LOCAL, probe);
+        Function<PlanNode, PlanFragment> withJoin = candidate -> fragment(single.replaceChildren(ImmutableList.of(project.replaceChildren(ImmutableList.of(candidate)))), fixed, sources);
+        for (var candidate : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(changedKey, build)),
+                join.replaceChildren(ImmutableList.of(probe.replaceChildren(ImmutableList.of(unpartitioned)), build)),
+                join.replaceChildren(ImmutableList.of(probeExchange, build)))) {
+            assertThat(prepare(TEST_SESSION, withJoin.apply(candidate))).isEqualTo(unsupportedProbe);
+        }
+        for (var candidate : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(probe, partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(FIRST)))),
+                join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(cycle)))),
+                join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(broadcast)))))) {
+            assertThat(prepare(TEST_SESSION, withJoin.apply(candidate))).isEqualTo(unsupportedBuild);
+        }
+        // Gathered builds and general colocated filter predicates route through colocatedProbe.
+        assertThat(prepare(TEST_SESSION, withJoin.apply(join.replaceChildren(ImmutableList.of(probe, gatheringExchange(build.getId(), LOCAL, remote)))))).isInstanceOf(Prepared.class);
+        for (var predicate : ImmutableList.of(local, and(after, cast), and(after, local, marker(new DynamicFilterId("other"), SYMBOL)), and(local, comparison(LESS_THAN, date.toSymbolReference(), cutoff)))) {
+            assertThat(prepare(TEST_SESSION, withJoin.apply(join.replaceChildren(ImmutableList.of(probe.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate))), build))))).isInstanceOf(Prepared.class);
+        }
+        for (var predicate : ImmutableList.of(after, and(after, local, local))) {
+            assertThat(prepare(TEST_SESSION, withJoin.apply(join.replaceChildren(ImmutableList.of(probe.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate))), build))))).isEqualTo(unsupportedConsumer);
+        }
+        // A colocated leaf-scan gathered build feeds streaming split aggregations when listed before the probe scan.
+        var buildScanId = new PlanNodeId("build_scan");
+        var buildScan = builder.tableScan(table -> table.setNodeId(buildScanId).setSymbols(ImmutableList.of(FIRST, SECOND)).setAssignmentsForSymbols(ImmutableList.of(FIRST, SECOND)).setUseConnectorNodePartitioning(Optional.of(true)));
+        var leafStreaming = streamable.replaceChildren(ImmutableList.of(project.replaceChildren(ImmutableList.of(join.replaceChildren(ImmutableList.of(probe, gatheringExchange(build.getId(), LOCAL, buildScan)))))));
+        assertThat(prepare(TEST_SESSION, fragment(leafStreaming, fixed, ImmutableList.of(buildScanId, TABLE_SCAN_NODE_ID)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(leafStreaming, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID, buildScanId)))).isEqualTo(new Declined("Unsupported partitioned dynamic filter source order at " + join.getId()));
+        assertThat(prepare(TEST_SESSION, fragment(single, SINGLE_DISTRIBUTION, sources))).isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+        assertThat(prepare(TEST_SESSION, fragment(single, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID, new PlanNodeId("extra"))))).isEqualTo(new Declined("Missing split sources: [extra]"));
+        var incompatible = new Declined("Incompatible stream requirement above split aggregation single");
+        var order = new OrderingScheme(ImmutableList.of(SYMBOL), ImmutableMap.of(SYMBOL, ASC_NULLS_LAST));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(new LimitNode(new PlanNodeId("limit"), single, 1, false)))).isEqualTo(incompatible);
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(mergingExchange(new PlanNodeId("merge"), LOCAL, single, order)))).isEqualTo(incompatible);
+    }
+
+    @Test
+    void testSingleAggregationOverDirectJoinProbe()
+            throws Exception
+    {
+        Session session = TEST_SESSION;
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var quantityType = createDecimalType(12, 2);
+        var quantity = new Symbol(quantityType, "quantity");
+        var columns = ImmutableList.of(SYMBOL, quantity);
+        var scan = builder.tableScan(table -> table
+                .setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(TABLE_SCAN_NODE_ID)
+                .setSymbols(columns)
+                .setAssignmentsForSymbols(columns)
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var local = marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL);
+        var filter = new FilterNode(new PlanNodeId("filter"), scan, local);
+        var build = remoteHashBuild();
+        var join = builder.join(
+                INNER,
+                filter,
+                build,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)),
+                columns,
+                ImmutableList.of(FIRST),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(quantityType));
+        var total = new Symbol(sum.signature().getReturnType(), "total");
+        var single = new AggregationNode(
+                new PlanNodeId("single"),
+                join,
+                ImmutableMap.of(total, aggregate(sum, quantity)),
+                singleGroupingSet(ImmutableList.of(SYMBOL, FIRST)),
+                ImmutableList.of(),
+                Step.SINGLE,
+                Optional.empty());
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var sources = ImmutableList.of(TABLE_SCAN_NODE_ID);
+        var fragment = fragment(single, fixed, sources);
+        assertThat(prepare(session, fragment)).isInstanceOf(Prepared.class);
+        // Optional identity projection above the join also composes with the direct probe.
+        var project = new ProjectNode(new PlanNodeId("project"), join, Assignments.identity(SYMBOL, FIRST, quantity));
+        assertThat(prepare(session, fragment(single.replaceChildren(ImmutableList.of(project)), fixed, sources))).isInstanceOf(Prepared.class);
+
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of());
+        var leftJoin = builder.join(
+                LEFT,
+                filter,
+                build,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)),
+                columns,
+                ImmutableList.of(FIRST),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+        var countSingle = AggregationNode.builderFrom(single).setAggregations(ImmutableMap.of(new Symbol(BIGINT, "count"), aggregate(count))).build();
+        assertThat(prepare(session, fragment(countSingle, fixed, sources))).isInstanceOf(Prepared.class);
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(countSingle, fixed, sources), countSingle)).isFalse();
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment, single)).isTrue();
+        var streamable = AggregationNode.builderFrom(single).setPreGroupedSymbols(single.getGroupingKeys()).build();
+        assertThat(prepare(session, fragment(streamable, fixed, sources))).isInstanceOf(Prepared.class);
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(streamable, fixed, sources), streamable)).isFalse();
+        for (var unsupported : ImmutableList.of(
+                AggregationNode.builderFrom(single).setGroupingSets(globalAggregation()).build(),
+                AggregationNode.builderFrom(single).setGroupingSets(singleGroupingSet(ImmutableList.of(FIRST))).build(),
+                single.replaceChildren(ImmutableList.of(join.withoutDynamicFilters())),
+                single.replaceChildren(ImmutableList.of(leftJoin)))) {
+            assertThat(prepare(session, fragment(unsupported, fixed, sources))).isInstanceOf(Declined.class);
+        }
+        assertThat(prepare(Session.builder(session).setSystemProperty(SPILL_ENABLED, "true").build(), fragment)).isInstanceOf(Prepared.class);
+
+        var unsupportedProbe = new Declined("Unsupported split aggregation probe at " + join.getId());
+        var unsupportedBuild = new Declined("Unsupported partitioned dynamic filter build at " + join.getId());
+        var unsupportedConsumer = new Declined("Unsupported partitioned dynamic filter consumer at " + join.getId());
+        var remote = (RemoteSourceNode) getOnlyElement(build.getSources());
+        var cycle = new RemoteSourceNode(remote.getId(), fragment.getId(), remote.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var broadcast = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var cast = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, new Cast(SYMBOL.toSymbolReference(), BIGINT));
+        var unpartitioned = filter.replaceChildren(ImmutableList.of(scan.withUseConnectorNodePartitioning(false)));
+        Function<PlanNode, PlanFragment> withJoin = candidate -> fragment(single.replaceChildren(ImmutableList.of(candidate)), fixed, sources);
+        assertThat(prepare(session, withJoin.apply(join.replaceChildren(ImmutableList.of(unpartitioned, build))))).isEqualTo(unsupportedProbe);
+        for (var candidate : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(filter, partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(FIRST)))),
+                join.replaceChildren(ImmutableList.of(filter, build.replaceChildren(ImmutableList.of(cycle)))),
+                join.replaceChildren(ImmutableList.of(filter, build.replaceChildren(ImmutableList.of(broadcast)))))) {
+            assertThat(prepare(session, withJoin.apply(candidate))).isEqualTo(unsupportedBuild);
+        }
+        assertThat(prepare(session, withJoin.apply(join.replaceChildren(ImmutableList.of(filter, gatheringExchange(build.getId(), LOCAL, remote)))))).isInstanceOf(Prepared.class);
+        for (var predicate : ImmutableList.of(and(local, new IsNull(quantity.toSymbolReference())), cast, and(local, marker(new DynamicFilterId("other"), SYMBOL)))) {
+            assertThat(prepare(session, withJoin.apply(join.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate), build))))).isInstanceOf(Prepared.class);
+        }
+        assertThat(prepare(session, withJoin.apply(join.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, and(local, local)), build))))).isEqualTo(unsupportedConsumer);
+        assertThat(prepare(session, fragment(single, SINGLE_DISTRIBUTION, sources))).isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+        assertThat(prepare(session, fragment(single, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID, new PlanNodeId("extra"))))).isEqualTo(new Declined("Missing split sources: [extra]"));
+
+        var incompatible = new Declined("Incompatible stream requirement above split aggregation single");
+        var order = new OrderingScheme(ImmutableList.of(SYMBOL), ImmutableMap.of(SYMBOL, ASC_NULLS_LAST));
+        assertThat(prepare(session, fragment.withRoot(new LimitNode(new PlanNodeId("limit"), single, 1, false)))).isEqualTo(incompatible);
+        assertThat(prepare(session, fragment.withRoot(mergingExchange(new PlanNodeId("merge"), LOCAL, single, order)))).isEqualTo(incompatible);
+
+        // Execute across two splits with disjoint connector-partitioned keys; each split completes its own groups.
+        var splitPages = ImmutableList.of(
+                new Page(createLongsBlock(1, 1, 99), createShortDecimalsBlock("10.25", "20.50", "100.00")),
+                new Page(createLongsBlock(3, 3), createShortDecimalsBlock("5.00", "7.25")));
+        var domain = Domain.multipleValues(BIGINT, ImmutableList.of(1L, 3L));
+        var splitIndex = new AtomicInteger();
+        var planner = pageSourcePlanner((cols, dynamicFilter, memory) -> {
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(cols.getFirst(), domain)));
+            return new FixedPageSource(ImmutableList.of(splitPages.get(splitIndex.getAndIncrement())), memory);
+        });
+        var runSession = Session.builder(session).setSystemProperty(TASK_CONCURRENCY, "2").build();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, runSession, state);
+            var buffer = outputBuffer(task);
+            var plan = planner.bind(task, prepared(task, fragment), buffer);
+            var input = plan.pipelines().getFirst();
+            var buildPipeline = plan.pipelines().get(1);
+            var probePipeline = plan.pipelines().getLast();
+            assertThat(probePipeline.source().name()).isEqualTo("TableScanBatchSource");
+            assertThat(probePipeline.operators()).extracting(OperatorFactory::name)
+                    .containsSubsequence("HashJoinOperator", "HashAggregationOperator");
+
+            runRemoteInput(task, input, new Page(createLongsBlock(100, 200), createLongsBlock(1, 3)));
+            var builders = task.addPipelineContext(buildPipeline.getPipelineId(), false, false, false);
+            for (int i = 0; i < 2; i++) {
+                var driver = builders.addDriverContext();
+                Driver.run(driver, new TestingControl(), buildPipeline.source(), buildPipeline.operators(), buildPipeline.sink(), Optional.empty(), () -> {});
+                driver.finished();
+            }
+            buildPipeline.noMoreDrivers();
+
+            var probes = task.addPipelineContext(probePipeline.getPipelineId(), true, true, true);
+            for (int i = 0; i < splitPages.size(); i++) {
+                var driver = probes.addDriverContext(i + 1);
+                Driver.run(driver, new TestingControl(), probePipeline.source(), probePipeline.operators(), probePipeline.sink(), Optional.of(SPLIT.split()), () -> {});
+                driver.finished();
+            }
+            probePipeline.noMoreDrivers();
+            assertThat(splitIndex).hasValue(2);
+            var totalType = createDecimalType(38, 2);
+            var rows = toMaterializedResult(ImmutableList.of(BIGINT, BIGINT, totalType), pages(buffer)).getMaterializedRows();
+            assertThat(rows.stream().map(row -> row.getFields()).toList()).containsExactlyInAnyOrder(
+                    ImmutableList.of(1L, 100L, decimal("30.75", totalType)),
+                    ImmutableList.of(3L, 200L, decimal("12.25", totalType)));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testColocatedAggregatedBuildDynamicFilter()
+            throws Exception
+    {
+        Session session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var buildScanId = new PlanNodeId("build_scan");
+        var probeScanId = TABLE_SCAN_NODE_ID;
+        var buildKey = new Symbol(BIGINT, "build_key");
+        var quantityType = createDecimalType(12, 2);
+        var quantity = new Symbol(quantityType, "quantity");
+        var partialState = new Symbol(VARBINARY, "partial_sum");
+        var totalType = createDecimalType(38, 2);
+        var totalSum = new Symbol(totalType, "total_sum");
+        var custKey = new Symbol(BIGINT, "cust_key");
+
+        var buildColumns = ImmutableList.of(buildKey, quantity);
+        var buildScan = builder.tableScan(table -> table
+                .setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(buildScanId)
+                .setSymbols(buildColumns)
+                .setAssignmentsForSymbols(buildColumns)
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(quantityType));
+        var partial = new AggregationNode(
+                new PlanNodeId("partial"),
+                buildScan,
+                ImmutableMap.of(partialState, aggregate(sum, quantity)),
+                singleGroupingSet(ImmutableList.of(buildKey)),
+                ImmutableList.of(),
+                Step.PARTIAL,
+                Optional.empty());
+        var localHash = partitionedExchange(new PlanNodeId("local_hash"), LOCAL, partial, ImmutableList.of(buildKey));
+        var finalAgg = new AggregationNode(
+                new PlanNodeId("final"),
+                localHash,
+                ImmutableMap.of(totalSum, aggregate(sum, partialState)),
+                singleGroupingSet(ImmutableList.of(buildKey)),
+                ImmutableList.of(),
+                Step.FINAL,
+                Optional.empty());
+        var having = new FilterNode(new PlanNodeId("having"), finalAgg, comparison(GREATER_THAN, totalSum.toSymbolReference(), new Constant(totalType, Int128.valueOf(30000L))));
+        var buildProject = new ProjectNode(new PlanNodeId("build_project"), having, Assignments.identity(buildKey));
+
+        var probeColumns = ImmutableList.of(SYMBOL, custKey);
+        var probeScan = builder.tableScan(table -> table
+                .setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(probeScanId)
+                .setSymbols(probeColumns)
+                .setAssignmentsForSymbols(probeColumns)
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var coordFilter = marker(new DynamicFilterId("coord_cust"), custKey);
+        var localFilter = marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL);
+        var probeFilter = new FilterNode(new PlanNodeId("probe_filter"), probeScan, and(coordFilter, localFilter));
+
+        var join = builder.join(
+                INNER,
+                probeFilter,
+                buildProject,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey)),
+                probeColumns,
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var orderedSources = ImmutableList.of(buildScanId, probeScanId);
+        var fragment = fragment(join, fixed, orderedSources);
+        assertThat(prepare(session, fragment)).isInstanceOf(Prepared.class);
+        assertThat(joinBindings(session, fragment)).containsExactlyEntriesOf(ImmutableMap.of(
+                join.getId(), new JoinBinding(FIXED, Optional.of(new JoinDynamicFilters(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey), ImmutableSet.of(probeScanId), false)), Optional.empty())));
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment), buffer);
+            assertThat(plan.pipelines()).hasSize(3);
+            assertThat(plan.pipelines().get(0).getSourceId()).contains(buildScanId);
+            assertThat(plan.pipelines().get(0).getDriverInstances()).isEmpty();
+            assertThat(plan.pipelines().get(1).getSourceId()).isEmpty();
+            assertThat(plan.pipelines().get(1).getDriverInstances()).hasValue(4);
+            assertThat(plan.pipelines().get(2).getSourceId()).contains(probeScanId);
+            assertThat(plan.pipelines().get(2).getDriverInstances()).isEmpty();
+            buffer.destroy();
+        }
+
+        var declined = new Declined("Unsupported partitioned dynamic filter build at " + join.getId());
+        var notColocated = new Declined("Unsupported partitioned dynamic filter at " + join.getId());
+        var singleStreamBuild = new Declined("Single stream required above exchange " + localHash.getId());
+        // Liveness requires the build scan before the probe scan in partitionedSources
+        assertThat(prepare(session, fragment(join, fixed, ImmutableList.of(probeScanId, buildScanId)))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(join, SINGLE_DISTRIBUTION, orderedSources))).isEqualTo(notColocated);
+        assertThat(prepare(session, fragment(join, SOURCE_DISTRIBUTION, orderedSources))).isEqualTo(notColocated);
+        // A non-leaf fragment (carrying any remote source) declines even when the join shape matches.
+        var outerKey = new Symbol(BIGINT, "outer_key");
+        var outerBuild = gatheringExchange(
+                new PlanNodeId("outer_gather"),
+                LOCAL,
+                new RemoteSourceNode(new PlanNodeId("outer_remote"), new PlanFragmentId("outer_stage"), ImmutableList.of(outerKey), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        var nonLeafJoin = builder.join(INNER, DistributionType.PARTITIONED, join, outerBuild, new EquiJoinClause(SYMBOL, outerKey));
+        assertThat(prepare(session, fragment(nonLeafJoin, fixed, orderedSources))).isEqualTo(declined);
+
+        // A repartitioned remote probe brings the rows of this task's buckets and waits for no build, so each reader
+        // builds its partition and the filter is collected for the coordinator only
+        var remoteProbe = new RemoteSourceNode(new PlanNodeId("remote_probe"), new PlanFragmentId("probe_stage"), ImmutableList.of(SYMBOL), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remoteProbeJoin = builder.join(
+                INNER,
+                remoteProbe,
+                buildProject,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey)),
+                ImmutableList.of(SYMBOL),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        var remoteProbeFragment = fragment(remoteProbeJoin, fixed, ImmutableList.of(buildScanId));
+        assertThat(prepare(session, remoteProbeFragment)).isInstanceOf(Prepared.class);
+        assertThat(joinBindings(session, remoteProbeFragment)).containsExactlyEntriesOf(ImmutableMap.of(
+                remoteProbeJoin.getId(), new JoinBinding(FIXED, Optional.of(new JoinDynamicFilters(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey), ImmutableSet.of(), false)), Optional.empty())));
+        // A scan-free join as probe must not get FIXED build streams
+        var valuesKey = new Symbol(BIGINT, "values_key");
+        var scanFreeJoin = builder.join(
+                INNER,
+                DistributionType.PARTITIONED,
+                new ValuesNode(new PlanNodeId("values_probe"), ImmutableList.of(SYMBOL), ImmutableList.of(new Row(ImmutableList.of(new Constant(BIGINT, 1L))))),
+                new ValuesNode(new PlanNodeId("values_build"), ImmutableList.of(valuesKey), ImmutableList.of(new Row(ImmutableList.of(new Constant(BIGINT, 1L))))),
+                new EquiJoinClause(SYMBOL, valuesKey));
+        var scanFreeProbeJoin = builder.join(
+                INNER,
+                scanFreeJoin,
+                buildProject,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey)),
+                ImmutableList.of(SYMBOL),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        assertThat(prepare(session, fragment(scanFreeProbeJoin, fixed, ImmutableList.of(buildScanId)))).isEqualTo(singleStreamBuild);
+
+        // LEFT join, two dynamic filters, join filter, and non-BIGINT key all decline on this build shape.
+        var leftWithDf = builder.join(
+                LEFT,
+                probeFilter,
+                buildProject,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey)),
+                probeColumns,
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        assertThat(prepare(session, fragment(leftWithDf, fixed, orderedSources)))
+                .isEqualTo(new Declined("Unsupported JoinNode at " + leftWithDf.getId()));
+        var leftWithoutDf = builder.join(
+                LEFT,
+                probeScan,
+                buildProject,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey)),
+                probeColumns,
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of());
+        assertThat(prepare(session, fragment(leftWithoutDf, fixed, orderedSources))).isEqualTo(singleStreamBuild);
+        var twoDfBuild = new ProjectNode(buildProject.getId(), having, Assignments.identity(buildKey, totalSum));
+        var twoDfJoin = builder.join(
+                INNER,
+                probeFilter,
+                twoDfBuild,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey)),
+                probeColumns,
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey, new DynamicFilterId("second_df"), totalSum));
+        assertThat(prepare(session, fragment(twoDfJoin, fixed, orderedSources)))
+                .isEqualTo(new Declined("Unsupported JoinNode at " + twoDfJoin.getId()));
+        var filteredJoin = builder.join(
+                INNER,
+                probeFilter,
+                buildProject,
+                ImmutableList.of(new EquiJoinClause(SYMBOL, buildKey)),
+                probeColumns,
+                ImmutableList.of(),
+                Optional.of(comparison(GREATER_THAN, custKey.toSymbolReference(), buildKey.toSymbolReference())),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        assertThat(prepare(session, fragment(filteredJoin, fixed, orderedSources)))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter build at " + filteredJoin.getId()));
+
+        var intBuildKey = new Symbol(INTEGER, "int_build_key");
+        var intProbeKey = new Symbol(INTEGER, "int_probe_key");
+        var intBuildScan = builder.tableScan(table -> table
+                .setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(buildScanId)
+                .setSymbols(ImmutableList.of(intBuildKey, quantity))
+                .setAssignmentsForSymbols(ImmutableList.of(intBuildKey, quantity))
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var intPartial = new AggregationNode(
+                new PlanNodeId("int_partial"),
+                intBuildScan,
+                ImmutableMap.of(partialState, aggregate(sum, quantity)),
+                singleGroupingSet(ImmutableList.of(intBuildKey)),
+                ImmutableList.of(),
+                Step.PARTIAL,
+                Optional.empty());
+        var intLocalHash = partitionedExchange(new PlanNodeId("int_local_hash"), LOCAL, intPartial, ImmutableList.of(intBuildKey));
+        var intFinalAgg = new AggregationNode(
+                new PlanNodeId("int_final"),
+                intLocalHash,
+                ImmutableMap.of(totalSum, aggregate(sum, partialState)),
+                singleGroupingSet(ImmutableList.of(intBuildKey)),
+                ImmutableList.of(),
+                Step.FINAL,
+                Optional.empty());
+        var intHaving = new FilterNode(new PlanNodeId("int_having"), intFinalAgg, comparison(GREATER_THAN, totalSum.toSymbolReference(), new Constant(totalType, Int128.valueOf(30000L))));
+        var intBuildProject = new ProjectNode(new PlanNodeId("int_build_project"), intHaving, Assignments.identity(intBuildKey));
+        var intProbeScan = builder.tableScan(table -> table
+                .setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(probeScanId)
+                .setSymbols(ImmutableList.of(intProbeKey))
+                .setAssignmentsForSymbols(ImmutableList.of(intProbeKey))
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var intProbeFilter = new FilterNode(new PlanNodeId("int_probe_filter"), intProbeScan, marker(DYNAMIC_FILTER_SOURCE_ID, intProbeKey));
+        var intJoin = builder.join(
+                INNER,
+                intProbeFilter,
+                intBuildProject,
+                ImmutableList.of(new EquiJoinClause(intProbeKey, intBuildKey)),
+                ImmutableList.of(intProbeKey),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, intBuildKey));
+        assertThat(prepare(session, fragment(intJoin, fixed, orderedSources)))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter build at " + intJoin.getId()));
+
+        var random = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "random", ImmutableList.of());
+        var nonDeterministicHaving = new FilterNode(having.getId(), finalAgg, comparison(GREATER_THAN, new Call(random, ImmutableList.of()), new Constant(DOUBLE, 0.5)));
+        var dfHaving = new FilterNode(having.getId(), finalAgg, marker(new DynamicFilterId("bad_build_df"), buildKey));
+        var buildWithDf = new FilterNode(new PlanNodeId("build_df"), buildScan, marker(new DynamicFilterId("build_scan_df"), buildKey));
+        var unpartitionedBuild = partial.replaceChildren(ImmutableList.of(buildScan.withUseConnectorNodePartitioning(false)));
+        var unpartitionedProbe = probeFilter.replaceChildren(ImmutableList.of(probeScan.withUseConnectorNodePartitioning(false)));
+        var staticProbe = new FilterNode(probeFilter.getId(), probeScan, and(localFilter, new IsNull(custKey.toSymbolReference())));
+
+        for (var unsupported : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(probeFilter, buildProject.replaceChildren(ImmutableList.of(nonDeterministicHaving)))),
+                join.replaceChildren(ImmutableList.of(probeFilter, buildProject.replaceChildren(ImmutableList.of(dfHaving)))),
+                join.replaceChildren(ImmutableList.of(probeFilter, buildProject.replaceChildren(ImmutableList.of(having.replaceChildren(ImmutableList.of(
+                        finalAgg.replaceChildren(ImmutableList.of(localHash.replaceChildren(ImmutableList.of(partial.replaceChildren(ImmutableList.of(buildWithDf)))))))))))),
+                join.replaceChildren(ImmutableList.of(probeFilter, buildProject.replaceChildren(ImmutableList.of(having.replaceChildren(ImmutableList.of(
+                        finalAgg.replaceChildren(ImmutableList.of(localHash.replaceChildren(ImmutableList.of(unpartitionedBuild)))))))))),
+                join.replaceChildren(ImmutableList.of(probeFilter, buildProject.replaceChildren(ImmutableList.of(having.replaceChildren(ImmutableList.of(
+                        finalAgg.replaceChildren(ImmutableList.of(gatheringExchange(localHash.getId(), LOCAL, partial))))))))),
+                join.replaceChildren(ImmutableList.of(probeFilter, buildProject.replaceChildren(ImmutableList.of(having.replaceChildren(ImmutableList.of(
+                        finalAgg.replaceChildren(ImmutableList.of(roundRobinExchange(localHash.getId(), LOCAL, partial))))))))),
+                join.replaceChildren(ImmutableList.of(unpartitionedProbe, buildProject)))) {
+            assertThat(prepare(session, fragment(unsupported, fixed, orderedSources))).isEqualTo(declined);
+        }
+        // A static filter runs in the probe scan's driver
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(staticProbe, buildProject)), fixed, orderedSources))).isInstanceOf(Prepared.class);
+    }
+
+    @Test
+    void testGroupedProbeRequiresIndependentBuild()
+    {
+        var join = groupedProbeJoin(TEST_SESSION);
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var fragment = fragment(join, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        var partial = (AggregationNode) join.getLeft();
+        var build = (ExchangeNode) join.getRight();
+        var remote = (RemoteSourceNode) getOnlyElement(build.getSources());
+        var declined = new Declined("Unsupported partitioned dynamic filter build at " + join.getId());
+        // Past this route, the colocated rule takes the join, and declines a probe whose scan its
+        // connector does not partition
+        var unpartitioned = new Declined("Unsupported partitioned dynamic filter probe at " + join.getId());
+        assertThat(prepare(TEST_SESSION, fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(join, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID, new PlanNodeId("other"))))).isEqualTo(unpartitioned);
+        assertThat(prepare(TEST_SESSION, fragment(join, SINGLE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+        var wrong = partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(FIRST));
+        var cycle = new RemoteSourceNode(remote.getId(), fragment.getId(), remote.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        for (var unsupported : ImmutableList.of(wrong, build.replaceChildren(ImmutableList.of(cycle)))) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(partial, unsupported))))).isEqualTo(declined);
+        }
+        // A gathered build waits for no grouped probe
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(partial, gatheringExchange(build.getId(), LOCAL, remote))))))
+                .isEqualTo(unpartitioned);
+        var probe = (FilterNode) partial.getSource();
+        var mixed = new FilterNode(probe.getId(), probe.getSource(), and(probe.getPredicate(), new IsNull(SYMBOL.toSymbolReference())));
+        for (var unsupported : ImmutableList.of(partial.replaceChildren(ImmutableList.of(mixed)), AggregationNode.builderFrom(partial).setStep(Step.SINGLE).build())) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(unsupported, build))))).isEqualTo(unpartitioned);
+        }
+    }
+
+    private enum ProbeEnd
+    {
+        COMPLETE,
+        CANCEL,
+        NO_SPLITS,
+    }
+
+    @ParameterizedTest
+    @EnumSource(ProbeEnd.class)
+    void testGroupedProbeWaitsForEveryBuildShard(ProbeEnd end)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var fragment = fragment(groupedProbeJoin(session), fixed, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        // Gaps keep domain compaction from merging adjacent values.
+        var keys = range(0, 64).mapToLong(i -> 2L * i + 1).boxed().toList();
+        var domain = Domain.multipleValues(BIGINT, keys);
+        var opens = new AtomicInteger();
+        var planner = pageSourcePlanner((columns, dynamicFilter, memory) -> {
+            opens.incrementAndGet();
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(getOnlyElement(columns), domain)));
+            return new FixedPageSource(ImmutableList.of(new Page(createLongsBlock(7, 7, 100))), memory);
+        });
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var plan = planner.bind(task, prepared(task, fragment), buffer);
+            var build = plan.pipelines().getFirst();
+            var finalizers = plan.pipelines().get(1);
+            var probe = plan.pipelines().getLast();
+            assertThat(build.getDriverInstances()).hasValue(4);
+            assertThat(probe.getSourceId()).contains(TABLE_SCAN_NODE_ID);
+
+            // Each remote reader stages a quarter of the build and feeds its shard of the domain
+            build.remoteSplitReceiver().orElseThrow().noMoreSplits();
+            var builders = task.addPipelineContext(build.getPipelineId(), true, false, false);
+            var shards = Lists.partition(keys, keys.size() / 4).iterator();
+            Runnable publish = () -> {
+                var driver = builders.addDriverContext();
+                try (var source = remoteRows(build, 100, shards.next())) {
+                    Driver.run(driver, new TestingControl(), source, build.operators(), build.sink(), Optional.empty(), () -> {});
+                }
+                assertThat(driver.getV2Accounting().operators().getLast().inputPositions()).isPositive();
+                driver.finished();
+            };
+            for (int i = 0; i < 3; i++) {
+                publish.run();
+            }
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+
+            if (end == ProbeEnd.NO_SPLITS) {
+                probe.noMoreDrivers();
+                try (var scheduler = FairScheduler.newInstance(1);
+                        var source = remoteRows(build, 100, shards.next())) {
+                    var last = TestingExchangeDriver.submit(scheduler, builders.addDriverContext(), source, build.operators(), build.sink(), build::noMoreDrivers);
+                    assertThatThrownBy(() -> last.done().get(10, SECONDS)).hasCauseInstanceOf(DownstreamFinishedException.class);
+                    assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.none(BIGINT)));
+                    // The abandoned build's finalizers never start
+                    finalizers.noMoreDrivers();
+                }
+            }
+            else {
+                var driver = task.addPipelineContext(probe.getPipelineId(), true, true, true).addDriverContext(1);
+                var control = new TestingControl()
+                {
+                    @Override
+                    public void await(ListenableFuture<?> future, BlockedReason reason)
+                    {
+                        if (reason == BlockedReason.OPERATOR && !future.isDone()) {
+                            assertThat(opens).hasValue(0);
+                            assertThat(probe.isNoMoreDrivers()).isTrue();
+                            if (end == ProbeEnd.CANCEL) {
+                                throw new CancellationException();
+                            }
+                            publish.run();
+                            build.noMoreDrivers();
+                            run(task, finalizers);
+                        }
+                        super.await(future, reason);
+                    }
+                };
+                Runnable read = () -> Driver.run(driver, control, probe.source(), probe.operators(), probe.sink(), Optional.of(SPLIT.split()), probe::noMoreDrivers);
+                if (end == ProbeEnd.CANCEL) {
+                    assertThatThrownBy(read::run).isInstanceOf(CancellationException.class);
+                    build.noMoreDrivers();
+                    finalizers.noMoreDrivers();
+                    assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+                }
+                else {
+                    read.run();
+                    assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, domain));
+                    Page result = getOnlyElement(pages(buffer));
+                    assertThat(result.getPositionCount()).isOne();
+                    assertThat(BIGINT.getLong(result.getBlock(0), 0)).isEqualTo(7);
+                    assertThat(BIGINT.getLong(result.getBlock(1), 0)).isEqualTo(2);
+                }
+                driver.finished();
+            }
+            assertThat(opens).hasValue(end == ProbeEnd.COMPLETE ? 1 : 0);
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    private static JoinNode directProbeJoin(Session session)
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var part = new Symbol(BIGINT, "part");
+        var supplier = new Symbol(BIGINT, "supplier");
+        var columns = ImmutableList.of(SYMBOL, part, supplier);
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(columns).setAssignmentsForSymbols(columns));
+        var filter = new FilterNode(new PlanNodeId("probe"), scan, and(
+                marker(new DynamicFilterId("supplier"), supplier),
+                marker(new DynamicFilterId("part"), part),
+                marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL)));
+        return builder.join(
+                INNER,
+                filter,
+                remoteHashBuild(),
+                ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)),
+                columns,
+                ImmutableList.of(FIRST),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, SECOND));
+    }
+
     private static Expression marker(DynamicFilterId id, Symbol symbol)
     {
         return createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), id, symbol.type(), symbol.toSymbolReference());
+    }
+
+    @Test
+    void testDirectProbePreflight()
+    {
+        var join = directProbeJoin(TEST_SESSION);
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var fragment = fragment(join, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        assertThat(prepare(TEST_SESSION, fragment)).isInstanceOf(Prepared.class);
+        var probe = (FilterNode) join.getLeft();
+        var scan = probe.getSource();
+        var build = (ExchangeNode) join.getRight();
+        var remote = (RemoteSourceNode) getOnlyElement(build.getSources());
+        var declined = new Declined("Unsupported partitioned dynamic filter build at " + join.getId());
+        // Past the direct route, the colocated rule takes the join, and declines a probe whose scan
+        // its connector does not partition
+        var unpartitioned = new Declined("Unsupported partitioned dynamic filter probe at " + join.getId());
+        var local = marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL);
+        var wrong = marker(DYNAMIC_FILTER_SOURCE_ID, scan.getOutputSymbols().getLast());
+        var cast = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), DYNAMIC_FILTER_SOURCE_ID, BIGINT, new Cast(SYMBOL.toSymbolReference(), BIGINT));
+        var other = marker(new DynamicFilterId("other"), scan.getOutputSymbols().getLast());
+        for (var predicate : ImmutableList.of(
+                other,
+                wrong,
+                cast,
+                and(local, wrong),
+                and(local, local),
+                and(local, other, other),
+                and(local, new IsNull(SYMBOL.toSymbolReference())))) {
+            var filter = new FilterNode(probe.getId(), scan, predicate);
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(filter, build))))).isEqualTo(unpartitioned);
+        }
+        // A filter under OR leaves the scan with no filter to wait for
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(new FilterNode(probe.getId(), scan, or(local, other)), build)))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter consumer at " + join.getId()));
+        var cycle = new RemoteSourceNode(remote.getId(), fragment.getId(), remote.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var reordered = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols().reversed(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        // A gathered build makes the join a colocated one
+        var partitioned = probe.replaceChildren(ImmutableList.of(((TableScanNode) scan).withUseConnectorNodePartitioning(true)));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(partitioned, gatheringExchange(build.getId(), LOCAL, remote)))))).isInstanceOf(Prepared.class);
+        for (var unsupported : ImmutableList.of(
+                partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(FIRST)),
+                build.replaceChildren(ImmutableList.of(cycle)))) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, unsupported))))).isEqualTo(declined);
+        }
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(reordered)))))))
+                .isEqualTo(unpartitioned);
+        assertThat(prepare(TEST_SESSION, fragment(join, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID, new PlanNodeId("extra"))))).isEqualTo(unpartitioned);
+        assertThat(prepare(TEST_SESSION, fragment(join, SINGLE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+        var project = new ProjectNode(new PlanNodeId("project"), probe, Assignments.identity(probe.getOutputSymbols()));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(project, build))))).isEqualTo(unpartitioned);
+
+        // Neither an additional consumer nor a local producer for the supposedly
+        // external part filter can share this fragment.
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var sibling = builder.tableScan(table -> table.setNodeId(new PlanNodeId("second_scan")).setSymbols(join.getOutputSymbols()).setAssignmentsForSymbols(join.getOutputSymbols()));
+        var consumer = new FilterNode(new PlanNodeId("sibling"), sibling, local);
+        var union = roundRobinExchange(new PlanNodeId("union"), LOCAL, ImmutableList.of(join, consumer), join.getOutputSymbols());
+        assertThat(prepare(TEST_SESSION, fragment(union, fixed, ImmutableList.of(TABLE_SCAN_NODE_ID, sibling.getId())))).isEqualTo(unpartitioned);
+        var source = new RemoteSourceNode(new PlanNodeId("other"), new PlanFragmentId("other"), join.getOutputSymbols(), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var producer = builder.join(
+                new PlanNodeId("producer"),
+                INNER,
+                source,
+                new ValuesNode(new PlanNodeId("keys"), ImmutableList.of(SECOND)),
+                ImmutableList.of(new EquiJoinClause(SYMBOL, SECOND)),
+                source.getOutputSymbols(),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableMap.of(new DynamicFilterId("part"), SECOND));
+        for (var children : ImmutableList.of(ImmutableList.<PlanNode>of(producer, join), ImmutableList.<PlanNode>of(join, producer))) {
+            assertThat(prepare(TEST_SESSION, fragment(union.replaceChildren(children), fixed, ImmutableList.of(TABLE_SCAN_NODE_ID)))).isEqualTo(declined);
+        }
+    }
+
+    private enum CoordinatorDelivery
+    {
+        ABSENT,
+        LATE,
+        CANCEL,
+    }
+
+    @ParameterizedTest
+    @EnumSource(CoordinatorDelivery.class)
+    void testDirectProbeOnlyWaitsForLocalBuild(CoordinatorDelivery delivery)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").setSystemProperty(ENABLE_DYNAMIC_ROW_FILTERING, "true").build();
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var fragment = fragment(directProbeJoin(session), fixed, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        var keys = range(0, 64).mapToLong(i -> 2L * i + 1).boxed().toList();
+        var domain = Domain.multipleValues(BIGINT, keys);
+        var opened = new AtomicReference<DynamicFilter>();
+        var connectorReady = new CompletableFuture<Void>();
+        var planner = pageSourcePlanner((columns, dynamicFilter, memory) -> {
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(columns.getFirst(), domain)));
+            assertThat(dynamicFilter.isBlocked()).isNotDone();
+            opened.set(dynamicFilter);
+            var page = new Page(createLongsBlock(7, 7, 9, 100), createLongsBlock(1, 1, 2, 1), createLongsBlock(4, 5, 4, 4));
+            return new FixedPageSource(ImmutableList.of(page), memory)
+            {
+                @Override
+                public CompletableFuture<?> isBlocked()
+                {
+                    return connectorReady;
+                }
+            };
+        });
+        try (var executor = newSingleThreadScheduledExecutor();
+                var scheduler = FairScheduler.newInstance(1)) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var plan = planner.bind(task, prepared(task, fragment), buffer);
+            var build = plan.pipelines().getFirst();
+            var finalizers = plan.pipelines().get(1);
+            var probe = plan.pipelines().getLast();
+            assertThat(build.getDriverInstances()).hasValue(4);
+            assertThat(probe.getSourceId()).contains(TABLE_SCAN_NODE_ID);
+            // Each remote reader stages a quarter of the build and feeds its shard of the domain
+            build.remoteSplitReceiver().orElseThrow().noMoreSplits();
+            var builders = task.addPipelineContext(build.getPipelineId(), true, false, false);
+            var sources = Lists.partition(keys, keys.size() / 4).stream().map(shard -> remoteRows(build, 42, shard)).toList();
+            var reader = submitScan(scheduler, task, probe);
+            reader.assertBlocked(BlockedReason.OPERATOR);
+            for (int i = 0; i < 3; i++) {
+                var shard = TestingExchangeDriver.submit(scheduler, builders.addDriverContext(), sources.get(i), build.operators(), build.sink(), () -> {});
+                shard.awaitSuccess();
+                assertThat(shard.driver().getOperatorStats().getLast().getInputPositions()).isPositive();
+            }
+            reader.assertBlocked(BlockedReason.OPERATOR);
+            assertThat(opened).hasNullValue();
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            if (delivery == CoordinatorDelivery.CANCEL) {
+                reader.owner().get(10, SECONDS).cancel();
+                assertThatThrownBy(reader::awaitSuccess).hasCauseInstanceOf(CancellationException.class);
+                // Too few build drivers abandon the build, whose finalizers never start
+                build.noMoreDrivers();
+                finalizers.noMoreDrivers();
+                assertThat(opened).hasNullValue();
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+            }
+            else {
+                var last = TestingExchangeDriver.submit(scheduler, builders.addDriverContext(), sources.getLast(), build.operators(), build.sink(), build::noMoreDrivers);
+                last.awaitSuccess();
+                assertThat(last.driver().getOperatorStats().getLast().getInputPositions()).isPositive();
+                run(task, finalizers);
+                reader.assertBlocked(BlockedReason.SOURCE);
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, domain));
+                if (delivery == CoordinatorDelivery.LATE) {
+                    task.addDynamicFilter(ImmutableMap.of(new DynamicFilterId("part"), Domain.singleValue(BIGINT, 1L), new DynamicFilterId("supplier"), Domain.singleValue(BIGINT, 4L)));
+                }
+                connectorReady.complete(null);
+                reader.awaitSuccess();
+                var page = getOnlyElement(pages(buffer));
+                assertThat(opened.get().isComplete()).isEqualTo(delivery == CoordinatorDelivery.LATE);
+                var rows = range(0, page.getPositionCount())
+                        .mapToObj(position -> range(0, 4).mapToObj(channel -> BIGINT.getObjectValue(page.getBlock(channel), position)).toList())
+                        .toList();
+                var expected = List.of(List.of(7L, 1L, 4L, 42L), List.of(7L, 1L, 5L, 42L), List.of(9L, 2L, 4L, 42L));
+                assertThat(rows).isEqualTo(delivery == CoordinatorDelivery.LATE ? expected.subList(0, 1) : expected);
+            }
+            sources.forEach(EndpointFactory::close);
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    private static TestingExchangeDriver submitScan(FairScheduler scheduler, TaskContext task, PipelinePlan probe)
+    {
+        var driver = task.addPipelineContext(probe.getPipelineId(), true, true, true).addDriverContext(1);
+        var blocked = new AtomicReference<BlockedReason>();
+        var owner = SettableFuture.<DriverScheduler>create();
+        var done = scheduler.submit(scheduler.createGroup("scan"), 0, slot -> {
+            try (var control = new DriverScheduler(driver, slot, reason -> {
+                blocked.set(reason);
+                return () -> blocked.set(null);
+            }, _ -> {})) {
+                owner.set(control);
+                Driver.run(driver, control, probe.source(), probe.operators(), probe.sink(), Optional.of(SPLIT.split()), probe::noMoreDrivers);
+            }
+        });
+        return new TestingExchangeDriver(driver, blocked, owner, done);
+    }
+
+    static PlanFragment projectedColocatedJoin(boolean streamingDistinct)
+    {
+        return projectedColocatedJoin(streamingDistinct, BIGINT);
+    }
+
+    static PlanFragment projectedColocatedJoin(boolean streamingDistinct, Type keyType)
+    {
+        var buildKey = keyType.equals(BIGINT) ? FIRST : new Symbol(keyType, "build_key");
+        var probeKey = keyType.equals(BIGINT) ? SYMBOL : new Symbol(keyType, "probe_key");
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var payload = new Symbol(BIGINT, "payload");
+        var buildColumns = ImmutableList.of(buildKey, payload);
+        var orders = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE)
+                .setSymbols(buildColumns)
+                .setAssignmentsForSymbols(buildColumns)
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var predicate = comparison(LESS_THAN, buildKey.toSymbolReference(), new Constant(keyType, 10L));
+        var build = new ProjectNode(new PlanNodeId("build"), new FilterNode(new PlanNodeId("static"), orders, predicate), Assignments.identity(buildColumns));
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, build);
+
+        var flag = new Symbol(createVarcharType(1), "flag");
+        var commit = new Symbol(DATE, "commit");
+        var receipt = new Symbol(DATE, "receipt");
+        var probeColumns = streamingDistinct ? ImmutableList.of(probeKey, commit, receipt) : ImmutableList.of(probeKey, flag, SECOND);
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(TABLE_SCAN_NODE_ID)
+                .setSymbols(probeColumns)
+                .setAssignmentsForSymbols(probeColumns)
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var condition = streamingDistinct ?
+                comparison(LESS_THAN, commit.toSymbolReference(), receipt.toSymbolReference()) :
+                comparison(EQUAL, flag.toSymbolReference(), new Constant(flag.type(), utf8Slice("R")));
+        var filter = new FilterNode(new PlanNodeId("filter"), scan, and(condition, marker(DYNAMIC_FILTER_SOURCE_ID, probeKey)));
+        var project = new ProjectNode(new PlanNodeId("probe"), filter, streamingDistinct ? Assignments.identity(probeKey) : Assignments.identity(SECOND, probeKey));
+        PlanNode probe = streamingDistinct ?
+                new AggregationNode(new PlanNodeId("distinct"), project, ImmutableMap.of(), singleGroupingSet(ImmutableList.of(probeKey)), ImmutableList.of(probeKey), Step.SINGLE, Optional.empty()) :
+                project;
+        var join = builder.join(
+                INNER,
+                probe,
+                gather,
+                ImmutableList.of(new EquiJoinClause(probeKey, buildKey)),
+                streamingDistinct ? ImmutableList.of() : ImmutableList.of(SECOND),
+                ImmutableList.of(payload),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        return fragment(join, fixed, ImmutableList.of(orders.getId(), scan.getId()));
+    }
+
+    @Test
+    void testProjectedColocatedProbePreflight()
+    {
+        var fragment = projectedColocatedJoin(false);
+        assertThat(prepare(TEST_SESSION, fragment)).isInstanceOf(Prepared.class);
+        var join = (JoinNode) fragment.getRoot();
+        assertThat(joinBindings(TEST_SESSION, fragment)).containsExactlyEntriesOf(ImmutableMap.of(
+                join.getId(), new JoinBinding(SINGLE, Optional.of(new JoinDynamicFilters(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST), ImmutableSet.of(TABLE_SCAN_NODE_ID), false)), Optional.empty())));
+        var probe = (ProjectNode) join.getLeft();
+        var filter = (FilterNode) probe.getSource();
+        var scan = filter.getSource();
+        var gather = (ExchangeNode) join.getRight();
+        var build = (ProjectNode) getOnlyElement(gather.getSources());
+        var orders = ((FilterNode) build.getSource()).getSource();
+        var sourceOrder = new Declined("Unsupported partitioned dynamic filter source order at " + join.getId());
+        var sources = fragment.getPartitionedSources();
+        assertThat(prepare(TEST_SESSION, fragment(join, fragment.getPartitioning(), sources.reversed()))).isEqualTo(sourceOrder);
+        assertThat(prepare(TEST_SESSION, fragment(join, SINGLE_DISTRIBUTION, sources))).isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+
+        // The probe filter consumes the filter of the join once, beside any other conjuncts
+        var local = marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL);
+        var flag = scan.getOutputSymbols().get(1);
+        var returned = comparison(EQUAL, flag.toSymbolReference(), new Constant(flag.type(), utf8Slice("R")));
+        var cast = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), DYNAMIC_FILTER_SOURCE_ID, BIGINT, new Cast(SYMBOL.toSymbolReference(), BIGINT));
+        for (var predicate : ImmutableList.of(returned, and(returned, local, local))) {
+            var input = probe.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate)));
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(input, gather)))))
+                    .isEqualTo(new Declined("Unsupported partitioned dynamic filter consumer at " + join.getId()));
+        }
+        for (var predicate : ImmutableList.of(
+                local,
+                and(returned, cast),
+                and(returned, local, marker(new DynamicFilterId("other"), SECOND)),
+                and(returned, local, new IsNull(SECOND.toSymbolReference())),
+                and(local, comparison(EQUAL, new Cast(flag.toSymbolReference(), VARCHAR), new Constant(VARCHAR, utf8Slice("R")))),
+                and(local, comparison(EQUAL, SECOND.toSymbolReference(), new Constant(BIGINT, 1L))))) {
+            var input = probe.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate)));
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(input, gather))))).isInstanceOf(Prepared.class);
+        }
+        // A range filter from a residual comparison reaches the same scan, which waits for both filters
+        var payload = build.getOutputSymbols().getLast();
+        var rangeId = new DynamicFilterId("range");
+        var range = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), rangeId, BIGINT, SECOND.toSymbolReference(), GREATER_THAN);
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        Function<Expression, JoinNode> rangeJoin = predicate -> builder.join(
+                join.getId(),
+                INNER,
+                probe.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate))),
+                gather,
+                join.getCriteria(),
+                join.getLeftOutputSymbols(),
+                join.getRightOutputSymbols(),
+                Optional.of(comparison(GREATER_THAN, SECOND.toSymbolReference(), payload.toSymbolReference())),
+                join.getDistributionType(),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST, rangeId, payload));
+        assertThat(joinBindings(TEST_SESSION, fragment.withRoot(rangeJoin.apply(and(returned, local, range))))).containsExactlyEntriesOf(ImmutableMap.of(
+                join.getId(), new JoinBinding(SINGLE, Optional.of(new JoinDynamicFilters(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST, rangeId, payload), ImmutableSet.of(TABLE_SCAN_NODE_ID), false)), Optional.empty(), Optional.of(payload))));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(rangeJoin.apply(and(returned, local, range))))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(rangeJoin.apply(and(returned, local))))).isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+
+        // Any projections over the filtered scan, or none
+        for (var input : ImmutableList.of(
+                filter,
+                new ProjectNode(probe.getId(), filter, Assignments.of(SECOND, SYMBOL.toSymbolReference(), SYMBOL, SYMBOL.toSymbolReference())),
+                new ProjectNode(probe.getId(), filter, Assignments.of(SECOND, SECOND.toSymbolReference(), SYMBOL, new Cast(SYMBOL.toSymbolReference(), BIGINT))),
+                new ProjectNode(new PlanNodeId("projected"), probe, probe.getAssignments()))) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(input, gather))))).isInstanceOf(Prepared.class);
+        }
+        // The build of a task covers its probe rows only when both scans take splits by the connector's buckets
+        var unpartitioned = probe.replaceChildren(ImmutableList.of(filter.replaceChildren(ImmutableList.of(((TableScanNode) scan).withUseConnectorNodePartitioning(false)))));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(unpartitioned, gather)))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter probe at " + join.getId()));
+
+        // A build that waits on the filter of its own join declines; any projection over the build does not
+        var cycle = new FilterNode(new PlanNodeId("cycle"), orders, marker(DYNAMIC_FILTER_SOURCE_ID, FIRST));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, gather.replaceChildren(ImmutableList.of(build.replaceChildren(ImmutableList.of(cycle)))))))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter build at " + join.getId()));
+        for (var projection : ImmutableList.of(
+                new ProjectNode(build.getId(), build.getSource(), Assignments.identity(build.getOutputSymbols().reversed())),
+                new ProjectNode(build.getId(), build.getSource(), Assignments.of(FIRST, new Constant(BIGINT, 7L), build.getOutputSymbols().getLast(), FIRST.toSymbolReference())))) {
+            var input = gather.replaceChildren(ImmutableList.of(projection));
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, input))))).isInstanceOf(Prepared.class);
+        }
+    }
+
+    @Test
+    void testStreamingDistinctProbePreflight()
+    {
+        var fragment = projectedColocatedJoin(true);
+        assertThat(prepare(TEST_SESSION, fragment)).isInstanceOf(Prepared.class);
+        var join = (JoinNode) fragment.getRoot();
+        assertThat(joinBindings(TEST_SESSION, fragment)).containsExactlyEntriesOf(ImmutableMap.of(
+                join.getId(), new JoinBinding(SINGLE, Optional.of(new JoinDynamicFilters(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST), ImmutableSet.of(TABLE_SCAN_NODE_ID), false)), Optional.of(new PlanNodeId("distinct")))));
+        var distinct = (AggregationNode) join.getLeft();
+        var project = (ProjectNode) distinct.getSource();
+        var filter = (FilterNode) project.getSource();
+        var scan = (TableScanNode) filter.getSource();
+        var gather = (ExchangeNode) join.getRight();
+        var build = (ProjectNode) getOnlyElement(gather.getSources());
+        var buildFilter = (FilterNode) build.getSource();
+        var orders = (TableScanNode) buildFilter.getSource();
+        var sources = fragment.getPartitionedSources();
+        var declined = new Declined("Unsupported partitioned dynamic filter probe at " + join.getId());
+        // The streaming distinct reads BIGINT keys only. Any other aggregation of the probe prepares as
+        // it would anywhere: a FINAL needs one stream above the scan, and the rest run per split.
+        var singleStream = new Declined("Single stream required above scan " + scan.getId());
+        assertThat(prepare(TEST_SESSION, projectedColocatedJoin(true, INTEGER))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(join, fragment.getPartitioning(), sources.reversed())))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter source order at " + join.getId()));
+        assertThat(prepare(TEST_SESSION, fragment(join, SINGLE_DISTRIBUTION, sources))).isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+        // Stock left no local exchange between the distinct and the connector-partitioned scan, so the distinct also runs
+        // per split on its own, or as the probe of the join without its filter
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.withoutDynamicFilters()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(distinct, fragment.getPartitioning(), ImmutableList.of(scan.getId())))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(new LimitNode(new PlanNodeId("limit"), join, 1, false))))
+                .isEqualTo(new Declined("Single stream required above scan " + scan.getId()));
+        var payload = getOnlyElement(join.getOutputSymbols());
+        var order = new OrderingScheme(ImmutableList.of(payload), ImmutableMap.of(payload, ASC_NULLS_LAST));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(mergingExchange(new PlanNodeId("merge"), LOCAL, join, order))))
+                .isEqualTo(new Declined("Fixed producer count required above scan " + scan.getId()));
+
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "count", ImmutableList.of());
+        for (var other : ImmutableList.of(
+                AggregationNode.builderFrom(distinct).setPreGroupedSymbols(ImmutableList.of()).build(),
+                AggregationNode.builderFrom(distinct).setStep(Step.PARTIAL).build(),
+                AggregationNode.builderFrom(distinct).setGroupIdSymbol(Optional.of(SYMBOL)).build(),
+                AggregationNode.builderFrom(distinct).setAggregations(ImmutableMap.of(new Symbol(BIGINT, "count"), aggregate(count))).build(),
+                distinct.replaceChildren(ImmutableList.of(filter)),
+                distinct.replaceChildren(ImmutableList.of(new ProjectNode(project.getId(), filter, Assignments.identity(scan.getOutputSymbols())))),
+                distinct.replaceChildren(ImmutableList.of(new ProjectNode(project.getId(), filter, Assignments.of(SYMBOL, new Constant(BIGINT, 1L))))))) {
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(other, gather))))).isInstanceOf(Prepared.class);
+        }
+        var finalAggregation = AggregationNode.builderFrom(distinct).setStep(Step.FINAL).build();
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(finalAggregation, gather))))).isEqualTo(singleStream);
+        var unpartitioned = distinct.replaceChildren(ImmutableList.of(project.replaceChildren(ImmutableList.of(filter.replaceChildren(ImmutableList.of(scan.withUseConnectorNodePartitioning(false)))))));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(unpartitioned, gather))))).isEqualTo(declined);
+
+        var local = marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL);
+        var commit = scan.getOutputSymbols().get(1);
+        var receipt = scan.getOutputSymbols().get(2);
+        var dates = comparison(LESS_THAN, commit.toSymbolReference(), receipt.toSymbolReference());
+        var cast = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), DYNAMIC_FILTER_SOURCE_ID, BIGINT, new Cast(SYMBOL.toSymbolReference(), BIGINT));
+        for (var predicate : ImmutableList.of(dates, and(dates, local, local))) {
+            var input = project.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate)));
+            var invalid = distinct.replaceChildren(ImmutableList.of(input));
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(invalid, gather)))))
+                    .isEqualTo(new Declined("Unsupported partitioned dynamic filter consumer at " + join.getId()));
+        }
+        for (var predicate : ImmutableList.of(
+                local,
+                and(dates, cast),
+                and(dates, local, marker(new DynamicFilterId("other"), SYMBOL)),
+                and(dates, local, new IsNull(receipt.toSymbolReference())),
+                and(local, comparison(EQUAL, commit.toSymbolReference(), receipt.toSymbolReference())),
+                and(local, comparison(LESS_THAN, commit.toSymbolReference(), new Constant(DATE, 9000L))))) {
+            var input = project.replaceChildren(ImmutableList.of(new FilterNode(filter.getId(), scan, predicate)));
+            var probe = distinct.replaceChildren(ImmutableList.of(input));
+            assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, gather))))).isInstanceOf(Prepared.class);
+        }
+        var cycle = new FilterNode(buildFilter.getId(), orders, marker(DYNAMIC_FILTER_SOURCE_ID, FIRST));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(distinct, gather.replaceChildren(ImmutableList.of(build.replaceChildren(ImmutableList.of(cycle)))))))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter build at " + join.getId()));
+        var unpartitionedBuild = gather.replaceChildren(ImmutableList.of(build.replaceChildren(ImmutableList.of(buildFilter.replaceChildren(ImmutableList.of(orders.withUseConnectorNodePartitioning(false)))))));
+        assertThat(prepare(TEST_SESSION, fragment.withRoot(join.replaceChildren(ImmutableList.of(distinct, unpartitionedBuild)))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter build at " + join.getId()));
+    }
+
+    @Test
+    void testColocatedBuildMustPrecedeProbe()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var scan = builder.tableScan(ImmutableList.of(FIRST), false).withUseConnectorNodePartitioning(true);
+        var predicate = new FilterNode(new PlanNodeId("static"), scan, new IsNull(FIRST.toSymbolReference()));
+        var project = new ProjectNode(new PlanNodeId("project"), predicate, Assignments.identity(ImmutableList.of(FIRST)));
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, project);
+        var marker = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, SYMBOL.toSymbolReference());
+        var probe = new FilterNode(new PlanNodeId("probe"), ((TableScanNode) PLAN_FRAGMENT.getRoot()).withUseConnectorNodePartitioning(true), marker);
+        var join = builder.join(INNER, probe, build, ImmutableList.of(new EquiJoinClause(SYMBOL, FIRST)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), Optional.of(DistributionType.PARTITIONED), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST));
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var sources = ImmutableList.of(scan.getId(), TABLE_SCAN_NODE_ID);
+        var fragment = fragment(join, fixed, sources);
+        assertThat(joinBindings(session, fragment)).containsExactlyEntriesOf(ImmutableMap.of(
+                join.getId(), new JoinBinding(SINGLE, Optional.of(new JoinDynamicFilters(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST), ImmutableSet.of(TABLE_SCAN_NODE_ID), false)), Optional.empty())));
+        var sourceOrder = new Declined("Unsupported partitioned dynamic filter source order at " + join.getId());
+        assertThat(prepare(session, fragment(join, fixed, sources.reversed()))).isEqualTo(sourceOrder);
+        assertThat(prepare(session, fragment(join, SINGLE_DISTRIBUTION, sources))).isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+        var cyclic = new FilterNode(new PlanNodeId("cyclic"), scan, createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, FIRST.toSymbolReference()));
+        var dependent = build.replaceChildren(ImmutableList.of(project.replaceChildren(ImmutableList.of(cyclic))));
+        assertThat(prepare(session, fragment.withRoot(join.replaceChildren(ImmutableList.of(probe, dependent)))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter build at " + join.getId()));
+
+        // A key of any type the join hashes holds a local scan for its build
+        var text = new Symbol(VARCHAR, "text");
+        var textBuild = new Symbol(VARCHAR, "text_build");
+        var buildScan = builder.tableScan(ImmutableList.of(textBuild), false).withUseConnectorNodePartitioning(true);
+        var buildProject = new ProjectNode(
+                new PlanNodeId("text_project"),
+                new FilterNode(new PlanNodeId("text_static"), buildScan, new IsNull(textBuild.toSymbolReference())),
+                Assignments.identity(ImmutableList.of(textBuild)));
+        var probeScan = builder.tableScan(ImmutableList.of(text), false).withUseConnectorNodePartitioning(true);
+        var textMarker = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, VARCHAR, text.toSymbolReference());
+        var textJoin = builder.join(
+                INNER,
+                new FilterNode(new PlanNodeId("text_probe"), probeScan, textMarker),
+                gatheringExchange(new PlanNodeId("text_gather"), LOCAL, buildProject),
+                ImmutableList.of(new EquiJoinClause(text, textBuild)),
+                ImmutableList.of(text),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, textBuild));
+        assertThat(joinBindings(session, fragment(textJoin, fixed, ImmutableList.of(buildScan.getId(), probeScan.getId())))).containsExactlyEntriesOf(ImmutableMap.of(
+                textJoin.getId(), new JoinBinding(SINGLE, Optional.of(new JoinDynamicFilters(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, textBuild), ImmutableSet.of(probeScan.getId()), false)), Optional.empty())));
+
+        // A partitioned build publishes to the coordinator on every partition, even
+        // though the scan in the same task also consumes the filter locally.
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 1, 0), executor);
+            var task = v2TaskContext(executor, executor, session, state);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment), buffer);
+            assertThat(plan.partitionedSourceOrder()).isEqualTo(sources);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).containsExactly(DYNAMIC_FILTER_SOURCE_ID);
+            plan.pipelines().getFirst().noMoreDrivers();
+            assertThat(run(task, plan.pipelines().get(1))).containsExactly(0);
+            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains())
+                    .containsExactlyEntriesOf(ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, Domain.none(BIGINT)));
+            plan.pipelines().getLast().noMoreDrivers();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testLocalDynamicFilterWaitsOnlyForItsBuild(boolean shortCircuit)
+    {
+        var session = Session.builder(TEST_SESSION)
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(JOIN_SHORT_CIRCUIT_ENABLED, Boolean.toString(shortCircuit))
+                .build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("build"), ImmutableList.of(FIRST), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var build = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(FIRST));
+        var otherId = new DynamicFilterId("coordinator");
+        var local = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, SYMBOL.toSymbolReference());
+        var other = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), otherId, BIGINT, SYMBOL.toSymbolReference());
+        var filter = new FilterNode(new PlanNodeId("filter"), PLAN_FRAGMENT.getRoot(), and(local, other));
+        var probe = new ProjectNode(new PlanNodeId("probe"), filter, Assignments.of(SECOND, new Constant(BIGINT, 7L), SYMBOL, SYMBOL.toSymbolReference()));
+        var join = builder.join(INNER, probe, build, ImmutableList.of(new EquiJoinClause(SYMBOL, FIRST)), ImmutableList.of(SYMBOL), ImmutableList.of(), Optional.empty(), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, FIRST));
+        var missing = new FilterNode(new PlanNodeId("missing"), PLAN_FRAGMENT.getRoot(), other);
+        var coordOnly = PLAN_FRAGMENT.withRoot(join.replaceChildren(ImmutableList.of(missing, build)));
+        assertThat(prepare(session, coordOnly)).isInstanceOf(Prepared.class);
+        assertThat(joinBindings(session, coordOnly).get(join.getId()).dynamicFilters().orElseThrow().localFilters()).isEmpty();
+        assertThat(joinBindings(session, coordOnly).get(join.getId()).dynamicFilters().orElseThrow().localProbes()).isEmpty();
+        var localBuild = partitionedExchange(new PlanNodeId("local"), LOCAL, builder.tableScan(ImmutableList.of(FIRST), false), ImmutableList.of(FIRST));
+        assertThat(prepare(session, PLAN_FRAGMENT.withRoot(join.replaceChildren(ImmutableList.of(probe, localBuild)))))
+                .isEqualTo(new Declined("Unsupported partitioned dynamic filter at " + join.getId()));
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, PLAN_FRAGMENT.withRoot(join)), buffer);
+            assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).containsExactlyInAnyOrder(DYNAMIC_FILTER_SOURCE_ID, otherId);
+            var input = plan.pipelines().getFirst();
+            var publisher = plan.pipelines().get(1);
+            var reader = plan.pipelines().getLast();
+            // The probe scans in batches and probes with the page join.
+            assertThat(reader.source().name()).isEqualTo("TableScanBatchSource");
+            assertThat(reader.operators()).extracting(OperatorFactory::name).endsWith("HashJoinOperator");
+            var driver = task.addPipelineContext(reader.getPipelineId(), true, true, true).addDriverContext(1);
+            var waits = new AtomicInteger();
+            var control = new TestingControl()
+            {
+                @Override
+                public void await(ListenableFuture<?> future, BlockedReason reason)
+                {
+                    if (reason == BlockedReason.OPERATOR && !future.isDone()) {
+                        waits.incrementAndGet();
+                        assertThat(reader.isNoMoreDrivers()).isTrue();
+                        // The scan waits before it reads.
+                        assertThat(driver.getOperatorStats().getFirst().getInputPositions()).isZero();
+                        // Publish an empty build. The unrelated coordinator domain never arrives.
+                        input.remoteSplitReceiver().orElseThrow().noMoreSplits();
+                        assertThat(run(task, input)).containsExactly(0, 0, 0, 0);
+                        assertThat(run(task, publisher)).containsExactly(0, 0, 0, 0);
+                    }
+                    super.await(future, reason);
+                }
+            };
+            Driver.run(driver, control, reader.source(), reader.operators(), reader.sink(), Optional.of(SPLIT.split()), reader::noMoreDrivers);
+            assertThat(waits).hasValue(1);
+            var scan = driver.getOperatorStats().getFirst();
+            // An empty lookup can prune the scan as it returns from the build wait.
+            assertThat(scan.getDynamicFilterSplitsProcessed()).isEqualTo(shortCircuit ? 0 : 1);
+            assertThat(scan.getInputPositions()).isZero();
+            driver.finished();
+            assertClosed(task, buffer, plan.pipelines());
+        }
     }
 
     @Test
@@ -2891,6 +7763,339 @@ final class TestV2LocalExecutionPlanner
         assertThat(pipeline.isNoMoreDrivers()).isTrue();
         pipeline.noMoreDrivers();
         assertThat(closed).hasValue(2);
+    }
+
+    @Test
+    void testAssignUniqueIdAndStreamingAggregation()
+            throws Exception
+    {
+        Session session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "2").build();
+        var probeKey = new Symbol(BIGINT, "probe_key");
+        var buildKey = new Symbol(BIGINT, "build_key");
+        var matchedFlag = new Symbol(BOOLEAN, "matched_flag");
+        var unique = new Symbol(BIGINT, "unique");
+        var secondUnique = new Symbol(BIGINT, "unique_2");
+        var aggrBool = new Symbol(BOOLEAN, "aggr_bool");
+
+        var probeSource = new ValuesNode(
+                new PlanNodeId("probe"),
+                ImmutableList.of(probeKey),
+                ImmutableList.of(
+                        new Row(ImmutableList.of(new Constant(BIGINT, 1L))),
+                        new Row(ImmutableList.of(new Constant(BIGINT, 2L)))));
+        var assignUnique = new AssignUniqueId(new PlanNodeId("assign"), probeSource, unique);
+        var buildSource = new ValuesNode(
+                new PlanNodeId("build"),
+                ImmutableList.of(buildKey, matchedFlag),
+                ImmutableList.of(
+                        new Row(ImmutableList.of(new Constant(BIGINT, 1L), new Constant(BOOLEAN, false))),
+                        new Row(ImmutableList.of(new Constant(BIGINT, 1L), new Constant(BOOLEAN, true))),
+                        new Row(ImmutableList.of(new Constant(BIGINT, 2L), new Constant(BOOLEAN, false)))));
+        var gatheredBuild = ExchangeNode.gatheringExchange(new PlanNodeId("gather"), LOCAL, buildSource);
+        var innerJoin = new JoinNode(
+                new PlanNodeId("join"),
+                INNER,
+                assignUnique,
+                gatheredBuild,
+                ImmutableList.of(new EquiJoinClause(probeKey, buildKey)),
+                ImmutableList.of(probeKey, unique),
+                ImmutableList.of(matchedFlag),
+                false,
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+
+        // 1. Key-only streaming distinct over INNER hash join over AssignUniqueId (q41/q16/q94 shape).
+        var distinctKeys = ImmutableList.of(probeKey, unique);
+        var streamingDistinct = new AggregationNode(
+                new PlanNodeId("streaming_distinct"),
+                innerJoin,
+                ImmutableMap.of(),
+                singleGroupingSet(distinctKeys),
+                distinctKeys,
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(prepare(session, fragment(streamingDistinct))).isInstanceOf(Prepared.class);
+
+        // 2. Streaming bool_or(boolean) over INNER hash join over AssignUniqueId (q21 shape).
+        var boolOr = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "bool_or", ImmutableList.of(BOOLEAN));
+        var boolOrCall = new Aggregation(boolOr, ImmutableList.of(matchedFlag.toSymbolReference()), false, Optional.empty(), Optional.empty(), Optional.empty());
+        var streamingBoolOr = new AggregationNode(
+                new PlanNodeId("streaming_bool_or"),
+                innerJoin,
+                ImmutableMap.of(aggrBool, boolOrCall),
+                singleGroupingSet(distinctKeys),
+                distinctKeys,
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(prepare(session, fragment(streamingBoolOr))).isInstanceOf(Prepared.class);
+
+        // Execute streamingBoolOr through the bound V2 operators and verify exact results + operator names.
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, session);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            V2LocalExecutionPlan plan = createTestingV2Planner().bind(task, prepared(task, fragment(streamingBoolOr)), buffer);
+            assertThat(plan.pipelines()).hasSize(3);
+            PipelinePlan probePipeline = plan.pipelines().getLast();
+            assertThat(probePipeline.operators()).extracting(OperatorFactory::name)
+                    .containsExactly("AssignUniqueIdOperator", "HashJoinOperator", "StreamingAggregationOperator");
+            run(task, plan.pipelines().get(0));
+            run(task, plan.pipelines().get(1));
+            run(task, probePipeline);
+            Page result = getOnlyElement(pages(buffer));
+            assertThat(result.getPositionCount()).isEqualTo(2);
+            assertThat(BIGINT.getLong(result.getBlock(0), 0)).isEqualTo(1L);
+            assertThat(BOOLEAN.getBoolean(result.getBlock(2), 0)).isTrue();
+            assertThat(BIGINT.getLong(result.getBlock(0), 1)).isEqualTo(2L);
+            assertThat(BOOLEAN.getBoolean(result.getBlock(2), 1)).isFalse();
+            assertThat(BIGINT.getLong(result.getBlock(1), 0)).isNotEqualTo(BIGINT.getLong(result.getBlock(1), 1));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        // 3. Two AssignUniqueId nodes in one task share a single task pool so their IDs stay disjoint (q21 shape).
+        var chainedAssign = new AssignUniqueId(new PlanNodeId("assign2"), assignUnique, secondUnique);
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, session);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            V2LocalExecutionPlan plan = createTestingV2Planner().bind(task, prepared(task, fragment(chainedAssign)), buffer);
+            PipelinePlan pipeline = getOnlyElement(plan.pipelines());
+            assertThat(pipeline.operators()).extracting(OperatorFactory::name)
+                    .containsExactly("AssignUniqueIdOperator", "AssignUniqueIdOperator");
+            run(task, pipeline);
+            Page result = getOnlyElement(pages(buffer));
+            assertThat(ImmutableSet.of(
+                    BIGINT.getLong(result.getBlock(1), 0),
+                    BIGINT.getLong(result.getBlock(1), 1),
+                    BIGINT.getLong(result.getBlock(2), 0),
+                    BIGINT.getLong(result.getBlock(2), 1)))
+                    .hasSize(4);
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        // 4. Negative controls: fast-path streaming guards stay tight, non-equi join still declines, and general streaming calls take the general path.
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(streamingDistinct), streamingDistinct)).isTrue();
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(streamingBoolOr), streamingBoolOr)).isTrue();
+        // (a) Grouping keys omit the AssignUniqueId column.
+        var missingUniqueKey = new AggregationNode(
+                new PlanNodeId("missing_unique"),
+                innerJoin,
+                ImmutableMap.of(),
+                singleGroupingSet(ImmutableList.of(probeKey)),
+                ImmutableList.of(probeKey),
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(missingUniqueKey), missingUniqueKey)).isFalse();
+
+        // (b) No upstream AssignUniqueId.
+        var noAssignUnique = new AggregationNode(
+                new PlanNodeId("no_assign"),
+                probeSource,
+                ImmutableMap.of(),
+                singleGroupingSet(ImmutableList.of(probeKey)),
+                ImmutableList.of(probeKey),
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(noAssignUnique), noAssignUnique)).isFalse();
+
+        // (c) A join without criteria is a hash join on no keys, which keeps each probe row's matches together as an
+        // equi-join does, but only the general streaming path takes it. A correlated EXISTS over VALUES plans this
+        // bool_or above a round-robin probe, so the aggregation runs on every stream only if the walk passes the join.
+        var roundRobinUnique = new AssignUniqueId(new PlanNodeId("round_robin_assign"), roundRobinExchange(new PlanNodeId("round_robin"), LOCAL, probeSource), unique);
+        var nonEquiJoin = new JoinNode(
+                new PlanNodeId("non_equi"),
+                LEFT,
+                roundRobinUnique,
+                gatheredBuild,
+                ImmutableList.of(),
+                ImmutableList.of(probeKey, unique),
+                ImmutableList.of(matchedFlag),
+                false,
+                Optional.empty(),
+                Optional.of(DistributionType.REPLICATED),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+        var overNonEqui = new AggregationNode(
+                new PlanNodeId("over_non_equi"),
+                nonEquiJoin,
+                ImmutableMap.of(aggrBool, boolOrCall),
+                singleGroupingSet(distinctKeys),
+                distinctKeys,
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(prepare(session, fragment(overNonEqui))).isInstanceOf(Prepared.class);
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(overNonEqui), overNonEqui)).isFalse();
+
+        // (d) Masked count(*) takes the general streaming path (not the fast streaming arm).
+        var countFunction = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of());
+        var maskedCount = new Aggregation(countFunction, ImmutableList.of(), false, Optional.empty(), Optional.empty(), Optional.of(matchedFlag));
+        var generalCall = new AggregationNode(
+                new PlanNodeId("masked_count"),
+                innerJoin,
+                ImmutableMap.of(new Symbol(BIGINT, "cnt"), maskedCount),
+                singleGroupingSet(distinctKeys),
+                distinctKeys,
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(prepare(session, fragment(generalCall))).isInstanceOf(Prepared.class);
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(generalCall), generalCall)).isFalse();
+
+        // Streaming aggregation itself is bounded and stays prepared when spill is enabled.
+        Session spilling = Session.builder(session).setSystemProperty(SPILL_ENABLED, "true").build();
+        var streamingDistinctOverAssign = new AggregationNode(
+                new PlanNodeId("streaming_distinct_over_assign"),
+                assignUnique,
+                ImmutableMap.of(),
+                singleGroupingSet(distinctKeys),
+                distinctKeys,
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(prepare(spilling, fragment(streamingDistinctOverAssign))).isInstanceOf(Prepared.class);
+
+        // (e) Stacked AssignUniqueId whose outer id column is not in the grouping keys stays declined.
+        var stackedJoin = new JoinNode(
+                new PlanNodeId("stacked_join"),
+                INNER,
+                chainedAssign,
+                gatheredBuild,
+                ImmutableList.of(new EquiJoinClause(probeKey, buildKey)),
+                ImmutableList.of(probeKey, unique, secondUnique),
+                ImmutableList.of(matchedFlag),
+                false,
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+        var overStackedUnique = new AggregationNode(
+                new PlanNodeId("over_stacked_unique"),
+                stackedJoin,
+                ImmutableMap.of(aggrBool, boolOrCall),
+                singleGroupingSet(distinctKeys),
+                distinctKeys,
+                Step.SINGLE,
+                Optional.empty());
+        assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(session, fragment(overStackedUnique), overStackedUnique)).isFalse();
+    }
+
+    @Test
+    void testStreamingAggregationSingleProbeRowSpansMultipleOutputPages()
+            throws Exception
+    {
+        Session session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "2").build();
+        var probeKey = new Symbol(BIGINT, "probe_key");
+        var payload = new Symbol(VARCHAR, "payload");
+        var buildKey = new Symbol(BIGINT, "build_key");
+        var matchedFlag = new Symbol(BOOLEAN, "matched_flag");
+        var unique = new Symbol(BIGINT, "unique");
+        var aggrBool = new Symbol(BOOLEAN, "aggr_bool");
+
+        var wideValue = "x".repeat(300);
+        var probeSource = new ValuesNode(
+                new PlanNodeId("probe"),
+                ImmutableList.of(probeKey, payload),
+                ImmutableList.of(
+                        new Row(ImmutableList.of(new Constant(BIGINT, 1L), new Constant(VARCHAR, utf8Slice(wideValue)))),
+                        new Row(ImmutableList.of(new Constant(BIGINT, 2L), new Constant(VARCHAR, utf8Slice("y"))))));
+        var assignUnique = new AssignUniqueId(new PlanNodeId("assign"), probeSource, unique);
+        var buildRemote = new RemoteSourceNode(
+                new PlanNodeId("build_remote"),
+                new PlanFragmentId("build"),
+                ImmutableList.of(buildKey, matchedFlag),
+                Optional.empty(),
+                REPARTITION,
+                RetryPolicy.NONE);
+        var gatheredBuild = ExchangeNode.gatheringExchange(new PlanNodeId("gather"), LOCAL, buildRemote);
+        var innerJoin = new JoinNode(
+                new PlanNodeId("join"),
+                INNER,
+                assignUnique,
+                gatheredBuild,
+                ImmutableList.of(new EquiJoinClause(probeKey, buildKey)),
+                ImmutableList.of(probeKey, payload, unique),
+                ImmutableList.of(matchedFlag),
+                false,
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+        var keys = ImmutableList.of(probeKey, payload, unique);
+        var boolOr = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "bool_or", ImmutableList.of(BOOLEAN));
+        var boolOrCall = new Aggregation(boolOr, ImmutableList.of(matchedFlag.toSymbolReference()), false, Optional.empty(), Optional.empty(), Optional.empty());
+        var streamingBoolOr = new AggregationNode(
+                new PlanNodeId("streaming_bool_or"),
+                innerJoin,
+                ImmutableMap.of(aggrBool, boolOrCall),
+                singleGroupingSet(keys),
+                keys,
+                Step.SINGLE,
+                Optional.empty());
+
+        // 10,000 build matches for probe_key=1 with a 300-byte payload exceed 3 MiB, forcing HashJoinOperator
+        // to split one probe row's matches across multiple output pages into StreamingAggregationOperator.
+        // Only a single build row carries true, so resetting the group at a page boundary leaks extra false groups.
+        int matchCount = 10_000;
+        Page buildPage = new Page(
+                createLongsBlock(range(0, matchCount + 1).map(i -> i < matchCount ? 1 : 2).toArray()),
+                createBooleansBlock(range(0, matchCount + 1).mapToObj(i -> i == matchCount - 1).toArray(Boolean[]::new)));
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, session);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            V2LocalExecutionPlan plan = createTestingV2Planner().bind(task, prepared(task, fragment(streamingBoolOr)), buffer);
+            assertThat(plan.pipelines()).hasSize(3);
+            PipelinePlan probePipeline = plan.pipelines().getLast();
+            assertThat(probePipeline.operators()).extracting(OperatorFactory::name)
+                    .containsExactly("AssignUniqueIdOperator", "HashJoinOperator", "StreamingAggregationOperator");
+
+            runRemoteInput(task, plan.pipelines().get(0), buildPage);
+            run(task, plan.pipelines().get(1));
+
+            var pagesWithKey1 = new AtomicInteger();
+            var rowsForKey1 = new AtomicInteger();
+            var observedOperators = ImmutableList.<OperatorFactory>builder()
+                    .add(probePipeline.operators().get(0))
+                    .add(probePipeline.operators().get(1))
+                    .add(new OperatorFactory(99, new PlanNodeId("observe"), "ObservePages", _ -> (batch, out) -> {
+                        boolean sawKey1 = false;
+                        Block keyBlock = batch.block(0);
+                        for (int i = 0; i < batch.positionCount(); i++) {
+                            if (BIGINT.getLong(keyBlock, i) == 1L) {
+                                sawKey1 = true;
+                                rowsForKey1.incrementAndGet();
+                            }
+                        }
+                        if (sawKey1) {
+                            pagesWithKey1.incrementAndGet();
+                        }
+                        return out.emit(batch);
+                    }))
+                    .add(probePipeline.operators().get(2))
+                    .build();
+
+            var probeContext = task.addPipelineContext(probePipeline.getPipelineId(), probePipeline.isInputDriver(), probePipeline.isOutputDriver(), false);
+            var driver = probeContext.addDriverContext();
+            Driver.run(driver, new TestingControl(), probePipeline.source(), observedOperators, probePipeline.sink(), Optional.empty(), () -> {});
+            driver.finished();
+            probePipeline.noMoreDrivers();
+
+            assertThat(rowsForKey1).hasValue(matchCount);
+            assertThat(pagesWithKey1.get()).describedAs("probe_key=1 matches must cross at least one output page boundary").isGreaterThanOrEqualTo(2);
+
+            var rows = toMaterializedResult(ImmutableList.of(BIGINT, VARCHAR, BIGINT, BOOLEAN), pages(buffer)).getMaterializedRows();
+            assertThat(rows).hasSize(2);
+            assertThat(rows.get(0).getField(0)).isEqualTo(1L);
+            assertThat(rows.get(0).getField(1)).isEqualTo(wideValue);
+            assertThat(rows.get(0).getField(3)).isEqualTo(true);
+            assertThat(rows.get(1).getField(0)).isEqualTo(2L);
+            assertThat(rows.get(1).getField(1)).isEqualTo("y");
+            assertThat(rows.get(1).getField(3)).isEqualTo(false);
+            assertThat(rows.get(0).getField(2)).isNotEqualTo(rows.get(1).getField(2));
+            assertClosed(task, buffer, plan.pipelines());
+        }
     }
 
     @Test
@@ -3036,6 +8241,14 @@ final class TestV2LocalExecutionPlanner
             assertClosed(task, buffer, plan.pipelines());
             return page;
         }
+    }
+
+    // A remote reader's network read of build rows with the given keys and one payload
+    private static EndpointFactory<Source> remoteRows(PipelinePlan pipeline, long payload, List<Long> keys)
+    {
+        return ValuesSource.createOperatorFactory(0, pipeline.source().planNodeId(), ImmutableList.of(new Page(
+                createLongsBlock(nCopies(keys.size(), payload)),
+                createLongsBlock(keys))));
     }
 
     // Replace only the network read. Keep the planned exchange, shard assignments and operators.

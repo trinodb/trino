@@ -19,6 +19,7 @@ import io.trino.connector.CatalogServiceProvider;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.BaseTestSqlTaskManager.MockDirectExchangeClientSupplier;
+import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.TestingPageSourceProvider;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -32,6 +33,7 @@ import io.trino.server.protocol.spooling.SpoolingEnabledConfig;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.connector.ConnectorPageSourceProviderFactory;
 import io.trino.split.PageSourceManager;
+import io.trino.sql.gen.JoinFilterFunctionCompiler;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
@@ -71,6 +73,20 @@ public final class TestingV2LocalExecutionPlanner
         return createTestingV2Planner(new TestingPageSourceProvider(), new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators()), taskManagerConfig, Optional.empty());
     }
 
+    static V2LocalExecutionPlanner createTestingV2Planner(ConnectorPageSourceProviderFactory provider, TaskManagerConfig taskManagerConfig, SpillStorage spillStorage)
+    {
+        return createTestingV2Planner(provider, new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators()), taskManagerConfig, new MockDirectExchangeClientSupplier(), Optional.of(spillStorage));
+    }
+
+    static V2LocalExecutionPlanner createTestingV2Planner(
+            ConnectorPageSourceProviderFactory provider,
+            DirectExchangeClientSupplier exchangeClients,
+            TaskManagerConfig taskManagerConfig,
+            SpillStorage spillStorage)
+    {
+        return createTestingV2Planner(provider, new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators()), taskManagerConfig, exchangeClients, Optional.of(spillStorage));
+    }
+
     private static V2LocalExecutionPlanner createTestingV2Planner(
             ConnectorPageSourceProviderFactory provider,
             OrderingCompiler orderingCompiler,
@@ -100,12 +116,14 @@ public final class TestingV2LocalExecutionPlanner
                 new CompilerConfig(),
                 columnarFilterCompiler,
                 pageFunctionCompiler,
+                new JoinFilterFunctionCompiler(PLANNER_CONTEXT.getFunctionManager(), PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getTypeManager()),
                 exchangeClients,
                 new ExchangeManagerRegistry(noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
                 orderingCompiler,
                 new FlatSortCodecCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 hashCompiler,
                 new PagesIndex.TestingFactory(false),
+                new DynamicFilterConfig(),
                 spillStorage,
                 new QueryDataEncoders(new SpoolingEnabledConfig(), Set.of()),
                 Optional.empty(),

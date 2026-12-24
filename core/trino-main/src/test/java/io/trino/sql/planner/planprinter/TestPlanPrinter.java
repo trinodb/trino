@@ -49,6 +49,10 @@ import java.util.Optional;
 
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.execution.TestingV2Tasks.spans;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -133,6 +137,29 @@ final class TestPlanPrinter
                         "Filtered: 60.00%",
                         "'Input rows distribution' = {count=1,",
                         "min=25.00, max=25.00}");
+                assertEngine(runner, query, v2);
+            }
+        }
+    }
+
+    @Test
+    void testExplainAnalyzeStagedJoinLabels()
+    {
+        Session session = Session.builder(TEST_SESSION)
+                .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .setSystemProperty(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .build();
+        String sql = "EXPLAIN ANALYZE SELECT count(*) FROM orders o JOIN customer c ON o.custkey = c.custkey";
+        for (boolean v2 : new boolean[] {false, true}) {
+            try (StandaloneQueryRunner runner = new StandaloneQueryRunner(session, builder -> builder.addProperty("experimental.v2-execution-enabled", Boolean.toString(v2)))) {
+                runner.installPlugin(new TpchPlugin());
+                runner.createCatalog(session.getCatalog().orElseThrow(), "tpch", ImmutableMap.of("tpch.splits-per-node", "1"));
+                MaterializedResultWithPlan query = runner.executeWithPlan(session, sql);
+                assertThat((String) query.result().getOnlyValue())
+                        .containsOnlyOnce("Left (probe) Input avg.:")
+                        .containsOnlyOnce("Right (build) Input avg.:");
                 assertEngine(runner, query, v2);
             }
         }
