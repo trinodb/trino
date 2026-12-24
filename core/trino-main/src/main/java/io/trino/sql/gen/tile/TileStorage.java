@@ -13,35 +13,46 @@
  */
 package io.trino.sql.gen.tile;
 
+import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 
 import java.util.Arrays;
 import java.util.Optional;
 
+import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.lang.Math.toIntExact;
 
-/// The array layout of the values of a type, which is the layout of its value block.
+/// The array layout of the values of a type in a tile, which is the layout of its value block for every type but boolean.
 enum TileStorage
 {
     INT,
     LONG,
-    /// Two elements for each value. Only results can have this storage, because no kernel reads it.
-    INT128;
+    /// Two elements for each value. Only results can have this storage, because no kernel reads its values.
+    INT128,
+    /// An int for each value, which is -1 for true, and 0 for false and null, so a condition is a mask that needs no null check.
+    /// These registers start at the first element. Blocks have a bit for each value, so booleans are converted when they are
+    /// loaded, and when a program returns them.
+    BOOLEAN;
 
     public static Optional<TileStorage> storageOf(Type type)
     {
-        if (type.equals(INTEGER)) {
+        if (type.equals(INTEGER) || type.equals(DATE)) {
             return Optional.of(INT);
         }
         if (type.equals(BIGINT)) {
             return Optional.of(LONG);
+        }
+        if (type.equals(BooleanType.BOOLEAN)) {
+            return Optional.of(BOOLEAN);
         }
         if (type instanceof DecimalType decimalType) {
             return Optional.of(decimalType.isShort() ? LONG : INT128);
@@ -52,7 +63,7 @@ enum TileStorage
     public int elementsPerValue()
     {
         return switch (this) {
-            case INT, LONG -> 1;
+            case INT, LONG, BOOLEAN -> 1;
             case INT128 -> 2;
         };
     }
@@ -60,7 +71,7 @@ enum TileStorage
     public Object allocate(int rows)
     {
         return switch (this) {
-            case INT -> new int[rows];
+            case INT, BOOLEAN -> new int[rows];
             case LONG, INT128 -> new long[rows * elementsPerValue()];
         };
     }
@@ -68,7 +79,7 @@ enum TileStorage
     public Object allocateFilled(int rows, long value)
     {
         return switch (this) {
-            case INT -> {
+            case INT, BOOLEAN -> {
                 int[] values = new int[rows];
                 Arrays.fill(values, toIntExact(value));
                 yield values;
@@ -82,12 +93,22 @@ enum TileStorage
         };
     }
 
+    /// Allocates the values of a result block.
+    public Object allocateBlockValues(int positionCount)
+    {
+        return switch (this) {
+            case INT, LONG, INT128 -> allocate(positionCount);
+            case BOOLEAN -> new long[wordsForBits(positionCount)];
+        };
+    }
+
     public Block createBlock(int positionCount, Optional<long[]> validity, Object values)
     {
         return switch (this) {
             case INT -> new IntArrayBlock(positionCount, validity, (int[]) values);
             case LONG -> new LongArrayBlock(positionCount, validity, (long[]) values);
             case INT128 -> new Int128ArrayBlock(positionCount, validity, (long[]) values);
+            case BOOLEAN -> new BitArrayBlock(positionCount, validity, (long[]) values);
         };
     }
 }

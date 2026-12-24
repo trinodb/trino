@@ -133,12 +133,11 @@ public class BenchmarkTiledProjectionColdStart
         warmupRounds = 1;
         for (BenchmarkExpression expression : BenchmarkExpression.values()) {
             this.expression = expression;
-            for (boolean warmWorker : new boolean[] {false, true}) {
-                this.warmWorker = warmWorker;
-                setup();
-                projectFirstPages(blackhole);
-                verify();
-            }
+            // The warm-up evaluates every expression, so it only runs once
+            warmWorker = expression.ordinal() == 0;
+            setup();
+            projectFirstPages(blackhole);
+            verify();
         }
     }
 
