@@ -51,6 +51,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.getQueryMaxMemoryPerNode;
 import static io.trino.SystemSessionProperties.getSkewedPartitionMinDataProcessedRebalanceThreshold;
 import static io.trino.SystemSessionProperties.getTaskScaleWritersMaxWriterMemoryPercentage;
+import static io.trino.SystemSessionProperties.isDictionaryAggregationEnabled;
 import static io.trino.operator.InterpretedHashGenerator.createChannelsHashGenerator;
 import static io.trino.operator.exchange.LocalExchangeMemoryManager.DEFAULT_REPORT_STEP_BYTES;
 import static io.trino.operator.exchange.LocalExchangeSink.finishedLocalExchangeSink;
@@ -68,6 +69,21 @@ import static java.util.function.Function.identity;
 public class LocalExchange
 {
     public static final int SCALE_WRITERS_MAX_PARTITIONS_PER_WRITER = 128;
+
+    /**
+     * The hash table that reads the raw partition hashes a hash partitioned exchange appends to
+     * each page as a trailing BIGINT channel. Where the hash table does not read the hashes of a
+     * page, the exchange appends a null instead of gathering them.
+     */
+    public enum HashCarry
+    {
+        NONE,
+        // reads the hash of every row
+        JOIN_BUILD,
+        // does not read the hashes when every key is run-length encoded, nor, with dictionary
+        // aggregation enabled, when the only key is a dictionary
+        AGGREGATION,
+    }
 
     private final Supplier<LocalExchanger> exchangerSupplier;
 
@@ -105,6 +121,40 @@ public class LocalExchange
             DataSize writerScalingMinDataProcessed,
             Supplier<Long> totalMemoryUsed)
     {
+        this(partitionFunctionProvider,
+                session,
+                defaultConcurrency,
+                partitioning,
+                bucketCount,
+                partitionChannels,
+                partitionChannelTypes,
+                HashCarry.NONE,
+                maxBufferedBytes,
+                memoryContext,
+                hashCompiler,
+                writerScalingMinDataProcessed,
+                totalMemoryUsed);
+    }
+
+    public LocalExchange(
+            PartitionFunctionProvider partitionFunctionProvider,
+            Session session,
+            int defaultConcurrency,
+            PartitioningHandle partitioning,
+            OptionalInt bucketCount,
+            List<Integer> partitionChannels,
+            List<Type> partitionChannelTypes,
+            HashCarry hashCarry,
+            DataSize maxBufferedBytes,
+            AggregatedMemoryContext memoryContext,
+            NullSafeHashCompiler hashCompiler,
+            DataSize writerScalingMinDataProcessed,
+            Supplier<Long> totalMemoryUsed)
+    {
+        requireNonNull(hashCarry, "hashCarry is null");
+        checkArgument(hashCarry == HashCarry.NONE || partitioning.equals(FIXED_HASH_DISTRIBUTION), "Only a hash partitioned exchange can carry the partition hashes: %s", partitioning);
+        // the aggregation groups a single dictionary key by its dictionary, without the row hashes
+        boolean skipSingleKeyDictionary = hashCarry == HashCarry.AGGREGATION && partitionChannels.size() == 1 && isDictionaryAggregationEnabled(session);
         int bufferCount = computeBufferCount(partitioning, defaultConcurrency, partitionChannels);
         openSourcesCount = new AtomicInteger(bufferCount);
         memoryReservation = new LocalExchangeMemoryReservation(memoryContext.newLocalMemoryContext(LocalExchange.class.getSimpleName()));
@@ -202,7 +252,10 @@ public class LocalExchange
                         asPageConsumers(sources),
                         memoryManager,
                         createPartitionPagePreparer(partitioning, partitionChannels),
-                        partitionFunction);
+                        partitionFunction,
+                        hashCarry,
+                        skipSingleKeyDictionary,
+                        Ints.toArray(partitionChannels));
             };
         }
         else {

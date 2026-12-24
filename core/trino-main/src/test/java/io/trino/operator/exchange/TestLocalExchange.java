@@ -22,11 +22,16 @@ import io.trino.block.BlockAssertions;
 import io.trino.connector.CatalogHandle;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.TaskContext;
+import io.trino.operator.exchange.LocalExchange.HashCarry;
 import io.trino.operator.exchange.LocalExchange.LocalExchangeSinkFactory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.BucketFunction;
 import io.trino.spi.connector.ConnectorBucketNodeMap;
 import io.trino.spi.connector.ConnectorNodePartitioningProvider;
@@ -45,6 +50,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -59,9 +65,11 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.SystemSessionProperties.DICTIONARY_AGGREGATION;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
 import static io.trino.SystemSessionProperties.SKEWED_PARTITION_MIN_DATA_PROCESSED_REBALANCE_THRESHOLD;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -1178,6 +1186,162 @@ public class TestLocalExchange
             assertSourceFinished(sourceB);
             assertExchangeTotalBufferedBytes(exchange, 0);
         });
+    }
+
+    @Test
+    public void testPartitionCarriesHashes()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, BIGINT);
+        // rows with nulls and dictionary rows are split between the buffers, and each single value page goes whole to one
+        List<Page> pages = ImmutableList.of(
+                new Page(
+                        BlockAssertions.createLongSequenceBlock(0, 6),
+                        BlockAssertions.createStringsBlock("a", null, "b", "c", null, "a"),
+                        BlockAssertions.createLongsBlock(1L, 2L, null, 4L, null, 1L)),
+                new Page(
+                        BlockAssertions.createLongSequenceBlock(0, 6),
+                        DictionaryBlock.create(6, BlockAssertions.createStringsBlock("x", "y", null), new int[] {0, 1, 2, 0, 1, 2}),
+                        BlockAssertions.createLongSequenceBlock(10, 16)),
+                new Page(
+                        BlockAssertions.createLongSequenceBlock(0, 4),
+                        RunLengthEncodedBlock.create(VARCHAR, utf8Slice("p"), 4),
+                        RunLengthEncodedBlock.create(BIGINT, 7L, 4)),
+                new Page(
+                        BlockAssertions.createLongSequenceBlock(0, 4),
+                        RunLengthEncodedBlock.create(VARCHAR, utf8Slice("q"), 4),
+                        RunLengthEncodedBlock.create(BIGINT, 8L, 4)));
+
+        List<Page> outputPages = exchangeCarryingHashes(SESSION, 4, types, ImmutableList.of(1, 2), HashCarry.JOIN_BUILD, pages);
+
+        assertThat(outputPages.stream().mapToInt(Page::getPositionCount).sum()).isEqualTo(20);
+        for (Page page : outputPages) {
+            assertCarriedHashes(types, new int[] {1, 2}, page);
+        }
+    }
+
+    @Test
+    public void testPartitionSkipsHashesAggregationDoesNotRead()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, BIGINT);
+        Page dictionaryPage = new Page(
+                BlockAssertions.createLongSequenceBlock(0, 4),
+                DictionaryBlock.create(4, BlockAssertions.createStringsBlock("x", "y", "z"), new int[] {0, 1, 2, 1}),
+                DictionaryBlock.create(4, BlockAssertions.createLongsBlock(5L, 6L), new int[] {0, 1, 1, 0}));
+        Page runLengthEncodedPage = new Page(
+                BlockAssertions.createLongSequenceBlock(0, 4),
+                RunLengthEncodedBlock.create(VARCHAR, utf8Slice("p"), 4),
+                RunLengthEncodedBlock.create(BIGINT, 7L, 4));
+        Page flatPage = new Page(
+                BlockAssertions.createLongSequenceBlock(0, 4),
+                BlockAssertions.createStringsBlock("a", "b", "c", "d"),
+                BlockAssertions.createLongSequenceBlock(0, 4));
+        List<Page> pages = ImmutableList.of(dictionaryPage, runLengthEncodedPage, flatPage);
+
+        // a single buffer gets each page whole, so the pages keep their encodings
+        // with dictionary aggregation, the aggregation processes a single dictionary key by its dictionary, without the row hashes
+        Session dictionaryAggregation = Session.builder(SESSION)
+                .setSystemProperty(DICTIONARY_AGGREGATION, "true")
+                .build();
+        List<Page> singleKeyPages = exchangeCarryingHashes(dictionaryAggregation, 1, types, ImmutableList.of(1), HashCarry.AGGREGATION, pages);
+        assertThat(singleKeyPages).hasSize(3);
+        assertHashesSkipped(types, singleKeyPages.get(0));
+        assertHashesSkipped(types, singleKeyPages.get(1));
+        assertCarriedHashes(types, new int[] {1}, singleKeyPages.get(2));
+
+        // without dictionary aggregation, it hashes the rows of a single dictionary key
+        List<Page> rowHashedSingleKeyPages = exchangeCarryingHashes(SESSION, 1, types, ImmutableList.of(1), HashCarry.AGGREGATION, pages);
+        assertThat(rowHashedSingleKeyPages).hasSize(3);
+        assertCarriedHashes(types, new int[] {1}, rowHashedSingleKeyPages.get(0));
+        assertHashesSkipped(types, rowHashedSingleKeyPages.get(1));
+        assertCarriedHashes(types, new int[] {1}, rowHashedSingleKeyPages.get(2));
+
+        // and, even with dictionary aggregation, the rows of several dictionary keys
+        List<Page> multipleKeyPages = exchangeCarryingHashes(dictionaryAggregation, 1, types, ImmutableList.of(1, 2), HashCarry.AGGREGATION, pages);
+        assertThat(multipleKeyPages).hasSize(3);
+        assertCarriedHashes(types, new int[] {1, 2}, multipleKeyPages.get(0));
+        assertHashesSkipped(types, multipleKeyPages.get(1));
+        assertCarriedHashes(types, new int[] {1, 2}, multipleKeyPages.get(2));
+    }
+
+    private List<Page> exchangeCarryingHashes(Session session, int concurrency, List<Type> types, List<Integer> partitionChannels, HashCarry hashCarry, List<Page> pages)
+    {
+        LocalExchange localExchange = new LocalExchange(
+                functionProvider,
+                session,
+                concurrency,
+                FIXED_HASH_DISTRIBUTION,
+                BUCKET_COUNT,
+                partitionChannels,
+                partitionChannels.stream()
+                        .map(types::get)
+                        .collect(toImmutableList()),
+                hashCarry,
+                LOCAL_EXCHANGE_MAX_BUFFERED_BYTES,
+                newSimpleAggregatedMemoryContext(),
+                HASH_COMPILER,
+                WRITER_SCALING_MIN_DATA_PROCESSED,
+                TOTAL_MEMORY_USED);
+
+        LocalExchangeSinkFactory sinkFactory = localExchange.createSinkFactory();
+        sinkFactory.noMoreSinkFactories();
+        LocalExchangeSink sink = sinkFactory.createSink();
+        sinkFactory.close();
+        List<LocalExchangeSource> sources = range(0, localExchange.getBufferCount())
+                .mapToObj(_ -> localExchange.getNextSource())
+                .collect(toImmutableList());
+
+        // queue every page before reading any, so pages sharing the hashes of a reused array would show it
+        pages.forEach(sink::addPage);
+        sink.finish();
+
+        ImmutableList.Builder<Page> outputPages = ImmutableList.builder();
+        for (LocalExchangeSource source : sources) {
+            for (Page page = source.removePage(); page != null; page = source.removePage()) {
+                outputPages.add(page);
+            }
+            assertSourceFinished(source);
+        }
+        return outputPages.build();
+    }
+
+    private static void assertCarriedHashes(List<Type> types, int[] keyChannels, Page page)
+    {
+        assertThat(page.getChannelCount()).isEqualTo(types.size() + 1);
+        Block hashBlock = page.getBlock(types.size());
+        assertThat(hashBlock).isInstanceOf(LongArrayBlock.class);
+
+        int positionCount = page.getPositionCount();
+        List<Type> keyTypes = Arrays.stream(keyChannels)
+                .mapToObj(types::get)
+                .collect(toImmutableList());
+        Block[] keyBlocks = Arrays.stream(keyChannels)
+                .mapToObj(page::getBlock)
+                .toArray(Block[]::new);
+
+        // the aggregation hashes every row, and the join build every row without a null key
+        long[] aggregationHashes = new long[positionCount];
+        new FlatHashStrategyCompiler(new TypeOperators(), HASH_COMPILER).getInterpretedHashGenerator(keyTypes)
+                .hashBlocksBatched(keyBlocks, aggregationHashes, 0, positionCount);
+        int[] nonNullPositions = range(0, positionCount)
+                .filter(position -> Arrays.stream(keyBlocks).noneMatch(block -> block.isNull(position)))
+                .toArray();
+        long[] joinHashes = new long[positionCount];
+        createChannelsHashGenerator(keyTypes, keyChannels, HASH_COMPILER).hashNonNulls(page, nonNullPositions, joinHashes);
+
+        for (int position = 0; position < positionCount; position++) {
+            assertThat(BIGINT.getLong(hashBlock, position)).isEqualTo(aggregationHashes[position]);
+        }
+        for (int position : nonNullPositions) {
+            assertThat(BIGINT.getLong(hashBlock, position)).isEqualTo(joinHashes[position]);
+        }
+    }
+
+    private static void assertHashesSkipped(List<Type> types, Page page)
+    {
+        assertThat(page.getChannelCount()).isEqualTo(types.size() + 1);
+        Block hashBlock = page.getBlock(types.size());
+        assertThat(hashBlock.getPositionCount()).isEqualTo(page.getPositionCount());
+        assertThat(hashBlock.isNull(0)).isTrue();
     }
 
     @Test
