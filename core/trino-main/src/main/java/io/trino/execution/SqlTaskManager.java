@@ -277,7 +277,8 @@ public class SqlTaskManager
                 driverYieldScanner,
                 driverTimeoutExecutor,
                 maxQuerySpillPerNode,
-                localSpillManager.getSpillSpaceTracker());
+                localSpillManager.getSpillSpaceTracker(),
+                localMemoryManager.getMaintenanceHeadroom());
     }
 
     @PostConstruct

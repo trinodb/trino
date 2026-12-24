@@ -15,6 +15,7 @@ package io.trino.memory;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.trino.memory.NodeMemoryConfig.V2PressureAction;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -38,7 +39,8 @@ public class TestNodeMemoryConfig
         assertRecordedDefaults(recordDefaults(NodeMemoryConfig.class)
                 .setMaxQueryMemoryPerNode(DataSize.ofBytes(defaultSize).toString())
                 .setHeapHeadroom(DataSize.ofBytes(defaultSize).toString())
-                .setMaintenanceHeadroom(null));
+                .setMaintenanceHeadroom(null)
+                .setV2PressureAction(V2PressureAction.EVACUATE));
     }
 
     @Test
@@ -48,12 +50,14 @@ public class TestNodeMemoryConfig
                 .put("query.max-memory-per-node", "1GB")
                 .put("memory.heap-headroom-per-node", "1GB")
                 .put("experimental.v2-maintenance-headroom", "128MB")
+                .put("experimental.v2-pressure-action", "KILL")
                 .buildOrThrow();
 
         NodeMemoryConfig expected = new NodeMemoryConfig()
                 .setMaxQueryMemoryPerNode("1GB")
                 .setHeapHeadroom("1GB")
-                .setMaintenanceHeadroom(DataSize.of(128, DataSize.Unit.MEGABYTE));
+                .setMaintenanceHeadroom(DataSize.of(128, DataSize.Unit.MEGABYTE))
+                .setV2PressureAction(V2PressureAction.KILL);
 
         assertFullMapping(properties, expected);
     }
@@ -65,12 +69,14 @@ public class TestNodeMemoryConfig
                 .put("query.max-memory-per-node", "50%")
                 .put("memory.heap-headroom-per-node", "25%")
                 .put("experimental.v2-maintenance-headroom", "64MB")
+                .put("experimental.v2-pressure-action", "KILL")
                 .buildOrThrow();
 
         NodeMemoryConfig expected = new NodeMemoryConfig()
                 .setMaxQueryMemoryPerNode(DataSize.ofBytes(Math.round(AVAILABLE_HEAP_MEMORY * 0.5)).toString())
                 .setHeapHeadroom(DataSize.ofBytes(Math.round(AVAILABLE_HEAP_MEMORY * 0.25)).toString())
-                .setMaintenanceHeadroom(DataSize.of(64, DataSize.Unit.MEGABYTE));
+                .setMaintenanceHeadroom(DataSize.of(64, DataSize.Unit.MEGABYTE))
+                .setV2PressureAction(V2PressureAction.KILL);
 
         assertFullMapping(properties, expected);
     }
