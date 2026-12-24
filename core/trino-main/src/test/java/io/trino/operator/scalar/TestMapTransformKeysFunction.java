@@ -15,27 +15,41 @@ package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction.ScalarImplementationChoice;
+import io.trino.spi.block.SqlMap;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.FunctionType;
+import io.trino.spi.type.MapType;
+import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 import io.trino.sql.query.QueryAssertions;
+import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
+import static io.trino.operator.scalar.CollectionLambdaTestUtils.bigintMap;
+import static io.trino.operator.scalar.CollectionLambdaTestUtils.emptyUnknownKeyMap;
+import static io.trino.operator.scalar.CollectionLambdaTestUtils.specializeOnlyChoice;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -129,6 +143,12 @@ public class TestMapTransformKeysFunction
                 .binding("a", "map(ARRAY[1, 2, 3], ARRAY[1.0E0, 1.4E0, 1.7E0])")
                 .evaluate())
                 .hasMessage("map key cannot be null");
+
+        // When the transformed key type is UNKNOWN, the null-key check throws INVALID_FUNCTION_ARGUMENT
+        // before calling the lambda, so TRY catches it instead of letting fail('boom') escape.
+        assertThat(assertions.expression("TRY(transform_keys(a, (k, v) -> fail('boom')))")
+                .binding("a", "map(ARRAY[1], ARRAY[2])"))
+                .isNull(mapType(UNKNOWN, INTEGER));
     }
 
     @Test
@@ -343,5 +363,77 @@ public class TestMapTransformKeysFunction
                 .binding("a", "map(ARRAY[ARRAY[1, 2], ARRAY[3, 4]], ARRAY[ARRAY['a'], ARRAY['a', 'b']])"))
                 .hasType(mapType(new ArrayType(VARCHAR), new ArrayType(createVarcharType(1))))
                 .isEqualTo(ImmutableMap.of(ImmutableList.of("1", "2", "a"), ImmutableList.of("a"), ImmutableList.of("3", "4", "a", "b"), ImmutableList.of("a", "b")));
+    }
+
+    @Test
+    public void testUnknownKeyAndStateResetOnFailure()
+            throws Throwable
+    {
+        MapTransformKeysFunction function = new MapTransformKeysFunction(new BlockTypeOperators());
+        MapType bigintMapType = mapType(BIGINT, BIGINT);
+        MapType unknownKeyMapType = mapType(UNKNOWN, BIGINT);
+
+        // UNKNOWN input key succeeds on empty map without calling the lambda
+        ScalarImplementationChoice unknownInputChoice = specializeOnlyChoice(
+                function,
+                MapTransformKeysFunction.NAME,
+                bigintMapType,
+                ImmutableList.of(unknownKeyMapType, new FunctionType(ImmutableList.of(UNKNOWN, BIGINT), BIGINT)));
+        SqlMap emptyResult = (SqlMap) unknownInputChoice.getMethodHandle().invoke(
+                unknownInputChoice.getInstanceFactory().orElseThrow().invoke(),
+                SESSION,
+                emptyUnknownKeyMap(unknownKeyMapType),
+                (BinaryFunctionInterface) (_, _) -> {
+                    throw new AssertionError("should not be invoked on empty map");
+                });
+        assertThat(emptyResult.getSize()).isZero();
+
+        // UNKNOWN output key throws INVALID_FUNCTION_ARGUMENT before calling the lambda on non-empty map
+        ScalarImplementationChoice unknownOutputChoice = specializeOnlyChoice(
+                function,
+                MapTransformKeysFunction.NAME,
+                unknownKeyMapType,
+                ImmutableList.of(bigintMapType, new FunctionType(ImmutableList.of(BIGINT, BIGINT), UNKNOWN)));
+        List<Long> keyCalls = new ArrayList<>();
+        SqlMap input = bigintMap(bigintMapType, 8);
+        assertTrinoExceptionThrownBy(() -> unknownOutputChoice.getMethodHandle().invoke(
+                unknownOutputChoice.getInstanceFactory().orElseThrow().invoke(),
+                SESSION,
+                input,
+                (BinaryFunctionInterface) (key, _) -> {
+                    keyCalls.add((Long) key);
+                    return null;
+                }))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("map key cannot be null");
+        assertThat(keyCalls).isEmpty();
+
+        // Exceptional exit and duplicate key failure do not corrupt state on reuse
+        ScalarImplementationChoice bigintChoice = specializeOnlyChoice(
+                function,
+                MapTransformKeysFunction.NAME,
+                bigintMapType,
+                ImmutableList.of(bigintMapType, new FunctionType(ImmutableList.of(BIGINT, BIGINT), BIGINT)));
+        Object state = bigintChoice.getInstanceFactory().orElseThrow().invoke();
+
+        assertThatThrownBy(() -> bigintChoice.getMethodHandle().invoke(
+                state,
+                SESSION,
+                input,
+                (BinaryFunctionInterface) (key, _) -> {
+                    if (key.equals(3L)) {
+                        throw new IllegalStateException("boom");
+                    }
+                    return key;
+                }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("boom");
+        SqlMap afterException = (SqlMap) bigintChoice.getMethodHandle().invoke(state, SESSION, input, (BinaryFunctionInterface) (key, _) -> key);
+        assertThat(afterException.getSize()).isEqualTo(8);
+
+        assertThatThrownBy(() -> bigintChoice.getMethodHandle().invoke(state, SESSION, input, (BinaryFunctionInterface) (_, _) -> 0L))
+                .hasMessageContaining("Duplicate map keys (0) are not allowed");
+        SqlMap afterDuplicate = (SqlMap) bigintChoice.getMethodHandle().invoke(state, SESSION, input, (BinaryFunctionInterface) (key, _) -> key);
+        assertThat(afterDuplicate.getSize()).isEqualTo(8);
     }
 }
