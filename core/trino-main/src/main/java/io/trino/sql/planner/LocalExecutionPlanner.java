@@ -3195,51 +3195,6 @@ public class LocalExecutionPlanner
             return new PhysicalOperation(operatorFactory, outputMapping.buildOrThrow(), source);
         }
 
-        private int getWriterCount(Session session, WriterScalingOptions connectorScalingOptions, Optional<PartitioningScheme> partitioningScheme, PlanNode source)
-        {
-            // This check is required because we don't know which writer count to use when exchange is
-            // single distribution. It could be possible that when scaling is enabled, a single distribution is
-            // selected for partitioned write using "task_max_writer_count". However, we can't say for sure
-            // whether this single distribution comes from unpartitioned or partitioned writer count.
-            if (isSingleGatheringExchange(source)) {
-                return 1;
-            }
-
-            if (partitioningScheme.isPresent()) {
-                // The default value of partitioned writer count is 2 * number_of_cores (capped to 64) which is high
-                // enough to use it for cases with or without scaling enabled. Additionally, it doesn't lead
-                // to too many small files when scaling is disabled because single partition will be written by
-                // a single writer only.
-                int partitionedWriterCount = getTaskMaxWriterCount(session);
-                if (isLocalScaledWriterExchange(source)) {
-                    partitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
-                            .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
-                            .orElse(getTaskMaxWriterCount(session));
-                }
-                return getPartitionedWriterCountBasedOnMemory(partitionedWriterCount, session);
-            }
-
-            int unpartitionedWriterCount = getTaskMinWriterCount(session);
-            if (isLocalScaledWriterExchange(source)) {
-                unpartitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
-                        .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
-                        .orElse(getTaskMaxWriterCount(session));
-            }
-            // Consider memory while calculating writer count.
-            return min(unpartitionedWriterCount, getMaxWritersBasedOnMemory(session));
-        }
-
-        private boolean isSingleGatheringExchange(PlanNode node)
-        {
-            Optional<PlanNode> result = searchFrom(node)
-                    .where(planNode -> planNode instanceof ExchangeNode)
-                    .findFirst();
-
-            return result.isPresent()
-                    && result.get() instanceof ExchangeNode exchangeNode
-                    && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION);
-        }
-
         @Override
         public PhysicalOperation visitMergeWriter(MergeWriterNode node, LocalExecutionPlanContext context)
         {
@@ -3343,17 +3298,6 @@ public class LocalExecutionPlanner
             }
 
             return createLocalExchange(node, context);
-        }
-
-        private boolean isLocalScaledWriterExchange(PlanNode node)
-        {
-            Optional<PlanNode> result = searchFrom(node)
-                    .where(planNode -> planNode instanceof ExchangeNode exchangeNode && exchangeNode.getScope() == LOCAL)
-                    .findFirst();
-
-            return result.isPresent()
-                    && result.get() instanceof ExchangeNode exchangeNode
-                    && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().isScaleWriters();
         }
 
         private PhysicalOperation createLocalMerge(ExchangeNode node, LocalExecutionPlanContext context, OptionalLong limit)
@@ -3689,6 +3633,62 @@ public class LocalExecutionPlanner
         }
     }
 
+    public static int getWriterCount(Session session, WriterScalingOptions connectorScalingOptions, Optional<PartitioningScheme> partitioningScheme, PlanNode source)
+    {
+        // This check is required because we don't know which writer count to use when exchange is
+        // single distribution. It could be possible that when scaling is enabled, a single distribution is
+        // selected for partitioned write using "task_max_writer_count". However, we can't say for sure
+        // whether this single distribution comes from unpartitioned or partitioned writer count.
+        if (isSingleGatheringExchange(source)) {
+            return 1;
+        }
+
+        if (partitioningScheme.isPresent()) {
+            // The default value of partitioned writer count is 2 * number_of_cores (capped to 64) which is high
+            // enough to use it for cases with or without scaling enabled. Additionally, it doesn't lead
+            // to too many small files when scaling is disabled because single partition will be written by
+            // a single writer only.
+            int partitionedWriterCount = getTaskMaxWriterCount(session);
+            if (isLocalScaledWriterExchange(source)) {
+                partitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
+                        .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
+                        .orElse(getTaskMaxWriterCount(session));
+            }
+            return getPartitionedWriterCountBasedOnMemory(partitionedWriterCount, session);
+        }
+
+        int unpartitionedWriterCount = getTaskMinWriterCount(session);
+        if (isLocalScaledWriterExchange(source)) {
+            unpartitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
+                    .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
+                    .orElse(getTaskMaxWriterCount(session));
+        }
+        // Consider memory while calculating writer count.
+        return min(unpartitionedWriterCount, getMaxWritersBasedOnMemory(session));
+    }
+
+    private static boolean isSingleGatheringExchange(PlanNode node)
+    {
+        Optional<PlanNode> result = searchFrom(node)
+                .where(planNode -> planNode instanceof ExchangeNode)
+                .findFirst();
+
+        return result.isPresent()
+                && result.get() instanceof ExchangeNode exchangeNode
+                && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION);
+    }
+
+    private static boolean isLocalScaledWriterExchange(PlanNode node)
+    {
+        Optional<PlanNode> result = searchFrom(node)
+                .where(planNode -> planNode instanceof ExchangeNode exchangeNode && exchangeNode.getScope() == LOCAL)
+                .findFirst();
+
+        return result.isPresent()
+                && result.get() instanceof ExchangeNode exchangeNode
+                && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().isScaleWriters();
+    }
+
     public static int getPartitionedWriterCountBasedOnMemory(Session session)
     {
         return getPartitionedWriterCountBasedOnMemory(getTaskMaxWriterCount(session), session);
@@ -3737,7 +3737,7 @@ public class LocalExecutionPlanner
                 .collect(toImmutableList());
     }
 
-    private static boolean shouldOutputRowCount(TableFinishNode node)
+    public static boolean shouldOutputRowCount(TableFinishNode node)
     {
         WriterTarget target = node.getTarget();
         return !(target instanceof TableExecuteTarget);
