@@ -291,6 +291,19 @@ public class TextRenderer
                     "HashBuilderOperator", "Right (build) ");
         }
 
+        if (operators.contains("HashJoinOperator")) {
+            if (operators.contains("HashBuilderSink")) {
+                return ImmutableMap.of(
+                        "HashJoinOperator", "Left (probe) ",
+                        "HashBuilderSink", "Right (build) ");
+            }
+            if (operators.contains("HashBuildStagingSink")) {
+                return ImmutableMap.of(
+                        "HashJoinOperator", "Left (probe) ",
+                        "HashBuildStagingSink", "Right (build) ");
+            }
+        }
+
         return ImmutableMap.of();
     }
 
