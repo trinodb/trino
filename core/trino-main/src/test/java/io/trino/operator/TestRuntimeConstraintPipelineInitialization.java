@@ -63,6 +63,7 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
 import static io.trino.operator.JoinOperatorType.innerJoin;
 import static io.trino.operator.OperatorFactories.spillingJoin;
+import static io.trino.operator.RuntimeConstraintRequest.ConsumptionScope.PRODUCER_OUTPUT;
 import static io.trino.spi.predicate.Domain.all;
 import static io.trino.spi.predicate.Domain.none;
 import static io.trino.spi.predicate.Domain.singleValue;
@@ -544,6 +545,26 @@ class TestRuntimeConstraintPipelineInitialization
 
         JsonCodec<RuntimeConstraintRequest> codec = JsonCodec.jsonCodec(RuntimeConstraintRequest.class);
         assertThat(codec.fromJson(codec.toJson(tuple.withSubscription(new RuntimeConstraintId("endpoint"))))).isEqualTo(tuple.withSubscription(new RuntimeConstraintId("endpoint")));
+    }
+
+    @Test
+    void testScanStopsProducerOutputRequestWithoutSubscribing()
+    {
+        TestingColumnHandle column = new TestingColumnHandle("orderkey");
+        OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(new TestingColumnHandle("ignored"), column));
+        RuntimeConstraintRequest request = new RuntimeConstraintRequest(CONSTRAINT_ID, 0).withConsumptionScope(PRODUCER_OUTPUT);
+        DriverFactory driverFactory = new DriverFactory(0, true, false, ImmutableList.of(scan, new ChannelMappingFactory(0, 1), new OriginFactory(request)), OptionalInt.empty());
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(createManager());
+
+        driverFactory.initializeRuntimeConstraints(context);
+
+        // the scope survives routing and transport, and no operator it crosses subscribes to it
+        assertThat(context.getStoppedRequests()).containsExactly(new RuntimeConstraintWiringContext.StoppedRequest("scan", request.withChannel(1)));
+        assertThat(context.getScanBindings()).isEmpty();
+        assertThat(context.getReport().subscriptionInputs()).isEmpty();
+        assertThat(context.getReport().subscriptions()).isEmpty();
+        JsonCodec<RuntimeConstraintRequest> codec = JsonCodec.jsonCodec(RuntimeConstraintRequest.class);
+        assertThat(codec.fromJson(codec.toJson(request))).isEqualTo(request);
     }
 
     @Test

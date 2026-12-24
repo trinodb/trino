@@ -118,7 +118,8 @@ public final class RuntimeConstraintWiringContext
 
     public RuntimeConstraintRequest enterOperator(String owner, RuntimeConstraintRequest request)
     {
-        if (!request.isConstraint() || subscriptions == null || !enabled) {
+        // a producer-output request subscribes only where it is consumed, so the operators it crosses never receive it
+        if (!request.isConstraint() || request.isProducerOutputScoped() || subscriptions == null || !enabled) {
             return request;
         }
         request = startSubscription(owner, request);
@@ -142,18 +143,23 @@ public final class RuntimeConstraintWiringContext
         if (request.subscriptionId().isPresent()) {
             return request;
         }
-        RuntimeConstraintRequest normalized = transform(owner, request, RuntimeConstraintTransform.comparison(request.operator(), request.nullAllowed()));
+        RuntimeConstraintRequest normalized = addSubscription(owner, request, RuntimeConstraintTransform.comparison(request.operator(), request.nullAllowed()));
         if (request.targetType().isPresent()) {
-            normalized = transform(owner, normalized, RuntimeConstraintTransform.cast(request.targetType().orElseThrow()));
+            normalized = addSubscription(owner, normalized, RuntimeConstraintTransform.cast(request.targetType().orElseThrow()));
         }
         return normalized;
     }
 
     public RuntimeConstraintRequest transform(String owner, RuntimeConstraintRequest request, RuntimeConstraintTransform transformation)
     {
-        if (!request.isConstraint() || subscriptions == null || !enabled) {
+        if (!request.isConstraint() || request.isProducerOutputScoped() || subscriptions == null || !enabled) {
             return request;
         }
+        return addSubscription(owner, request, transformation);
+    }
+
+    private RuntimeConstraintRequest addSubscription(String owner, RuntimeConstraintRequest request, RuntimeConstraintTransform transformation)
+    {
         RuntimeConstraintSubscription node = RuntimeConstraintSubscription.create(request.subscription(), request.constraintId(), manager.taskId().stageId().id() + ":" + owner, transformation);
         synchronized (this) {
             subscriptionNodes.putIfAbsent(node.id(), node);
@@ -170,10 +176,15 @@ public final class RuntimeConstraintWiringContext
         return mapped;
     }
 
-    /// Subscribe at this physical boundary; consumers receive the value after all downstream transformations.
+    /// Subscribe at this physical boundary; consumers receive the value after all downstream transformations. A
+    /// producer-output request starts its subscription here, as only a fragment's output operator consumes it.
     public CompletableFuture<RuntimeConstraintSnapshot> subscribe(RuntimeConstraintRequest request)
     {
-        return requireNonNull(subscriptions, "subscriptions are not enabled").waitForUpdate(request.subscription(), 0);
+        requireNonNull(subscriptions, "subscriptions are not enabled");
+        if (request.isProducerOutputScoped() && request.subscriptionId().isEmpty() && enabled) {
+            request = startSubscription("fragment output", request);
+        }
+        return subscriptions.waitForUpdate(request.subscription(), 0);
     }
 
     public boolean isEnabled()
@@ -197,7 +208,7 @@ public final class RuntimeConstraintWiringContext
         checkArgument(columns.size() == request.channels().size(), "scan binding must have a column for every lane");
         ColumnHandle column = columns.getFirst();
         List<ColumnHandle> additionalColumns = columns.subList(1, columns.size());
-        if (!request.isConstraint()) {
+        if (!request.isConstraint() || request.isProducerOutputScoped()) {
             stop("scan", request);
             return;
         }

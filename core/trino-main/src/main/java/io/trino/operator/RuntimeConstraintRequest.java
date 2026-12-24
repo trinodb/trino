@@ -38,7 +38,8 @@ public record RuntimeConstraintRequest(
         Optional<Type> targetType,
         OptionalInt relatedChannel,
         Optional<RuntimeConstraintId> subscriptionId,
-        List<Integer> additionalChannels)
+        List<Integer> additionalChannels,
+        ConsumptionScope consumptionScope)
 {
     private static final RuntimeConstraintId TRUE_DEMAND_ID = new RuntimeConstraintId("$require_true");
     private static final RuntimeConstraintId COMPARISON_DEMAND_ID = new RuntimeConstraintId("$comparison");
@@ -69,6 +70,20 @@ public record RuntimeConstraintRequest(
         this(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, subscriptionId, ImmutableList.of());
     }
 
+    public RuntimeConstraintRequest(
+            RuntimeConstraintId constraintId,
+            int channel,
+            Kind kind,
+            ComparisonOperator operator,
+            boolean nullAllowed,
+            Optional<Type> targetType,
+            OptionalInt relatedChannel,
+            Optional<RuntimeConstraintId> subscriptionId,
+            List<Integer> additionalChannels)
+    {
+        this(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, subscriptionId, additionalChannels, ConsumptionScope.ANY);
+    }
+
     /// A constraint on an ordered tuple of channels, routed as one request. Every operator must map all of its lanes
     /// or stop it; correlation between the lanes is only as good as the operators that preserve it. A producer that
     /// originates a tuple also originates the scalar request of each lane, so stopping a tuple loses only correlation.
@@ -86,7 +101,7 @@ public record RuntimeConstraintRequest(
     public RuntimeConstraintRequest withSubscription(RuntimeConstraintId id)
     {
         checkArgument(isConstraint(), "only constraints have subscriptions");
-        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, Optional.of(id), additionalChannels);
+        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, Optional.of(id), additionalChannels, consumptionScope);
     }
 
     public RuntimeConstraintRequest(RuntimeConstraintId constraintId, int channel)
@@ -120,6 +135,21 @@ public record RuntimeConstraintRequest(
         additionalChannels = additionalChannels == null ? ImmutableList.of() : ImmutableList.copyOf(additionalChannels);
         checkArgument(additionalChannels.stream().allMatch(value -> value >= 0), "additional channel is negative");
         checkArgument(additionalChannels.isEmpty() || (kind == Kind.CONSTRAINT && operator == ComparisonOperator.EQUAL && targetType.isEmpty()), "only equality constraints without a cast can be tuples");
+        consumptionScope = consumptionScope == null ? ConsumptionScope.ANY : consumptionScope;
+        checkArgument(consumptionScope == ConsumptionScope.ANY || kind == Kind.CONSTRAINT, "only constraints can be scoped to producer outputs");
+    }
+
+    /// Restricts where the request may be consumed. Operators route a scoped request as any other.
+    public RuntimeConstraintRequest withConsumptionScope(ConsumptionScope consumptionScope)
+    {
+        requireNonNull(consumptionScope, "consumptionScope is null");
+        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, subscriptionId, additionalChannels, consumptionScope);
+    }
+
+    /// Whether only a fragment's output operator may consume the request.
+    public boolean isProducerOutputScoped()
+    {
+        return consumptionScope == ConsumptionScope.PRODUCER_OUTPUT;
     }
 
     /// Whether the request constrains an ordered tuple of channels rather than one channel.
@@ -138,7 +168,7 @@ public record RuntimeConstraintRequest(
     {
         checkArgument(!isComparisonDemand(), "comparison demand requires both channels to be mapped");
         checkArgument(!isTuple(), "tuple requires every lane to be mapped");
-        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, subscriptionId);
+        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, targetType, relatedChannel, subscriptionId, ImmutableList.of(), consumptionScope);
     }
 
     public RuntimeConstraintRequest mapChannels(IntUnaryOperator mapping)
@@ -153,7 +183,8 @@ public record RuntimeConstraintRequest(
                 targetType,
                 relatedChannel.isPresent() ? OptionalInt.of(mapping.applyAsInt(relatedChannel.orElseThrow())) : OptionalInt.empty(),
                 subscriptionId,
-                additionalChannels.stream().map(mapping::applyAsInt).collect(toImmutableList()));
+                additionalChannels.stream().map(mapping::applyAsInt).collect(toImmutableList()),
+                consumptionScope);
     }
 
     public boolean channelsMatch(IntPredicate predicate)
@@ -167,7 +198,7 @@ public record RuntimeConstraintRequest(
     public RuntimeConstraintRequest withChannelAndTargetType(int channel, Type targetType)
     {
         checkArgument(!isTuple(), "a tuple lane cannot be cast");
-        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, Optional.of(requireNonNull(targetType, "targetType is null")), relatedChannel, subscriptionId);
+        return new RuntimeConstraintRequest(constraintId, channel, kind, operator, nullAllowed, Optional.of(requireNonNull(targetType, "targetType is null")), relatedChannel, subscriptionId, ImmutableList.of(), consumptionScope);
     }
 
     public static RuntimeConstraintRequest requireTrue(int channel)
@@ -237,5 +268,15 @@ public record RuntimeConstraintRequest(
         REPLICATED_COLLECTION,
         REQUIRE_TRUE,
         COMPARISON_DEMAND,
+    }
+
+    /// Where a constraint may be consumed.
+    public enum ConsumptionScope
+    {
+        /// Any consumer, such as a scan, may subscribe to the constraint.
+        ANY,
+        /// Only a fragment's output operator may consume the constraint. Every other consumer stops it, so no scan subscribes
+        /// to it or waits for it.
+        PRODUCER_OUTPUT,
     }
 }
