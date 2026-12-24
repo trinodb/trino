@@ -18,19 +18,24 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.project.GeneratedPageProjection;
 import io.trino.operator.project.InputChannels;
+import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.PageProjectionGroup;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RowBlock;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.sql.gen.columnar.FilterEvaluator;
+import io.trino.sql.gen.columnar.PageFilterEvaluator;
 import io.trino.sql.gen.tile.FunctionKernelCompiler;
 import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.ir.Case;
@@ -71,10 +76,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
@@ -807,6 +814,154 @@ public class BenchmarkTiledProjection
         }
     }
 
+    /// Two projections that share operations
+    public enum SharedExpression
+    {
+        /// The shape of TPC-H query 1: price * (1 - discount) and price * (1 - discount) * (1 + tax)
+        DISCOUNTED_PRICE_AND_CHARGE {
+            @Override
+            List<Expression> create()
+            {
+                Expression discountedPrice = operator(MULTIPLY, PRICE, operator(SUBTRACT, ONE, FIRST_RATE));
+                return ImmutableList.of(discountedPrice, operator(MULTIPLY, discountedPrice, operator(ADD, ONE, SECOND_RATE)));
+            }
+        },
+        /// Only a cast is shared: CAST(quantity AS decimal(10,0)) * rate, for two rates
+        QUANTITY_TIMES_RATE {
+            @Override
+            List<Expression> create()
+            {
+                Expression quantity = new Cast(QUANTITY, createDecimalType(10, 0));
+                return ImmutableList.of(operator(MULTIPLY, quantity, FIRST_RATE), operator(MULTIPLY, quantity, SECOND_RATE));
+            }
+        };
+
+        private static final Reference QUANTITY = new Reference(INTEGER, "quantity");
+        private static final Reference PRICE = new Reference(createDecimalType(7, 2), "price");
+        private static final Reference FIRST_RATE = new Reference(createDecimalType(4, 2), "first_rate");
+        private static final Reference SECOND_RATE = new Reference(createDecimalType(4, 2), "second_rate");
+        private static final Constant ONE = new Constant(createDecimalType(1, 0), 1L);
+        private static final List<Reference> INPUTS = ImmutableList.of(QUANTITY, PRICE, FIRST_RATE, SECOND_RATE);
+
+        abstract List<Expression> create();
+    }
+
+    public enum Evaluation
+    {
+        GENERATED,
+        SEPARATE_TILES,
+        GROUPED_TILES,
+    }
+
+    @State(Scope.Thread)
+    public static class SharedState
+    {
+        @Param
+        SharedExpression shared;
+
+        @Param
+        Evaluation evaluation;
+
+        @Param({"1.0", "0.2"})
+        double sharedSelectivity;
+
+        private PageProcessor processor;
+        private Page page;
+
+        @Setup
+        public void setup()
+        {
+            Random random = new Random(42);
+            page = new Page(
+                    createBlock(INTEGER, random, POSITIONS, 0, 10_000, 0, WideValues.NONE, BigInteger.ZERO),
+                    createBlock(createDecimalType(7, 2), random, POSITIONS, 0, 10_000, 0, WideValues.NONE, BigInteger.ZERO),
+                    createBlock(createDecimalType(4, 2), random, POSITIONS, 0, 11, 0, WideValues.NONE, BigInteger.ZERO),
+                    createBlock(createDecimalType(4, 2), random, POSITIONS, 0, 11, 0, WideValues.NONE, BigInteger.ZERO));
+            processor = createProcessor(evaluation);
+        }
+
+        private static Map<Symbol, Integer> createLayout()
+        {
+            ImmutableMap.Builder<Symbol, Integer> layout = ImmutableMap.builder();
+            for (int channel = 0; channel < SharedExpression.INPUTS.size(); channel++) {
+                layout.put(Symbol.from(SharedExpression.INPUTS.get(channel)), channel);
+            }
+            return layout.buildOrThrow();
+        }
+
+        private PageProcessor createProcessor(Evaluation evaluation)
+        {
+            Map<Symbol, Integer> layout = createLayout();
+            List<Expression> expressions = shared.create();
+            PageFunctionCompiler compiler = createCompiler();
+            List<PageProjection> projections = expressions.stream()
+                    .map(expression -> compiler.compileProjection(expression, layout, SQL_STANDARD, Optional.empty(), true, evaluation != Evaluation.GENERATED).get())
+                    .collect(toImmutableList());
+            assertThat(projections).hasOnlyElementsOfType(evaluation == Evaluation.GENERATED ? GeneratedPageProjection.class : TilePageProjection.class);
+            List<PageProjectionGroup> groups = ImmutableList.of();
+            if (evaluation == Evaluation.GROUPED_TILES) {
+                groups = ImmutableList.of(getOnlyElement(createCompiler().compileProjectionGroups(expressions, layout, SQL_STANDARD)).get());
+            }
+
+            Random random = new Random(7);
+            int[] positions = IntStream.range(0, POSITIONS)
+                    .filter(_ -> random.nextDouble() < sharedSelectivity)
+                    .toArray();
+            Optional<FilterEvaluator> filter = Optional.empty();
+            if (sharedSelectivity < 1) {
+                filter = Optional.of(new PageFilterEvaluator(new SelectedPositionsFilter(SelectedPositions.positionsList(positions, 0, positions.length))));
+            }
+            return new PageProcessor(filter, Optional.empty(), projections, groups, OptionalInt.of(MAX_BATCH_SIZE));
+        }
+
+        @TearDown
+        public void verify()
+        {
+            // Without this, the measurement could be of the separate projections
+            Map<Symbol, Integer> layout = createLayout();
+            PageProjectionGroup group = getOnlyElement(createCompiler().compileProjectionGroups(shared.create(), layout, SQL_STANDARD)).get();
+            assertThat(group.project(
+                    group.getInputChannels().getInputChannels(SourcePage.create(page)),
+                    SelectedPositions.positionsRange(0, POSITIONS)))
+                    .isPresent();
+
+            Evaluation other = evaluation == Evaluation.GENERATED ? Evaluation.GROUPED_TILES : Evaluation.GENERATED;
+            assertPageEquals(
+                    shared.create().stream().map(Expression::type).collect(toImmutableList()),
+                    process(processor, page),
+                    process(createProcessor(other), page));
+        }
+    }
+
+    /// Selects the same positions of every page, so a page processor evaluates projections for some of the rows.
+    private record SelectedPositionsFilter(SelectedPositions selectedPositions)
+            implements PageFilter
+    {
+        @Override
+        public boolean isDeterministic()
+        {
+            return true;
+        }
+
+        @Override
+        public InputChannels getInputChannels()
+        {
+            return new InputChannels();
+        }
+
+        @Override
+        public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
+        {
+            return selectedPositions;
+        }
+    }
+
+    @Benchmark
+    public Page processSharedProjections(SharedState state)
+    {
+        return process(state.processor, state.page);
+    }
+
     @Benchmark
     public Block project(ProjectionState state)
     {
@@ -949,6 +1104,20 @@ public class BenchmarkTiledProjection
         processorState.setup();
         processManyProjections(processorState);
         processorState.verify();
+
+        SharedState sharedState = new SharedState();
+        for (SharedExpression shared : SharedExpression.values()) {
+            sharedState.shared = shared;
+            for (Evaluation evaluation : Evaluation.values()) {
+                sharedState.evaluation = evaluation;
+                for (double selectivity : ImmutableList.of(1.0, 0.2)) {
+                    sharedState.sharedSelectivity = selectivity;
+                    sharedState.setup();
+                    processSharedProjections(sharedState);
+                    sharedState.verify();
+                }
+            }
+        }
     }
 
     static void main()

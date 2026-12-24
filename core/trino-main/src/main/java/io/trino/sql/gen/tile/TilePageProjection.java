@@ -14,6 +14,7 @@
 package io.trino.sql.gen.tile;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageProjection;
@@ -25,6 +26,7 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.sql.gen.tile.TileKernel.NullRule;
 import io.trino.sql.gen.tile.TileProgram.GuardStep;
 import io.trino.sql.gen.tile.TileProgram.KernelStep;
+import io.trino.sql.gen.tile.TileProgram.Output;
 import io.trino.sql.gen.tile.TileProgram.RemainingRowsStep;
 import io.trino.sql.gen.tile.TileProgram.SelectStep;
 import io.trino.sql.gen.tile.TileProgram.Step;
@@ -36,6 +38,7 @@ import java.util.Optional;
 import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
@@ -125,7 +128,7 @@ public final class TilePageProjection
         }
 
         if (successfulReplays < MAX_SUCCESSFUL_REPLAYS) {
-            Optional<Block> result = evaluate(page, selectedPositions);
+            Optional<Block> result = evaluate(program, page, selectedPositions, history).map(List::getFirst);
             if (result.isPresent()) {
                 return result.orElseThrow();
             }
@@ -147,8 +150,8 @@ public final class TilePageProjection
         return generatedProjection;
     }
 
-    /// Returns empty if a row may have failed.
-    private Optional<Block> evaluate(SourcePage page, SelectedPositions selectedPositions)
+    /// Returns a block for each output of the program, or empty if a row may have failed.
+    static Optional<List<Block>> evaluate(TileProgram program, SourcePage page, SelectedPositions selectedPositions, TileHistory history)
     {
         int positionCount = selectedPositions.size();
         int capacity = Math.min(TILE_SIZE, positionCount);
@@ -159,16 +162,21 @@ public final class TilePageProjection
         // A result can share the bitmap of its operand, which outlives the register of the operand. Bitmaps therefore belong
         // to the step that computes them, and are not reused by later steps.
         long[][] stepValidity = new long[steps.size()][];
-        TileRegister output = registers.output(program.output());
-        TileStorage outputStorage = program.outputStorage();
-        Object outputValues = outputStorage.allocateBlockValues(positionCount);
-        long[] outputValidity = null;
+        List<Output> outputs = program.outputs();
+        Object[] outputValues = new Object[outputs.size()];
+        for (int index = 0; index < outputValues.length; index++) {
+            outputValues[index] = outputs.get(index).storage().allocateBlockValues(positionCount);
+        }
+        long[][] outputValidity = new long[outputs.size()][];
 
         for (int start = 0; start < positionCount; start += TILE_SIZE) {
             int length = Math.min(TILE_SIZE, positionCount - start);
             registers.startTile(start, length);
-            if (outputStorage != TileStorage.BOOLEAN) {
-                output.setValues(outputStorage, outputValues, start * outputStorage.elementsPerValue());
+            for (int index = 0; index < outputValues.length; index++) {
+                Output output = outputs.get(index);
+                if (output.storage() != TileStorage.BOOLEAN) {
+                    registers.output(output.register()).setValues(output.storage(), outputValues[index], start * output.storage().elementsPerValue());
+                }
             }
             for (int index = 0; index < steps.size(); index++) {
                 switch (steps.get(index)) {
@@ -200,29 +208,41 @@ public final class TilePageProjection
                     }
                 }
             }
-            if (outputStorage == TileStorage.BOOLEAN) {
-                packBooleans(output, (long[]) outputValues, start, length);
-            }
-            // A tile that skips a step can have no bitmap while others have one
-            if (output.validity() != null) {
-                if (outputValidity == null) {
-                    outputValidity = new long[wordsForBits(positionCount)];
-                    setBits(outputValidity, 0, 0, start);
+            for (int index = 0; index < outputValidity.length; index++) {
+                TileRegister output = registers.output(outputs.get(index).register());
+                if (output.storage() == TileStorage.BOOLEAN) {
+                    packBooleans(output, (long[]) outputValues[index], start, length);
                 }
-                copyBits(output.validity(), output.validityOffset(), outputValidity, start, length);
-            }
-            else if (outputValidity != null) {
-                setBits(outputValidity, 0, start, length);
+                // A tile that skips a step can have no bitmap while others have one
+                if (output.validity() != null) {
+                    if (outputValidity[index] == null) {
+                        outputValidity[index] = new long[wordsForBits(positionCount)];
+                        setBits(outputValidity[index], 0, 0, start);
+                    }
+                    copyBits(output.validity(), output.validityOffset(), outputValidity[index], start, length);
+                }
+                else if (outputValidity[index] != null) {
+                    setBits(outputValidity[index], 0, start, length);
+                }
             }
         }
 
-        if (!hasUnsetBit(outputValidity, 0, positionCount)) {
-            return Optional.of(outputStorage.createBlock(positionCount, Optional.empty(), outputValues));
+        ImmutableList.Builder<Block> blocks = ImmutableList.builderWithExpectedSize(outputs.size());
+        for (int index = 0; index < outputValues.length; index++) {
+            blocks.add(createBlock(outputs.get(index), positionCount, outputValues[index], outputValidity[index]));
         }
-        if (!hasSetBit(outputValidity, 0, positionCount)) {
-            return Optional.of(RunLengthEncodedBlock.create(projection.type(), null, positionCount));
+        return Optional.of(blocks.build());
+    }
+
+    private static Block createBlock(Output output, int positionCount, Object values, @Nullable long[] validity)
+    {
+        if (!hasUnsetBit(validity, 0, positionCount)) {
+            return output.storage().createBlock(positionCount, Optional.empty(), values);
         }
-        return Optional.of(outputStorage.createBlock(positionCount, Optional.of(outputValidity), outputValues));
+        if (!hasSetBit(validity, 0, positionCount)) {
+            return RunLengthEncodedBlock.create(output.type(), null, positionCount);
+        }
+        return output.storage().createBlock(positionCount, Optional.of(validity), values);
     }
 
     /// Returns false if a row that needs the result has failed.
@@ -244,6 +264,7 @@ public final class TilePageProjection
                 // The left operand is valid and decides the result in every row of the guard. The
                 // kernel copies an operand that it gets twice.
                 case BOTH_NULL, AND, OR -> {
+                    checkKernelOffsets(step.kernel(), left, left, result);
                     step.kernel().evaluate(left, left, result, length);
                     result.setValidity(null, 0);
                 }
@@ -253,6 +274,7 @@ public final class TilePageProjection
         }
 
         TileRegister right = registers.read(step.right());
+        checkKernelOffsets(step.kernel(), left, right, result);
         if (step.kernel().evaluateNeeded(left, right, result, guards, step.guard(), length)) {
             return false;
         }
@@ -279,6 +301,19 @@ public final class TilePageProjection
         return true;
     }
 
+    private static void checkKernelOffsets(TileKernel kernel, TileRegister left, TileRegister right, TileRegister output)
+    {
+        if (kernel.needsZeroOffsets()) {
+            checkZeroOffsets(kernel, left, right, output);
+        }
+    }
+
+    /// A kernel that ignores the offsets would use the rows of another tile, and return wrong results without a failure.
+    private static void checkZeroOffsets(Object kernel, TileRegister left, TileRegister right, TileRegister output)
+    {
+        checkState(left.offset() == 0 && right.offset() == 0 && output.offset() == 0, "Kernel needs registers with offset 0: %s", kernel);
+    }
+
     private static void select(SelectStep step, TileRegisters registers, TileGuards guards, long[][] stepValidity, int index, int length)
     {
         TileRegister result = registers.output(step.output());
@@ -286,6 +321,7 @@ public final class TilePageProjection
         // If no row needs one of the operands, it has no values, and the result is the other one
         TileRegister left = registers.read(guards.isEmpty(step.leftGuard()) ? step.right() : step.left());
         TileRegister right = registers.read(guards.isEmpty(step.rightGuard()) ? step.left() : step.right());
+        checkZeroOffsets(step.kernel(), left, right, result);
         step.kernel().evaluate(condition, left, right, result, length);
 
         if (left == right || (left.validity() == null && right.validity() == null)) {

@@ -484,6 +484,58 @@ public class TestPageProcessor
     }
 
     @Test
+    public void testProjectionGroup()
+    {
+        int rows = (int) (MAX_BATCH_SIZE * 2.5);
+        Slice[] slices = new Slice[rows + 2];
+        for (int position = 0; position < slices.length; position++) {
+            slices[position] = Slices.allocate(4096);
+            slices[position].setInt(0, position);
+        }
+        // every row of every column is different
+        Block values = createSlicesBlock(slices);
+        Page inputPage = new Page(values.getRegion(0, rows), values.getRegion(1, rows), values.getRegion(2, rows));
+
+        for (boolean groupFails : new boolean[] {false, true}) {
+            // the second projection is not in the group
+            List<InvocationCountPageProjection> projections = ImmutableList.of(
+                    new InvocationCountPageProjection(new InputPageProjection(0)),
+                    new InvocationCountPageProjection(new InputPageProjection(1)),
+                    new InvocationCountPageProjection(new InputPageProjection(2)));
+            TestingProjectionGroup group = new TestingProjectionGroup(groupFails);
+            PageProcessor pageProcessor = new PageProcessor(
+                    Optional.empty(),
+                    Optional.empty(),
+                    projections,
+                    ImmutableList.of(group),
+                    OptionalInt.of(MAX_BATCH_SIZE));
+
+            // the first projection fills the page, so batches are retried with fewer positions
+            Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, SourcePage.create(inputPage));
+            int pageCount = 0;
+            int positionCount = 0;
+            while (output.hasNext()) {
+                Page page = output.next().orElseThrow();
+                assertPageEquals(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR), page, inputPage.getRegion(positionCount, page.getPositionCount()));
+                pageCount++;
+                positionCount += page.getPositionCount();
+            }
+            assertThat(positionCount).isEqualTo(rows);
+
+            // the results of the group are kept for the smaller batches
+            assertThat(group.getInvocationCount()).isLessThan(pageCount);
+            if (groupFails) {
+                assertThat(projections.get(0).getInvocationCount()).isEqualTo(group.getInvocationCount());
+                assertThat(projections.get(2).getInvocationCount()).isEqualTo(pageCount);
+            }
+            else {
+                assertThat(projections.get(0).getInvocationCount()).isZero();
+                assertThat(projections.get(2).getInvocationCount()).isZero();
+            }
+        }
+    }
+
+    @Test
     public void testRetainedSize()
     {
         PageProcessor pageProcessor = new PageProcessor(
@@ -681,6 +733,48 @@ public class TestPageProcessor
         public void setInvocationCount(int invocationCount)
         {
             this.invocationCount = invocationCount;
+        }
+    }
+
+    /// Projects the first and third channels to the first and third outputs.
+    private static class TestingProjectionGroup
+            implements PageProjectionGroup
+    {
+        private final boolean fails;
+        private int invocationCount;
+
+        private TestingProjectionGroup(boolean fails)
+        {
+            this.fails = fails;
+        }
+
+        @Override
+        public List<Integer> getProjections()
+        {
+            return ImmutableList.of(0, 2);
+        }
+
+        @Override
+        public InputChannels getInputChannels()
+        {
+            return new InputChannels(0, 2);
+        }
+
+        @Override
+        public Optional<List<Block>> project(SourcePage page, SelectedPositions selectedPositions)
+        {
+            invocationCount++;
+            if (fails) {
+                return Optional.empty();
+            }
+            return Optional.of(ImmutableList.of(
+                    page.getBlock(0).getRegion(selectedPositions.getOffset(), selectedPositions.size()),
+                    page.getBlock(1).getRegion(selectedPositions.getOffset(), selectedPositions.size())));
+        }
+
+        public int getInvocationCount()
+        {
+            return invocationCount;
         }
     }
 
