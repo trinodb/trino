@@ -324,6 +324,7 @@ public class TestSqlKeywords
                         "VALIDATE",
                         "VALUE",
                         "VALUES",
+                        "VECTOR",
                         "VERBOSE",
                         "VERSION",
                         "VIEW",

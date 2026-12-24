@@ -251,6 +251,7 @@ import io.trino.sql.tree.TransactionAccessMode;
 import io.trino.sql.tree.Trim;
 import io.trino.sql.tree.TruncateTable;
 import io.trino.sql.tree.TryExpression;
+import io.trino.sql.tree.TypeParameter;
 import io.trino.sql.tree.Union;
 import io.trino.sql.tree.UniquePredicate;
 import io.trino.sql.tree.Unnest;
@@ -716,6 +717,39 @@ public class TestSqlParser
 
         assertThatThrownBy(() -> SQL_PARSER.createExpression("0b110_010_"))
                 .isInstanceOf(ParsingException.class);
+    }
+
+    @Test
+    void testVectorConstructor()
+    {
+        assertThat(expression("vector('[1,2]', 2, integer)"))
+                .isEqualTo(new Cast(
+                        location(1, 1),
+                        new StringLiteral(location(1, 8), "[1,2]"),
+                        new GenericDataType(
+                                location(1, 1),
+                                new Identifier(location(1, 1), "vector", false),
+                                ImmutableList.of(
+                                        new NumericParameter(location(1, 17), "2"),
+                                        new TypeParameter(simpleType(location(1, 20), "integer"))))));
+
+        // non-reserved
+        assertThat(expression("vector"))
+                .isEqualTo(new Identifier(location(1, 1), "vector", false));
+
+        // a three-argument call matching the constructor shape is a cast, other calls are functions
+        assertThat(expression("vector(a, 3, b)"))
+                .isEqualTo(new Cast(
+                        location(1, 1),
+                        new Identifier(location(1, 8), "a", false),
+                        new GenericDataType(
+                                location(1, 1),
+                                new Identifier(location(1, 1), "vector", false),
+                                ImmutableList.of(
+                                        new NumericParameter(location(1, 11), "3"),
+                                        new TypeParameter(simpleType(location(1, 14), "b"))))));
+        assertThat(expression("vector(a, 3)")).isInstanceOf(FunctionCall.class);
+        assertThat(expression("vector(a, b, c)")).isInstanceOf(FunctionCall.class);
     }
 
     @Test
