@@ -55,6 +55,13 @@ class RootAggregatedMemoryContext
     }
 
     @Override
+    public void waitForMemory()
+    {
+        // not synchronized, so the wait holds no context lock
+        reservationHandler.waitForMemory();
+    }
+
+    @Override
     void closeContext()
     {
         reservationHandler.reserveMemory(FORCE_FREE_TAG, -getBytes());

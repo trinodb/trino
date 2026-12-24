@@ -52,6 +52,13 @@ class ChildAggregatedMemoryContext
     }
 
     @Override
+    public void waitForMemory()
+    {
+        // not synchronized, so the wait holds no context lock
+        parentMemoryContext.waitForMemory();
+    }
+
+    @Override
     void closeContext()
     {
         parentMemoryContext.updateBytes(FORCE_FREE_TAG, -getBytes());
