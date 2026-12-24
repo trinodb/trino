@@ -30,6 +30,7 @@ import io.trino.operator.UpdateMemory;
 import io.trino.operator.Work;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessor.ProcessState;
+import io.trino.operator.aggregation.Aggregator;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.GroupedAggregator;
 import io.trino.spi.Page;
@@ -44,6 +45,7 @@ import it.unimi.dsi.fastutil.ints.IntIterators;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 
 import static io.trino.operator.GroupByHash.createGroupByHash;
@@ -355,6 +357,48 @@ public class InMemoryHashAggregationBuilder
                 return groupIds.get(position++);
             }
         };
+    }
+
+    /**
+     * Builds the output of a global aggregation that received no input: one row per global
+     * grouping set. Every group-by channel is null except {@code groupIdChannel}, which must be
+     * present when there are group-by types and holds the grouping set's ID. With no global
+     * grouping sets, returns an empty page.
+     */
+    public static Page buildGlobalAggregationOutput(
+            List<Type> groupByTypes,
+            List<Integer> globalAggregationGroupIds,
+            OptionalInt groupIdChannel,
+            List<AggregatorFactory> aggregatorFactories,
+            AggregationMetrics aggregationMetrics)
+    {
+        // global aggregation output page will only be constructed once,
+        // so a new PageBuilder is constructed (instead of using PageBuilder.reset)
+        PageBuilder output = new PageBuilder(globalAggregationGroupIds.size(), toTypes(groupByTypes, aggregatorFactories));
+
+        for (int groupId : globalAggregationGroupIds) {
+            output.declarePosition();
+            int channel = 0;
+
+            while (channel < groupByTypes.size()) {
+                if (channel == groupIdChannel.orElseThrow()) {
+                    BIGINT.writeLong(output.getBlockBuilder(channel), groupId);
+                }
+                else {
+                    output.getBlockBuilder(channel).appendNull();
+                }
+                channel++;
+            }
+
+            for (AggregatorFactory aggregatorFactory : aggregatorFactories) {
+                Aggregator aggregator = aggregatorFactory.createAggregator(aggregationMetrics);
+                aggregator.prepareFinal(UpdateMemory.NOOP);
+                aggregator.evaluate(output.getBlockBuilder(channel));
+                channel++;
+            }
+        }
+
+        return output.build();
     }
 
     public static List<Type> toTypes(List<? extends Type> groupByType, List<AggregatorFactory> factories)

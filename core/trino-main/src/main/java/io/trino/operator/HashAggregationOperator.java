@@ -19,7 +19,6 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.CoarseGrainLocalMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.operator.aggregation.Aggregator;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.builder.HashAggregationBuilder;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
@@ -27,7 +26,6 @@ import io.trino.operator.aggregation.builder.SpillableHashAggregationBuilder;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.aggregation.partial.SkipAggregationBuilder;
 import io.trino.spi.Page;
-import io.trino.spi.PageBuilder;
 import io.trino.spi.type.Type;
 import io.trino.spiller.SpillerFactory;
 import io.trino.sql.planner.plan.AggregationNode.Step;
@@ -42,8 +40,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
-import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.toTypes;
-import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.buildGlobalAggregationOutput;
 import static java.util.Objects.requireNonNull;
 
 public class HashAggregationOperator
@@ -493,7 +490,10 @@ public class HashAggregationOperator
                 if (totalInputRowsProcessed == 0 && produceDefaultOutput) {
                     // global aggregations always generate an output row with the default aggregation output (e.g. 0 for COUNT, NULL for SUM)
                     finished = true;
-                    return getGlobalAggregationOutput();
+                    if (globalAggregationGroupIds.isEmpty()) {
+                        return null;
+                    }
+                    return buildGlobalAggregationOutput(groupByTypes, globalAggregationGroupIds, groupIdChannel, aggregatorFactories, aggregationMetrics);
                 }
 
                 if (aggregationBuilder == null) {
@@ -559,39 +559,5 @@ public class HashAggregationOperator
             aggregationBuilder = null;
         }
         memoryContext.setBytes(0);
-    }
-
-    private Page getGlobalAggregationOutput()
-    {
-        // global aggregation output page will only be constructed once,
-        // so a new PageBuilder is constructed (instead of using PageBuilder.reset)
-        PageBuilder output = new PageBuilder(globalAggregationGroupIds.size(), toTypes(groupByTypes, aggregatorFactories));
-
-        for (int groupId : globalAggregationGroupIds) {
-            output.declarePosition();
-            int channel = 0;
-
-            while (channel < groupByTypes.size()) {
-                if (channel == groupIdChannel.orElseThrow()) {
-                    BIGINT.writeLong(output.getBlockBuilder(channel), groupId);
-                }
-                else {
-                    output.getBlockBuilder(channel).appendNull();
-                }
-                channel++;
-            }
-
-            for (AggregatorFactory aggregatorFactory : aggregatorFactories) {
-                Aggregator aggregator = aggregatorFactory.createAggregator(aggregationMetrics);
-                aggregator.prepareFinal(UpdateMemory.NOOP);
-                aggregator.evaluate(output.getBlockBuilder(channel));
-                channel++;
-            }
-        }
-
-        if (output.isEmpty()) {
-            return null;
-        }
-        return output.build();
     }
 }
