@@ -30,10 +30,16 @@ import io.airlift.slice.Slice;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.UpdateMemory;
+import io.trino.operator.aggregation.state.CentralMomentsState;
 import io.trino.operator.aggregation.state.CompactableGroupedState;
+import io.trino.operator.aggregation.state.CorrelationState;
+import io.trino.operator.aggregation.state.CovarianceState;
+import io.trino.operator.aggregation.state.LongAndDoubleState;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
 import io.trino.operator.aggregation.state.NullableLongState;
+import io.trino.operator.aggregation.state.RegressionState;
 import io.trino.operator.aggregation.state.TriStateBooleanState;
+import io.trino.operator.aggregation.state.VarianceState;
 import io.trino.operator.window.CombinableWindowAccumulator;
 import io.trino.operator.window.InternalWindowIndex;
 import io.trino.spi.Page;
@@ -107,11 +113,18 @@ public final class AccumulatorCompiler
     // each of them into others many times, so the size of a state must not grow with the number of rows, and every
     // combine function that uses it must accept an empty other state, leave the other state unchanged, and keep no
     // reference to its mutable objects. A sum that can fail on overflow is not listed, because the sum of a part of
-    // the frame could overflow when the sum of the frame in row order does not.
+    // the frame could overflow when the sum of the frame in row order does not. Aggregations that round, such as
+    // variance, can return a slightly different result when combined, as they already do for partial aggregations.
     private static final Set<Class<? extends AccumulatorState>> COMBINABLE_WINDOW_STATES = ImmutableSet.of(
+            CentralMomentsState.class,
+            CorrelationState.class,
+            CovarianceState.class,
+            LongAndDoubleState.class,
             LongDecimalWithOverflowAndLongState.class,
             NullableLongState.class,
-            TriStateBooleanState.class);
+            RegressionState.class,
+            TriStateBooleanState.class,
+            VarianceState.class);
 
     // InOut is part of the SPI, so only the functions that are known to meet the requirements above are listed
     private static final Set<CatalogSchemaFunctionName> COMBINABLE_IN_OUT_FUNCTIONS = ImmutableSet.of(
