@@ -389,6 +389,7 @@ public abstract class AbstractParquetDataSource
         // See jdk.internal.util.ArraysSupport.SOFT_MAX_ARRAY_LENGTH for an explanation
         private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
         private final DiskRange range;
+        private final AggregatedMemoryContext memoryContext;
         private final LocalMemoryContext readerMemoryUsage;
         private Slice data;
         // Null when the range is not prefetched, or the prefetched data was used
@@ -401,6 +402,7 @@ public abstract class AbstractParquetDataSource
         {
             this.range = range;
             checkArgument(range.length() <= MAX_ARRAY_SIZE, "Cannot read range bigger than %s but got %s", MAX_ARRAY_SIZE, range);
+            this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.readerMemoryUsage = memoryContext.newLocalMemoryContext(ReferenceCountedReader.class.getSimpleName());
         }
 
@@ -452,7 +454,8 @@ public abstract class AbstractParquetDataSource
                 if (prefetcher != null) {
                     prefetcher.releaseAbandoned();
                 }
-                // Charge the range before allocating its buffer, so a refused charge allocates nothing
+                // Charge the range before allocating its buffer, so a refused charge allocates nothing,
+                // and let an engine that can wait grant it first
                 int length = toIntExact(range.length());
                 try {
                     readerMemoryUsage.setBytes(length);
@@ -465,6 +468,7 @@ public abstract class AbstractParquetDataSource
                     readerMemoryUsage.setBytes(length);
                 }
                 try {
+                    memoryContext.waitForMemory();
                     data = readFully(range.offset(), length);
                 }
                 catch (Throwable failure) {
