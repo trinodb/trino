@@ -94,3 +94,4 @@
 - { modules: testing/trino-tests, profile: test-protocol }
 - { modules: testing/trino-tests, profile: test-protocol-retrieval }
 - { modules: testing/trino-tests, profile: test-tpc }
+- { modules: testing/trino-tests, profile: test-v2 }
