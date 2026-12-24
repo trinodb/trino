@@ -39,6 +39,7 @@ import io.trino.metastore.HiveType;
 import io.trino.metastore.PrincipalPrivileges;
 import io.trino.metastore.Storage;
 import io.trino.metastore.Table;
+import io.trino.operator.OperatorStats;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Constraint;
@@ -2687,7 +2688,14 @@ public abstract class BaseHiveConnectorTest
                     "AS " +
                     "SELECT * " +
                     "FROM tpch.sf1.orders";
-            assertUpdate(singleWriterWithTinyTargetFileSize(), createTargetTable, "SELECT 1500000");
+            MaterializedResultWithPlan result = getQueryRunner().executeWithPlan(singleWriterWithTinyTargetFileSize(), createTargetTable);
+            assertThat(result.result().getUpdateCount()).hasValue(1500000);
+
+            // the single writer closes a file for every page, so memory kept by closed files would grow with the file count
+            OperatorStats tableWriterStats = getQueryInfo(getQueryRunner(), result).getQueryStats().getOperatorSummaries().stream()
+                    .filter(summary -> summary.getOperatorType().equals("TableWriterOperator"))
+                    .collect(onlyElement());
+            assertThat(tableWriterStats.getPeakUserMemoryReservation()).isLessThan(DataSize.of(20, MEGABYTE));
         }
         finally {
             assertUpdate("DROP TABLE IF EXISTS " + tableName);
@@ -2699,7 +2707,6 @@ public abstract class BaseHiveConnectorTest
         return Session.builder(getSession())
                 .setSystemProperty("task_min_writer_count", "1")
                 .setSystemProperty("task_scale_writers_enabled", "false")
-                .setSystemProperty("query_max_memory_per_node", "100MB")
                 .setCatalogSessionProperty(catalog, "target_max_file_size", "1B")
                 .build();
     }
