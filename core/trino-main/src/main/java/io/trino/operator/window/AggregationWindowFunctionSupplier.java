@@ -58,6 +58,11 @@ public class AggregationWindowFunctionSupplier
         return new AggregateWindowFunction(() -> windowAccumulatorFactory.apply(lambdaProviders), hasRemoveInput, outputType);
     }
 
+    public boolean hasRemoveInput()
+    {
+        return hasRemoveInput;
+    }
+
     public WindowAccumulator createWindowAccumulator(List<Supplier<Object>> lambdaProviders)
     {
         return windowAccumulatorFactory.apply(lambdaProviders);
