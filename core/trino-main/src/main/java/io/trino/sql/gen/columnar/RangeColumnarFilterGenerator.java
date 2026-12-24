@@ -14,17 +14,16 @@
 package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.operator.project.InputChannels;
-import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.ClassTemplateCache;
+import io.trino.sql.gen.ClassTemplateCache.Bindings;
 import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.InputChannel;
 import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RowEvaluator;
 import io.trino.sql.gen.columnar.SameColumnRange.Range;
@@ -32,30 +31,23 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
 
 import java.util.Map;
-import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkState;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantBoolean;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantLong;
-import static io.airlift.bytecode.expression.BytecodeExpressions.equal;
-import static io.airlift.bytecode.expression.BytecodeExpressions.greaterThan;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThanOrEqual;
-import static io.airlift.bytecode.expression.BytecodeExpressions.subtract;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
+import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstance;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateGetInputChannels;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.generateFilterMethods;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.inputChannel;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.supportsRawRead;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -68,12 +60,13 @@ import static java.util.Objects.requireNonNull;
  */
 final class RangeColumnarFilterGenerator
 {
-    private final Range range;
     private final Map<Symbol, Integer> layout;
+
+    private record Bounds(Variable bias, Variable limit) {}
 
     RangeColumnarFilterGenerator(Range range, Map<Symbol, Integer> layout)
     {
-        this.range = requireNonNull(range, "range is null");
+        requireNonNull(range, "range is null");
         this.layout = requireNonNull(layout, "layout is null");
         checkState(supportsRawRead(range.reference().type()), "Range type is not read from raw arrays: %s", range.reference().type());
     }
@@ -83,61 +76,73 @@ final class RangeColumnarFilterGenerator
         return createClassInstance(templates, filter, this::defineFilterClass);
     }
 
-    private ClassDefinition defineFilterClass(CallSiteBinder callSiteBinder)
+    private ClassDefinition defineFilterClass(Expression filter, Bindings bindings)
     {
+        Range range = requireNonNull(SameColumnRange.matchFusedRange(filter), "filter is not a fused range: " + filter);
         String name = ColumnarFilter.class.getSimpleName() + "_range_" + range.reference().type().getBaseName();
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(name, Optional.empty()),
-                type(Object.class),
-                type(ColumnarFilter.class));
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc(name))
+                .access(PUBLIC, FINAL)
+                .addInterface(ColumnarFilter.class);
 
         FieldDefinition inputChannelsField = generateGetInputChannels(classDefinition);
-        InputChannel channel = inputChannel(range.reference(), layout, true, callSiteBinder);
+        InputChannel channel = inputChannel(range.reference(), layout, true);
         boolean intWidth = channel.isIntWidthRaw();
         Class<?> boundType = intWidth ? int.class : long.class;
 
         // Precomputed in the constructor and stored in instance fields so C2 keeps bias and limit
         // in loop-invariant registers instead of rematerializing 64-bit constants inside the hot loop.
-        FieldDefinition emptyField = classDefinition.declareField(a(PRIVATE, FINAL), "empty", boolean.class);
-        FieldDefinition biasField = classDefinition.declareField(a(PRIVATE, FINAL), "bias", boundType);
-        FieldDefinition limitField = classDefinition.declareField(a(PRIVATE, FINAL), "limit", boundType);
+        FieldDefinition emptyField = classDefinition.field("empty", boolean.class)
+                .access(PRIVATE, FINAL)
+                .build();
+        FieldDefinition biasField = classDefinition.field("bias", boundType)
+                .access(PRIVATE, FINAL)
+                .build();
+        FieldDefinition limitField = classDefinition.field("limit", boundType)
+                .access(PRIVATE, FINAL)
+                .build();
 
-        RowEvaluator evaluator;
+        RowEvaluator<Bounds> evaluator;
         if (intWidth) {
-            evaluator = (scope, row, result) -> result.set(lessThanOrEqual(
-                    add(row.rawIntValue(channel.field()), scope.getVariable("bias")),
-                    scope.getVariable("limit")));
+            evaluator = (context, row, result) -> block(result.set(
+                    row.rawIntValue(channel.field()).add(context.setup().bias())
+                            .lessThanOrEqual(context.setup().limit())));
         }
         else {
-            evaluator = (scope, row, result) -> result.set(lessThanOrEqual(
-                    add(row.rawValue(channel.field()), scope.getVariable("bias")),
-                    scope.getVariable("limit")));
+            evaluator = (context, row, result) -> block(result.set(
+                    row.rawValue(channel.field()).add(context.setup().bias())
+                            .lessThanOrEqual(context.setup().limit())));
         }
 
         generateFilterMethods(
                 classDefinition,
                 ImmutableList.of(channel),
-                (scope, body) -> loadBounds(scope, body, emptyField, biasField, limitField),
+                (thisVariable, body) -> loadBounds(thisVariable, body, emptyField, biasField, limitField),
                 evaluator);
 
-        generateConstructor(classDefinition, callSiteBinder, inputChannelsField, emptyField, biasField, limitField, intWidth);
+        generateConstructor(classDefinition, range, bindings, inputChannelsField, emptyField, biasField, limitField, intWidth);
         return classDefinition;
     }
 
-    private static void loadBounds(Scope scope, BytecodeBlock body, FieldDefinition emptyField, FieldDefinition biasField, FieldDefinition limitField)
+    private static Bounds loadBounds(
+            Variable thisVariable,
+            CodeBlock.Builder body,
+            FieldDefinition emptyField,
+            FieldDefinition biasField,
+            FieldDefinition limitField)
     {
-        Variable thisVariable = scope.getThis();
-        body.append(new IfStatement()
+        body.append(IfStatement.builder()
                 .condition(thisVariable.getField(emptyField))
-                .ifTrue(constantInt(0).ret()));
-        scope.declareVariable("bias", body, thisVariable.getField(biasField));
-        scope.declareVariable("limit", body, thisVariable.getField(limitField));
+                .then(blockBuilder().ret(constantInt(0)).build())
+                .build());
+        Variable bias = body.declare("bias", thisVariable.getField(biasField));
+        Variable limit = body.declare("limit", thisVariable.getField(limitField));
+        return new Bounds(bias, limit);
     }
 
-    private void generateConstructor(
+    private static void generateConstructor(
             ClassDefinition classDefinition,
-            CallSiteBinder binder,
+            Range range,
+            Bindings bindings,
             FieldDefinition inputChannelsField,
             FieldDefinition emptyField,
             FieldDefinition biasField,
@@ -145,48 +150,49 @@ final class RangeColumnarFilterGenerator
             boolean intWidth)
     {
         Parameter inputChannelsParam = arg("inputChannels", InputChannels.class);
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), inputChannelsParam);
+        MethodDefinition constructor = classDefinition.constructor(inputChannelsParam)
+                .access(PUBLIC);
 
-        Scope scope = constructorDefinition.getScope();
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
 
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
+        body.invokeSuperConstructor();
         body.append(thisVariable.setField(inputChannelsField, inputChannelsParam));
 
-        // Load the exact boxed literal instances from the IR so ClassTemplateCache can match them by identity
-        Variable low = scope.declareVariable("low", body, loadConstant(binder, range.lowValue(), long.class));
-        Variable high = scope.declareVariable("high", body, loadConstant(binder, range.highValue(), long.class));
-        Variable empty = scope.declareVariable("empty", body, constantBoolean(false));
+        // Bind the exact Constant nodes from the unaliased IR so ClassTemplateCache maps them to placeholders
+        Variable low = body.declare("low", bindings.constant(range.low()));
+        Variable high = body.declare("high", bindings.constant(range.high()));
+        Variable empty = body.declare("empty", constantBoolean(false));
 
         if (!range.lowInclusive()) {
-            body.append(new IfStatement()
-                    .condition(equal(low, constantLong(Long.MAX_VALUE)))
-                    .ifTrue(empty.set(constantBoolean(true)))
-                    .ifFalse(low.set(add(low, constantLong(1)))));
+            body.append(IfStatement.builder()
+                    .condition(low.equal(constantLong(Long.MAX_VALUE)))
+                    .then(empty.set(constantBoolean(true)))
+                    .otherwise(low.set(low.add(constantLong(1))))
+                    .build());
         }
         if (!range.highInclusive()) {
-            body.append(new IfStatement()
-                    .condition(equal(high, constantLong(Long.MIN_VALUE)))
-                    .ifTrue(empty.set(constantBoolean(true)))
-                    .ifFalse(high.set(subtract(high, constantLong(1)))));
+            body.append(IfStatement.builder()
+                    .condition(high.equal(constantLong(Long.MIN_VALUE)))
+                    .then(empty.set(constantBoolean(true)))
+                    .otherwise(high.set(high.subtract(constantLong(1))))
+                    .build());
         }
-        body.append(new IfStatement()
-                .condition(greaterThan(low, high))
-                .ifTrue(empty.set(constantBoolean(true))));
+        body.append(IfStatement.builder()
+                .condition(low.greaterThan(high))
+                .then(empty.set(constantBoolean(true)))
+                .build());
 
         body.append(thisVariable.setField(emptyField, empty));
         if (intWidth) {
-            Variable bias = scope.declareVariable("bias", body, subtract(constantInt(Integer.MIN_VALUE), low.cast(int.class)));
+            Variable bias = body.declare("bias", constantInt(Integer.MIN_VALUE).subtract(low.cast(int.class)));
             body.append(thisVariable.setField(biasField, bias));
-            body.append(thisVariable.setField(limitField, add(high.cast(int.class), bias)));
+            body.append(thisVariable.setField(limitField, high.cast(int.class).add(bias)));
         }
         else {
-            Variable bias = scope.declareVariable("bias", body, subtract(constantLong(Long.MIN_VALUE), low));
+            Variable bias = body.declare("bias", constantLong(Long.MIN_VALUE).subtract(low));
             body.append(thisVariable.setField(biasField, bias));
-            body.append(thisVariable.setField(limitField, add(high, bias)));
+            body.append(thisVariable.setField(limitField, high.add(bias)));
         }
         body.ret();
     }

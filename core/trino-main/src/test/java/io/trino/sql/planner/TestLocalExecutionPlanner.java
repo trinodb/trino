@@ -229,15 +229,13 @@ public class TestLocalExecutionPlanner
     @Test
     public void testFilterCompilerFailure()
     {
-        // Filter Query
-        String filterQueryInner = "FROM (SELECT rand() as c1, rand() as c2, rand() as c3)";
-        String filterQueryWhere = "WHERE c1 = rand() OR " + Joiner.on(" AND ").join(nCopies(1000, "c1 = rand()"))
-                + " OR " + Joiner.on(" AND ").join(nCopies(1000, " c2 = rand()"))
-                + " OR " + Joiner.on(" AND ").join(nCopies(1000, " c3 = rand()"));
+        // Filter expression deep/wide enough to exceed JVM/compiler limits even with method splitting
+        String inner = "(" + Joiner.on(" + ").join(nCopies(100, "rand()")) + ")";
+        String outer = "c1 + " + Joiner.on(" + ").join(nCopies(100, inner));
 
-        assertTrinoExceptionThrownBy(() -> runner.execute("SELECT * " + filterQueryInner + filterQueryWhere))
+        assertTrinoExceptionThrownBy(() -> runner.execute("SELECT * FROM (SELECT rand() AS c1) WHERE c1 = " + outer))
                 .hasErrorCode(QUERY_EXCEEDED_COMPILER_LIMIT)
-                .hasMessage("Query exceeded maximum filters. Please reduce the number of filters referenced and re-run the query.");
+                .hasMessage("The filter expression is too large or complex");
     }
 
     @Test

@@ -14,28 +14,23 @@
 package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.control.SwitchStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.instruction.LabelNode;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.SwitchStatement;
+import io.airlift.classfile.Variable;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
-import io.trino.sql.gen.Binding;
-import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.ClassTemplateCache;
-import io.trino.sql.gen.InCodeGenerator;
+import io.trino.sql.gen.ClassTemplateCache.Bindings;
 import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.InputChannel;
 import io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.RowEvaluator;
 import io.trino.sql.ir.Constant;
@@ -47,25 +42,24 @@ import io.trino.type.CharVarcharCoercion;
 import io.trino.util.FastutilSetHelper;
 
 import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.control.SwitchStatement.switchBuilder;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.not;
-import static io.airlift.bytecode.instruction.JumpInstruction.jump;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.DescriptorUtils.methodType;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -76,16 +70,16 @@ import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
 import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
 import static io.trino.spi.type.TypeUtils.isStructural;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.createClassInstanceWithoutTemplate;
 import static io.trino.sql.gen.columnar.ColumnarFilterCompiler.generateGetInputChannels;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.generateFilterMethods;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.inputChannel;
 import static io.trino.sql.gen.columnar.ColumnarFilterLoopGenerator.supportsRawRead;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.FastutilSetHelper.toFastutilHashSet;
 import static java.lang.Math.toIntExact;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class InColumnarFilterGenerator
@@ -99,7 +93,7 @@ public class InColumnarFilterGenerator
     private final Map<Symbol, Integer> layout;
     private final TypeOperators typeOperators;
     private final boolean useSwitchCase;
-    private final Set<Object> constantValues;
+    private final List<Object> constantValues;
 
     private final MethodHandle equalsMethodHandle;
     private final MethodHandle hashCodeMethodHandle;
@@ -133,16 +127,20 @@ public class InColumnarFilterGenerator
         hashCodeMethodHandle = functionManager.getScalarFunctionImplementation(resolvedHashCodeFunction, simpleConvention(FAIL_ON_NULL, NEVER_NULL)).getMethodHandle();
         MethodHandle indeterminateMethodHandle = functionManager.getScalarFunctionImplementation(resolvedIsIndeterminate, simpleConvention(FAIL_ON_NULL, NEVER_NULL)).getMethodHandle();
 
-        ImmutableSet.Builder<Object> constantValuesBuilder = ImmutableSet.builder();
+        // Keep non-direct-long constants in a List rather than a Set: Java equals can collapse distinct
+        // SQL values (for example, GEOMETRY values differing only in SRID or Z). FastutilSetHelper
+        // deduplicates with SQL equality. Direct-long types compare identically by Java value, so
+        // deduplicating them once up front serves both the switch and LongBitSetFilter.
+        Collection<Object> constantValuesCollector = isDirectLongComparisonValidType(valueType) ? new LinkedHashSet<>() : new ArrayList<>();
         for (Constant testValue : testExpressions) {
             if (isDeterminateConstant(testValue, indeterminateMethodHandle)) {
-                constantValuesBuilder.add(testValue.value());
+                constantValuesCollector.add(testValue.value());
             }
             else if (negated) {
                 throw new UnsupportedOperationException("NOT IN columnar evaluation is not supported for a list with an indeterminate constant");
             }
         }
-        constantValues = constantValuesBuilder.build();
+        constantValues = ImmutableList.copyOf(constantValuesCollector);
         useSwitchCase = useSwitchCaseGeneration(valueType, expressions);
     }
 
@@ -154,34 +152,33 @@ public class InColumnarFilterGenerator
         return createClassInstanceWithoutTemplate(templates, filter, this::defineFilterClass);
     }
 
-    private ClassDefinition defineFilterClass(CallSiteBinder callSiteBinder)
+    private ClassDefinition defineFilterClass(Expression filter, Bindings bindings)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(ColumnarFilter.class.getSimpleName() + "_in", Optional.empty()),
-                type(Object.class),
-                type(ColumnarFilter.class));
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc(ColumnarFilter.class.getSimpleName() + "_in"))
+                .access(PUBLIC, FINAL)
+                .addInterface(ColumnarFilter.class);
 
         FieldDefinition inputChannelsField = generateGetInputChannels(classDefinition);
         generateConstructor(classDefinition, inputChannelsField);
 
-        Type valueType = valueReference.type();
-        Set<?> constantValuesSet = toFastutilHashSet(constantValues, valueType, hashCodeMethodHandle, equalsMethodHandle);
-        Binding constant = callSiteBinder.bind(constantValuesSet, constantValuesSet.getClass());
+        ContainsCallGenerator containsCall;
+        if (constantValues.isEmpty()) {
+            containsCall = (_, _, result) -> block(result.set(constantBoolean(negated)));
+        }
+        else if (useSwitchCase) {
+            containsCall = (_, value, result) -> generateSwitchContainsCall(value, result);
+        }
+        else {
+            Set<?> constantValuesSet = toFastutilHashSet(constantValues, valueReference.type(), hashCodeMethodHandle, equalsMethodHandle);
+            containsCall = (_, value, result) -> generateSetContainsCall(constantValuesSet, value, result);
+        }
 
         generateInFilterMethods(
                 classDefinition,
-                callSiteBinder,
                 typeOperators,
                 valueReference,
                 layout,
-                (scope, value, result) -> {
-                    BytecodeBlock block = generateSetContainsCall(scope, constantValuesSet, constant, value, result);
-                    if (negated) {
-                        block.append(result.set(not(result)));
-                    }
-                    return block;
-                });
+                containsCall);
 
         return classDefinition;
     }
@@ -189,66 +186,54 @@ public class InColumnarFilterGenerator
     private static void generateConstructor(ClassDefinition classDefinition, FieldDefinition inputChannelsField)
     {
         Parameter inputChannelsParam = arg("inputChannels", InputChannels.class);
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), inputChannelsParam);
+        MethodDefinition constructor = classDefinition.constructor(inputChannelsParam)
+                .access(PUBLIC);
 
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
-        body.append(thisVariable.setField(inputChannelsField, inputChannelsParam));
-        body.ret();
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(inputChannelsField, inputChannelsParam))
+                .ret();
     }
 
-    private BytecodeBlock generateSetContainsCall(Scope scope, Set<?> constantValuesSet, Binding constant, BytecodeExpression value, Variable result)
+    private CodeBlock generateSwitchContainsCall(BytecodeExpression value, Variable result)
+    {
+        CodeBlock.Builder block = blockBuilder().comment("lookupSwitch(<value>)");
+        Variable valueVariable = block.declare("value", value);
+
+        SwitchStatement.Builder switchBuilder = SwitchStatement.builder()
+                .expression(valueVariable.cast(int.class));
+        for (Object constantValue : constantValues) {
+            switchBuilder.caseValue(toIntExact((Long) constantValue), result.set(constantBoolean(!negated)));
+        }
+        switchBuilder.defaultCase(result.set(constantBoolean(negated)));
+
+        block.append(IfStatement.builder()
+                .condition(isInteger(valueVariable))
+                .then(switchBuilder.build())
+                .otherwise(result.set(constantBoolean(negated)))
+                .build());
+        return block.build();
+    }
+
+    private static BytecodeExpression isInteger(Variable value)
+    {
+        return value.equal(value.cast(int.class).cast(long.class));
+    }
+
+    private CodeBlock generateSetContainsCall(Set<?> constantValuesSet, BytecodeExpression value, Variable result)
     {
         Class<?> javaType = valueReference.type().getJavaType();
-
-        if (useSwitchCase) {
-            LabelNode end = new LabelNode("end");
-            LabelNode match = new LabelNode("match");
-            LabelNode defaultLabel = new LabelNode("default");
-
-            SwitchStatement.SwitchBuilder switchBuilder = switchBuilder();
-            BytecodeBlock matchBlock = new BytecodeBlock()
-                    .setDescription("match")
-                    .visitLabel(match)
-                    .append(result.set(constantTrue()))
-                    .gotoLabel(end);
-            BytecodeBlock defaultCaseBlock = new BytecodeBlock()
-                    .setDescription("default")
-                    .visitLabel(defaultLabel)
-                    .append(result.set(constantFalse()))
-                    .gotoLabel(end);
-            for (Object constantValue : constantValues) {
-                switchBuilder.addCase(toIntExact((Long) constantValue), jump(match));
-            }
-            switchBuilder.defaultCase(jump(defaultLabel));
-
-            Variable expression = scope.createTempVariable(javaType);
-            return new BytecodeBlock()
-                    .comment("lookupSwitch(<stackValue>))")
-                    .append(expression.set(value))
-                    .append(new IfStatement()
-                            .condition(invokeStatic(InCodeGenerator.class, "isInteger", boolean.class, expression))
-                            .ifFalse(new BytecodeBlock()
-                                    .gotoLabel(defaultLabel)))
-                    .append(switchBuilder.expression(expression.cast(int.class)).build())
-                    .append(matchBlock)
-                    .append(defaultCaseBlock)
-                    .visitLabel(end);
-        }
-        return new BytecodeBlock()
-                .comment("inListSet.contains(<stackValue>)")
-                .append(new BytecodeBlock()
-                        .comment("value")
-                        .append(value)
-                        .comment("set")
-                        .append(loadConstant(constant))
-                        .invokeStatic(FastutilSetHelper.class, "in", boolean.class, javaType.isPrimitive() ? javaType : Object.class, constantValuesSet.getClass())
-                        .putVariable(result));
+        Class<?> argumentType = javaType.isPrimitive() ? javaType : Object.class;
+        BytecodeExpression contains = invokeStatic(
+                FastutilSetHelper.class,
+                "in",
+                methodType(boolean.class, argumentType, constantValuesSet.getClass()),
+                value,
+                boundConstant(constantValuesSet, constantValuesSet.getClass()));
+        return blockBuilder()
+                .comment("inListSet.contains(<value>)")
+                .append(result.set(negated ? contains.not() : contains))
+                .build();
     }
 
     private static boolean isDeterminateConstant(Expression expression, MethodHandle isIndeterminateFunction)
@@ -310,28 +295,32 @@ public class InColumnarFilterGenerator
     @FunctionalInterface
     interface ContainsCallGenerator
     {
-        BytecodeBlock generate(Scope scope, BytecodeExpression value, Variable result);
+        CodeBlock generate(Variable thisVariable, BytecodeExpression value, Variable result);
     }
 
     // Generates filterPositionsRange and filterPositionsList for a single-column IN filter.
-    static void generateInFilterMethods(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, TypeOperators typeOperators, Reference valueReference, Map<Symbol, Integer> layout, ContainsCallGenerator containsCall)
+    static void generateInFilterMethods(
+            ClassDefinition classDefinition,
+            TypeOperators typeOperators,
+            Reference valueReference,
+            Map<Symbol, Integer> layout,
+            ContainsCallGenerator containsCall)
     {
         // A null input satisfies neither IN nor NOT IN, so it is skipped before the value is read
-        InputChannel channel = inputChannel(valueReference, layout, true, callSiteBinder);
+        InputChannel channel = inputChannel(valueReference, layout, true);
         int field = channel.field();
         Type type = channel.type();
-        RowEvaluator evaluator;
+        RowEvaluator<Void> evaluator;
         if (supportsRawRead(type)) {
-            evaluator = (scope, row, result) -> containsCall.generate(scope, row.rawValue(field), result);
+            evaluator = (context, row, result) -> containsCall.generate(context.thisVariable(), row.rawValue(field), result);
         }
         else {
             MethodHandle readValue = typeOperators.getReadValueOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
-            Binding readValueBinding = callSiteBinder.bind(readValue);
-            evaluator = (scope, row, result) -> containsCall.generate(
-                    scope,
-                    invoke(readValueBinding, "readValue", row.valueBlock(field), row.valuePosition(field)),
+            evaluator = (context, row, result) -> containsCall.generate(
+                    context.thisVariable(),
+                    boundMethodHandle(readValue).invoke(row.valueBlock(field), row.valuePosition(field)),
                     result);
         }
-        generateFilterMethods(classDefinition, ImmutableList.of(channel), (_, _) -> {}, evaluator);
+        generateFilterMethods(classDefinition, ImmutableList.of(channel), evaluator);
     }
 }

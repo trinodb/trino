@@ -15,8 +15,18 @@ package io.trino.sql.gen.columnar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.StandardClassDefiner;
 import io.airlift.slice.XxHash64;
+import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction;
+import io.trino.operator.scalar.SpecializedSqlScalarFunction;
 import io.trino.spi.Page;
 import io.trino.spi.Plugin;
 import io.trino.spi.block.Block;
@@ -30,22 +40,34 @@ import io.trino.spi.block.ValueBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.BlockIndex;
 import io.trino.spi.function.BlockPosition;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FlatFixed;
 import io.trino.spi.function.FlatFixedOffset;
 import io.trino.spi.function.FlatVariableOffset;
 import io.trino.spi.function.FlatVariableWidth;
+import io.trino.spi.function.FunctionDependencies;
+import io.trino.spi.function.FunctionMetadata;
+import io.trino.spi.function.OperatorMethodHandle;
 import io.trino.spi.function.OperatorType;
+import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.ScalarOperator;
+import io.trino.spi.function.Signature;
+import io.trino.spi.function.SqlType;
 import io.trino.spi.type.AbstractIntType;
 import io.trino.spi.type.AbstractLongType;
 import io.trino.spi.type.AbstractType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperatorDeclaration;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.gen.ClassTemplateCache;
+import io.trino.sql.gen.TaggedValueType;
+import io.trino.sql.gen.TaggedValueType.TaggedValue;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -57,7 +79,10 @@ import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 import org.junit.jupiter.api.Test;
 
+import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -66,7 +91,10 @@ import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.Parameter.arg;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -79,6 +107,10 @@ import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
@@ -86,6 +118,7 @@ import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -102,8 +135,17 @@ import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.util.CompilerUtils.accessibleType;
+import static java.lang.invoke.MethodHandles.filterArguments;
+import static java.lang.invoke.MethodHandles.filterReturnValue;
 import static java.lang.invoke.MethodHandles.lookup;
+import static java.lang.invoke.MethodHandles.publicLookup;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestColumnarFilterCompiler
 {
@@ -177,14 +219,160 @@ public class TestColumnarFilterCompiler
         // value set, which can be arbitrarily large
         assertThat(filter1.toString()).startsWith("ColumnarFilter{IN dynamic filter");
 
-        SourcePage page = filter1.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 10))));
-        int[] output = new int[10];
-        // matches values 1, 3, 5, 7, 9
-        assertThat(filter1.filterPositionsRange(SESSION, output, 0, 10, page)).isEqualTo(5);
+        Block block = createLongSequenceBlock(0, 10);
+        assertSelectedPositions(filter1, block, 1, 3, 5, 7, 9);
+        assertSelectedPositions(filter2, block, 0, 2, 4, 6, 8);
 
         // A negated IN has no shared class, and stays out of the shared cache as well
         assertThat(compiler.generateFilter(CHAR_VARCHAR_COERCION, IrExpressions.not(FUNCTION_RESOLUTION.getMetadata(), CHAR_VARCHAR_COERCION, in1), layout, true)).isPresent();
         assertThat(compiler.getFilterCache().getLoadCount()).isEqualTo(0);
+    }
+
+    @Test
+    public void testTemplateCacheWithAliasedConstant()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(
+                InternalFunctionBundle.builder()
+                        .scalar(InClosedRangeFunction.class)
+                        .build());
+        ColumnarFilterCompiler compiler = functionResolution.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Reference column = new Reference(BIGINT, "$col_0");
+        ResolvedFunction inClosedRange = functionResolution.resolveFunction("in_closed_range", fromTypes(BIGINT, BIGINT, BIGINT));
+
+        // Reuse the exact same Constant instance at two argument positions, then diverge on the second query
+        Constant five = new Constant(BIGINT, 5L);
+        Expression aliased = new Call(inClosedRange, ImmutableList.of(column, five, five));
+        Expression distinct = new Call(inClosedRange, ImmutableList.of(column, new Constant(BIGINT, 5L), new Constant(BIGINT, 8L)));
+
+        ColumnarFilter first = compiler.generateFilter(CHAR_VARCHAR_COERCION, aliased, layout).orElseThrow().get();
+        ColumnarFilter second = compiler.generateFilter(CHAR_VARCHAR_COERCION, distinct, layout).orElseThrow().get();
+
+        Block block = createLongSequenceBlock(0, 10);
+        assertSelectedPositions(first, block, 5);
+        assertSelectedPositions(second, block, 5, 6, 7, 8);
+        assertThat(compiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+        assertThat(second.toString()).contains("5").contains("8");
+    }
+
+    @Test
+    public void testAllNullInFilter()
+    {
+        ColumnarFilterCompiler compiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> bigintLayout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        Map<Symbol, Integer> varcharLayout = ImmutableMap.of(new Symbol(VARCHAR, "$col_0"), 0);
+
+        Expression bigintAllNullIn = new In(new Reference(BIGINT, "$col_0"), ImmutableList.of(new Constant(BIGINT, null)));
+        Expression varcharAllNullIn = new In(new Reference(VARCHAR, "$col_0"), ImmutableList.of(new Constant(VARCHAR, null)));
+
+        ColumnarFilter bigintFilter = compiler.generateFilter(CHAR_VARCHAR_COERCION, bigintAllNullIn, bigintLayout).orElseThrow().get();
+        ColumnarFilter varcharFilter = compiler.generateFilter(CHAR_VARCHAR_COERCION, varcharAllNullIn, varcharLayout).orElseThrow().get();
+
+        assertSelectedPositions(bigintFilter, createLongSequenceBlock(0, 10));
+        assertSelectedPositions(bigintFilter, createLongsBlock(1L, null, 2L, null, 3L));
+        assertSelectedPositions(bigintFilter, DictionaryBlock.create(4, createLongsBlock(1L, null), new int[] {0, 1, 0, 1}));
+        assertSelectedPositions(bigintFilter, RunLengthEncodedBlock.create(BIGINT, 1L, 5));
+
+        assertSelectedPositions(varcharFilter, createStringSequenceBlock(0, 10));
+        assertSelectedPositions(varcharFilter, createStringsBlock("a", null, "b"));
+        assertSelectedPositions(varcharFilter, DictionaryBlock.create(4, createStringsBlock("a", null), new int[] {0, 1, 0, 1}));
+        assertSelectedPositions(varcharFilter, RunLengthEncodedBlock.create(createStringsBlock("a"), 5));
+    }
+
+    @Test
+    public void testInaccessiblePluginInstanceFactory()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition instanceDefinition = ClassDefinition.define(ClassDesc.of("io.trino.test.plugin.IsolatedFilterInstance"))
+                .access(PUBLIC, FINAL);
+        instanceDefinition.defaultConstructor().access(PUBLIC);
+        Parameter value = arg("value", long.class);
+        instanceDefinition.method("matches", boolean.class, value)
+                .access(PUBLIC)
+                .body()
+                .ret(value.greaterThan(constantLong(5)));
+        Class<?> isolatedInstanceClass = StandardClassDefiner.builder(TestColumnarFilterCompiler.class.getClassLoader())
+                .build()
+                .defineClass(instanceDefinition.build());
+        assertThat(accessibleType(isolatedInstanceClass)).isEqualTo(Object.class);
+
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(
+                InternalFunctionBundle.builder()
+                        .function(new IsolatedInstanceFunction(isolatedInstanceClass))
+                        .build());
+        ColumnarFilterCompiler compiler = functionResolution.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+        ResolvedFunction function = functionResolution.resolveFunction("isolated_matches", fromTypes(BIGINT));
+
+        ColumnarFilter filter = compiler.generateFilter(
+                CHAR_VARCHAR_COERCION,
+                new Call(function, ImmutableList.of(new Reference(BIGINT, "$col_0"))),
+                layout).orElseThrow().get();
+
+        assertSelectedPositions(filter, createLongSequenceBlock(0, 10), 6, 7, 8, 9);
+    }
+
+    @Test
+    public void testInaccessiblePluginValueType()
+            throws Throwable
+    {
+        ClassDefinition valueDefinition = ClassDefinition.define(ClassDesc.of("io.trino.test.plugin.IsolatedPluginValue"))
+                .access(PUBLIC, FINAL);
+        FieldDefinition valueField = valueDefinition.field("value", int.class)
+                .access(PRIVATE, FINAL)
+                .build();
+        Parameter valueParam = arg("value", int.class);
+        MethodDefinition constructor = valueDefinition.constructor(valueParam)
+                .access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(valueField, valueParam))
+                .ret();
+        MethodDefinition getter = valueDefinition.method("value", int.class)
+                .access(PUBLIC);
+        getter.body()
+                .ret(getter.thisVariable().getField(valueField));
+        Class<?> isolatedValueClass = StandardClassDefiner.builder(TestColumnarFilterCompiler.class.getClassLoader())
+                .build()
+                .defineClass(valueDefinition.build());
+        assertThat(accessibleType(isolatedValueClass)).isEqualTo(Object.class);
+
+        IsolatedPluginValueType type = new IsolatedPluginValueType(isolatedValueClass);
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(new Plugin()
+        {
+            @Override
+            public Iterable<Type> getTypes()
+            {
+                return ImmutableList.of(type);
+            }
+        });
+        ColumnarFilterCompiler compiler = functionResolution.getColumnarFilterCompiler(100);
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(type, "$col_0"), 0);
+        Reference column = new Reference(type, "$col_0");
+        // null at position 3
+        Block block = new IntArrayBlock(5, Optional.of(new long[] {0b10111}), new int[] {1, 2, 4, 2, 4});
+
+        Object v1 = type.newValue(1);
+        Object v2 = type.newValue(2);
+        Object v4 = type.newValue(4);
+
+        Expression eq2 = IrExpressions.comparison(functionResolution.getMetadata(), CHAR_VARCHAR_COERCION, ComparisonOperator.EQUAL, column, new Constant(type, v2));
+        Expression eq4 = IrExpressions.comparison(functionResolution.getMetadata(), CHAR_VARCHAR_COERCION, ComparisonOperator.EQUAL, column, new Constant(type, v4));
+        ColumnarFilter eq2Filter = compiler.generateFilter(CHAR_VARCHAR_COERCION, eq2, layout).orElseThrow().get();
+        ColumnarFilter eq4Filter = compiler.generateFilter(CHAR_VARCHAR_COERCION, eq4, layout).orElseThrow().get();
+        assertSelectedPositions(eq2Filter, block, 1);
+        assertSelectedPositions(eq4Filter, block, 2, 4);
+        assertThat(compiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(compiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
+
+        ColumnarFilter staticInFilter = compiler.generateFilter(CHAR_VARCHAR_COERCION, inExpression(type, v1, v4), layout).orElseThrow().get();
+        assertSelectedPositions(staticInFilter, block, 0, 2, 4);
+
+        ColumnarFilter dynamicInFilter = compiler.generateFilter(CHAR_VARCHAR_COERCION, inExpression(type, v2, v4), layout, true).orElseThrow().get();
+        assertSelectedPositions(dynamicInFilter, block, 1, 2, 4);
     }
 
     @Test
@@ -349,11 +537,14 @@ public class TestColumnarFilterCompiler
         assertThat(largeBoundsCompiler.getFilterTemplateCache().size()).isEqualTo(1);
         assertThat(largeBoundsCompiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
 
-        // equal literals deduplicate into one class data slot, so the cache refuses reuse for unequal bounds
-        // and recompiles, as in TestPageFunctionCompiler.testTemplateAliasedLiterals
+        // equal literals are unaliased into separate placeholders, so unequal bounds still share the template
         ColumnarFilterCompiler equalBoundsCompiler = FUNCTION_RESOLUTION.getColumnarFilterCompiler(100);
-        assertThat(filterPositions(equalBoundsCompiler, layout, between(column, new Constant(BIGINT, 2L), new Constant(BIGINT, 2L)))).isEqualTo(1);
+        Constant two = new Constant(BIGINT, 2L);
+        assertThat(filterPositions(equalBoundsCompiler, layout, between(column, two, two))).isEqualTo(1);
         assertThat(filterPositions(equalBoundsCompiler, layout, between(column, new Constant(BIGINT, 1L), new Constant(BIGINT, 3L)))).isEqualTo(3);
+        assertThat(equalBoundsCompiler.getFilterTemplateCache().getRequestCount()).isEqualTo(2);
+        assertThat(equalBoundsCompiler.getFilterTemplateCache().size()).isEqualTo(1);
+        assertThat(equalBoundsCompiler.getFilterTemplateCache().getHitRate()).isEqualTo(0.5);
     }
 
     @Test
@@ -516,6 +707,108 @@ public class TestColumnarFilterCompiler
         assertMatchCount(compiler.generateFilter(CHAR_VARCHAR_COERCION, inExpression(type, 4294967295L, 7L), layout).orElseThrow().get(), block, 2);
     }
 
+    @Test
+    public void testInWithJavaEqualsDistinctFromSqlEquals()
+    {
+        // Models types like GEOMETRY where Java equals ignores metadata (SRID/Z) that SQL equality compares
+        TaggedValueType type = new TaggedValueType();
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(new Plugin()
+        {
+            @Override
+            public Iterable<Type> getTypes()
+            {
+                return ImmutableList.of(type);
+            }
+        });
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(type, "$col_0"), 0);
+
+        TaggedValue point4326 = new TaggedValue(1, 4326);
+        TaggedValue point3857 = new TaggedValue(1, 3857);
+        TaggedValue point9999 = new TaggedValue(1, 9999);
+        assertThat(point4326).isEqualTo(point3857);
+
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, 4);
+        type.writeObject(blockBuilder, point4326);
+        type.writeObject(blockBuilder, point3857);
+        type.writeObject(blockBuilder, point9999);
+        blockBuilder.appendNull();
+        Block block = blockBuilder.build();
+
+        Expression predicate = inExpression(type, point4326, point3857);
+
+        ColumnarFilterCompiler staticCompiler = functionResolution.getColumnarFilterCompiler(100);
+        ColumnarFilter staticFilter = staticCompiler.generateFilter(CHAR_VARCHAR_COERCION, predicate, layout)
+                .orElseThrow()
+                .get();
+        assertSelectedPositions(staticFilter, block, 0, 1);
+
+        ColumnarFilterCompiler dynamicCompiler = functionResolution.getColumnarFilterCompiler(100);
+        ColumnarFilter dynamicFilter = dynamicCompiler.generateFilter(CHAR_VARCHAR_COERCION, predicate, layout, true)
+                .orElseThrow()
+                .get();
+        assertThat(dynamicCompiler.getFilterCache().getLoadCount()).isEqualTo(0);
+        assertSelectedPositions(dynamicFilter, block, 0, 1);
+    }
+
+    @Test
+    public void testOversizedFilterFallsBackCleanly()
+    {
+        int smallArgumentCount = 2;
+        int oversizedArgumentCount = 120;
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(
+                InternalFunctionBundle.builder()
+                        .function(new WideColumnarPredicate(smallArgumentCount))
+                        .function(new WideColumnarPredicate(oversizedArgumentCount))
+                        .build());
+        ColumnarFilterCompiler compiler = functionResolution.getColumnarFilterCompiler(100);
+
+        // Control case: the same predicate family at small arity must compile and run as a columnar filter
+        ResolvedFunction smallPredicate = functionResolution.resolveFunction(
+                "wide_columnar_predicate",
+                fromTypes(nCopies(smallArgumentCount, BIGINT).toArray(Type[]::new)));
+        ImmutableMap.Builder<Symbol, Integer> smallLayout = ImmutableMap.builder();
+        ImmutableList.Builder<Expression> smallArguments = ImmutableList.builder();
+        for (int i = 0; i < smallArgumentCount; i++) {
+            String name = "$col_" + i;
+            smallLayout.put(new Symbol(BIGINT, name), i);
+            smallArguments.add(new Reference(BIGINT, name));
+        }
+        ColumnarFilter smallFilter = compiler.generateFilter(
+                        CHAR_VARCHAR_COERCION,
+                        new Call(smallPredicate, smallArguments.build()),
+                        smallLayout.buildOrThrow())
+                .orElseThrow()
+                .get();
+        Page smallPage = new Page(createLongSequenceBlock(0, 5), createLongSequenceBlock(0, 5));
+        SourcePage smallSourcePage = smallFilter.getInputChannels().getInputChannels(SourcePage.create(smallPage));
+        assertThat(smallFilter.filterPositionsRange(SESSION, new int[5], 0, 5, smallSourcePage)).isEqualTo(5);
+        long cachedTemplatesAfterSmall = compiler.getFilterTemplateCache().size();
+
+        ResolvedFunction oversizedPredicate = functionResolution.resolveFunction(
+                "wide_columnar_predicate",
+                fromTypes(nCopies(oversizedArgumentCount, BIGINT).toArray(Type[]::new)));
+        ImmutableMap.Builder<Symbol, Integer> oversizedLayout = ImmutableMap.builder();
+        ImmutableList.Builder<Expression> oversizedArguments = ImmutableList.builder();
+        for (int i = 0; i < oversizedArgumentCount; i++) {
+            String name = "$col_" + i;
+            oversizedLayout.put(new Symbol(BIGINT, name), i);
+            oversizedArguments.add(new Reference(BIGINT, name));
+        }
+
+        Call oversizedCall = new Call(oversizedPredicate, oversizedArguments.build());
+        Map<Symbol, Integer> oversizedLayoutMap = oversizedLayout.buildOrThrow();
+        assertThatThrownBy(() -> new CallColumnarFilterGenerator(oversizedCall, false, oversizedLayoutMap, functionResolution.getPlannerContext().getFunctionManager())
+                .generateColumnarFilter(new ClassTemplateCache<>(ColumnarFilter.class, 100), oversizedCall))
+                .isInstanceOf(FilterMethodTooLargeException.class);
+
+        Optional<Supplier<ColumnarFilter>> oversizedFilter = compiler.generateFilter(
+                CHAR_VARCHAR_COERCION,
+                oversizedCall,
+                oversizedLayoutMap);
+        assertThat(oversizedFilter).isEmpty();
+        assertThat(compiler.getFilterTemplateCache().size()).isEqualTo(cachedTemplatesAfterSmall);
+    }
+
     private static void assertRangeMatchCount(
             ColumnarFilterCompiler compiler,
             Map<Symbol, Integer> layout,
@@ -572,6 +865,226 @@ public class TestColumnarFilterCompiler
         assertThat(filter.filterPositionsRange(SESSION, output, 0, positionCount, page)).isEqualTo(expected);
         int[] activePositions = IntStream.range(0, positionCount).toArray();
         assertThat(filter.filterPositionsList(SESSION, output, activePositions, 0, positionCount, page)).isEqualTo(expected);
+    }
+
+    private static void assertSelectedPositions(ColumnarFilter filter, Block block, int... expectedPositions)
+    {
+        int positionCount = block.getPositionCount();
+        SourcePage page = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(block)));
+        int[] output = new int[positionCount];
+        int rangeCount = filter.filterPositionsRange(SESSION, output, 0, positionCount, page);
+        assertThat(Arrays.copyOf(output, rangeCount)).containsExactly(expectedPositions);
+        int[] activePositions = IntStream.range(0, positionCount).toArray();
+        int listCount = filter.filterPositionsList(SESSION, output, activePositions, 0, positionCount, page);
+        assertThat(Arrays.copyOf(output, listCount)).containsExactly(expectedPositions);
+    }
+
+    @ScalarFunction("in_closed_range")
+    public static final class InClosedRangeFunction
+    {
+        private InClosedRangeFunction() {}
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean inClosedRange(
+                @SqlType(StandardTypes.BIGINT) long value,
+                @SqlType(StandardTypes.BIGINT) long low,
+                @SqlType(StandardTypes.BIGINT) long high)
+        {
+            return value >= low && value <= high;
+        }
+    }
+
+    private static final class WideColumnarPredicate
+            extends SqlScalarFunction
+    {
+        private static final MethodHandle ALWAYS_TRUE = MethodHandles.constant(boolean.class, true);
+        private final int argumentCount;
+
+        private WideColumnarPredicate(int argumentCount)
+        {
+            super(FunctionMetadata.scalarBuilder("wide_columnar_predicate")
+                    .signature(Signature.builder()
+                            .returnType(BOOLEAN)
+                            .argumentTypes(nCopies(argumentCount, BIGINT.getTypeDescriptor()))
+                            .build())
+                    .description("Wide predicate for testing columnar filter size fallback")
+                    .build());
+            this.argumentCount = argumentCount;
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            MethodHandle handle = MethodHandles.dropArguments(ALWAYS_TRUE, 0, nCopies(argumentCount, long.class));
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    nCopies(argumentCount, NEVER_NULL),
+                    handle);
+        }
+    }
+
+    private static final class IsolatedInstanceFunction
+            extends SqlScalarFunction
+    {
+        private final MethodHandle constructorHandle;
+        private final MethodHandle matchesHandle;
+
+        private IsolatedInstanceFunction(Class<?> isolatedInstanceClass)
+                throws ReflectiveOperationException
+        {
+            super(FunctionMetadata.scalarBuilder("isolated_matches")
+                    .signature(Signature.builder()
+                            .returnType(BOOLEAN)
+                            .argumentType(BIGINT)
+                            .build())
+                    .description("Matches values using an isolated plugin instance")
+                    .build());
+            constructorHandle = publicLookup().findConstructor(isolatedInstanceClass, MethodType.methodType(void.class));
+            matchesHandle = publicLookup().findVirtual(isolatedInstanceClass, "matches", MethodType.methodType(boolean.class, long.class));
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    ImmutableList.of(NEVER_NULL),
+                    matchesHandle,
+                    Optional.of(constructorHandle));
+        }
+    }
+
+    private static final class IsolatedPluginValueType
+            extends AbstractType
+            implements FixedWidthType
+    {
+        private final MethodHandle constructorHandle;
+        private final MethodHandle valueGetter;
+        private final MethodHandle readValueHandle;
+        private final TypeOperatorDeclaration operatorDeclaration;
+
+        private IsolatedPluginValueType(Class<?> isolatedValueClass)
+                throws ReflectiveOperationException
+        {
+            super(new TypeDescriptor("isolated_plugin_value"), isolatedValueClass, IntArrayBlock.class);
+            constructorHandle = publicLookup().findConstructor(isolatedValueClass, MethodType.methodType(void.class, int.class));
+            valueGetter = publicLookup().findVirtual(isolatedValueClass, "value", MethodType.methodType(int.class));
+            MethodHandle getInt = publicLookup().findVirtual(IntArrayBlock.class, "getInt", MethodType.methodType(int.class, int.class));
+            readValueHandle = filterReturnValue(getInt, constructorHandle);
+
+            MethodHandle equalHandle = filterArguments(
+                    lookup().findStatic(IsolatedPluginValueType.class, "equalInt", MethodType.methodType(boolean.class, int.class, int.class)),
+                    0,
+                    valueGetter,
+                    valueGetter);
+            MethodHandle hashCodeHandle = filterArguments(
+                    lookup().findStatic(IsolatedPluginValueType.class, "hashInt", MethodType.methodType(long.class, int.class)),
+                    0,
+                    valueGetter);
+            MethodHandle xxHash64Handle = filterArguments(
+                    lookup().findStatic(IsolatedPluginValueType.class, "xxHashInt", MethodType.methodType(long.class, int.class)),
+                    0,
+                    valueGetter);
+
+            operatorDeclaration = TypeOperatorDeclaration.builder(isolatedValueClass)
+                    .addReadValueOperator(new OperatorMethodHandle(simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL), readValueHandle))
+                    .addEqualOperator(new OperatorMethodHandle(simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL), equalHandle))
+                    .addHashCodeOperator(new OperatorMethodHandle(simpleConvention(FAIL_ON_NULL, NEVER_NULL), hashCodeHandle))
+                    .addXxHash64Operator(new OperatorMethodHandle(simpleConvention(FAIL_ON_NULL, NEVER_NULL), xxHash64Handle))
+                    .build();
+        }
+
+        Object newValue(int value)
+                throws Throwable
+        {
+            return constructorHandle.invoke(value);
+        }
+
+        @Override
+        public boolean isComparable()
+        {
+            return true;
+        }
+
+        @Override
+        public TypeOperatorDeclaration getTypeOperatorDeclaration(TypeOperators typeOperators)
+        {
+            return operatorDeclaration;
+        }
+
+        @Override
+        public Object getObjectValue(Block block, int position)
+        {
+            if (block.isNull(position)) {
+                return null;
+            }
+            return ((IntArrayBlock) block.getUnderlyingValueBlock()).getInt(block.getUnderlyingValuePosition(position));
+        }
+
+        @Override
+        public Object getObject(Block block, int position)
+        {
+            try {
+                return readValueHandle.invoke((IntArrayBlock) block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
+            }
+            catch (Throwable t) {
+                throwIfUnchecked(t);
+                throw new RuntimeException(t);
+            }
+        }
+
+        @Override
+        public void writeObject(BlockBuilder blockBuilder, Object value)
+        {
+            try {
+                ((IntArrayBlockBuilder) blockBuilder).writeInt((int) valueGetter.invoke(value));
+            }
+            catch (Throwable t) {
+                throwIfUnchecked(t);
+                throw new RuntimeException(t);
+            }
+        }
+
+        @Override
+        public int getFixedSize()
+        {
+            return Integer.BYTES;
+        }
+
+        @Override
+        public int getFlatFixedSize()
+        {
+            return Integer.BYTES;
+        }
+
+        @Override
+        public BlockBuilder createBlockBuilder(BlockBuilderStatus blockBuilderStatus, int expectedEntries)
+        {
+            return new IntArrayBlockBuilder(blockBuilderStatus, expectedEntries);
+        }
+
+        @Override
+        public BlockBuilder createFixedSizeBlockBuilder(int positionCount)
+        {
+            return new IntArrayBlockBuilder(null, positionCount);
+        }
+
+        private static boolean equalInt(int left, int right)
+        {
+            return left == right;
+        }
+
+        private static long hashInt(int value)
+        {
+            return AbstractLongType.hash(value);
+        }
+
+        private static long xxHashInt(int value)
+        {
+            return XxHash64.hash(value);
+        }
     }
 
     private static final class PluginIntegerType

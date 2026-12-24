@@ -79,7 +79,7 @@ import static org.openjdk.jmh.annotations.Mode.AverageTime;
 @Warmup(iterations = 6, time = 500, timeUnit = TimeUnit.MILLISECONDS)
 @Measurement(iterations = 6, time = 500, timeUnit = TimeUnit.MILLISECONDS)
 @BenchmarkMode(AverageTime)
-public class BenchmarkInCodeGenerator
+public class BenchmarkInListGenerator
 {
     private static final int PAGE_COUNT = 20;
     private static final int POSITIONS_PER_PAGE = 8192;
@@ -234,7 +234,7 @@ public class BenchmarkInCodeGenerator
     }
 
     @Test
-    public void testBenchmarkInCodeGenerator()
+    public void testBenchmarkInListGenerator()
     {
         for (boolean columnarEvaluationEnabled : ImmutableList.of(true, false)) {
             for (String type : ImmutableList.of(StandardTypes.BIGINT, StandardTypes.DOUBLE, StandardTypes.VARCHAR)) {
@@ -259,6 +259,6 @@ public class BenchmarkInCodeGenerator
     static void main()
             throws RunnerException
     {
-        Benchmarks.benchmark(BenchmarkInCodeGenerator.class).run();
+        Benchmarks.benchmark(BenchmarkInListGenerator.class).run();
     }
 }

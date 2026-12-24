@@ -13,55 +13,70 @@
  */
 package io.trino.sql.gen;
 
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.Variable;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.Variable;
+import io.trino.spi.connector.ConnectorSession;
 
 import java.lang.invoke.MethodHandle;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Map.Entry;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.a;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
+import static com.google.common.base.Preconditions.checkState;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.trino.util.CompilerUtils.accessibleType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.util.Objects.requireNonNull;
 
 public final class CachedInstanceBinder
 {
-    private final ClassDefinition classDefinition;
-    private final CallSiteBinder callSiteBinder;
-    private final Map<FieldDefinition, MethodHandle> initializers = new HashMap<>();
+    private final ClassDefinition definition;
+    private final Map<FieldDefinition, MethodHandle> initializers = new LinkedHashMap<>();
+    private final Map<LambdaCacheKey, LambdaCacheFields> lambdaCaches = new LinkedHashMap<>();
     private int nextId;
+    private boolean frozen;
 
-    public CachedInstanceBinder(ClassDefinition classDefinition, CallSiteBinder callSiteBinder)
+    public CachedInstanceBinder(ClassDefinition definition)
     {
-        this.classDefinition = requireNonNull(classDefinition, "classDefinition is null");
-        this.callSiteBinder = requireNonNull(callSiteBinder, "callSiteBinder is null");
+        this.definition = requireNonNull(definition, "definition is null");
     }
 
-    public CallSiteBinder getCallSiteBinder()
+    FieldDefinition getCachedInstance(MethodHandle factory)
     {
-        return callSiteBinder;
-    }
-
-    public FieldDefinition getCachedInstance(MethodHandle methodHandle)
-    {
-        FieldDefinition field = classDefinition.declareField(a(PRIVATE, FINAL), "__cachedInstance" + nextId, callSiteBinder.getAccessibleType(methodHandle.type().returnType()));
-        initializers.put(field, methodHandle);
+        requireNonNull(factory, "factory is null");
+        checkState(!frozen, "Cached instance requested after constructor initialization was generated");
+        Class<?> fieldType = accessibleType(factory.type().returnType());
+        FieldDefinition field = definition.field("__cachedInstance" + nextId, fieldType).access(PRIVATE, FINAL).build();
+        initializers.put(field, factory);
         nextId++;
         return field;
     }
 
-    public void generateInitializations(Variable thisVariable, BytecodeBlock block)
+    LambdaCacheFields captureFreeLambdaFields(String methodName, Class<?> lambdaInterface)
     {
-        for (Entry<FieldDefinition, MethodHandle> entry : initializers.entrySet()) {
-            Binding binding = callSiteBinder.bind(entry.getValue());
-            block.append(thisVariable)
-                    .append(invoke(binding, "instanceFieldConstructor"))
-                    .putField(entry.getKey());
-        }
+        requireNonNull(methodName, "methodName is null");
+        requireNonNull(lambdaInterface, "lambdaInterface is null");
+        checkState(!frozen, "Lambda cache requested after constructor initialization was generated");
+        return lambdaCaches.computeIfAbsent(new LambdaCacheKey(methodName, lambdaInterface), _ -> {
+            int id = lambdaCaches.size();
+            FieldDefinition instanceField = definition.field("lambda_" + id + "_instance", lambdaInterface).access(PRIVATE).build();
+            FieldDefinition sessionField = definition.field("lambda_" + id + "_session", ConnectorSession.class).access(PRIVATE).build();
+            return new LambdaCacheFields(instanceField, sessionField);
+        });
     }
+
+    public void generateInitializations(Variable thisVariable, CodeBlock.Builder body)
+    {
+        requireNonNull(thisVariable, "thisVariable is null");
+        requireNonNull(body, "body is null");
+        checkState(!frozen, "Cached instance initializations already generated");
+        initializers.forEach((field, factory) -> body.append(thisVariable.setField(field, boundMethodHandle(factory).invoke())));
+        frozen = true;
+    }
+
+    private record LambdaCacheKey(String methodName, Class<?> lambdaInterface) {}
+
+    record LambdaCacheFields(FieldDefinition instanceField, FieldDefinition sessionField) {}
 }

@@ -15,434 +15,273 @@ package io.trino.sql.gen;
 
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.Primitives;
-import io.airlift.bytecode.Access;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.ParameterizedType;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.TypeManager;
+import io.trino.sql.gen.CachedInstanceBinder.LambdaCacheFields;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
-import org.objectweb.asm.Type;
+import jakarta.annotation.Nullable;
 
-import java.lang.reflect.Method;
+import java.lang.constant.MethodTypeDesc;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeDynamic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.notEqual;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static io.trino.sql.gen.BytecodeUtils.boxPrimitiveIfNecessary;
-import static io.trino.sql.gen.BytecodeUtils.unboxPrimitiveIfNecessary;
-import static io.trino.sql.gen.LambdaCapture.LAMBDA_CAPTURE_METHOD;
+import static io.trino.sql.gen.ExpressionCompilerUtils.boxIfNecessary;
+import static io.trino.sql.gen.ExpressionCompilerUtils.unboxIfNecessary;
 import static io.trino.sql.gen.LambdaExpressionExtractor.extractLambdaExpressions;
+import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
+import static io.trino.util.CompilerUtils.accessibleType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static io.trino.util.CompilerUtils.toJavaIdentifierString;
 import static io.trino.util.Failures.checkCondition;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Collections.unmodifiableMap;
-import static java.util.Objects.requireNonNull;
-import static org.objectweb.asm.Type.getMethodType;
-import static org.objectweb.asm.Type.getType;
 
 public final class LambdaBytecodeGenerator
 {
+    // A hidden-class LambdaMetafactory adapter passes the target MethodHandle (1 slot) plus receiver `this`
+    // (1 slot) alongside the method's parameters, so at most 253 parameters fit within the JVM's 255-slot limit.
+    private static final int MAX_LAMBDA_METHOD_PARAMETERS = 253;
+
     private LambdaBytecodeGenerator() {}
 
-    public static Map<Lambda, CompiledLambda> generateMethodsForLambda(
-            ClassDefinition containerClassDefinition,
-            CallSiteBinder callSiteBinder,
-            CachedInstanceBinder cachedInstanceBinder,
+    public static Map<Lambda, MethodDefinition> generateMethodsForLambda(
+            ClassDefinition definition,
+            CachedInstanceBinder cachedInstances,
             Expression expression,
             FunctionManager functionManager,
             Metadata metadata,
             TypeManager typeManager,
-            CharVarcharCoercion charVarcharCoercion)
+            CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
     {
-        // Compile each lambda node once by identity so equal lambdas with distinct constant
-        // objects bind their own constants and remain safe for class template reuse
-        Map<Lambda, CompiledLambda> compiledLambdaMap = new IdentityHashMap<>();
-
-        int counter = 0;
-        for (Lambda lambdaExpression : extractLambdaExpressions(expression)) {
-            if (compiledLambdaMap.containsKey(lambdaExpression)) {
-                continue;
-            }
-            CompiledLambda compiledLambda = preGenerateLambdaExpression(
-                    lambdaExpression,
-                    "lambda_" + counter,
-                    containerClassDefinition,
-                    unmodifiableMap(compiledLambdaMap),
-                    callSiteBinder,
-                    cachedInstanceBinder,
-                    functionManager,
-                    metadata,
-                    typeManager,
-                    charVarcharCoercion);
-            compiledLambdaMap.put(lambdaExpression, compiledLambda);
-            counter++;
-        }
-
-        return unmodifiableMap(compiledLambdaMap);
-    }
-
-    /**
-     * @return a MethodHandle field that represents the lambda expression
-     */
-    public static CompiledLambda preGenerateLambdaExpression(
-            Lambda lambdaExpression,
-            String methodName,
-            ClassDefinition classDefinition,
-            Map<Lambda, CompiledLambda> compiledLambdaMap,
-            CallSiteBinder callSiteBinder,
-            CachedInstanceBinder cachedInstanceBinder,
-            FunctionManager functionManager,
-            Metadata metadata,
-            TypeManager typeManager,
-            CharVarcharCoercion charVarcharCoercion)
-    {
-        ImmutableList.Builder<Parameter> parameters = ImmutableList.builder();
-        ImmutableMap.Builder<String, ParameterAndType> parameterMapBuilder = ImmutableMap.builder();
-
-        parameters.add(arg("session", ConnectorSession.class));
-        for (int i = 0; i < lambdaExpression.arguments().size(); i++) {
-            Symbol argument = lambdaExpression.arguments().get(i);
-            Class<?> type = callSiteBinder.getAccessibleType(Primitives.wrap(argument.type().getJavaType()));
-            String argumentName = argument.name();
-            Parameter arg = arg("lambda_" + i + "_" + BytecodeUtils.sanitizeName(argumentName), type);
-            parameters.add(arg);
-            parameterMapBuilder.put(argumentName, new ParameterAndType(arg, type));
-        }
-
-        BiFunction<Reference, Scope, BytecodeNode> lambdaReferenceCompiler =
-                lambdaParameterReferenceCompiler(parameterMapBuilder.buildOrThrow());
-
-        ExpressionBytecodeCompiler innerExpressionCompiler = new ExpressionBytecodeCompiler(
-                classDefinition,
-                callSiteBinder,
-                cachedInstanceBinder,
-                lambdaReferenceCompiler,
+        return generateMethodsForLambda(
+                definition,
+                cachedInstances,
+                extractLambdaExpressions(expression),
                 functionManager,
                 metadata,
                 typeManager,
                 charVarcharCoercion,
-                compiledLambdaMap,
-                parameters.build());
-
-        return defineLambdaMethod(
-                innerExpressionCompiler,
-                classDefinition,
-                methodName,
-                parameters.build(),
-                callSiteBinder,
-                lambdaExpression);
+                templateBindings);
     }
 
-    private static CompiledLambda defineLambdaMethod(
-            ExpressionBytecodeCompiler innerExpressionCompiler,
-            ClassDefinition classDefinition,
-            String methodName,
-            List<Parameter> inputParameters,
-            CallSiteBinder callSiteBinder,
-            Lambda lambda)
+    public static Map<Lambda, MethodDefinition> generateMethodsForLambda(
+            ClassDefinition definition,
+            CachedInstanceBinder cachedInstances,
+            List<Lambda> lambdas,
+            FunctionManager functionManager,
+            Metadata metadata,
+            TypeManager typeManager,
+            CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
     {
-        checkCondition(inputParameters.size() <= 254, NOT_SUPPORTED, "Too many arguments for lambda expression");
-        Class<?> returnType = callSiteBinder.getAccessibleType(Primitives.wrap(lambda.body().type().getJavaType()));
-        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), methodName, type(returnType), inputParameters);
-
-        Scope scope = method.getScope();
-        Variable wasNull = scope.declareVariable(boolean.class, "wasNull");
-        BytecodeNode compiledBody = innerExpressionCompiler.compile(lambda.body(), scope);
-        method.getBody()
-                .putVariable(wasNull, false)
-                .append(compiledBody)
-                .append(boxPrimitiveIfNecessary(scope, returnType))
-                .ret(returnType);
-
-        return new CompiledLambda(
-                method.getName(),
-                getMethodType(method.getMethodDescriptor()),
-                method.getReturnType(),
-                method.getParameterTypes());
-    }
-
-    public static BytecodeNode generateLambda(
-            BytecodeGeneratorContext context,
-            List<Expression> captureExpressions,
-            CompiledLambda compiledLambda,
-            Class<?> lambdaInterface)
-    {
-        if (!lambdaInterface.isAnnotationPresent(FunctionalInterface.class)) {
-            // lambdaInterface is checked to be annotated with FunctionalInterface when generating ScalarFunctionImplementation
-            throw new VerifyException("lambda should be generated as class annotated with FunctionalInterface");
-        }
-
-        BytecodeBlock block = new BytecodeBlock().setDescription("Partial apply");
-        Scope scope = context.getScope();
-
-        Variable wasNull = scope.getVariable("wasNull");
-
-        // generate values to be captured
-        ImmutableList.Builder<BytecodeExpression> captureVariableBuilder = ImmutableList.builderWithExpectedSize(captureExpressions.size());
-        List<Variable> captureTempVariables = new ArrayList<>(captureExpressions.size());
-        for (Expression captureExpression : captureExpressions) {
-            Class<?> valueType = context.getCallSiteBinder().getAccessibleType(Primitives.wrap(captureExpression.type().getJavaType()));
-            Variable valueVariable = scope.getOrCreateTempVariable(valueType);
-            captureTempVariables.add(valueVariable);
-            block.append(context.generate(captureExpression));
-            block.append(boxPrimitiveIfNecessary(scope, valueType));
-            block.putVariable(valueVariable);
-            block.append(wasNull.set(constantFalse()));
-            captureVariableBuilder.add(valueVariable);
-        }
-
-        // `this` is captured as Object: a hidden class cannot mention its own name in the
-        // invokedynamic descriptor, so the bootstrap re-casts the receiver via MethodHandle.asType
-        List<BytecodeExpression> captureVariables = ImmutableList.<BytecodeExpression>builder()
-                .add(scope.getThis().cast(Object.class), scope.getVariable("session"))
-                .addAll(captureVariableBuilder.build())
-                .build();
-
-        Type instantiatedMethodAsmType = getMethodType(
-                compiledLambda.getReturnType().getAsmType(),
-                compiledLambda.getParameterTypes().stream()
-                        .skip(captureExpressions.size() + 1) // skip capture variables and ConnectorSession
-                        .map(ParameterizedType::getAsmType)
-                        .toArray(Type[]::new));
-
-        BytecodeExpression createLambda = invokeDynamic(
-                LAMBDA_CAPTURE_METHOD,
-                ImmutableList.of(
-                        getType(getSingleApplyMethod(lambdaInterface)),
-                        compiledLambda.getMethodName(),
-                        compiledLambda.getMethodAsmType(),
-                        instantiatedMethodAsmType),
-                "apply",
-                type(lambdaInterface),
-                captureVariables);
-
-        if (captureExpressions.isEmpty()) {
-            block.append(cachedLambda(context, compiledLambda, lambdaInterface, createLambda));
-        }
-        else {
-            block.append(createLambda);
-        }
-        captureTempVariables.forEach(scope::releaseTempVariableForReuse);
-        return block;
-    }
-
-    /**
-     * A lambda that captures nothing beyond the receiver and the session is the same instance
-     * for every evaluation of the class that builds it, but the call site allocates one on
-     * each execution, since it links to a constructor rather than to a singleton. Hold it in
-     * a field instead, so a projection over a page builds one lambda rather than one per
-     * position.
-     *
-     * <p>The field is read and written without synchronization. The classes this runs in
-     * already carry per-evaluation state, so an instance belongs to the single driver thread
-     * that evaluates it.
-     */
-    private static BytecodeNode cachedLambda(
-            BytecodeGeneratorContext context,
-            CompiledLambda compiledLambda,
-            Class<?> lambdaInterface,
-            BytecodeExpression createLambda)
-    {
-        Scope scope = context.getScope();
-        ClassDefinition classDefinition = context.getClassDefinition();
-        // the lambda method name is unique within the class, and two call sites of one lambda
-        // want the same instance, so they share the fields
-        FieldDefinition instanceField = declareOnce(classDefinition, compiledLambda.getMethodName() + "_instance", type(lambdaInterface));
-        FieldDefinition sessionField = declareOnce(classDefinition, compiledLambda.getMethodName() + "_session", type(ConnectorSession.class));
-
-        Variable thisVariable = scope.getThis();
-        Variable session = scope.getVariable("session");
-        return new BytecodeBlock()
-                .append(new IfStatement()
-                        .condition(notEqual(thisVariable.getField(sessionField), session))
-                        .ifTrue(new BytecodeBlock()
-                                .append(thisVariable.setField(instanceField, createLambda))
-                                .append(thisVariable.setField(sessionField, session))))
-                .append(thisVariable.getField(instanceField));
-    }
-
-    private static FieldDefinition declareOnce(ClassDefinition classDefinition, String name, ParameterizedType type)
-    {
-        for (FieldDefinition field : classDefinition.getFields()) {
-            if (field.getName().equals(name)) {
-                return field;
+        // Compile each lambda node once by identity so equal lambdas with distinct constant
+        // objects bind their own constants and remain safe for class template reuse
+        Map<Lambda, MethodDefinition> compiled = new IdentityHashMap<>();
+        int counter = 0;
+        for (Lambda lambda : lambdas) {
+            if (compiled.containsKey(lambda)) {
+                continue;
             }
+            compiled.put(lambda, defineLambdaMethod(
+                    definition,
+                    cachedInstances,
+                    lambda,
+                    "lambda_" + counter,
+                    unmodifiableMap(compiled),
+                    functionManager,
+                    metadata,
+                    typeManager,
+                    charVarcharCoercion,
+                    templateBindings));
+            counter++;
         }
-        return classDefinition.declareField(a(PRIVATE), name, type);
+        return unmodifiableMap(compiled);
     }
 
-    public static Class<? extends Supplier<Object>> compileLambdaProvider(Lambda lambdaExpression, FunctionManager functionManager, Metadata metadata, TypeManager typeManager, CharVarcharCoercion charVarcharCoercion, Class<?> lambdaInterface)
+    private static MethodDefinition defineLambdaMethod(
+            ClassDefinition definition,
+            CachedInstanceBinder cachedInstances,
+            Lambda lambda,
+            String methodName,
+            Map<Lambda, MethodDefinition> compiledLambdas,
+            FunctionManager functionManager,
+            Metadata metadata,
+            TypeManager typeManager,
+            CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
     {
-        ClassDefinition lambdaProviderClassDefinition = new ClassDefinition(
-                a(PUBLIC, Access.FINAL),
-                makeClassName("LambdaProvider"),
-                type(Object.class),
-                type(Supplier.class, Object.class));
+        List<Parameter> parameters = new ArrayList<>(lambda.arguments().size() + 1);
+        parameters.add(arg("session", ConnectorSession.class));
+        Map<String, Parameter> parameterMap = new LinkedHashMap<>();
+        Map<String, Class<?>> parameterTypes = new LinkedHashMap<>();
+        for (int index = 0; index < lambda.arguments().size(); index++) {
+            Symbol argument = lambda.arguments().get(index);
+            Class<?> type = accessibleType(Primitives.wrap(argument.type().getJavaType()));
+            Parameter parameter = arg("lambda_" + index + "_" + toJavaIdentifierString(argument.name()), type);
+            parameters.add(parameter);
+            parameterMap.put(argument.name(), parameter);
+            parameterTypes.put(argument.name(), type);
+        }
+        checkCondition(parameters.size() <= MAX_LAMBDA_METHOD_PARAMETERS, NOT_SUPPORTED, "Too many arguments for lambda expression");
 
-        FieldDefinition lambdaField = lambdaProviderClassDefinition.declareField(a(PRIVATE, Access.FINAL), "lambda", type(lambdaInterface));
-
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        CachedInstanceBinder cachedInstanceBinder = new CachedInstanceBinder(lambdaProviderClassDefinition, callSiteBinder);
-
-        Map<Lambda, CompiledLambda> compiledLambdaMap = generateMethodsForLambda(
-                lambdaProviderClassDefinition,
-                callSiteBinder,
-                cachedInstanceBinder,
-                lambdaExpression,
+        Class<?> returnType = accessibleType(Primitives.wrap(lambda.body().type().getJavaType()));
+        MethodDefinition method = definition.method(methodName, returnType, parameters.toArray(Parameter[]::new)).access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable wasNull = body.declare("wasNull", constantFalse());
+        BiFunction<Reference, Variable, BytecodeExpression> referenceCompiler = (reference, referenceWasNull) -> {
+            Parameter parameter = parameterMap.get(reference.name());
+            if (parameter == null) {
+                throw new UnsupportedOperationException("Reference not found in lambda parameters: " + reference.name());
+            }
+            return unboxIfNecessary(parameter, parameterTypes.get(reference.name()), referenceWasNull);
+        };
+        ExpressionBytecodeCompiler compiler = new ExpressionBytecodeCompiler(
+                definition,
+                cachedInstances,
+                referenceCompiler,
                 functionManager,
                 metadata,
                 typeManager,
-                charVarcharCoercion);
+                charVarcharCoercion,
+                templateBindings,
+                compiledLambdas,
+                method.thisVariable(),
+                parameters.getFirst());
+        BytecodeExpression valueExpression = compiler.compile(lambda.body(), body, wasNull);
+        Variable value = valueExpression instanceof Variable variable ? variable : body.declare("lambdaResult", valueExpression);
+        body.ret(boxIfNecessary(value, returnType, wasNull));
+        return method;
+    }
 
-        MethodDefinition method = lambdaProviderClassDefinition.declareMethod(
-                a(PUBLIC),
-                "get",
-                type(Object.class),
-                ImmutableList.of());
-        method.getBody()
-                .append(method.getThis().getField(lambdaField))
-                .retObject();
+    static BytecodeExpression generateLambda(
+            ExpressionGeneratorContext context,
+            List<Expression> captures,
+            MethodDefinition targetMethod,
+            Class<?> lambdaInterface)
+    {
+        if (!lambdaInterface.isAnnotationPresent(FunctionalInterface.class)) {
+            throw new VerifyException("lambda should be generated as class annotated with FunctionalInterface");
+        }
+        CodeBlock.Builder setup = context.block();
+        List<BytecodeExpression> capturedValues = new ArrayList<>(captures.size() + 2);
+        capturedValues.add(context.thisVariable());
+        capturedValues.add(context.session());
+        for (Expression capture : captures) {
+            Class<?> captureType = accessibleType(Primitives.wrap(capture.type().getJavaType()));
+            Variable value = setup.declare(context.uniqueName("capture"), boxIfNecessary(context.generate(capture), captureType, context.wasNull()));
+            setup.append(context.wasNull().set(constantFalse()));
+            capturedValues.add(value);
+        }
 
-        // constructor
-        Parameter sessionParameter = arg("session", ConnectorSession.class);
+        // Skip leading session parameter (1) and bound capture parameters so the instantiated type matches the SAM signature
+        MethodTypeDesc instantiatedMethodType = MethodTypeDesc.of(
+                targetMethod.returnType(),
+                targetMethod.methodType().parameterList().subList(captures.size() + 1, targetMethod.methodType().parameterCount()));
+        BytecodeExpression lambda = generateMetafactory(
+                context.classDefinition().type(),
+                lambdaInterface,
+                instantiatedMethodType,
+                targetMethod,
+                capturedValues);
+        if (captures.isEmpty()) {
+            // Capture-free lambdas depend only on the receiver and session, so cache one per
+            // instance rather than allocating per row. Unsynchronized field access is safe
+            // because generated projection/filter instances carry per-evaluation state and
+            // belong to a single driver thread.
+            LambdaCacheFields cache = context.captureFreeLambdaFields(targetMethod.name(), lambdaInterface);
+            setup.append(IfStatement.builder()
+                    .condition(context.thisVariable().getField(cache.instanceField()).isNull()
+                            .or(context.thisVariable().getField(cache.sessionField()).notEqual(context.session())))
+                    .then(block(
+                            context.thisVariable().setField(cache.instanceField(), lambda),
+                            context.thisVariable().setField(cache.sessionField(), context.session())))
+                    .build());
+            return context.thisVariable().getField(cache.instanceField());
+        }
+        return lambda;
+    }
 
-        MethodDefinition constructorDefinition = lambdaProviderClassDefinition.declareConstructor(a(PUBLIC), sessionParameter);
-        BytecodeBlock constructorBody = constructorDefinition.getBody();
-        Variable constructorThisVariable = constructorDefinition.getThis();
+    public static Class<? extends Supplier<Object>> compileLambdaProvider(
+            Lambda lambda,
+            FunctionManager functionManager,
+            Metadata metadata,
+            TypeManager typeManager,
+            CharVarcharCoercion charVarcharCoercion,
+            Class<?> lambdaInterface)
+    {
+        checkCondition(
+                lambdaInterface.isAnnotationPresent(FunctionalInterface.class),
+                COMPILER_ERROR,
+                "Lambda function interface is required to be annotated with FunctionalInterface");
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("LambdaProvider"))
+                .access(PUBLIC, FINAL)
+                .addInterface(Supplier.class);
+        FieldDefinition lambdaField = definition.field("lambda", lambdaInterface).access(PRIVATE, FINAL).build();
+        CachedInstanceBinder cachedInstances = new CachedInstanceBinder(definition);
+        Map<Lambda, MethodDefinition> compiled = generateMethodsForLambda(
+                definition,
+                cachedInstances,
+                lambda,
+                functionManager,
+                metadata,
+                typeManager,
+                charVarcharCoercion,
+                null);
 
-        constructorBody.comment("super();")
-                .append(constructorThisVariable)
-                .invokeConstructor(Object.class);
+        MethodDefinition get = definition.method("get", Object.class).access(PUBLIC);
+        get.body().ret(get.thisVariable().getField(lambdaField));
 
-        cachedInstanceBinder.generateInitializations(constructorThisVariable, constructorBody);
-
-        // Built once here into a final field, rather than through generateLambda's own
-        // captureless-lambda field cache: the provider's session never changes after
-        // construction, but the instance is shared across every driver thread that owns an
-        // accumulator built from it, and that cache's unsynchronized field reads/writes are
-        // only safe for the single-threaded instances the rest of this class produces.
-        CompiledLambda compiledLambda = compiledLambdaMap.get(lambdaExpression);
-        Type instantiatedMethodAsmType = getMethodType(
-                compiledLambda.getReturnType().getAsmType(),
-                compiledLambda.getParameterTypes().stream()
-                        .skip(1) // skip ConnectorSession; the provider never captures anything else
-                        .map(ParameterizedType::getAsmType)
-                        .toArray(Type[]::new));
-        BytecodeExpression createLambda = invokeDynamic(
-                LAMBDA_CAPTURE_METHOD,
-                ImmutableList.of(
-                        getType(getSingleApplyMethod(lambdaInterface)),
-                        compiledLambda.getMethodName(),
-                        compiledLambda.getMethodAsmType(),
-                        instantiatedMethodAsmType),
-                "apply",
-                type(lambdaInterface),
-                ImmutableList.of(constructorThisVariable.cast(Object.class), sessionParameter));
-        constructorBody.append(constructorThisVariable.setField(lambdaField, createLambda));
-
-        constructorBody.ret();
+        // Do not route through generateLambda: a single LambdaProvider instance is shared across
+        // driver threads that construct accumulators from it, whereas generateLambda's capture-free
+        // cache uses unsynchronized field writes that are only safe for single-threaded instances.
+        Parameter session = arg("session", ConnectorSession.class);
+        MethodDefinition constructor = definition.constructor(session).access(PUBLIC);
+        constructor.body().invokeSuperConstructor();
+        cachedInstances.generateInitializations(constructor.thisVariable(), constructor.body());
+        MethodDefinition targetMethod = compiled.get(lambda);
+        // Skip the leading ConnectorSession parameter; LambdaProvider binds no additional captures
+        MethodTypeDesc instantiatedMethodType = MethodTypeDesc.of(
+                targetMethod.returnType(),
+                targetMethod.methodType().parameterList().subList(1, targetMethod.methodType().parameterCount()));
+        BytecodeExpression lambdaInstance = generateMetafactory(
+                definition.type(),
+                lambdaInterface,
+                instantiatedMethodType,
+                targetMethod,
+                ImmutableList.of(constructor.thisVariable(), session));
+        constructor.body().append(constructor.thisVariable().setField(lambdaField, lambdaInstance));
+        constructor.body().ret();
 
         //noinspection unchecked
-        return (Class<? extends Supplier<Object>>) defineHiddenClass(lambdaProviderClassDefinition, Supplier.class, callSiteBinder.getClassData());
-    }
-
-    private static Method getSingleApplyMethod(Class<?> lambdaFunctionInterface)
-    {
-        checkCondition(lambdaFunctionInterface.isAnnotationPresent(FunctionalInterface.class), COMPILER_ERROR, "Lambda function interface is required to be annotated with FunctionalInterface");
-
-        List<Method> applyMethods = Arrays.stream(lambdaFunctionInterface.getMethods())
-                .filter(method -> method.getName().equals("apply"))
-                .collect(toImmutableList());
-
-        checkCondition(applyMethods.size() == 1, COMPILER_ERROR, "Expect to have exactly 1 method with name 'apply' in interface %s", lambdaFunctionInterface.getName());
-        return applyMethods.get(0);
-    }
-
-    static BiFunction<Reference, Scope, BytecodeNode> lambdaParameterReferenceCompiler(Map<String, ParameterAndType> parameterMap)
-    {
-        return (reference, scope) -> {
-            ParameterAndType parameterAndType = parameterMap.get(reference.name());
-            if (parameterAndType == null) {
-                throw new UnsupportedOperationException("Reference not found in lambda parameters: " + reference.name());
-            }
-            Parameter parameter = parameterAndType.getParameter();
-            Class<?> type = parameterAndType.getType();
-            return new BytecodeBlock()
-                    .append(parameter)
-                    .append(unboxPrimitiveIfNecessary(scope, type));
-        };
-    }
-
-    public static class CompiledLambda
-    {
-        // lambda method information
-        private final String methodName;
-        private final Type methodAsmType;
-        private final ParameterizedType returnType;
-        private final List<ParameterizedType> parameterTypes;
-
-        public CompiledLambda(
-                String methodName,
-                Type methodAsmType,
-                ParameterizedType returnType,
-                List<ParameterizedType> parameterTypes)
-        {
-            this.methodName = requireNonNull(methodName, "methodName is null");
-            this.methodAsmType = requireNonNull(methodAsmType, "methodAsmType is null");
-            this.returnType = requireNonNull(returnType, "returnType is null");
-            this.parameterTypes = ImmutableList.copyOf(requireNonNull(parameterTypes, "parameterTypes is null"));
-        }
-
-        public String getMethodName()
-        {
-            return methodName;
-        }
-
-        public Type getMethodAsmType()
-        {
-            return methodAsmType;
-        }
-
-        public ParameterizedType getReturnType()
-        {
-            return returnType;
-        }
-
-        public List<ParameterizedType> getParameterTypes()
-        {
-            return parameterTypes;
-        }
+        return (Class<? extends Supplier<Object>>) (Class<?>) defineHiddenClass(definition.build(), Supplier.class);
     }
 }

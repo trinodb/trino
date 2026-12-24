@@ -160,17 +160,17 @@ public class TestRegulatorExpressionCompiler
     @Test
     public void testOrdinaryCallsAreNotSpecialized()
     {
-        CallSiteBinder binder = new CallSiteBinder();
+        ClassTemplateCache.Bindings bindings = ClassTemplateCache.Bindings.direct();
         ResolvedFunction regexpLike = functionResolution.resolveFunction("regexp_like", fromTypes(VARCHAR, REGULATOR_REGEXP));
-        assertThat(RegulatorExpressionCompiler.bindPattern(binder, regexpLike, List.of(VALUE, new Reference(REGULATOR_REGEXP, "pattern")))).isEmpty();
-        assertThat(RegulatorExpressionCompiler.bindPattern(binder, regexpLike, List.of(VALUE, new Constant(REGULATOR_REGEXP, null)))).isEmpty();
+        assertThat(RegulatorExpressionCompiler.bindPattern(bindings, regexpLike, List.of(VALUE, new Reference(REGULATOR_REGEXP, "pattern")))).isEmpty();
+        assertThat(RegulatorExpressionCompiler.bindPattern(bindings, regexpLike, List.of(VALUE, new Constant(REGULATOR_REGEXP, null)))).isEmpty();
 
         ResolvedFunction like = functionResolution.resolveFunction(LIKE_FUNCTION_NAME, fromTypes(VARCHAR, LIKE_PATTERN));
-        assertThat(RegulatorExpressionCompiler.bindPattern(binder, like, List.of(VALUE, likePattern("a%", TRINO)))).isEmpty();
+        assertThat(RegulatorExpressionCompiler.bindPattern(bindings, like, List.of(VALUE, likePattern("a%", TRINO)))).isEmpty();
 
         ResolvedFunction charLike = functionResolution.resolveFunction(LIKE_FUNCTION_NAME, fromTypes(createCharType(3), LIKE_PATTERN));
-        assertThat(RegulatorExpressionCompiler.bindPattern(binder, charLike, List.of(new Reference(createCharType(3), "value"), likePattern("a%", REGULATOR)))).isEmpty();
-        assertThat(binder.isValueDependent()).isFalse();
+        assertThat(RegulatorExpressionCompiler.bindPattern(bindings, charLike, List.of(new Reference(createCharType(3), "value"), likePattern("a%", REGULATOR)))).isEmpty();
+        assertThat(bindings.isValueDependent()).isFalse();
     }
 
     @Test
@@ -268,11 +268,11 @@ public class TestRegulatorExpressionCompiler
     private MethodHandle bind(String name, Constant pattern)
     {
         Call call = expression(name, pattern);
-        CallSiteBinder binder = new CallSiteBinder();
-        Binding binding = RegulatorExpressionCompiler.bindPattern(binder, call.function(), call.arguments()).orElseThrow();
-        assertThat(binding.getType()).isEqualTo(methodType(call.type().getJavaType(), Slice.class));
-        assertThat(binder.isValueDependent()).isTrue();
-        return (MethodHandle) binder.getClassData().getFirst();
+        ClassTemplateCache.Bindings bindings = ClassTemplateCache.Bindings.direct();
+        MethodHandle handle = RegulatorExpressionCompiler.bindPattern(bindings, call.function(), call.arguments()).orElseThrow();
+        assertThat(handle.type()).isEqualTo(methodType(call.type().getJavaType(), Slice.class));
+        assertThat(bindings.isValueDependent()).isTrue();
+        return handle;
     }
 
     private static Block project(PageFunctionCompiler compiler, Call expression, String... values)

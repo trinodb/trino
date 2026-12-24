@@ -34,7 +34,7 @@ public class TestBigExpressions
         extends AbstractTestQueryFramework
 {
     private static final String PROJECTION_TOO_COMPLEX = "Failed to execute query; there may be too many columns used or expressions are too complex";
-    private static final String FILTER_TOO_COMPLEX = "Query exceeded maximum filters\\. Please reduce the number of filters referenced and re-run the query\\.";
+    private static final String FILTER_TOO_COMPLEX = "The filter expression is too large or complex";
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -100,6 +100,63 @@ public class TestBigExpressions
 
         assertUpdate("DROP TABLE iceberg.default.wide_target");
         assertUpdate("DROP TABLE iceberg.default.wide_source");
+    }
+
+    @Test
+    public void testMultiActionMergeIntoWideTable()
+    {
+        // MERGE packs every action's full row into one CASE; eight conditional actions on 1,500
+        // columns create >36,000 temporaries but only a handful of branch clauses.
+        int columnCount = 1500;
+        StringJoiner columns = new StringJoiner(", ");
+        StringJoiner sourceValues = new StringJoiner(", ");
+        StringJoiner updates = new StringJoiner(", ");
+        StringJoiner insertColumns = new StringJoiner(", ");
+        StringJoiner insertValues = new StringJoiner(", ");
+        for (int i = 0; i < columnCount; i++) {
+            columns.add("c%s varchar".formatted(i));
+            sourceValues.add("CAST(id * %s AS varchar) AS c%s".formatted(i, i));
+            updates.add("c%1$s = s.c%1$s".formatted(i));
+            insertColumns.add("c" + i);
+            insertValues.add("s.c" + i);
+        }
+        assertUpdate("CREATE TABLE iceberg.default.wide_multi_target (id bigint, %s)".formatted(columns));
+        assertUpdate("CREATE TABLE iceberg.default.wide_multi_source (id bigint, %s)".formatted(columns));
+        assertUpdate("INSERT INTO iceberg.default.wide_multi_target (id, c0, c1) VALUES (1, 'old', 'old'), (2, 'old', 'old'), (3, 'old', 'old'), (4, 'old', 'old')", 4);
+        assertUpdate("INSERT INTO iceberg.default.wide_multi_source SELECT id, %s FROM UNNEST(sequence(2, 9)) t(id)".formatted(sourceValues), 8);
+
+        StringBuilder mergeSql = new StringBuilder("MERGE INTO iceberg.default.wide_multi_target t USING iceberg.default.wide_multi_source s ON t.id = s.id\n");
+        for (int action = 0; action < 4; action++) {
+            mergeSql.append("WHEN MATCHED AND s.id = %d THEN UPDATE SET %s\n".formatted(action + 2, updates));
+        }
+        for (int action = 0; action < 4; action++) {
+            mergeSql.append("WHEN NOT MATCHED AND s.id = %d THEN INSERT (id, %s) VALUES (s.id, %s)\n".formatted(action + 6, insertColumns, insertValues));
+        }
+        assertUpdate(mergeSql.toString(), 7);
+
+        assertQuery(
+                "SELECT id, c0, c1, c%1$s FROM iceberg.default.wide_multi_target ORDER BY id".formatted(columnCount - 1),
+                """
+                VALUES
+                    (1, 'old', 'old', NULL),
+                    (2, '0', '2', '%1$d'),
+                    (3, '0', '3', '%2$d'),
+                    (4, '0', '4', '%3$d'),
+                    (6, '0', '6', '%4$d'),
+                    (7, '0', '7', '%5$d'),
+                    (8, '0', '8', '%6$d'),
+                    (9, '0', '9', '%7$d')
+                """.formatted(
+                        2 * (columnCount - 1),
+                        3 * (columnCount - 1),
+                        4 * (columnCount - 1),
+                        6 * (columnCount - 1),
+                        7 * (columnCount - 1),
+                        8 * (columnCount - 1),
+                        9 * (columnCount - 1)));
+
+        assertUpdate("DROP TABLE iceberg.default.wide_multi_target");
+        assertUpdate("DROP TABLE iceberg.default.wide_multi_source");
     }
 
     @Test

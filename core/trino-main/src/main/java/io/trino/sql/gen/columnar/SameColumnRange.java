@@ -44,13 +44,13 @@ final class SameColumnRange
 {
     private SameColumnRange() {}
 
-    record Range(Reference reference, Object lowValue, boolean lowInclusive, Object highValue, boolean highInclusive)
+    record Range(Reference reference, Constant low, boolean lowInclusive, Constant high, boolean highInclusive)
     {
         Range
         {
             requireNonNull(reference, "reference is null");
-            requireNonNull(lowValue, "lowValue is null");
-            requireNonNull(highValue, "highValue is null");
+            requireNonNull(low, "low is null");
+            requireNonNull(high, "high is null");
         }
     }
 
@@ -123,10 +123,10 @@ final class SameColumnRange
         if (first == null || second == null || !first.lower() || second.lower() || !first.reference().equals(second.reference())) {
             return null;
         }
-        return new Range(first.reference(), first.constantValue(), first.inclusive(), second.constantValue(), second.inclusive());
+        return new Range(first.reference(), first.constant(), first.inclusive(), second.constant(), second.inclusive());
     }
 
-    private record Bound(Reference reference, Object constantValue, boolean lower, boolean inclusive) {}
+    private record Bound(Reference reference, Constant constant, boolean lower, boolean inclusive) {}
 
     // comparisons are canonical: greater-than forms arrive as less-than with flipped operands, so a constant
     // on the left is a lower bound of the reference and a constant on the right is an upper bound
@@ -163,6 +163,6 @@ final class SameColumnRange
                 || !isDirectLongComparisonValidType(reference.type())) {
             return null;
         }
-        return new Bound(reference, constant.value(), lower, inclusive);
+        return new Bound(reference, constant, lower, inclusive);
     }
 }

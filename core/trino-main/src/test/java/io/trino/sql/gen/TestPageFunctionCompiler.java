@@ -15,11 +15,11 @@ package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.DynamicClassLoader;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.StandardClassDefiner;
 import io.airlift.json.JsonCodec;
 import io.airlift.slice.Slice;
 import io.trino.json.JsonItems;
@@ -43,6 +43,7 @@ import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction;
 import io.trino.operator.scalar.JsonPath;
 import io.trino.operator.scalar.SpecializedSqlScalarFunction;
 import io.trino.spi.Page;
+import io.trino.spi.Plugin;
 import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -52,15 +53,21 @@ import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.FunctionDependencies;
 import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.InvocationConvention.InvocationArgumentConvention;
+import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.Signature;
+import io.trino.spi.function.SqlNullable;
+import io.trino.spi.function.SqlType;
 import io.trino.spi.type.AbstractVariableWidthType;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.FunctionType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
@@ -68,6 +75,10 @@ import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
+import io.trino.sql.gen.TaggedValueType.TaggedValue;
+import io.trino.sql.gen.lambda.UnaryFunctionInterface;
+import io.trino.sql.ir.Array;
+import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
@@ -80,55 +91,66 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
+import io.trino.testing.TestingConnectorSession;
 import io.trino.transaction.TransactionManager;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.ClassGenerator.classGenerator;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
+import static io.airlift.classfile.Parameter.arg;
 import static io.airlift.slice.Slices.allocate;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createArrayBigintBlock;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringArraysBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.operator.scalar.ApplyFunction.APPLY_FUNCTION;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.operator.scalar.StringFunctions.castVarcharToCodePoints;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
-import static io.trino.sql.gen.RowConstructorCodeGenerator.MEGAMORPHIC_FIELD_COUNT;
+import static io.trino.sql.gen.ExpressionBytecodeCompiler.MEGAMORPHIC_FIELD_COUNT;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
@@ -136,6 +158,8 @@ import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.IrExpressions.cast;
 import static io.trino.sql.ir.IrExpressions.constantNull;
+import static io.trino.sql.ir.Logical.Operator.AND;
+import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingConnectorSession.SESSION;
@@ -147,22 +171,36 @@ import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.JsonPathType.JSON_PATH;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.Reflection.constructorMethodHandle;
 import static io.trino.util.Reflection.field;
 import static io.trino.util.Reflection.methodHandle;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
+import static java.lang.Float.floatToRawIntBits;
+import static java.lang.invoke.MethodHandles.dropArguments;
 import static java.lang.invoke.MethodHandles.insertArguments;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestPageFunctionCompiler
 {
+    private static final long THROWING_TERM = -1;
+    private static final ThreadLocal<List<Long>> LOGICAL_CALLS = ThreadLocal.withInitial(ArrayList::new);
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
-    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution(InternalFunctionBundle.builder()
+            .function(APPLY_FUNCTION)
+            .function(new WideSumFunction())
+            .function(new RecordingLambdaFunction())
+            .scalar(TrackingBooleanFunction.class)
+            .build());
     private static final ColumnarProjectionAssertions COLUMNAR = new ColumnarProjectionAssertions(FUNCTION_RESOLUTION);
     private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 2);
+    private static final Map<Symbol, Integer> CHANNEL_ZERO_LAYOUT = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
     private static final Call ADD_10_EXPRESSION = call(
             FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
             new Reference(BIGINT, "$col_0"),
@@ -847,25 +885,6 @@ public class TestPageFunctionCompiler
     }
 
     @Test
-    public void testCompiledClassesAreHidden()
-            throws ReflectiveOperationException
-    {
-        PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler();
-
-        PageProjection projection = compiler.compileProjection(ADD_10_EXPRESSION, LAYOUT, SQL_STANDARD, Optional.empty()).get();
-        Field workFactoryField = projection.getClass().getDeclaredField("pageProjectionWorkFactory");
-        workFactoryField.setAccessible(true);
-        Class<?> workClass = ((MethodHandle) workFactoryField.get(projection)).type().returnType();
-        assertThat(workClass.isHidden()).isTrue();
-        // names are stable unless class dumping is enabled; the JVM appends the unique suffix
-        assertThat(workClass.getName()).matches("io\\.trino\\.\\$gen\\.PageProjectionWork/0x[0-9a-f]+");
-
-        Expression filter = comparison(GREATER_THAN, new Reference(BIGINT, "$col_0"), new Constant(BIGINT, 2L));
-        PageFilter pageFilter = compiler.compileFilter(filter, LAYOUT, SQL_STANDARD, Optional.empty()).get();
-        assertThat(pageFilter.getClass().isHidden()).isTrue();
-    }
-
-    @Test
     public void testProjectionTemplateReuse()
     {
         PageFunctionCompiler compiler = FUNCTION_RESOLUTION.getPageFunctionCompiler(100);
@@ -1043,32 +1062,6 @@ public class TestPageFunctionCompiler
         PageFilter compiled = compiler.compileFilter(filter, LAYOUT, SQL_STANDARD, Optional.empty()).get();
         SourcePage inputPage = compiled.getInputChannels().getInputChannels(SourcePage.create(page));
         return compiled.filter(SESSION, inputPage);
-    }
-
-    @Test
-    public void testLambdaCapturingNothingIsHeldInAField()
-            throws ReflectiveOperationException
-    {
-        MapType mapType = new MapType(BIGINT, BIGINT, TYPE_OPERATORS);
-        ResolvedFunction mapFilter = FUNCTION_RESOLUTION.resolveFunction("map_filter", fromTypes(mapType, new FunctionType(ImmutableList.of(BIGINT, BIGINT), BOOLEAN)));
-        // the lambda body reads neither the enclosing row nor any captured value
-        Expression projection = call(
-                mapFilter,
-                new Reference(mapType, "$col_0"),
-                new Lambda(ImmutableList.of(new Symbol(BIGINT, "k"), new Symbol(BIGINT, "v")), new Constant(BOOLEAN, true)));
-
-        PageProjection compiled = FUNCTION_RESOLUTION.getPageFunctionCompiler()
-                .compileProjection(projection, ImmutableMap.of(new Symbol(mapType, "$col_0"), 0), SQL_STANDARD, Optional.empty())
-                .get();
-
-        Field workFactoryField = compiled.getClass().getDeclaredField("pageProjectionWorkFactory");
-        workFactoryField.setAccessible(true);
-        Class<?> workClass = ((MethodHandle) workFactoryField.get(compiled)).type().returnType();
-
-        // the lambda is built into a field of the class that evaluates it, rather than by
-        // every evaluation, so a projection over a page builds one lambda and not one per row
-        assertThat(workClass.getDeclaredFields())
-                .anyMatch(field -> field.getName().endsWith("_instance"));
     }
 
     @Test
@@ -1877,56 +1870,1397 @@ public class TestPageFunctionCompiler
         }
     }
 
+    @Test
+    public void testPrivateJavaInstanceFactory()
+    {
+        HiddenFunctions hiddenFunctions = createHiddenFunctions();
+        TestingFunctionResolution functionResolution = createFunctionResolution(
+                hiddenFunctions.type(),
+                new HiddenFunction(
+                        "test_hidden_instance_identity",
+                        BIGINT,
+                        hiddenFunctions.instanceIdentity(),
+                        ImmutableList.of(BIGINT),
+                        Optional.of(hiddenFunctions.constructor())));
+        ResolvedFunction identity = functionResolution.resolveFunction("test_hidden_instance_identity", fromTypes(BIGINT));
+        Reference input = new Reference(BIGINT, "$col_0");
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0);
+
+        PageProjection projection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(call(identity, input), layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Page page = createLongBlockPage(1, 2, 3);
+        assertThat(BIGINT.getLong(project(projection, page, SelectedPositions.positionsRange(0, 3)), 1)).isEqualTo(2);
+
+        PageFilter filter = functionResolution.getPageFunctionCompiler()
+                .compileFilter(comparison(GREATER_THAN, call(identity, input), new Constant(BIGINT, 1L)), layout, SQL_STANDARD, Optional.empty())
+                .get();
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(page));
+        assertThat(filter.filter(SESSION, inputPage).size()).isEqualTo(2);
+    }
+
+    @Test
+    public void testNullablePrimitiveLambdaCaptures()
+    {
+        assertNullablePrimitiveLambdaCapture(BIGINT, createLongsBlock(null, 0L, 7L));
+        assertNullablePrimitiveLambdaCapture(DOUBLE, createDoublesBlock(null, 0.0, 7.5));
+        assertNullablePrimitiveLambdaCapture(BOOLEAN, createBooleansBlock(null, false, true));
+    }
+
+    private void assertNullablePrimitiveLambdaCapture(Type captureType, Block captureBlock)
+    {
+        Symbol capture = new Symbol(captureType, "capture");
+        Symbol element = new Symbol(BIGINT, "element");
+        Bind lambda = new Bind(
+                ImmutableList.of(new Reference(captureType, "$col_0")),
+                new Lambda(ImmutableList.of(capture, element), new IsNull(new Reference(captureType, capture.name()))));
+        ArrayType inputType = new ArrayType(BIGINT);
+        ResolvedFunction transform = FUNCTION_RESOLUTION.resolveFunction(
+                ARRAY_TRANSFORM_NAME,
+                fromTypes(inputType, new FunctionType(ImmutableList.of(BIGINT), BOOLEAN)));
+        Expression expression = call(transform, new Array(BIGINT, ImmutableList.of(new Constant(BIGINT, 1L))), lambda);
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, ImmutableMap.of(new Symbol(captureType, "$col_0"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+
+        Block result = project(projection, new Page(captureBlock), SelectedPositions.positionsRange(0, captureBlock.getPositionCount()));
+        ArrayType resultType = new ArrayType(BOOLEAN);
+        assertThat(resultType.getObjectValue(result, 0)).isEqualTo(ImmutableList.of(true));
+        assertThat(resultType.getObjectValue(result, 1)).isEqualTo(ImmutableList.of(false));
+        assertThat(resultType.getObjectValue(result, 2)).isEqualTo(ImmutableList.of(false));
+    }
+
+    @Test
+    public void testWideBoxedNullableInputReference()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(new WideNullableFunction())
+                .build());
+        ResolvedFunction function = functionResolution.resolveFunction("test_wide_nullable", fromTypes(nCopies(65, BIGINT).toArray(Type[]::new)));
+        ImmutableList.Builder<Expression> arguments = ImmutableList.builderWithExpectedSize(65);
+        arguments.add(new Reference(BIGINT, "$col_0"));
+        arguments.addAll(nCopies(64, new Constant(BIGINT, 1L)));
+        PageProjection projection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(
+                        call(function, arguments.build().toArray(Expression[]::new)),
+                        ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        Block input = createLongsBlock(null, 0L, 7L);
+        Block result = project(projection, new Page(input), SelectedPositions.positionsRange(0, input.getPositionCount()));
+        assertThat(BOOLEAN.getBoolean(result, 0)).isTrue();
+        assertThat(BOOLEAN.getBoolean(result, 1)).isFalse();
+        assertThat(BOOLEAN.getBoolean(result, 2)).isFalse();
+    }
+
+    @Test
+    public void testStatefulCallsInDeferredExpressionsAreBoundBeforeClassDefinition()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(APPLY_FUNCTION)
+                .function(new HiddenFunction(
+                        "test_stateful_identity",
+                        BIGINT,
+                        methodHandle(StatefulIdentity.class, "identity", long.class),
+                        ImmutableList.of(BIGINT),
+                        Optional.of(constructorMethodHandle(StatefulIdentity.class))))
+                .build());
+        ResolvedFunction identity = functionResolution.resolveFunction("test_stateful_identity", fromTypes(BIGINT));
+        Expression statefulCall = call(identity, new Constant(BIGINT, 11L));
+        Symbol letValue = new Symbol(BIGINT, "let_value");
+        Symbol capture = new Symbol(BIGINT, "capture");
+        Symbol input = new Symbol(BIGINT, "input");
+        Symbol matchValue = new Symbol(BIGINT, "match_value");
+        ResolvedFunction apply = functionResolution.resolveFunction("apply", fromTypes(BIGINT, new FunctionType(ImmutableList.of(BIGINT), BIGINT)));
+        ResolvedFunction add = functionResolution.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT));
+
+        Map<String, StatefulExpression> expressions = ImmutableMap.<String, StatefulExpression>builder()
+                .put("is-null", new StatefulExpression(new IsNull(statefulCall), false, 1))
+                .put("in-value", new StatefulExpression(new In(statefulCall, ImmutableList.of(new Constant(BIGINT, 11L))), true, 1))
+                .put("in-test", new StatefulExpression(new In(new Constant(BIGINT, 11L), ImmutableList.of(statefulCall)), true, 1))
+                .put("case-condition", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new IsNull(statefulCall), new Constant(BIGINT, 1L))), new Constant(BIGINT, 2L)), 2L, 1))
+                .put("case-result", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, true), statefulCall)), new Constant(BIGINT, 0L)), 11L, 1))
+                .put("case-default", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, false), new Constant(BIGINT, 0L))), statefulCall), 11L, 1))
+                .put("case-skipped-result", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, false), statefulCall)), new Constant(BIGINT, 7L)), 7L, 0))
+                .put("case-skipped-default", new StatefulExpression(new Case(ImmutableList.of(new WhenClause(new Constant(BOOLEAN, true), new Constant(BIGINT, 7L))), statefulCall), 7L, 0))
+                .put("coalesce", new StatefulExpression(new Coalesce(new Constant(BIGINT, null), statefulCall), 11L, 1))
+                .put("coalesce-skipped", new StatefulExpression(new Coalesce(new Constant(BIGINT, 7L), statefulCall), 7L, 0))
+                .put("match-operand", new StatefulExpression(new Match(
+                        statefulCall,
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, true)), new Constant(BIGINT, 1L))),
+                        new Constant(BIGINT, 0L)), 1L, 1))
+                .put("match-result", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, true)), statefulCall)),
+                        new Constant(BIGINT, 0L)), 11L, 1))
+                .put("match-default", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, false)), new Constant(BIGINT, 0L))),
+                        statefulCall), 11L, 1))
+                .put("match-skipped-result", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, false)), statefulCall)),
+                        new Constant(BIGINT, 7L)), 7L, 0))
+                .put("match-skipped-default", new StatefulExpression(new Match(
+                        new Constant(BIGINT, 1L),
+                        ImmutableList.of(new MatchClause(new Lambda(ImmutableList.of(matchValue), new Constant(BOOLEAN, true)), new Constant(BIGINT, 7L))),
+                        statefulCall), 7L, 0))
+                .put("dereference-row", new StatefulExpression(new FieldReference(new Row(ImmutableList.of(statefulCall), RowType.anonymous(ImmutableList.of(BIGINT))), 0), 11L, 1))
+                .put("array", new StatefulExpression(new Array(BIGINT, ImmutableList.of(statefulCall)), ImmutableList.of(11L), 1))
+                .put("let-value", new StatefulExpression(new Let(letValue, statefulCall, new Reference(BIGINT, letValue.name())), 11L, 1))
+                .put("let-body", new StatefulExpression(new Let(letValue, new Constant(BIGINT, 1L), statefulCall), 11L, 1))
+                .put("function-argument", new StatefulExpression(call(add, statefulCall, new Constant(BIGINT, 1L)), 12L, 1))
+                .put("lambda-capture", new StatefulExpression(call(
+                        apply,
+                        new Constant(BIGINT, 1L),
+                        new Bind(ImmutableList.of(statefulCall), new Lambda(ImmutableList.of(capture, input), new Reference(BIGINT, capture.name())))), 11L, 1))
+                .put("lambda-body", new StatefulExpression(call(
+                        apply,
+                        new Constant(BIGINT, 1L),
+                        new Lambda(ImmutableList.of(input), new Coalesce(new Constant(BIGINT, null), statefulCall))), 11L, 1))
+                .buildOrThrow();
+
+        expressions.forEach((name, expression) -> assertStatefulCallLifecycle(name, functionResolution, expression));
+    }
+
+    private static void assertStatefulCallLifecycle(String name, TestingFunctionResolution functionResolution, StatefulExpression testCase)
+    {
+        StatefulIdentity.reset();
+        Supplier<PageProjection> projectionSupplier = functionResolution.getPageFunctionCompiler()
+                .compileProjection(testCase.expression(), ImmutableMap.of(), SQL_STANDARD, Optional.of(name));
+        assertThat(StatefulIdentity.constructions()).as("%s after compilation", name).isZero();
+        assertThat(StatefulIdentity.invocations()).as("%s after compilation", name).isZero();
+
+        PageProjection projection = projectionSupplier.get();
+        assertThat(StatefulIdentity.constructions()).as("%s after projection-factory construction", name).isZero();
+        assertThat(StatefulIdentity.invocations()).as("%s after projection-factory construction", name).isZero();
+        SourcePage page = projection.getInputChannels().getInputChannels(SourcePage.create(new Page(3)));
+        Block result = projection.project(SESSION, page, SelectedPositions.positionsRange(0, 3));
+        assertThat(result.getPositionCount()).isEqualTo(3);
+        for (int position = 0; position < result.getPositionCount(); position++) {
+            assertThat(testCase.expression().type().getObjectValue(result, position))
+                    .as("%s result at position %s", name, position)
+                    .isEqualTo(testCase.expectedValue());
+        }
+        assertThat(StatefulIdentity.constructions()).as("%s after work-owner construction and row evaluation", name).isEqualTo(1);
+        assertThat(StatefulIdentity.invocations()).as("%s after row evaluation", name).isEqualTo(3 * testCase.invocationsPerRow());
+    }
+
+    private record StatefulExpression(Expression expression, Object expectedValue, int invocationsPerRow) {}
+
+    @Test
+    public void testCaptureFreeLambdaIsReusedPerOwnerAndSession()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(new RecordingLambdaFunction())
+                .build());
+        FunctionType functionType = new FunctionType(ImmutableList.of(BIGINT), BIGINT);
+        ResolvedFunction function = functionResolution.resolveFunction("test_record_lambda", fromTypes(functionType));
+        Expression expression = call(
+                function,
+                new Lambda(ImmutableList.of(new Symbol(BIGINT, "value")), new Reference(BIGINT, "value")));
+        Supplier<PageFilter> filterSupplier = functionResolution.getPageFunctionCompiler()
+                .compileFilter(expression, ImmutableMap.of(), SQL_STANDARD, Optional.empty());
+
+        PageFilter firstOwner = filterSupplier.get();
+        RecordingLambdaFunction.reset();
+        filter(firstOwner, SESSION, new Page(3));
+        Object firstLambda = RecordingLambdaFunction.onlyLambda();
+        filter(firstOwner, SESSION, new Page(2));
+        assertThat(RecordingLambdaFunction.lambdas()).allMatch(lambda -> lambda == firstLambda);
+
+        ConnectorSession otherSession = TestingConnectorSession.builder().build();
+        RecordingLambdaFunction.reset();
+        filter(firstOwner, otherSession, new Page(2));
+        Object otherSessionLambda = RecordingLambdaFunction.onlyLambda();
+        assertThat(otherSessionLambda).isNotSameAs(firstLambda);
+
+        PageFilter secondOwner = filterSupplier.get();
+        RecordingLambdaFunction.reset();
+        filter(secondOwner, SESSION, new Page(2));
+        Object secondOwnerLambda = RecordingLambdaFunction.onlyLambda();
+        assertThat(secondOwnerLambda).isNotSameAs(firstLambda);
+    }
+
+    @Test
+    public void testCapturedLambdaIsCreatedForEachRow()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .function(new RecordingLambdaFunction())
+                .build());
+        FunctionType functionType = new FunctionType(ImmutableList.of(BIGINT), BIGINT);
+        ResolvedFunction function = functionResolution.resolveFunction("test_record_lambda", fromTypes(functionType));
+        Symbol capture = new Symbol(BIGINT, "capture");
+        Symbol argument = new Symbol(BIGINT, "argument");
+        Expression expression = call(
+                function,
+                new Bind(
+                        ImmutableList.of(new Reference(BIGINT, "$col_0")),
+                        new Lambda(ImmutableList.of(capture, argument), new Reference(BIGINT, capture.name()))));
+        PageFilter filter = functionResolution.getPageFunctionCompiler()
+                .compileFilter(expression, ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+
+        RecordingLambdaFunction.reset();
+        filter(filter, SESSION, new Page(createLongsBlock(1L, 2L, 3L)));
+        assertThat(RecordingLambdaFunction.lambdas())
+                .hasSize(3)
+                .doesNotHaveDuplicates();
+        assertThat(RecordingLambdaFunction.results()).containsExactly(1L, 2L, 3L);
+    }
+
+    @Test
+    public void testLambdaProviderReusesLambdaIdentity()
+            throws ReflectiveOperationException
+    {
+        Lambda lambda = new Lambda(
+                ImmutableList.of(new Symbol(BIGINT, "value")),
+                new Reference(BIGINT, "value"));
+        Class<? extends Supplier<Object>> providerClass = LambdaBytecodeGenerator.compileLambdaProvider(
+                lambda,
+                FUNCTION_RESOLUTION.getPlannerContext().getFunctionManager(),
+                FUNCTION_RESOLUTION.getMetadata(),
+                FUNCTION_RESOLUTION.getPlannerContext().getTypeManager(),
+                SQL_STANDARD,
+                UnaryFunctionInterface.class);
+
+        Supplier<Object> firstProvider = providerClass.getConstructor(ConnectorSession.class).newInstance(SESSION);
+        Object firstLambda = firstProvider.get();
+        assertThat(firstProvider.get()).isSameAs(firstLambda);
+
+        Supplier<Object> secondProvider = providerClass.getConstructor(ConnectorSession.class).newInstance(SESSION);
+        assertThat(secondProvider.get()).isNotSameAs(firstLambda);
+    }
+
+    @Test
+    public void testCaptureFreeLambdaWithNullSession()
+    {
+        FunctionType functionType = new FunctionType(ImmutableList.of(BIGINT), BIGINT);
+        ResolvedFunction recordLambda = FUNCTION_RESOLUTION.resolveFunction("test_record_lambda", fromTypes(functionType));
+        ResolvedFunction add = FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT));
+        Expression expression = call(
+                recordLambda,
+                new Lambda(
+                        ImmutableList.of(new Symbol(BIGINT, "value")),
+                        call(add, new Reference(BIGINT, "value"), new Constant(BIGINT, 5L))));
+        PageFilter filter = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileFilter(expression, ImmutableMap.of(), SQL_STANDARD, Optional.empty())
+                .get();
+
+        try {
+            RecordingLambdaFunction.reset();
+            filter(filter, null, new Page(2));
+            Object nullSessionLambda = RecordingLambdaFunction.onlyLambda();
+            assertThat(nullSessionLambda).isNotNull();
+            assertThat(RecordingLambdaFunction.results()).containsExactly(5L, 5L);
+
+            filter(filter, null, new Page(2));
+            assertThat(RecordingLambdaFunction.lambdas()).allMatch(lambda -> lambda == nullSessionLambda);
+
+            RecordingLambdaFunction.reset();
+            filter(filter, SESSION, new Page(2));
+            Object nonNullSessionLambda = RecordingLambdaFunction.onlyLambda();
+            assertThat(nonNullSessionLambda).isNotSameAs(nullSessionLambda);
+            assertThat(RecordingLambdaFunction.results()).containsExactly(5L, 5L);
+
+            RecordingLambdaFunction.reset();
+            filter(filter, null, new Page(2));
+            Object secondNullSessionLambda = RecordingLambdaFunction.onlyLambda();
+            assertThat(secondNullSessionLambda).isNotSameAs(nonNullSessionLambda);
+        }
+        finally {
+            RecordingLambdaFunction.clear();
+        }
+    }
+
+    @Test
+    public void testWideLogicalFilter()
+    {
+        assertWideFilter(wideFilter(512), 512, 511L);
+        assertWideFilter(deepFilter(512), 512, 0L);
+    }
+
+    @Test
+    public void testCapturedLambdaProjection()
+    {
+        Expression captured = capturedLambda(32);
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(captured, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        Block result = project(projection, new Page(createLongSequenceBlock(0, 16)), SelectedPositions.positionsRange(0, 16));
+        assertThat(result.getPositionCount()).isEqualTo(16);
+        assertThat(new ArrayType(BIGINT).getObjectValue(result, 0)).isEqualTo(ImmutableList.of(37L + (32L * 33 / 2)));
+    }
+
+    @Test
+    public void testLogicalStateOrderNullAndShortCircuit()
+    {
+        try {
+            assertLogicalEvaluation(new Logical(OR, ImmutableList.of(
+                    logicalTerm(1, false),
+                    logicalTerm(2, true),
+                    logicalTerm(THROWING_TERM, false))), true, 1L, 2L);
+            assertLogicalEvaluation(new Logical(AND, ImmutableList.of(
+                    logicalTerm(1, true),
+                    logicalTerm(2, false),
+                    logicalTerm(THROWING_TERM, true))), false, 1L, 2L);
+
+            assertLogicalEvaluation(new Logical(OR, ImmutableList.of(logicalTerm(1, null), logicalTerm(2, true))), true, 1L, 2L);
+            assertLogicalEvaluation(new Logical(OR, ImmutableList.of(logicalTerm(1, null), logicalTerm(2, false))), null, 1L, 2L);
+            assertLogicalEvaluation(new Logical(OR, ImmutableList.of(logicalTerm(1, false), logicalTerm(2, false))), false, 1L, 2L);
+
+            assertLogicalEvaluation(new Logical(AND, ImmutableList.of(logicalTerm(1, null), logicalTerm(2, false))), false, 1L, 2L);
+            assertLogicalEvaluation(new Logical(AND, ImmutableList.of(logicalTerm(1, null), logicalTerm(2, true))), null, 1L, 2L);
+            assertLogicalEvaluation(new Logical(AND, ImmutableList.of(logicalTerm(1, true), logicalTerm(2, true))), true, 1L, 2L);
+
+            LOGICAL_CALLS.get().clear();
+            Expression reachesThrowingTerm = new Logical(OR, ImmutableList.of(logicalTerm(1, false), logicalTerm(THROWING_TERM, true)));
+            assertThatThrownBy(() -> evaluateBooleanProjection(reachesThrowingTerm))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("throwing logical term");
+            assertThat(LOGICAL_CALLS.get()).containsExactly(1L, THROWING_TERM);
+        }
+        finally {
+            LOGICAL_CALLS.remove();
+        }
+    }
+
+    @Test
+    public void testNestedMatchRetainsOuterOperandBinding()
+    {
+        Symbol outer = new Symbol(BIGINT, "outer");
+        Symbol inner = new Symbol(BIGINT, "inner");
+        Match nested = new Match(
+                new Constant(BIGINT, 2L),
+                ImmutableList.of(new MatchClause(
+                        new Lambda(ImmutableList.of(inner), comparison(EQUAL, new Reference(BIGINT, inner.name()), new Constant(BIGINT, 2L))),
+                        comparison(EQUAL, new Reference(BIGINT, outer.name()), new Constant(BIGINT, 1L)))),
+                new Constant(BOOLEAN, false));
+        Match expression = new Match(
+                new Constant(BIGINT, 1L),
+                ImmutableList.of(new MatchClause(
+                        new Lambda(ImmutableList.of(outer), nested),
+                        new Constant(BOOLEAN, true))),
+                new Constant(BOOLEAN, false));
+
+        assertThat(evaluateBooleanProjection(expression)).isEqualTo(true);
+    }
+
+    @Test
+    public void testMatchWithNullPredicateReturningTrueInValueSlot()
+    {
+        Symbol operand = new Symbol(BIGINT, "x");
+        Expression nullWithTrueValue = new Logical(AND, ImmutableList.of(
+                new Constant(BOOLEAN, null),
+                new Constant(BOOLEAN, true)));
+
+        Match fallbackToSecondClause = new Match(
+                new Constant(BIGINT, 1L),
+                ImmutableList.of(
+                        new MatchClause(
+                                new Lambda(ImmutableList.of(operand), nullWithTrueValue),
+                                new Constant(BIGINT, 100L)),
+                        new MatchClause(
+                                new Lambda(ImmutableList.of(operand), comparison(EQUAL, new Reference(BIGINT, operand.name()), new Constant(BIGINT, 1L))),
+                                new Constant(BIGINT, 200L))),
+                new Constant(BIGINT, 300L));
+        assertThat(evaluateSingleRow(fallbackToSecondClause, ImmutableMap.of(), new Page(1))).isEqualTo(200L);
+
+        Match fallbackToDefault = new Match(
+                new Constant(BIGINT, 1L),
+                ImmutableList.of(
+                        new MatchClause(
+                                new Lambda(ImmutableList.of(operand), nullWithTrueValue),
+                                new Constant(BIGINT, 100L))),
+                new Constant(BIGINT, 300L));
+        assertThat(evaluateSingleRow(fallbackToDefault, ImmutableMap.of(), new Page(1))).isEqualTo(300L);
+    }
+
+    @Test
+    public void testInWithMatchInValueList()
+    {
+        Symbol x = new Symbol(BIGINT, "x");
+        Symbol y = new Symbol(BIGINT, "y");
+        Symbol matchArg = new Symbol(BIGINT, "m");
+        Map<Symbol, Integer> layout = ImmutableMap.of(x, 0, y, 1);
+
+        Match matchInList = new Match(
+                new Reference(BIGINT, "y"),
+                ImmutableList.of(
+                        new MatchClause(
+                                new Lambda(ImmutableList.of(matchArg), comparison(EQUAL, new Reference(BIGINT, matchArg.name()), new Constant(BIGINT, 1L))),
+                                new Constant(BIGINT, 10L)),
+                        new MatchClause(
+                                new Lambda(ImmutableList.of(matchArg), comparison(EQUAL, new Reference(BIGINT, matchArg.name()), new Constant(BIGINT, 2L))),
+                                new Constant(BIGINT, 20L))),
+                constantNull(BIGINT));
+        Expression expression = new In(
+                new Reference(BIGINT, "x"),
+                ImmutableList.of(new Constant(BIGINT, 1L), matchInList));
+
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Page page = new Page(
+                createLongsBlock(1L, 10L, 20L, 99L, 99L, null),
+                createLongsBlock(9L, 1L, 2L, 1L, 3L, 1L));
+        Block result = project(projection, page, SelectedPositions.positionsRange(0, page.getPositionCount()));
+
+        assertThat(BOOLEAN.getObjectValue(result, 0)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 1)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 2)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 3)).isEqualTo(false);
+        assertThat(BOOLEAN.getObjectValue(result, 4)).isNull();
+        assertThat(BOOLEAN.getObjectValue(result, 5)).isNull();
+    }
+
+    @Test
+    public void testInWithNonConstantColumnReferences()
+    {
+        Symbol a = new Symbol(VARCHAR, "a");
+        Symbol b = new Symbol(VARCHAR, "b");
+        Symbol c = new Symbol(VARCHAR, "c");
+        Map<Symbol, Integer> layout = ImmutableMap.of(a, 0, b, 1, c, 2);
+
+        Expression expression = new In(
+                new Reference(VARCHAR, "a"),
+                ImmutableList.of(new Reference(VARCHAR, "b"), new Reference(VARCHAR, "c")));
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Page page = new Page(
+                createStringsBlock("foo", "bar", "baz", "baz", null, "qux"),
+                createStringsBlock("foo", "x", "x", null, "foo", "x"),
+                createStringsBlock("y", "bar", "y", "y", "y", null));
+        Block result = project(projection, page, SelectedPositions.positionsRange(0, page.getPositionCount()));
+
+        assertThat(BOOLEAN.getObjectValue(result, 0)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 1)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 2)).isEqualTo(false);
+        assertThat(BOOLEAN.getObjectValue(result, 3)).isNull();
+        assertThat(BOOLEAN.getObjectValue(result, 4)).isNull();
+        assertThat(BOOLEAN.getObjectValue(result, 5)).isNull();
+    }
+
+    @Test
+    public void testInWithJavaEqualsDistinctFromSqlEquals()
+    {
+        // Models types like GEOMETRY where Java equals ignores metadata (SRID/Z) that SQL equality compares
+        TaggedValueType type = new TaggedValueType();
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(new Plugin()
+        {
+            @Override
+            public Iterable<Type> getTypes()
+            {
+                return ImmutableList.of(type);
+            }
+        });
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(type, "$col_0"), 0);
+
+        TaggedValue point4326 = new TaggedValue(1, 4326);
+        TaggedValue point3857 = new TaggedValue(1, 3857);
+        TaggedValue point9999 = new TaggedValue(1, 9999);
+        assertThat(point4326).isEqualTo(point3857);
+
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, 4);
+        type.writeObject(blockBuilder, point4326);
+        type.writeObject(blockBuilder, point3857);
+        type.writeObject(blockBuilder, point9999);
+        blockBuilder.appendNull();
+        Page page = new Page(blockBuilder.build());
+
+        // Short list (HASH_SWITCH)
+        Expression shortIn = new In(
+                new Reference(type, "$col_0"),
+                ImmutableList.of(new Constant(type, point4326), new Constant(type, point3857)));
+        PageProjection shortProjection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(shortIn, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Block shortResult = project(shortProjection, page, SelectedPositions.positionsRange(0, 4));
+        assertThat(BOOLEAN.getObjectValue(shortResult, 0)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(shortResult, 1)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(shortResult, 2)).isEqualTo(false);
+        assertThat(BOOLEAN.getObjectValue(shortResult, 3)).isNull();
+
+        // Large list (SET_CONTAINS)
+        Expression largeIn = new In(
+                new Reference(type, "$col_0"),
+                ImmutableList.of(
+                        new Constant(type, point4326),
+                        new Constant(type, point3857),
+                        new Constant(type, new TaggedValue(2, 4326)),
+                        new Constant(type, new TaggedValue(3, 4326)),
+                        new Constant(type, new TaggedValue(4, 4326)),
+                        new Constant(type, new TaggedValue(5, 4326)),
+                        new Constant(type, new TaggedValue(6, 4326)),
+                        new Constant(type, new TaggedValue(7, 4326))));
+        PageProjection largeProjection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(largeIn, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Block largeResult = project(largeProjection, page, SelectedPositions.positionsRange(0, 4));
+        assertThat(BOOLEAN.getObjectValue(largeResult, 0)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(largeResult, 1)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(largeResult, 2)).isEqualTo(false);
+        assertThat(BOOLEAN.getObjectValue(largeResult, 3)).isNull();
+    }
+
+    @Test
+    public void testRealInWithNaNAndSignedZero()
+    {
+        Symbol input = new Symbol(REAL, "r");
+        Map<Symbol, Integer> layout = ImmutableMap.of(input, 0);
+
+        Expression smallInList = new In(
+                new Reference(REAL, "r"),
+                ImmutableList.of(
+                        realConstant(0.0f),
+                        realConstant(1.0f),
+                        realConstant(Float.NaN)));
+        assertRealInResults(smallInList, layout);
+
+        Expression largeInList = new In(
+                new Reference(REAL, "r"),
+                ImmutableList.of(
+                        realConstant(0.0f),
+                        realConstant(1.0f),
+                        realConstant(2.0f),
+                        realConstant(3.0f),
+                        realConstant(4.0f),
+                        realConstant(5.0f),
+                        realConstant(6.0f),
+                        realConstant(7.0f),
+                        realConstant(Float.NaN)));
+        assertRealInResults(largeInList, layout);
+
+        Expression nanWithNull = new In(
+                new Reference(REAL, "r"),
+                ImmutableList.of(realConstant(1.0f), constantNull(REAL)));
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(nanWithNull, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Block result = project(projection, new Page(createRealsBlock(Float.NaN, 1.0f, null)), SelectedPositions.positionsRange(0, 3));
+        assertThat(BOOLEAN.getObjectValue(result, 0)).isNull();
+        assertThat(BOOLEAN.getObjectValue(result, 1)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 2)).isNull();
+    }
+
+    @Test
+    public void testWideCase()
+    {
+        // Wide primitive BIGINT searched CASE
+        int clauseCount = 512;
+        Reference input = new Reference(BIGINT, "$col_0");
+        ImmutableList.Builder<WhenClause> bigintClauses = ImmutableList.builderWithExpectedSize(clauseCount);
+        for (int index = 0; index < clauseCount; index++) {
+            bigintClauses.add(new WhenClause(
+                    comparison(EQUAL, input, new Constant(BIGINT, (long) index)),
+                    new Constant(BIGINT, index * 10L)));
+        }
+        PageProjection bigintProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(new Case(bigintClauses.build(), new Constant(BIGINT, -1L)), CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        Block bigintResult = project(bigintProjection, new Page(createLongsBlock(0L, 255L, 511L, 999L, null)), SelectedPositions.positionsRange(0, 5));
+        assertBlockValues(bigintResult, 0L, 2550L, 5110L, -1L, -1L);
+
+        // Non-primitive VARCHAR (Slice) searched CASE and simple Match
+        int varcharClauses = 64;
+        ImmutableList.Builder<WhenClause> searchedVarchar = ImmutableList.builderWithExpectedSize(varcharClauses);
+        ImmutableList.Builder<MatchClause> simpleVarchar = ImmutableList.builderWithExpectedSize(varcharClauses);
+        Symbol matchSymbol = new Symbol(BIGINT, "operand");
+        for (int index = 0; index < varcharClauses; index++) {
+            Expression value = (index == 10) ? constantNull(VARCHAR) : new Constant(VARCHAR, utf8Slice("v" + index));
+            searchedVarchar.add(new WhenClause(comparison(EQUAL, input, new Constant(BIGINT, (long) index)), value));
+            simpleVarchar.add(new MatchClause(
+                    new Lambda(ImmutableList.of(matchSymbol), comparison(EQUAL, new Reference(BIGINT, matchSymbol.name()), new Constant(BIGINT, (long) index))),
+                    value));
+        }
+        Page varcharInput = new Page(createLongsBlock(0L, 10L, 33L, 63L, 999L, null));
+        for (Expression varcharCase : ImmutableList.of(
+                new Case(searchedVarchar.build(), new Constant(VARCHAR, utf8Slice("default"))),
+                new Match(input, simpleVarchar.build(), new Constant(VARCHAR, utf8Slice("default"))))) {
+            PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                    .compileProjection(varcharCase, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                    .get();
+            Block result = project(projection, varcharInput, SelectedPositions.positionsRange(0, 6));
+            assertBlockEquals(VARCHAR, result, createStringsBlock("v0", null, "v33", "v63", "default", "default"));
+        }
+
+        // Non-primitive long DECIMAL (Int128) searched CASE
+        DecimalType longDecimal = createDecimalType(30, 0);
+        ImmutableList.Builder<WhenClause> decimalClauses = ImmutableList.builderWithExpectedSize(35);
+        for (int index = 0; index < 35; index++) {
+            decimalClauses.add(new WhenClause(
+                    comparison(EQUAL, input, new Constant(BIGINT, (long) index)),
+                    new Constant(longDecimal, Int128.valueOf(index * 100L))));
+        }
+        PageProjection decimalProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(new Case(decimalClauses.build(), new Constant(longDecimal, Int128.valueOf(-1L))), CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        Block decimalResult = project(decimalProjection, new Page(createLongsBlock(0L, 34L, 99L)), SelectedPositions.positionsRange(0, 3));
+        assertThat(longDecimal.getObject(decimalResult, 0)).isEqualTo(Int128.valueOf(0L));
+        assertThat(longDecimal.getObject(decimalResult, 1)).isEqualTo(Int128.valueOf(3400L));
+        assertThat(longDecimal.getObject(decimalResult, 2)).isEqualTo(Int128.valueOf(-1L));
+    }
+
+    @Test
+    public void testWideCoalesce()
+    {
+        int operandCount = 512;
+        ImmutableList.Builder<Expression> operands = ImmutableList.builderWithExpectedSize(operandCount);
+        for (int index = 0; index < operandCount - 2; index++) {
+            operands.add(constantNull(BIGINT));
+        }
+        operands.add(new Reference(BIGINT, "$col_0"));
+        operands.add(new Constant(BIGINT, 777L));
+        PageProjection bigintProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(new Coalesce(operands.build()), CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty(), false)
+                .get();
+        Block bigintResult = project(bigintProjection, new Page(createLongsBlock(42L, null)), SelectedPositions.positionsRange(0, 2));
+        assertBlockValues(bigintResult, 42L, 777L);
+
+        // Non-primitive VARCHAR COALESCE
+        ImmutableList.Builder<Expression> varcharOperands = ImmutableList.builderWithExpectedSize(40);
+        for (int index = 0; index < 38; index++) {
+            varcharOperands.add(constantNull(VARCHAR));
+        }
+        varcharOperands.add(new Reference(VARCHAR, "$col_0"));
+        varcharOperands.add(new Constant(VARCHAR, utf8Slice("fallback")));
+        PageProjection varcharProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        new Coalesce(varcharOperands.build()),
+                        ImmutableMap.of(new Symbol(VARCHAR, "$col_0"), 0),
+                        SQL_STANDARD,
+                        Optional.empty(),
+                        false)
+                .get();
+        Block varcharResult = project(varcharProjection, new Page(createStringsBlock("hit", null)), SelectedPositions.positionsRange(0, 2));
+        assertBlockEquals(VARCHAR, varcharResult, createStringsBlock("hit", "fallback"));
+    }
+
+    @Test
+    public void testDeepExpressionNesting()
+    {
+        ResolvedFunction add = FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT));
+        Reference input = new Reference(BIGINT, "$col_0");
+
+        // Left-deep sum of 300 terms: (((x + 1) + 1) + ...)
+        Expression leftDeep = input;
+        for (int i = 0; i < 300; i++) {
+            leftDeep = call(add, leftDeep, new Constant(BIGINT, 1L));
+        }
+        PageProjection leftProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(leftDeep, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        assertBlockValues(project(leftProjection, new Page(createLongsBlock(10L, null)), SelectedPositions.positionsRange(0, 2)), 310L, null);
+
+        // Left-deep sum of 700 distinct columns: (((c0 + c1) + c2) + ... + c699)
+        int columnCount = 700;
+        ImmutableMap.Builder<Symbol, Integer> wideLayout = ImmutableMap.builderWithExpectedSize(columnCount);
+        Block[] wideBlocks = new Block[columnCount];
+        Expression leftDeepColumns = new Reference(BIGINT, "c0");
+        wideLayout.put(new Symbol(BIGINT, "c0"), 0);
+        wideBlocks[0] = createLongsBlock(1L, 1L);
+        for (int i = 1; i < columnCount; i++) {
+            String name = "c" + i;
+            wideLayout.put(new Symbol(BIGINT, name), i);
+            wideBlocks[i] = i == columnCount - 1 ? createLongsBlock(1L, null) : createLongsBlock(1L, 1L);
+            leftDeepColumns = call(add, leftDeepColumns, new Reference(BIGINT, name));
+        }
+        PageProjection leftColumnsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(leftDeepColumns, wideLayout.buildOrThrow(), SQL_STANDARD, Optional.empty())
+                .get();
+        assertBlockValues(project(leftColumnsProjection, new Page(wideBlocks), SelectedPositions.positionsRange(0, 2)), (long) columnCount, null);
+
+        // Right-deep sum of 300 terms: (1 + (1 + (... + x)))
+        Expression rightDeep = input;
+        for (int i = 0; i < 300; i++) {
+            rightDeep = call(add, new Constant(BIGINT, 1L), rightDeep);
+        }
+        PageProjection rightProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(rightDeep, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        assertBlockValues(project(rightProjection, new Page(createLongsBlock(10L, null)), SelectedPositions.positionsRange(0, 2)), 310L, null);
+
+        // Right-deep sum of 300 non-constant terms: (x + (x + (... + x)))
+        Expression rightDeepColumns = input;
+        for (int i = 0; i < 300; i++) {
+            rightDeepColumns = call(add, input, rightDeepColumns);
+        }
+        PageProjection rightColumnsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(rightDeepColumns, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        assertBlockValues(project(rightColumnsProjection, new Page(createLongsBlock(2L, null)), SelectedPositions.positionsRange(0, 2)), 602L, null);
+
+        // 150 nested ELSE (CASE ...) expressions
+        Expression nestedCase = new Constant(BIGINT, -1L);
+        for (int i = 149; i >= 0; i--) {
+            nestedCase = new Case(
+                    ImmutableList.of(new WhenClause(comparison(EQUAL, input, new Constant(BIGINT, (long) i)), new Constant(BIGINT, i * 10L))),
+                    nestedCase);
+        }
+        PageProjection caseProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(nestedCase, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        assertBlockValues(project(caseProjection, new Page(createLongsBlock(0L, 75L, 149L, 200L, null)), SelectedPositions.positionsRange(0, 5)), 0L, 750L, 1490L, -1L, -1L);
+
+        // Mixed x + COALESCE(y, x + COALESCE(y, ...)); classfile's pre-split 512-level depth check
+        // limits this shape to ~127 steps until depth checking moves after splitting.
+        Reference y = new Reference(BIGINT, "$col_1");
+        Map<Symbol, Integer> twoColLayout = ImmutableMap.of(new Symbol(BIGINT, "$col_0"), 0, new Symbol(BIGINT, "$col_1"), 1);
+        Expression mixedCoalesce = new Constant(BIGINT, 0L);
+        for (int i = 0; i < 100; i++) {
+            mixedCoalesce = call(add, input, new Coalesce(y, mixedCoalesce));
+        }
+        PageProjection mixedCoalesceProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(mixedCoalesce, twoColLayout, SQL_STANDARD, Optional.empty())
+                .get();
+        Page mixedCoalescePage = new Page(createLongsBlock(1L, 1L, null), createLongsBlock(null, 5L, 5L));
+        assertBlockValues(project(mixedCoalesceProjection, mixedCoalescePage, SelectedPositions.positionsRange(0, 3)), 100L, 6L, null);
+
+        // Alternating right-nested AND/OR in a projection (keyset pagination over 50 keys)
+        int keyCount = 50;
+        ImmutableMap.Builder<Symbol, Integer> keysetLayout = ImmutableMap.builderWithExpectedSize(keyCount);
+        Block[] keysetBlocks = new Block[keyCount];
+        for (int i = 0; i < keyCount; i++) {
+            keysetLayout.put(new Symbol(BIGINT, "k" + i), i);
+            keysetBlocks[i] = i == keyCount - 1
+                    ? createLongsBlock((long) i - 1, (long) i + 1)
+                    : createLongsBlock((long) i, (long) i);
+        }
+        Expression keysetPredicate = comparison(LESS_THAN, new Reference(BIGINT, "k" + (keyCount - 1)), new Constant(BIGINT, (long) (keyCount - 1)));
+        for (int i = keyCount - 2; i >= 0; i--) {
+            Reference key = new Reference(BIGINT, "k" + i);
+            Constant bound = new Constant(BIGINT, (long) i);
+            keysetPredicate = new Logical(OR, ImmutableList.of(
+                    comparison(LESS_THAN, key, bound),
+                    new Logical(AND, ImmutableList.of(comparison(EQUAL, key, bound), keysetPredicate))));
+        }
+        PageProjection keysetProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(keysetPredicate, keysetLayout.buildOrThrow(), SQL_STANDARD, Optional.empty())
+                .get();
+        Block keysetResult = project(keysetProjection, new Page(keysetBlocks), SelectedPositions.positionsRange(0, 2));
+        assertThat(BOOLEAN.getObjectValue(keysetResult, 0)).isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(keysetResult, 1)).isEqualTo(false);
+
+        // Nested ARRAY/ROW constructors (80 levels; 3 structured levels per step)
+        Expression nestedStructural = input;
+        Type currentType = BIGINT;
+        for (int i = 0; i < 80; i++) {
+            ArrayType arrayType = new ArrayType(currentType);
+            nestedStructural = new Array(currentType, ImmutableList.of(nestedStructural));
+            RowType rowType = RowType.anonymous(ImmutableList.of(BIGINT, arrayType));
+            nestedStructural = new Row(ImmutableList.of(input, nestedStructural), rowType);
+            currentType = rowType;
+        }
+        PageProjection structuralProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(nestedStructural, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        Block structuralResult = project(structuralProjection, new Page(createLongsBlock(7L)), SelectedPositions.positionsRange(0, 1));
+        assertThat(structuralResult.getPositionCount()).isEqualTo(1);
+        assertThat(structuralResult.isNull(0)).isFalse();
+
+        // CASE nested in THEN (200 levels; 2 structured levels per step)
+        Expression thenNestedCase = new Constant(BIGINT, 42L);
+        for (int i = 0; i < 200; i++) {
+            thenNestedCase = new Case(
+                    ImmutableList.of(new WhenClause(comparison(EQUAL, input, new Constant(BIGINT, 1L)), thenNestedCase)),
+                    new Constant(BIGINT, -1L));
+        }
+        PageProjection thenCaseProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(thenNestedCase, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        assertBlockValues(project(thenCaseProjection, new Page(createLongsBlock(1L, 0L, null)), SelectedPositions.positionsRange(0, 3)), 42L, -1L, -1L);
+    }
+
+    @Test
+    public void testCaseWithWideRows()
+    {
+        // MERGE plans one row per WHEN clause
+        ResolvedFunction add = FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT));
+        Reference input = new Reference(BIGINT, "x");
+        List<WhenClause> clauses = LongStream.range(0, 4)
+                .mapToObj(clause -> new WhenClause(
+                        comparison(EQUAL, input, new Constant(BIGINT, clause)),
+                        new Row(LongStream.range(0, 1500)
+                                .<Expression>mapToObj(field -> call(add, input, new Constant(BIGINT, field)))
+                                .collect(toImmutableList()))))
+                .collect(toImmutableList());
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(new Case(clauses, clauses.getFirst().result()), ImmutableMap.of(new Symbol(BIGINT, "x"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(project(projection, new Page(createLongsBlock(3L)), SelectedPositions.positionsRange(0, 1)).isNull(0)).isFalse();
+    }
+
+    @Test
+    public void testNullArgumentBeforeLambdaWithCapture()
+    {
+        ArrayType arrayType = new ArrayType(BIGINT);
+        Reference array = new Reference(arrayType, "array");
+        Symbol capture = new Symbol(BIGINT, "capture");
+        Symbol element = new Symbol(BIGINT, "element");
+        ResolvedFunction transform = FUNCTION_RESOLUTION.resolveFunction("transform", fromTypes(arrayType, new FunctionType(ImmutableList.of(BIGINT), BIGINT)));
+        Expression expression = call(
+                transform,
+                new Coalesce(array, array),
+                new Bind(ImmutableList.of(new Reference(BIGINT, "x")), new Lambda(ImmutableList.of(capture, element), capture.toSymbolReference())));
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, ImmutableMap.of(new Symbol(arrayType, "array"), 0, new Symbol(BIGINT, "x"), 1), SQL_STANDARD, Optional.empty())
+                .get();
+        Page page = new Page(createArrayBigintBlock(Arrays.asList(null, ImmutableList.of(1L))), createLongsBlock(5L, 6L));
+        Block result = project(projection, page, SelectedPositions.positionsRange(0, 2));
+        assertThat(result.isNull(0)).isTrue();
+        assertThat(result.isNull(1)).isFalse();
+    }
+
+    @Test
+    public void testNullArgumentSkipsFailingNestedCall()
+    {
+        ResolvedFunction add = FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT));
+        ResolvedFunction divide = FUNCTION_RESOLUTION.resolveOperator(DIVIDE, ImmutableList.of(BIGINT, BIGINT));
+        Expression expression = call(add, new Reference(BIGINT, "x"), call(divide, new Reference(BIGINT, "y"), new Reference(BIGINT, "z")));
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(
+                        expression,
+                        ImmutableMap.of(new Symbol(BIGINT, "x"), 0, new Symbol(BIGINT, "y"), 1, new Symbol(BIGINT, "z"), 2),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        Page page = new Page(createLongsBlock((Long) null), createLongsBlock(1L), createLongsBlock(0L));
+        assertThat(project(projection, page, SelectedPositions.positionsRange(0, 1)).isNull(0)).isTrue();
+    }
+
+    @Test
+    public void testWideArray()
+    {
+        int elementCount = 512;
+        ImmutableList.Builder<Expression> elements = ImmutableList.builderWithExpectedSize(elementCount);
+        for (int index = 0; index < elementCount; index++) {
+            if (index == 0 || index == elementCount - 1) {
+                elements.add(new Reference(BIGINT, "$col_0"));
+            }
+            else if (index % 17 == 0) {
+                elements.add(constantNull(BIGINT));
+            }
+            else {
+                elements.add(new Constant(BIGINT, (long) index));
+            }
+        }
+        Expression expression = new Array(BIGINT, elements.build());
+        ArrayType arrayType = new ArrayType(BIGINT);
+
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        Block result = project(projection, new Page(createLongsBlock(1000L, null)), SelectedPositions.positionsRange(0, 2));
+
+        @SuppressWarnings("unchecked")
+        List<Long> firstRow = (List<Long>) arrayType.getObjectValue(result, 0);
+        assertThat(firstRow).hasSize(elementCount);
+        assertThat(firstRow.getFirst()).isEqualTo(1000L);
+        assertThat(firstRow.get(17)).isNull();
+        assertThat(firstRow.get(18)).isEqualTo(18L);
+        assertThat(firstRow.getLast()).isEqualTo(1000L);
+
+        @SuppressWarnings("unchecked")
+        List<Long> secondRow = (List<Long>) arrayType.getObjectValue(result, 1);
+        assertThat(secondRow).hasSize(elementCount);
+        assertThat(secondRow.getFirst()).isNull();
+        assertThat(secondRow.getLast()).isNull();
+    }
+
+    @Test
+    public void testWideCallWith100Arguments()
+    {
+        int argumentCount = 100;
+        ResolvedFunction wideSum = FUNCTION_RESOLUTION.resolveFunction("test_wide_sum_100", fromTypes(nCopies(argumentCount, BIGINT).toArray(Type[]::new)));
+        Symbol first = new Symbol(BIGINT, "first");
+        Symbol last = new Symbol(BIGINT, "last");
+        Map<Symbol, Integer> layout = ImmutableMap.of(first, 0, last, 1);
+
+        ImmutableList.Builder<Expression> arguments = ImmutableList.builderWithExpectedSize(argumentCount);
+        arguments.add(new Reference(BIGINT, "first"));
+        for (int index = 1; index < argumentCount - 1; index++) {
+            arguments.add(new Constant(BIGINT, (long) index));
+        }
+        arguments.add(new Reference(BIGINT, "last"));
+        Expression expression = call(wideSum, arguments.build().toArray(Expression[]::new));
+
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Page page = new Page(
+                createLongsBlock(10L, null, 10L),
+                createLongsBlock(20L, 20L, null));
+        Block result = project(projection, page, SelectedPositions.positionsRange(0, 3));
+
+        // 10 + (1 + 2 + ... + 98) + 20 = 30 + 98 * 99 / 2 = 4881
+        assertThat(BIGINT.getObjectValue(result, 0)).isEqualTo(4881L);
+        assertThat(result.isNull(1)).isTrue();
+        assertThat(result.isNull(2)).isTrue();
+    }
+
+    @Test
+    public void testCaptureParameterBoundary()
+    {
+        // Lambda parameters are boxed, so Java long and double captures each consume one JVM slot.
+        // Hidden-class LambdaMetafactory reserves slots for target handle, receiver `this`, and session,
+        // so 251 captures + 1 lambda arg (253 method params) is the maximum supported; 252+ is rejected at compile time.
+        assertCaptureBoundary(BIGINT);
+        assertCaptureBoundary(DOUBLE);
+    }
+
+    private void assertCaptureBoundary(Type type)
+    {
+        Expression lastSupported = capturedLambdaBoundary(type, 251);
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(lastSupported, ImmutableMap.of(), SQL_STANDARD, Optional.empty())
+                .get();
+        Block result = project(projection, new Page(1), SelectedPositions.positionsRange(0, 1));
+        assertThat(result.getPositionCount()).isEqualTo(1);
+        if (type == BIGINT) {
+            assertThat(BIGINT.getLong(result, 0)).isEqualTo(37);
+        }
+        else {
+            assertThat(DOUBLE.getDouble(result, 0)).isEqualTo(37.0);
+        }
+
+        Expression rejected = capturedLambdaBoundary(type, 252);
+        assertTrinoExceptionThrownBy(() -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileProjection(rejected, ImmutableMap.of(), SQL_STANDARD, Optional.empty()))
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessageContaining("Too many arguments for lambda expression");
+    }
+
+    private void assertRealInResults(Expression expression, Map<Symbol, Integer> layout)
+    {
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Page page = new Page(createRealsBlock(Float.NaN, -0.0f, 0.0f, 1.0f, 99.5f, null));
+        Block result = project(projection, page, SelectedPositions.positionsRange(0, page.getPositionCount()));
+
+        assertThat(BOOLEAN.getObjectValue(result, 0)).as("NaN").isEqualTo(false);
+        assertThat(BOOLEAN.getObjectValue(result, 1)).as("-0.0f").isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 2)).as("+0.0f").isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 3)).as("1.0f").isEqualTo(true);
+        assertThat(BOOLEAN.getObjectValue(result, 4)).as("99.5f").isEqualTo(false);
+        assertThat(BOOLEAN.getObjectValue(result, 5)).as("null").isNull();
+    }
+
+    private void assertLogicalEvaluation(Expression expression, Boolean expected, Long... expectedCalls)
+    {
+        LOGICAL_CALLS.get().clear();
+        assertThat(evaluateBooleanProjection(expression)).isEqualTo(expected);
+        assertThat(LOGICAL_CALLS.get()).containsExactly(expectedCalls);
+    }
+
+    private static Expression logicalTerm(long id, Boolean value)
+    {
+        return call(
+                FUNCTION_RESOLUTION.resolveFunction("tracking_boolean", fromTypes(BIGINT, BOOLEAN)),
+                new Constant(BIGINT, id),
+                new Constant(BOOLEAN, value));
+    }
+
+    private Object evaluateBooleanProjection(Expression expression)
+    {
+        return evaluateSingleRow(expression, ImmutableMap.of(), new Page(1));
+    }
+
+    private Object evaluateSingleRow(Expression expression, Map<Symbol, Integer> layout, Page page)
+    {
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(expression, layout, SQL_STANDARD, Optional.empty())
+                .get();
+        Block result = project(projection, page, SelectedPositions.positionsRange(0, 1));
+        return expression.type().getObjectValue(result, 0);
+    }
+
+    private static void assertWideFilter(Expression expression, int size, long lateMatch)
+    {
+        PageFilter filter = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileFilter(expression, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+        SourcePage page = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 16))));
+        assertThat(filter.filter(SESSION, page).size()).isEqualTo(Math.min(size, 16));
+        assertThat(executeSingleValueFilter(filter, lateMatch).size()).isEqualTo(1);
+        assertThat(executeSingleValueFilter(filter, -1L).size()).isEqualTo(0);
+        assertThat(executeSingleValueFilter(filter, null).size()).isEqualTo(0);
+    }
+
+    private static SelectedPositions executeSingleValueFilter(PageFilter filter, Long value)
+    {
+        SourcePage page = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongsBlock(value))));
+        return filter.filter(SESSION, page);
+    }
+
+    private static Constant realConstant(float value)
+    {
+        return new Constant(REAL, (long) floatToRawIntBits(value));
+    }
+
+    private static Block createRealsBlock(Float... values)
+    {
+        BlockBuilder builder = REAL.createFixedSizeBlockBuilder(values.length);
+        for (Float value : values) {
+            if (value == null) {
+                builder.appendNull();
+            }
+            else {
+                REAL.writeLong(builder, floatToRawIntBits(value));
+            }
+        }
+        return builder.build();
+    }
+
+    private static Expression wideFilter(int terms)
+    {
+        Reference input = new Reference(BIGINT, "$col_0");
+        List<Expression> comparisons = new ArrayList<>(terms);
+        for (int index = 0; index < terms; index++) {
+            comparisons.add(comparison(EQUAL, input, new Constant(BIGINT, (long) index)));
+        }
+        return new Logical(OR, comparisons);
+    }
+
+    private static Expression deepFilter(int depth)
+    {
+        Expression expression = new Constant(BOOLEAN, false);
+        Reference input = new Reference(BIGINT, "$col_0");
+        for (int index = 0; index < depth; index++) {
+            expression = Logical.or(
+                    comparison(EQUAL, input, new Constant(BIGINT, (long) index)),
+                    expression);
+        }
+        return expression;
+    }
+
+    private static Expression capturedLambda(int captures)
+    {
+        ImmutableList.Builder<Symbol> arguments = ImmutableList.builderWithExpectedSize(captures + 1);
+        ImmutableList.Builder<Expression> values = ImmutableList.builderWithExpectedSize(captures);
+        List<Symbol> capturedSymbols = new ArrayList<>(captures);
+        for (int index = 0; index < captures; index++) {
+            Symbol capture = new Symbol(BIGINT, "capture_" + index);
+            arguments.add(capture);
+            capturedSymbols.add(capture);
+            values.add(new Constant(BIGINT, (long) index + 1));
+        }
+        Symbol value = new Symbol(BIGINT, "value");
+        arguments.add(value);
+
+        ResolvedFunction add = FUNCTION_RESOLUTION.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT));
+        Expression body = new Reference(BIGINT, value.name());
+        for (Symbol capture : capturedSymbols) {
+            body = call(add, body, new Reference(BIGINT, capture.name()));
+        }
+        Lambda lambda = new Lambda(arguments.build(), body);
+        Bind bind = new Bind(values.build(), lambda);
+        FunctionType unaryBigint = new FunctionType(ImmutableList.of(BIGINT), BIGINT);
+        ResolvedFunction transform = FUNCTION_RESOLUTION.resolveFunction("transform", fromTypes(new ArrayType(BIGINT), unaryBigint));
+        return call(transform, new Array(BIGINT, ImmutableList.of(new Constant(BIGINT, 37L))), bind);
+    }
+
+    private static Expression capturedLambdaBoundary(Type type, int captures)
+    {
+        ImmutableList.Builder<Symbol> arguments = ImmutableList.builderWithExpectedSize(captures + 1);
+        ImmutableList.Builder<Expression> values = ImmutableList.builderWithExpectedSize(captures);
+        for (int index = 0; index < captures; index++) {
+            arguments.add(new Symbol(type, "capture_" + index));
+            Object capture;
+            if (type.getJavaType() == long.class) {
+                capture = (long) index;
+            }
+            else {
+                capture = (double) index;
+            }
+            values.add(new Constant(type, capture));
+        }
+        Symbol value = new Symbol(type, "value");
+        arguments.add(value);
+
+        Lambda lambda = new Lambda(arguments.build(), new Reference(type, value.name()));
+        Bind bind = new Bind(values.build(), lambda);
+        FunctionType unaryFunction = new FunctionType(ImmutableList.of(type), type);
+        ResolvedFunction apply = FUNCTION_RESOLUTION.resolveFunction("apply", fromTypes(type, unaryFunction));
+        Object input;
+        if (type.getJavaType() == long.class) {
+            input = 37L;
+        }
+        else {
+            input = 37.0;
+        }
+        return call(apply, new Constant(type, input), bind);
+    }
+
+    private static void filter(PageFilter filter, ConnectorSession session, Page page)
+    {
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(page));
+        filter.filter(session, inputPage);
+    }
+
     private static HiddenFunctions createHiddenFunctions()
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("HiddenValue"),
-                type(Object.class));
-        FieldDefinition valueField = classDefinition.declareField(a(PUBLIC), "value", int.class);
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc("HiddenValue"))
+                .access(PUBLIC, FINAL);
+        FieldDefinition valueField = classDefinition.field("value", int.class).access(PUBLIC).build();
 
         Parameter constructorValue = arg("value", int.class);
-        MethodDefinition constructor = classDefinition.declareConstructor(a(PUBLIC), constructorValue);
-        constructor.getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class)
-                .append(constructor.getThis().setField(valueField, constructorValue))
+        MethodDefinition constructor = classDefinition.constructor(constructorValue).access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(valueField, constructorValue))
                 .ret();
 
-        Parameter identityValue = arg("value", classDefinition.getType());
-        MethodDefinition identity = classDefinition.declareMethod(a(PUBLIC, STATIC), "identity", classDefinition.getType(), identityValue);
-        identity.getBody()
-                .append(identityValue.ret());
+        Parameter identityValue = arg("value", classDefinition.type());
+        MethodDefinition identity = classDefinition.method("identity", classDefinition.type(), identityValue).access(PUBLIC, STATIC);
+        identity.body().ret(identityValue);
 
-        // defined in a separate class loader so the tests exercise the per accessed class
-        // lookup anchors for types the engine loader cannot see
-        Class<?> hiddenClass = classGenerator(new DynamicClassLoader(TestPageFunctionCompiler.class.getClassLoader()))
-                .defineClass(classDefinition, Object.class);
+        Parameter longValue = arg("value", long.class);
+        MethodDefinition instanceIdentity = classDefinition.method("instanceIdentity", long.class, longValue).access(PUBLIC);
+        instanceIdentity.body().ret(longValue);
+
+        // defined in a separate class loader so the tests exercise types the engine loader cannot see
+        Class<?> hiddenClass = StandardClassDefiner.builder(TestPageFunctionCompiler.class.getClassLoader())
+                .build()
+                .defineClass(classDefinition.build());
         return new HiddenFunctions(
                 new HiddenType(hiddenClass),
                 insertArguments(constructorMethodHandle(hiddenClass, int.class), 0, 42),
-                methodHandle(hiddenClass, "identity", hiddenClass));
+                methodHandle(hiddenClass, "identity", hiddenClass),
+                methodHandle(hiddenClass, "instanceIdentity", long.class));
     }
 
-    private record HiddenFunctions(Type type, MethodHandle constructor, MethodHandle identity) {}
+    private record HiddenFunctions(Type type, MethodHandle constructor, MethodHandle identity, MethodHandle instanceIdentity) {}
+
+    public static final class StatefulIdentity
+    {
+        private static final AtomicInteger CONSTRUCTIONS = new AtomicInteger();
+        private static final AtomicInteger INVOCATIONS = new AtomicInteger();
+
+        public StatefulIdentity()
+        {
+            CONSTRUCTIONS.incrementAndGet();
+        }
+
+        public long identity(long value)
+        {
+            INVOCATIONS.incrementAndGet();
+            return value;
+        }
+
+        public static int constructions()
+        {
+            return CONSTRUCTIONS.get();
+        }
+
+        public static int invocations()
+        {
+            return INVOCATIONS.get();
+        }
+
+        public static void reset()
+        {
+            CONSTRUCTIONS.set(0);
+            INVOCATIONS.set(0);
+        }
+    }
+
+    public static final class WideNullableFunction
+            extends SqlScalarFunction
+    {
+        private static final List<Type> ARGUMENT_TYPES = nCopies(65, BIGINT);
+
+        private WideNullableFunction()
+        {
+            super(FunctionMetadata.scalarBuilder("test_wide_nullable")
+                    .signature(wideSignature())
+                    .argumentNullability(nCopies(65, true))
+                    .hidden()
+                    .description("test wide boxed-nullable arguments")
+                    .build());
+        }
+
+        private static Signature wideSignature()
+        {
+            Signature.Builder signature = Signature.builder().returnType(BOOLEAN);
+            ARGUMENT_TYPES.forEach(signature::argumentType);
+            return signature.build();
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            MethodHandle methodHandle = dropArguments(
+                    methodHandle(WideNullableFunction.class, "isNull", Long.class),
+                    1,
+                    nCopies(64, Long.class));
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    nCopies(65, BOXED_NULLABLE),
+                    methodHandle);
+        }
+
+        public static boolean isNull(Long value)
+        {
+            return value == null;
+        }
+    }
+
+    public static final class RecordingLambdaFunction
+            extends SqlScalarFunction
+    {
+        private static final ThreadLocal<List<Object>> LAMBDAS = ThreadLocal.withInitial(ArrayList::new);
+        private static final ThreadLocal<List<Long>> RESULTS = ThreadLocal.withInitial(ArrayList::new);
+
+        private RecordingLambdaFunction()
+        {
+            super(FunctionMetadata.scalarBuilder("test_record_lambda")
+                    .signature(Signature.builder()
+                            .returnType(BOOLEAN)
+                            .argumentType(new FunctionType(ImmutableList.of(BIGINT), BIGINT))
+                            .build())
+                    .hidden()
+                    .description("record generated lambda identities")
+                    .build());
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    ImmutableList.of(FUNCTION),
+                    ImmutableList.of(UnaryFunctionInterface.class),
+                    methodHandle(RecordingLambdaFunction.class, "record", ConnectorSession.class, UnaryFunctionInterface.class),
+                    Optional.empty());
+        }
+
+        public static boolean record(ConnectorSession session, UnaryFunctionInterface lambda)
+        {
+            LAMBDAS.get().add(lambda);
+            RESULTS.get().add((Long) lambda.apply(0L));
+            return true;
+        }
+
+        public static List<Object> lambdas()
+        {
+            return ImmutableList.copyOf(LAMBDAS.get());
+        }
+
+        public static Object onlyLambda()
+        {
+            assertThat(LAMBDAS.get()).isNotEmpty();
+            Object lambda = LAMBDAS.get().getFirst();
+            assertThat(LAMBDAS.get()).allMatch(value -> value == lambda);
+            return lambda;
+        }
+
+        public static List<Long> results()
+        {
+            return ImmutableList.copyOf(RESULTS.get());
+        }
+
+        public static void reset()
+        {
+            LAMBDAS.get().clear();
+            RESULTS.get().clear();
+        }
+
+        public static void clear()
+        {
+            LAMBDAS.remove();
+            RESULTS.remove();
+        }
+    }
+
+    @ScalarFunction("tracking_boolean")
+    public static final class TrackingBooleanFunction
+    {
+        private TrackingBooleanFunction() {}
+
+        @SqlNullable
+        @SqlType("boolean")
+        public static Boolean trackingBoolean(@SqlType("bigint") long id, @SqlNullable @SqlType("boolean") Boolean value)
+        {
+            LOGICAL_CALLS.get().add(id);
+            if (id == THROWING_TERM) {
+                throw new IllegalStateException("throwing logical term");
+            }
+            return value;
+        }
+    }
+
+    public static final class WideSumFunction
+            extends SqlScalarFunction
+    {
+        private static final int ARG_COUNT = 100;
+
+        private WideSumFunction()
+        {
+            super(FunctionMetadata.scalarBuilder("test_wide_sum_100")
+                    .signature(wideSignature())
+                    .hidden()
+                    .description("sum 100 bigint arguments")
+                    .build());
+        }
+
+        private static Signature wideSignature()
+        {
+            Signature.Builder signature = Signature.builder().returnType(BIGINT);
+            nCopies(ARG_COUNT, BIGINT).forEach(signature::argumentType);
+            return signature.build();
+        }
+
+        @Override
+        public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
+        {
+            MethodHandle handle = methodHandle(WideSumFunction.class, "sum", long[].class)
+                    .asCollector(long[].class, ARG_COUNT);
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    nCopies(ARG_COUNT, NEVER_NULL),
+                    handle);
+        }
+
+        public static long sum(long... values)
+        {
+            long total = 0;
+            for (long value : values) {
+                total += value;
+            }
+            return total;
+        }
+    }
 
     private static final class HiddenFunction
             extends SqlScalarFunction
     {
         private final MethodHandle methodHandle;
         private final List<InvocationArgumentConvention> argumentConventions;
+        private final Optional<MethodHandle> instanceFactory;
 
         private HiddenFunction(String name, Type returnType, MethodHandle methodHandle, List<Type> argumentTypes)
+        {
+            this(name, returnType, methodHandle, argumentTypes, Optional.empty());
+        }
+
+        private HiddenFunction(String name, Type returnType, MethodHandle methodHandle, List<Type> argumentTypes, Optional<MethodHandle> instanceFactory)
         {
             super(functionMetadata(name, returnType, argumentTypes));
             this.methodHandle = requireNonNull(methodHandle, "methodHandle is null");
             this.argumentConventions = nCopies(argumentTypes.size(), NEVER_NULL);
+            this.instanceFactory = requireNonNull(instanceFactory, "instanceFactory is null");
         }
 
         @Override
         public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
         {
-            return new ChoicesSpecializedSqlScalarFunction(boundSignature, FAIL_ON_NULL, argumentConventions, methodHandle);
+            return new ChoicesSpecializedSqlScalarFunction(boundSignature, FAIL_ON_NULL, argumentConventions, methodHandle, instanceFactory);
         }
 
         private static FunctionMetadata functionMetadata(String name, Type returnType, List<Type> argumentTypes)
