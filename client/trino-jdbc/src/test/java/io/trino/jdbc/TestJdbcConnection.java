@@ -275,6 +275,31 @@ public class TestJdbcConnection
     }
 
     @Test
+    public void testInTransaction()
+            throws SQLException
+    {
+        try (Connection connection = createConnection();
+                Statement statement = connection.createStatement()) {
+            TrinoConnection trinoConnection = connection.unwrap(TrinoConnection.class);
+            assertThat(trinoConnection.isInTransaction()).isFalse();
+
+            statement.execute("START TRANSACTION");
+            assertThat(connection.getAutoCommit()).isTrue();
+            assertThat(trinoConnection.isInTransaction()).isTrue();
+            statement.execute("ROLLBACK");
+            assertThat(trinoConnection.isInTransaction()).isFalse();
+
+            // the transaction starts with the first statement
+            connection.setAutoCommit(false);
+            assertThat(trinoConnection.isInTransaction()).isFalse();
+            statement.execute("SELECT 1");
+            assertThat(trinoConnection.isInTransaction()).isTrue();
+            connection.commit();
+            assertThat(trinoConnection.isInTransaction()).isFalse();
+        }
+    }
+
+    @Test
     public void testUse()
             throws SQLException
     {

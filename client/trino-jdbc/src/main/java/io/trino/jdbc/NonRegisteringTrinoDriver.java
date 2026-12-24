@@ -13,7 +13,9 @@
  */
 package io.trino.jdbc;
 
+import io.trino.client.spooling.encoding.QueryDataDecoders;
 import io.trino.client.uri.HttpClientFactory;
+import io.trino.client.uri.TrinoUri;
 import okhttp3.Call;
 import okhttp3.ConnectionPool;
 import okhttp3.Dispatcher;
@@ -21,12 +23,15 @@ import okhttp3.OkHttpClient;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.net.URI;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverPropertyInfo;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.logging.Logger;
 
 import static io.trino.client.UserAgentBuilder.createUserAgent;
@@ -34,19 +39,29 @@ import static io.trino.jdbc.DriverInfo.DRIVER_NAME;
 import static io.trino.jdbc.DriverInfo.DRIVER_VERSION;
 import static io.trino.jdbc.DriverInfo.DRIVER_VERSION_MAJOR;
 import static io.trino.jdbc.DriverInfo.DRIVER_VERSION_MINOR;
+import static java.util.Objects.requireNonNull;
 
 public class NonRegisteringTrinoDriver
         implements Driver, Closeable
 {
     private static final String USER_AGENT = createUserAgent(DRIVER_NAME, DRIVER_VERSION);
 
-    private final Dispatcher dispatcher;
-    private final ConnectionPool pool;
+    private final String userAgent;
+    private final Dispatcher dispatcher = new Dispatcher();
+    private final ConnectionPool pool = new ConnectionPool();
 
     protected NonRegisteringTrinoDriver()
     {
-        this.dispatcher = new Dispatcher();
-        this.pool = new ConnectionPool();
+        this.userAgent = USER_AGENT;
+    }
+
+    /**
+     * Allows applications embedding the driver to identify themselves to the server,
+     * using the given product name instead of the driver name in the user agent.
+     */
+    protected NonRegisteringTrinoDriver(String product)
+    {
+        this.userAgent = createUserAgent(requireNonNull(product, "product is null"));
     }
 
     @Override
@@ -68,11 +83,11 @@ public class NonRegisteringTrinoDriver
 
         try {
             TrinoDriverUri uri = TrinoDriverUri.createDriverUri(url, info);
-            OkHttpClient.Builder httpClientBuilder = HttpClientFactory.toHttpClientBuilder(uri, USER_AGENT);
+            OkHttpClient.Builder httpClientBuilder = HttpClientFactory.toHttpClientBuilder(uri, userAgent);
             httpClientBuilder.connectionPool(pool);
             httpClientBuilder.dispatcher(dispatcher);
 
-            OkHttpClient.Builder segmentHttpClientBuilder = HttpClientFactory.unauthenticatedClientBuilder(uri, USER_AGENT);
+            OkHttpClient.Builder segmentHttpClientBuilder = HttpClientFactory.unauthenticatedClientBuilder(uri, userAgent);
             segmentHttpClientBuilder.connectionPool(pool);
             segmentHttpClientBuilder.dispatcher(dispatcher);
 
@@ -99,6 +114,19 @@ public class NonRegisteringTrinoDriver
             throw new SQLException("URL is null");
         }
         return TrinoDriverUri.acceptsURL(url);
+    }
+
+    /**
+     * Returns the encodings of the spooling protocol supported by the driver, in the order of preference.
+     */
+    public static List<String> getSupportedEncodings()
+    {
+        return List.copyOf(QueryDataDecoders.getSupportedEncodings());
+    }
+
+    public static Set<String> getExplicitPropertyNames(URI uri)
+    {
+        return TrinoUri.getExplicitPropertyNames(uri);
     }
 
     @Override

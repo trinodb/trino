@@ -22,22 +22,28 @@ import io.trino.cli.ClientOptions.ClientSessionProperty;
 import io.trino.cli.ClientOptions.OutputFormat;
 import io.trino.client.ClientSession;
 import io.trino.client.uri.TrinoUri;
+import io.trino.jdbc.NonRegisteringTrinoDriver;
+import io.trino.jdbc.TrinoConnectionProperty;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import picocli.CommandLine;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.cli.Trino.createCommandLineWithoutConfig;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -53,7 +59,7 @@ public class TestClientOptions
         Console console = createConsole();
         ClientOptions options = console.clientOptions;
         assertThat(options.krb5ServicePrincipalPattern).isEqualTo(Optional.of("${SERVICE}@${HOST}"));
-        ClientSession session = options.toClientSession(options.getTrinoUri());
+        ClientSession session = toClientSession(options);
         assertThat(session.getServer().toString()).isEqualTo("http://localhost:8080");
         assertThat(session.getSource()).isEqualTo("trino-cli");
         assertThat(session.getTimeZone()).isEqualTo(ZoneId.systemDefault());
@@ -63,7 +69,7 @@ public class TestClientOptions
     public void testSource()
     {
         Console console = createConsole("--source=test");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getSource()).isEqualTo("test");
     }
 
@@ -71,7 +77,7 @@ public class TestClientOptions
     public void testTraceToken()
     {
         Console console = createConsole("--trace-token", "test token");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getTraceToken()).isEqualTo(Optional.of("test token"));
     }
 
@@ -79,7 +85,7 @@ public class TestClientOptions
     public void testServerHostOnly()
     {
         Console console = createConsole("--server=test");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("http://test:80");
     }
 
@@ -87,7 +93,7 @@ public class TestClientOptions
     public void testServerHostPort()
     {
         Console console = createConsole("--server=test:8888");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("http://test:8888");
     }
 
@@ -95,7 +101,7 @@ public class TestClientOptions
     public void testServerHttpUri()
     {
         Console console = createConsole("--server=http://test/foo");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("http://test:80");
         assertThat(session.getCatalog()).isEqualTo(Optional.of("foo"));
     }
@@ -104,7 +110,7 @@ public class TestClientOptions
     public void testServerTrinoUri()
     {
         Console console = createConsole("--server=trino://test/foo");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("http://test:80");
         assertThat(session.getCatalog()).isEqualTo(Optional.of("foo"));
     }
@@ -113,7 +119,7 @@ public class TestClientOptions
     public void testServerHttpsUri()
     {
         Console console = createConsole("--server=https://test/foo");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("https://test:443");
         assertThat(session.getCatalog()).isEqualTo(Optional.of("foo"));
     }
@@ -122,7 +128,7 @@ public class TestClientOptions
     public void testServer443Port()
     {
         Console console = createConsole("--server=test:443");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("https://test:443");
     }
 
@@ -130,7 +136,7 @@ public class TestClientOptions
     public void testServerHttpsHostPort()
     {
         Console console = createConsole("--server=https://test:443");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("https://test:443");
     }
 
@@ -138,7 +144,7 @@ public class TestClientOptions
     public void testServerHttpWithPort443()
     {
         Console console = createConsole("--server=http://test:443");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("http://test:443");
     }
 
@@ -147,7 +153,7 @@ public class TestClientOptions
     {
         assertThatThrownBy(() -> {
             Console console = createConsole("--server=x:y");
-            console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+            toClientSession(console.clientOptions);
         })
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Unparseable port number: x:y");
@@ -158,7 +164,7 @@ public class TestClientOptions
     {
         assertThatThrownBy(() -> {
             Console console = createConsole("--server=trino://server.example:80", "trino://server.example:80");
-            console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+            toClientSession(console.clientOptions);
         })
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Using both the URL parameter and the --server option is not allowed");
@@ -169,22 +175,21 @@ public class TestClientOptions
     {
         assertThatThrownBy(() -> {
             Console console = createConsole("--path=name.name.name");
-            console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+            toClientSession(console.clientOptions);
         })
                 .isInstanceOf(RuntimeException.class)
                 .hasMessage("Connection property 'path' has invalid syntax, should be [catalog].[schema] or [schema]");
 
         Console console = createConsole("--path=catalog.schema");
-        TrinoUri trinoUri = console.clientOptions.getTrinoUri();
-        assertThat(trinoUri.getPath()).hasValue(ImmutableList.of("catalog.schema"));
-        assertThat(console.clientOptions.toClientSession(trinoUri).getPath()).isEqualTo(ImmutableList.of("catalog.schema"));
+        assertThat(toTrinoUri(console.clientOptions).getPath()).hasValue(ImmutableList.of("catalog.schema"));
+        assertThat(toClientSession(console.clientOptions).getPath()).isEqualTo(ImmutableList.of("catalog.schema"));
     }
 
     @Test
     public void testURLHostOnly()
     {
         Console console = createConsole("test");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("http://test:80");
     }
 
@@ -192,12 +197,187 @@ public class TestClientOptions
     public void testURLParams()
     {
         Console console = createConsole("trino://server.example:8080/my-catalog/my-schema?source=my-client");
-        TrinoUri uri = console.clientOptions.getTrinoUri();
-        ClientSession session = console.clientOptions.toClientSession(uri);
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getServer().toString()).isEqualTo("http://server.example:8080");
         assertThat(session.getCatalog()).isEqualTo(Optional.of("my-catalog"));
         assertThat(session.getSchema()).isEqualTo(Optional.of("my-schema"));
-        assertThat(uri.getSource()).isEqualTo(Optional.of("my-client"));
+        assertThat(session.getSource()).isEqualTo("my-client");
+    }
+
+    @Test
+    public void testTrinoJdbcUrl()
+    {
+        Console console = createConsole("jdbc:trino://server.example:8080/my-catalog/my-schema?source=my-client");
+        ClientSession session = toClientSession(console.clientOptions);
+        assertThat(session.getServer().toString()).isEqualTo("http://server.example:8080");
+        assertThat(session.getCatalog()).isEqualTo(Optional.of("my-catalog"));
+        assertThat(session.getSchema()).isEqualTo(Optional.of("my-schema"));
+        assertThat(session.getSource()).isEqualTo("my-client");
+        assertThat(console.clientOptions.createConnectionFactory(ImmutableMap.of())).isInstanceOf(TrinoConnectionFactory.class);
+    }
+
+    @Test
+    public void testNonTrinoJdbcUrl()
+    {
+        Console console = createConsole("--catalog=test", "jdbc:h2:mem:test");
+        assertThat(console.clientOptions.createConnectionFactory(ImmutableMap.of("catalog", "--catalog")))
+                .isInstanceOf(DriverConnectionFactory.class);
+
+        assertThatThrownBy(() -> createConsole("--session=a=b", "jdbc:h2:mem:test").clientOptions.createConnectionFactory(ImmutableMap.of("sessionProperties", "--session")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Option '--session' is only supported when connecting to Trino");
+
+        assertThatThrownBy(() -> createConsole("--server=jdbc:h2:mem:test", "jdbc:h2:mem:test").clientOptions.createConnectionFactory(ImmutableMap.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Using both the URL parameter and the --server option is not allowed");
+    }
+
+    @Test
+    public void testDriverPropertyNames()
+            throws Exception
+    {
+        try (NonRegisteringTrinoDriver driver = new NonRegisteringTrinoDriver() {}) {
+            Set<String> names = Arrays.stream(driver.getPropertyInfo("jdbc:trino://localhost", new Properties()))
+                    .map(property -> property.name)
+                    .collect(toImmutableSet());
+            for (TrinoConnectionProperty property : TrinoConnectionProperty.values()) {
+                assertThat(names).contains(property.getKey());
+            }
+        }
+    }
+
+    @Test
+    public void testGenericDriverUser()
+            throws Exception
+    {
+        Console console = createConsole("--user=alice", "jdbc:h2:mem:");
+        try (ConnectionFactory factory = console.clientOptions.createConnectionFactory(ImmutableMap.of("user", "--user"));
+                Connection connection = factory.openConnection()) {
+            assertThat(connection.getMetaData().getUserName()).isEqualTo("ALICE");
+        }
+
+        Console defaults = createConsole("jdbc:h2:mem:");
+        try (ConnectionFactory factory = defaults.clientOptions.createConnectionFactory(ImmutableMap.of());
+                Connection connection = factory.openConnection()) {
+            assertThat(connection.getMetaData().getUserName()).isEmpty();
+        }
+    }
+
+    @Test
+    public void testGenericDriverPasswordWithConfiguredUser()
+            throws Exception
+    {
+        Path config = Files.writeString(tempDirectory.resolve("user.properties"), "user=alice\n");
+        assertThat(runCli(config, 0, "--password", "--no-agent", "--execute", "SELECT CURRENT_USER", "jdbc:h2:mem:"))
+                .contains("ALICE");
+    }
+
+    @Test
+    public void testMissingDriverDoesNotExposeUrl()
+            throws Exception
+    {
+        Path config = Files.createFile(tempDirectory.resolve("empty.properties"));
+        for (String agentOption : ImmutableList.of("--agent", "--no-agent")) {
+            assertThat(runCli(config, 1, agentOption, "--debug", "--execute=select 1", "jdbc:missing://example.org/db?password=secret"))
+                    .containsIgnoringCase("driver")
+                    .doesNotContain("jdbc:missing", "secret");
+        }
+    }
+
+    private static String runCli(Path config, int expectedExitCode, String... arguments)
+            throws Exception
+    {
+        ProcessBuilder builder = new ProcessBuilder(ImmutableList.<String>builder()
+                .add(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp", System.getProperty("java.class.path"), Trino.class.getName())
+                .add(arguments)
+                .build());
+        builder.environment().put("TRINO_CONFIG", config.toString());
+        builder.environment().put("TRINO_PASSWORD", "test-password");
+        Process process = builder.redirectErrorStream(true).start();
+        try {
+            assertThat(process.waitFor(30, SECONDS)).isTrue();
+            String output = new String(process.getInputStream().readAllBytes(), UTF_8);
+            assertThat(process.exitValue()).as(output).isEqualTo(expectedExitCode);
+            return output;
+        }
+        finally {
+            process.destroyForcibly();
+        }
+    }
+
+    @Test
+    public void testExplicitConnectionProperties()
+    {
+        ClientSession session = toClientSession(createConsole("--connection-property", "source=other", "--connection-property", "clientInfo=info").clientOptions);
+        assertThat(session.getSource()).isEqualTo("other");
+        assertThat(session.getClientInfo()).isEqualTo("info");
+
+        ClientOptions options = createConsole("--source=mine", "--connection-property", "source=other").clientOptions;
+        assertThatThrownBy(() -> TrinoConnectionFactory.toConnectionProperties(options, ImmutableMap.of("source", "--source")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Connection property 'source' cannot be set with the --connection-property option when option '--source' is set");
+
+        assertThatThrownBy(() -> TrinoConnectionFactory.toConnectionProperties(createConsole("--connection-property", "password=secret").clientOptions, ImmutableMap.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Connection property 'password' cannot be set with the --connection-property option");
+    }
+
+    @Test
+    public void testDriverOptions()
+    {
+        assertThat(createConsole("--driver-class=org.h2.Driver", "jdbc:h2:mem:test").clientOptions.createConnectionFactory(ImmutableMap.of()))
+                .isInstanceOf(DriverConnectionFactory.class);
+
+        assertThatThrownBy(() -> createConsole("--driver-class=org.example.Missing", "jdbc:h2:mem:test").clientOptions.createConnectionFactory(ImmutableMap.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Cannot load JDBC driver class org.example.Missing");
+
+        assertThatThrownBy(() -> createConsole("--driver-path=/no/such/driver.jar", "jdbc:h2:mem:test").clientOptions.createConnectionFactory(ImmutableMap.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Driver path does not exist: /no/such/driver.jar");
+
+        assertThatThrownBy(() -> createConsole("jdbc:unknown://localhost").clientOptions.createConnectionFactory(ImmutableMap.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("No JDBC driver found, use the --driver-path option to load it");
+
+        assertThatThrownBy(() -> createConsole("--driver-class=org.h2.Driver", "trino://localhost:8080").clientOptions.createConnectionFactory(ImmutableMap.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Options '--driver-path' and '--driver-class' can only be used with JDBC URLs of databases other than Trino");
+    }
+
+    @Test
+    public void testConnectionProperties()
+    {
+        ClientOptions options = createConsole("--server=http://test:443", "--external-authentication").clientOptions;
+        Properties properties = TrinoConnectionFactory.toConnectionProperties(options, ImmutableMap.of());
+        assertThat(properties.getProperty("SSL")).isEqualTo("false");
+        assertThat(properties.getProperty("source")).isEqualTo("trino-cli");
+        assertThat(properties.getProperty("externalAuthenticationTokenCache")).isEqualTo("MEMORY");
+    }
+
+    @Test
+    public void testExplicitUrlProperties()
+    {
+        assertThat(NonRegisteringTrinoDriver.getExplicitPropertyNames(URI.create("trino://example.com:443/catalog/schema?source=test")))
+                .containsExactlyInAnyOrder("catalog", "schema", "source");
+        assertThat(NonRegisteringTrinoDriver.getExplicitPropertyNames(URI.create("https://example.com?SSL=false")))
+                .containsExactly("SSL");
+        assertThatThrownBy(() -> TrinoConnectionFactory.toJdbcUrl(createConsole("trino://example.com?source=a&source=b").clientOptions, ImmutableMap.of()))
+                .hasMessage("Connection property source is in the URL multiple times");
+    }
+
+    @Test
+    public void testURLPropertiesSetByOptions()
+    {
+        ClientOptions options = createConsole("--catalog=other", "trino://server.example:8080/my-catalog").clientOptions;
+        assertThatThrownBy(() -> TrinoConnectionFactory.toJdbcUrl(options, ImmutableMap.of("catalog", "--catalog")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Connection property 'catalog' cannot be set in the URL when option '--catalog' is set");
+
+        ClientOptions sourceOptions = createConsole("--source=other", "trino://server.example:8080?source=my-client").clientOptions;
+        assertThatThrownBy(() -> TrinoConnectionFactory.toJdbcUrl(sourceOptions, ImmutableMap.of("source", "--source")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Connection property 'source' cannot be set in the URL when option '--source' is set");
     }
 
     @Test
@@ -205,7 +385,7 @@ public class TestClientOptions
     {
         assertThatThrownBy(() -> {
             Console console = createConsole("trino://server.example:80?password=invalid");
-            console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+            toClientSession(console.clientOptions);
         })
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageMatching("Setting the password in the URL parameter is not allowed.*");
@@ -216,7 +396,7 @@ public class TestClientOptions
     {
         assertThatThrownBy(() -> {
             Console console = createConsole("--server=https://server.example:443", "--user=", "--password");
-            console.clientOptions.getTrinoUri();
+            toClientSession(console.clientOptions);
         })
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("Both username and password must be specified");
@@ -277,7 +457,7 @@ public class TestClientOptions
         CommandLine fromConfigCommandLine = createCommandLineWithoutConfig(fromConfig);
         ValidatingPropertiesDefaultProvider.attach(fromConfigCommandLine, configFile.toFile());
         fromConfigCommandLine.parseArgs();
-        ClientSession fromConfigSession = fromConfig.clientOptions.toClientSession(fromConfig.clientOptions.getTrinoUri());
+        ClientSession fromConfigSession = toClientSession(fromConfig.clientOptions);
         assertThat(fromConfigSession.getCatalog()).contains("tpch");
         assertThat(fromConfigSession.getSchema()).contains("tiny");
 
@@ -285,7 +465,7 @@ public class TestClientOptions
         CommandLine overriddenCommandLine = createCommandLineWithoutConfig(overridden);
         ValidatingPropertiesDefaultProvider.attach(overriddenCommandLine, configFile.toFile());
         overriddenCommandLine.parseArgs("--catalog", "memory", "--schema", "default");
-        ClientSession overriddenSession = overridden.clientOptions.toClientSession(overridden.clientOptions.getTrinoUri());
+        ClientSession overriddenSession = toClientSession(overridden.clientOptions);
         assertThat(overriddenSession.getCatalog()).contains("memory");
         assertThat(overriddenSession.getSchema()).contains("default");
     }
@@ -329,7 +509,7 @@ public class TestClientOptions
     public void testSessionUser()
     {
         Console console = createConsole("--user", "test", "--session-user", "other-user");
-        ClientSession session = console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+        ClientSession session = toClientSession(console.clientOptions);
         assertThat(session.getUser()).contains("test");
         assertThat(session.getSessionUser()).contains("other-user");
     }
@@ -358,8 +538,7 @@ public class TestClientOptions
         assertThat(options.resourceEstimates).isEqualTo(ImmutableList.of(
                 new ClientResourceEstimate("resource1", "1B"),
                 new ClientResourceEstimate("resource2", "2.2h")));
-        assertThat(options.toClientSession(options.getTrinoUri()).getResourceEstimates())
-                .isEqualTo(ImmutableMap.of("resource1", "1B", "resource2", "2.2h"));
+        assertThat(toClientSession(options).getResourceEstimates()).isEqualTo(ImmutableMap.of("resource1", "1B", "resource2", "2.2h"));
     }
 
     @Test
@@ -381,9 +560,8 @@ public class TestClientOptions
                 new ClientOptions.ExtraHeader("X-Trino-Routing-Group", "foo"),
                 new ClientOptions.ExtraHeader("x-foo", "bar")));
 
-        assertThatThrownBy(() -> createConsole("--extra-header", "X-Trino-User=Forbidden"))
-                .hasCauseInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Header 'X-Trino-User' is a protocol header and cannot be set as an extra header");
+        assertThatThrownBy(() -> toClientSession(createConsole("--extra-header", "X-Trino-User=Forbidden").clientOptions))
+                .hasMessageContaining("Connection property extraHeaders cannot override any of the Trino protocol headers");
     }
 
     @Test
@@ -411,7 +589,7 @@ public class TestClientOptions
         ClientOptions options = console.clientOptions;
         assertThat(options.timeZone).isEqualTo(ZoneId.of("Europe/Vilnius"));
 
-        ClientSession session = options.toClientSession(options.getTrinoUri());
+        ClientSession session = toClientSession(options);
         assertThat(session.getTimeZone()).isEqualTo(ZoneId.of("Europe/Vilnius"));
     }
 
@@ -423,10 +601,10 @@ public class TestClientOptions
         ClientOptions options = console.clientOptions;
         assertThat(options.clientRequestTimeout).isEqualTo(Duration.succinctDuration(17, SECONDS));
 
-        ClientSession session = options.toClientSession(options.getTrinoUri());
+        ClientSession session = toClientSession(options);
         assertThat(session.getClientRequestTimeout()).isEqualTo(Duration.succinctDuration(17, SECONDS));
 
-        assertThatThrownBy(() -> createConsole("--client-request-timeout=17s", "trino://localhost:8080?timeout=30s").clientOptions.getTrinoUri())
+        assertThatThrownBy(() -> toClientSession(createConsole("--client-request-timeout=17s", "trino://localhost:8080?timeout=30s").clientOptions))
                 .hasMessageContaining("Connection property timeout is passed both by URL and properties");
     }
 
@@ -438,15 +616,15 @@ public class TestClientOptions
         ClientOptions options = console.clientOptions;
         assertThat(options.disableCompression).isTrue();
 
-        ClientSession session = options.toClientSession(options.getTrinoUri());
+        ClientSession session = toClientSession(options);
         assertThat(session.isCompressionDisabled()).isTrue();
     }
 
     @Test
     public void testLegacySendCredentialsOnAllRequests()
     {
-        assertThat(createConsole().clientOptions.getTrinoUri().isLegacySendCredentialsOnAllRequests()).isFalse();
-        assertThat(createConsole("trino://localhost:8080?legacySendCredentialsOnAllRequests=true").clientOptions.getTrinoUri().isLegacySendCredentialsOnAllRequests()).isTrue();
+        assertThat(toTrinoUri(createConsole().clientOptions).isLegacySendCredentialsOnAllRequests()).isFalse();
+        assertThat(toTrinoUri(createConsole("trino://localhost:8080?legacySendCredentialsOnAllRequests=true").clientOptions).isLegacySendCredentialsOnAllRequests()).isTrue();
     }
 
     @Test
@@ -494,7 +672,7 @@ public class TestClientOptions
     {
         assertThatThrownBy(() -> {
             Console console = createConsole("--extra-credential", "test.token.foo=foo", "--extra-credential", "test.token.foo=bar");
-            console.clientOptions.toClientSession(console.clientOptions.getTrinoUri());
+            toClientSession(console.clientOptions);
         })
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Multiple entries with same key: test.token.foo=bar and test.token.foo=foo");
@@ -537,10 +715,27 @@ public class TestClientOptions
             case "agentMaxRows":
             case "agentMaxBytes":
             case "agentMaxCellWidth":
+            case "driverPaths":
+            case "driverClass":
+            case "connectionProperties":
                 return true;
         }
 
         return false;
+    }
+
+    private static ClientSession toClientSession(ClientOptions options)
+    {
+        return toTrinoUri(options)
+                .toClientSessionBuilder()
+                .build();
+    }
+
+    // interprets the driver URL and properties the same way the Trino JDBC driver does
+    private static TrinoUri toTrinoUri(ClientOptions options)
+    {
+        String url = TrinoConnectionFactory.toJdbcUrl(options, ImmutableMap.of());
+        return TrinoUri.create(url.substring("jdbc:".length()), TrinoConnectionFactory.toConnectionProperties(options, ImmutableMap.of()));
     }
 
     private static Console createConsole(String... args)
