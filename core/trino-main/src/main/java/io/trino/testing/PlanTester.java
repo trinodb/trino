@@ -246,6 +246,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -789,9 +790,27 @@ public class PlanTester
         return planFragmenter.createSubPlans(session, plan, forceSingleNode, NOOP);
     }
 
-    private List<Driver> createDrivers(Session session, Plan plan, OutputFactory outputFactory)
+    /**
+     * Plans the query into the pipelines of a single task, without creating its drivers, and
+     * passes them to the consumer.
+     */
+    public void inLocalExecutionPlan(Session session, @Language("SQL") String sql, Consumer<LocalExecutionPlan> consumer)
     {
-        SubPlan subplan = createSubPlans(session, plan, true);
+        inTransaction(session, transactionSession -> {
+            SubPlan subplan = createSubPlans(transactionSession, createPlan(transactionSession, sql), true);
+            LocalExecutionPlan localExecutionPlan = createTaskPlan(transactionSession, subplan, new NullOutputFactory()).localExecutionPlan();
+            try {
+                consumer.accept(localExecutionPlan);
+            }
+            finally {
+                localExecutionPlan.getDriverFactories().forEach(DriverFactory::noMoreDrivers);
+            }
+            return null;
+        });
+    }
+
+    private TaskPlan createTaskPlan(Session session, SubPlan subplan, OutputFactory outputFactory)
+    {
         if (!subplan.getChildren().isEmpty()) {
             throw new AssertionError("Expected sub-plan to have no children");
         }
@@ -844,6 +863,17 @@ public class PlanTester
                 subplan.getFragment().getOutputPartitioningScheme().getOutputLayout(),
                 subplan.getFragment().getPartitionedSources(),
                 outputFactory);
+        return new TaskPlan(taskContext, localExecutionPlan);
+    }
+
+    private record TaskPlan(TaskContext taskContext, LocalExecutionPlan localExecutionPlan) {}
+
+    private List<Driver> createDrivers(Session session, Plan plan, OutputFactory outputFactory)
+    {
+        SubPlan subplan = createSubPlans(session, plan, true);
+        TaskPlan taskPlan = createTaskPlan(session, subplan, outputFactory);
+        TaskContext taskContext = taskPlan.taskContext();
+        LocalExecutionPlan localExecutionPlan = taskPlan.localExecutionPlan();
 
         // generate splitAssignments
         List<SplitAssignment> splitAssignments = new ArrayList<>();

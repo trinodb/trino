@@ -13,11 +13,13 @@
  */
 package io.trino.operator.exchange;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.DriverContext;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
+import io.trino.operator.exchange.LocalExchange.HashCarry;
 import io.trino.spi.Page;
 import io.trino.sql.planner.plan.PlanNodeId;
 
@@ -40,6 +42,12 @@ public class LocalExchangeSourceOperator
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.localExchange = requireNonNull(localExchange, "localExchange is null");
+        }
+
+        @VisibleForTesting
+        public HashCarry getHashCarry()
+        {
+            return localExchange.getHashCarry();
         }
 
         @Override

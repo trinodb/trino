@@ -320,6 +320,7 @@ public class BenchmarkHashBuildAndJoinOperators
                 lookupSourceFactoryManager,
                 outputChannels,
                 buildContext.getHashChannels(),
+                OptionalInt.empty(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),

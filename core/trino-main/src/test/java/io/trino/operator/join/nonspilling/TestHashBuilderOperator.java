@@ -15,6 +15,8 @@ package io.trino.operator.join.nonspilling;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.operator.DriverContext;
 import io.trino.operator.NullSafeHashCompiler;
@@ -23,6 +25,8 @@ import io.trino.operator.PagesIndex;
 import io.trino.operator.TaskContext;
 import io.trino.operator.join.LookupSource;
 import io.trino.spi.Page;
+import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -46,11 +50,14 @@ import static io.airlift.slice.SizeOf.sizeOfBooleanArray;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
+import static io.trino.operator.InterpretedHashGenerator.createChannelsHashGenerator;
 import static io.trino.operator.join.nonspilling.HashBuilderOperator.State.CLOSED;
 import static io.trino.operator.join.nonspilling.HashBuilderOperator.State.CONSUMING_INPUT;
 import static io.trino.operator.join.nonspilling.HashBuilderOperator.State.LOOKUP_SOURCE_BUILT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -113,6 +120,7 @@ public class TestHashBuilderOperator
                 0,
                 ImmutableList.of(0),
                 ImmutableList.of(1),
+                OptionalInt.empty(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -211,6 +219,7 @@ public class TestHashBuilderOperator
                 0,
                 ImmutableList.of(0),
                 ImmutableList.of(1),
+                OptionalInt.empty(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -224,6 +233,7 @@ public class TestHashBuilderOperator
                         1,
                         ImmutableList.of(0),
                         ImmutableList.of(1),
+                        OptionalInt.empty(),
                         Optional.empty(),
                         OptionalInt.empty(),
                         ImmutableList.of(),
@@ -298,6 +308,7 @@ public class TestHashBuilderOperator
                 0,
                 ImmutableList.of(0),
                 ImmutableList.of(1),
+                OptionalInt.empty(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -318,6 +329,92 @@ public class TestHashBuilderOperator
         finally {
             operatorContext.destroy();
         }
+    }
+
+    @Test
+    public void testCarriedHashesFollowIndexPages()
+    {
+        BuildMemory carried = buildCompactedIndex(true);
+        BuildMemory recomputed = buildCompactedIndex(false);
+        // the index holds the carried hashes until the lookup source is built, which releases them
+        assertThat(carried.indexBytes()).isGreaterThan(recomputed.indexBytes());
+        assertThat(carried.lookupSourceBytes()).isEqualTo(recomputed.lookupSourceBytes());
+    }
+
+    /**
+     * Builds a lookup source from an empty page and pages the index compacts under memory
+     * pressure, checks that the lookup source finds every build row, and returns the memory held
+     * before and after the build.
+     */
+    private BuildMemory buildCompactedIndex(boolean carryHashes)
+    {
+        long memoryPoolSizeInBytes = DataSize.of(1, MEGABYTE).toBytes();
+        TaskContext taskContext = TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION)
+                .setMemoryPoolSize(DataSize.ofBytes(memoryPoolSizeInBytes))
+                .build();
+        DriverContext driverContext = taskContext
+                .addPipelineContext(0, false, false, false)
+                .addDriverContext();
+        OperatorContext operatorContext = driverContext
+                .addOperatorContext(0, new PlanNodeId("0"), HashBuilderOperator.class.getName());
+        OperatorContext anotherOperatorContext = driverContext
+                .addOperatorContext(1, new PlanNodeId("1"), "another operator");
+        List<Type> types = ImmutableList.of(VARCHAR);
+        PartitionedLookupSourceFactory lookupSourceFactory = new PartitionedLookupSourceFactory(types, types, types, 1, false, new NullSafeHashCompiler(new TypeOperators()));
+        Slice oversizedSlice = Slices.allocate(100000);
+        oversizedSlice.setByte(0, 'x');
+        List<Page> pages = ImmutableList.of(
+                new Page(new VariableWidthBlock(1, oversizedSlice, new int[] {0, 1}, Optional.empty())),
+                new Page(createStringsBlock()),
+                new Page(createStringsBlock("a", "b")));
+
+        try (HashBuilderOperator operator = new HashBuilderOperator(
+                operatorContext,
+                lookupSourceFactory,
+                0,
+                ImmutableList.of(0),
+                ImmutableList.of(0),
+                carryHashes ? OptionalInt.of(1) : OptionalInt.empty(),
+                Optional.empty(),
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                10_000,
+                new PagesIndex.TestingFactory(false),
+                defaultHashArraySizeSupplier(),
+                1)) {
+            // a full memory pool makes the index compact
+            anotherOperatorContext.localUserMemoryContext().setBytes(memoryPoolSizeInBytes);
+            for (Page page : pages) {
+                operator.addInput(carryHashes ? withCarriedHashes(page) : page);
+            }
+            long indexBytes = operatorContext.localUserMemoryContext().getBytes();
+            assertThat(indexBytes).isLessThan(oversizedSlice.length());
+            anotherOperatorContext.localUserMemoryContext().setBytes(0);
+
+            operator.finish();
+            assertThat(operator.getState()).isEqualTo(LOOKUP_SOURCE_BUILT);
+            Page probe = new Page(createStringsBlock("x", "a", "b", "c"));
+            try (LookupSource lookupSource = lookupSourceFactory.createLookupSource().resultNow()) {
+                assertThat(lookupSource.getJoinPosition(0, probe, probe)).isNotNegative();
+                assertThat(lookupSource.getJoinPosition(1, probe, probe)).isNotNegative();
+                assertThat(lookupSource.getJoinPosition(2, probe, probe)).isNotNegative();
+                assertThat(lookupSource.getJoinPosition(3, probe, probe)).isNegative();
+            }
+            return new BuildMemory(indexBytes, operatorContext.localUserMemoryContext().getBytes());
+        }
+        finally {
+            operatorContext.destroy();
+        }
+    }
+
+    private record BuildMemory(long indexBytes, long lookupSourceBytes) {}
+
+    private static Page withCarriedHashes(Page page)
+    {
+        // the hashes the local exchange computes to partition the build rows
+        long[] hashes = new long[page.getPositionCount()];
+        createChannelsHashGenerator(ImmutableList.of(VARCHAR), new int[] {0}, new NullSafeHashCompiler(new TypeOperators())).hash(page, 0, page.getPositionCount(), hashes);
+        return page.appendColumn(new LongArrayBlock(hashes.length, Optional.empty(), hashes));
     }
 
     private static Page somePage(List<Type> types)

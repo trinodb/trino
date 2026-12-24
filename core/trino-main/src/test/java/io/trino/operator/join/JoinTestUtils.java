@@ -14,7 +14,6 @@
 package io.trino.operator.join;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Iterators;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.RowPagesBuilder;
@@ -29,6 +28,7 @@ import io.trino.operator.SpillContext;
 import io.trino.operator.TaskContext;
 import io.trino.operator.ValuesOperator;
 import io.trino.operator.exchange.LocalExchange;
+import io.trino.operator.exchange.LocalExchange.HashCarry;
 import io.trino.operator.exchange.LocalExchangeSinkOperator;
 import io.trino.operator.exchange.LocalExchangeSourceOperator.LocalExchangeSourceOperatorFactory;
 import io.trino.operator.join.spilling.HashBuilderOperator;
@@ -136,6 +136,20 @@ public final class JoinTestUtils
             boolean spillEnabled,
             SingleStreamSpillerFactory singleStreamSpillerFactory)
     {
+        return setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, hashChannels, filterFunction, spillEnabled, singleStreamSpillerFactory, false);
+    }
+
+    public static BuildSideSetup setupBuildSide(
+            PartitionFunctionProvider partitionFunctionProvider,
+            boolean parallelBuild,
+            TaskContext taskContext,
+            RowPagesBuilder buildPages,
+            List<Integer> hashChannels,
+            Optional<InternalJoinFilterFunction> filterFunction,
+            boolean spillEnabled,
+            SingleStreamSpillerFactory singleStreamSpillerFactory,
+            boolean carryHashes)
+    {
         Optional<JoinFilterFunctionCompiler.JoinFilterFunctionFactory> filterFunctionFactory = filterFunction
                 .map(function -> (_, addresses, pages) -> new StandardJoinFilterFunction(function, addresses, pages));
 
@@ -152,6 +166,7 @@ public final class JoinTestUtils
                 OptionalInt.empty(),
                 hashChannels,
                 hashChannelTypes,
+                carryHashes ? HashCarry.JOIN_BUILD : HashCarry.NONE,
                 DataSize.of(32, DataSize.Unit.MEGABYTE),
                 newSimpleAggregatedMemoryContext(),
                 HASH_COMPILER,
@@ -193,6 +208,7 @@ public final class JoinTestUtils
                 lookupSourceFactoryManager,
                 rangeList(buildPages.getTypes().size()),
                 hashChannels,
+                carryHashes ? OptionalInt.of(types.size()) : OptionalInt.empty(),
                 filterFunctionFactory,
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -338,7 +354,10 @@ public final class JoinTestUtils
                     if (failSpill) {
                         return immediateFailedFuture(new TrinoException(GENERIC_INTERNAL_ERROR, "Spill failed"));
                     }
-                    Iterators.addAll(spills, pageIterator);
+                    pageIterator.forEachRemaining(page -> {
+                        checkArgument(page.getChannelCount() == types.size(), "Spilled page has %s channels, expected %s", page.getChannelCount(), types.size());
+                        spills.add(page);
+                    });
                     return immediateFuture(DataSize.ofBytes(0L));
                 }
 

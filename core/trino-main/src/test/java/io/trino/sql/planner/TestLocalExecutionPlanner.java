@@ -16,17 +16,29 @@ package io.trino.sql.planner;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
 import io.trino.execution.QueryInfo;
 import io.trino.memory.MemoryPool;
+import io.trino.operator.DriverFactory;
+import io.trino.operator.DynamicFilterSourceOperator.DynamicFilterSourceOperatorFactory;
+import io.trino.operator.OperatorFactory;
 import io.trino.operator.TaskContext;
+import io.trino.operator.exchange.LocalExchange.HashCarry;
+import io.trino.operator.exchange.LocalExchangeSourceOperator.LocalExchangeSourceOperatorFactory;
+import io.trino.operator.join.nonspilling.HashBuilderOperator.HashBuilderOperatorFactory;
+import io.trino.plugin.tpch.TpchConnectorFactory;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
+import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.testing.NullOutputOperator.NullOutputFactory;
+import io.trino.testing.PlanTester;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -35,20 +47,33 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
+import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.SPILL_ENABLED;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
+import static io.trino.SystemSessionProperties.TASK_LOCAL_EXCHANGE_HASH_CARRY_ENABLED;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.SchedulingOrderVisitor.scheduleOrder;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
@@ -64,6 +89,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestLocalExecutionPlanner
 {
     private QueryRunner runner;
+    private PlanTester planTester;
 
     @BeforeAll
     public void setUp()
@@ -74,13 +100,24 @@ public class TestLocalExecutionPlanner
         runner.createCatalog("tpch_small_pages", "tpch", ImmutableMap.of(
                 "tpch.splits-per-node", "1",
                 "tpch.max-rows-per-page", "100"));
+
+        planTester = PlanTester.create(testSessionBuilder()
+                .setCatalog("tpch")
+                .setSchema("tiny")
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(TASK_LOCAL_EXCHANGE_HASH_CARRY_ENABLED, "true")
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .setSystemProperty(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
+                .build());
+        planTester.createCatalog("tpch", new TpchConnectorFactory(1), ImmutableMap.of());
     }
 
     @AfterAll
     public void cleanup()
     {
-        closeAllRuntimeException(runner);
+        closeAllRuntimeException(runner, planTester);
         runner = null;
+        planTester = null;
     }
 
     @ParameterizedTest
@@ -117,6 +154,92 @@ public class TestLocalExecutionPlanner
             assertThat(providers.get()).isEqualTo(2);
             assertThat(memoryPool.getReservedBytes()).isZero();
         }
+    }
+
+    @Test
+    public void testLocalExchangeHashCarry()
+    {
+        // a hash table keyed exactly on the partition keys reuses the hashes the local exchange computed
+        String join = "SELECT count(*) FROM lineitem l JOIN partsupp ps ON l.partkey = ps.partkey AND l.suppkey = ps.suppkey";
+        assertHashCarry(join, ImmutableMap.of(), HashCarry.JOIN_BUILD, DynamicFilterSourceOperatorFactory.class, HashBuilderOperatorFactory.class);
+        // a join spills only over a hash partitioned probe
+        assertHashCarry(
+                "SELECT count(*) FROM (SELECT partkey, suppkey FROM lineitem GROUP BY partkey, suppkey) l JOIN partsupp ps ON l.partkey = ps.partkey AND l.suppkey = ps.suppkey",
+                ImmutableMap.of(SPILL_ENABLED, "true", JOIN_REORDERING_STRATEGY, "NONE"),
+                HashCarry.JOIN_BUILD,
+                DynamicFilterSourceOperatorFactory.class,
+                io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory.class);
+        assertHashCarry(join, ImmutableMap.of(TASK_LOCAL_EXCHANGE_HASH_CARRY_ENABLED, "false"), HashCarry.NONE, DynamicFilterSourceOperatorFactory.class, HashBuilderOperatorFactory.class);
+        // the single bigint hash table does not use this hash function
+        assertHashCarry("SELECT count(*) FROM orders o JOIN customer c ON o.custkey = c.custkey", ImmutableMap.of(), HashCarry.NONE, DynamicFilterSourceOperatorFactory.class, HashBuilderOperatorFactory.class);
+
+        // the optimizer partitions a join build on exactly its keys, so a plan builder makes the other exchanges
+        Session session = planTester.getDefaultSession();
+        PlanBuilder builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        Symbol probeA = builder.symbol("probe_a", VARCHAR);
+        Symbol probeB = builder.symbol("probe_b", VARCHAR);
+        Symbol buildA = builder.symbol("build_a", VARCHAR);
+        Symbol buildB = builder.symbol("build_b", VARCHAR);
+        Map<List<Symbol>, HashCarry> partitionings = ImmutableMap.of(
+                ImmutableList.of(buildA, buildB), HashCarry.JOIN_BUILD,
+                ImmutableList.of(buildB, buildA), HashCarry.NONE,
+                ImmutableList.of(buildA), HashCarry.NONE);
+        LocalExecutionPlanner planner = createTestingPlanner();
+        try (ScheduledExecutorService executor = newSingleThreadScheduledExecutor()) {
+            partitionings.forEach((partitioning, hashCarry) -> {
+                JoinNode node = builder.join(
+                        INNER,
+                        PARTITIONED,
+                        builder.values(probeA, probeB),
+                        builder.exchange(exchange -> exchange
+                                .scope(LOCAL)
+                                .type(REPARTITION)
+                                .fixedHashDistributionPartitioningScheme(ImmutableList.of(buildA, buildB), partitioning)
+                                .addSource(builder.values(buildA, buildB))
+                                .addInputsSet(buildA, buildB)),
+                        new JoinNode.EquiJoinClause(probeA, buildA),
+                        new JoinNode.EquiJoinClause(probeB, buildB));
+                LocalExecutionPlan plan = planner.plan(createTaskContext(executor, executor, session), node, node.getOutputSymbols(), scheduleOrder(node), new NullOutputFactory());
+                try {
+                    assertHashCarry(plan, hashCarry, HashBuilderOperatorFactory.class);
+                }
+                finally {
+                    plan.getDriverFactories().forEach(DriverFactory::noMoreDrivers);
+                }
+            });
+        }
+    }
+
+    private void assertHashCarry(@Language("SQL") String sql, Map<String, String> sessionProperties, HashCarry hashCarry, Class<?>... consumerOperators)
+    {
+        Session.SessionBuilder session = Session.builder(planTester.getDefaultSession());
+        sessionProperties.forEach(session::setSystemProperty);
+        planTester.inLocalExecutionPlan(session.build(), sql, plan -> assertHashCarry(plan, hashCarry, consumerOperators));
+    }
+
+    /**
+     * Asserts the consumer, the last of the operators, reads the local exchange directly, and
+     * that both the exchange and the consumer carry the hashes as expected.
+     */
+    private static void assertHashCarry(LocalExecutionPlan plan, HashCarry hashCarry, Class<?>... consumerOperators)
+    {
+        Class<?> consumerClass = consumerOperators[consumerOperators.length - 1];
+        List<OperatorFactory> pipeline = plan.getDriverFactories().stream()
+                .map(DriverFactory::getOperatorFactories)
+                .filter(operatorFactories -> operatorFactories.getFirst() instanceof LocalExchangeSourceOperatorFactory)
+                .filter(operatorFactories -> operatorFactories.stream().anyMatch(consumerClass::isInstance))
+                .collect(onlyElement());
+        assertThat(pipeline.subList(1, consumerOperators.length + 1).stream().map(Object::getClass).toList())
+                .isEqualTo(List.of(consumerOperators));
+        assertThat(((LocalExchangeSourceOperatorFactory) pipeline.getFirst()).getHashCarry()).isEqualTo(hashCarry);
+
+        OperatorFactory consumer = pipeline.get(consumerOperators.length);
+        boolean carriesHashes = switch (consumer) {
+            case HashBuilderOperatorFactory builder -> builder.getCarriedHashChannel().isPresent();
+            case io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory builder -> builder.getCarriedHashChannel().isPresent();
+            default -> throw new IllegalArgumentException("Unexpected consumer: " + consumer);
+        };
+        assertThat(carriesHashes).isEqualTo(hashCarry != HashCarry.NONE);
     }
 
     @Test

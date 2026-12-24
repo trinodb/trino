@@ -61,6 +61,7 @@ public class TaskManagerConfig
     private DataSize maxPartialAggregationMemoryUsage = DataSize.of(16, Unit.MEGABYTE);
     private DataSize maxPartialTopNMemory = DataSize.of(16, Unit.MEGABYTE);
     private DataSize maxLocalExchangeBufferSize = DataSize.of(128, Unit.MEGABYTE);
+    private boolean localExchangeHashCarryEnabled;
     private DataSize maxIndexMemoryUsage = DataSize.of(64, Unit.MEGABYTE);
     private boolean shareIndexLoading;
     private int maxWorkerThreads = Runtime.getRuntime().availableProcessors() * 2;
@@ -233,6 +234,19 @@ public class TaskManagerConfig
     public TaskManagerConfig setMaxLocalExchangeBufferSize(DataSize size)
     {
         this.maxLocalExchangeBufferSize = size;
+        return this;
+    }
+
+    public boolean isLocalExchangeHashCarryEnabled()
+    {
+        return localExchangeHashCarryEnabled;
+    }
+
+    @Config("task.local-exchange-hash-carry.enabled")
+    @ConfigDescription("Reuse key hashes computed by a hash-partitioned local exchange in downstream join builds and aggregations")
+    public TaskManagerConfig setLocalExchangeHashCarryEnabled(boolean localExchangeHashCarryEnabled)
+    {
+        this.localExchangeHashCarryEnabled = localExchangeHashCarryEnabled;
         return this;
     }
 

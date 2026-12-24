@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -49,6 +50,7 @@ import io.trino.operator.join.spilling.PartitionedConsumption;
 import io.trino.operator.join.spilling.PartitionedLookupSourceFactory;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.metrics.Metrics;
@@ -85,8 +87,10 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
+import static io.trino.operator.InterpretedHashGenerator.createChannelsHashGenerator;
 import static io.trino.operator.JoinOperatorType.fullOuterJoin;
 import static io.trino.operator.JoinOperatorType.innerJoin;
 import static io.trino.operator.JoinOperatorType.lookupOuterJoin;
@@ -155,8 +159,10 @@ public class TestHashJoinOperator
     @Test
     public void testInnerJoin()
     {
-        testInnerJoin(true);
-        testInnerJoin(false);
+        testInnerJoin(true, false);
+        testInnerJoin(false, false);
+        testInnerJoin(true, true);
+        testInnerJoin(false, true);
     }
 
     @Test
@@ -175,14 +181,14 @@ public class TestHashJoinOperator
                 .hasCauseInstanceOf(IllegalArgumentException.class);
     }
 
-    private void testInnerJoin(boolean parallelBuild)
+    private void testInnerJoin(boolean parallelBuild, boolean carryHashes)
     {
         TaskContext taskContext = createTaskContext();
 
         // build factory
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT, BIGINT))
                 .addSequencePage(10, 20, 30, 40);
-        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty(), false, SINGLE_STREAM_SPILLER_FACTORY, carryHashes);
         JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
 
         // probe factory
@@ -343,6 +349,11 @@ public class TestHashJoinOperator
 
         innerJoinWithSpill(concat(asList(WhenSpill.DURING_BUILD, WhenSpill.AFTER_BUILD), nCopies(PARTITION_COUNT - 2, WhenSpill.NEVER)), SINGLE_STREAM_SPILLER_FACTORY, PARTITIONING_SPILLER_FACTORY);
         innerJoinWithSpill(concat(asList(WhenSpill.DURING_BUILD, WhenSpill.DURING_USAGE), nCopies(PARTITION_COUNT - 2, WhenSpill.NEVER)), SINGLE_STREAM_SPILLER_FACTORY, PARTITIONING_SPILLER_FACTORY);
+
+        // a build carrying the hashes the local exchange computed drops them when it spills, and hashes again on unspill
+        innerJoinWithSpill(nCopies(PARTITION_COUNT, WhenSpill.DURING_BUILD), SINGLE_STREAM_SPILLER_FACTORY, PARTITIONING_SPILLER_FACTORY, true);
+        innerJoinWithSpill(nCopies(PARTITION_COUNT, WhenSpill.AFTER_BUILD), SINGLE_STREAM_SPILLER_FACTORY, PARTITIONING_SPILLER_FACTORY, true);
+        innerJoinWithSpill(concat(List.of(WhenSpill.DURING_BUILD), nCopies(PARTITION_COUNT - 1, WhenSpill.NEVER)), SINGLE_STREAM_SPILLER_FACTORY, PARTITIONING_SPILLER_FACTORY, true);
     }
 
     @Test
@@ -396,6 +407,12 @@ public class TestHashJoinOperator
     private void innerJoinWithSpill(List<WhenSpill> whenSpill, SingleStreamSpillerFactory buildSpillerFactory, PartitioningSpillerFactory joinSpillerFactory)
             throws Exception
     {
+        innerJoinWithSpill(whenSpill, buildSpillerFactory, joinSpillerFactory, false);
+    }
+
+    private void innerJoinWithSpill(List<WhenSpill> whenSpill, SingleStreamSpillerFactory buildSpillerFactory, PartitioningSpillerFactory joinSpillerFactory, boolean carryHashes)
+            throws Exception
+    {
         TaskStateMachine taskStateMachine = new TaskStateMachine(new TaskId(new StageId("query", 0), 0, 0), notificationExecutor);
         TaskContext taskContext = TestingTaskContext.createTaskContext(notificationExecutor, scheduledExecutor, TEST_SESSION, taskStateMachine);
 
@@ -417,7 +434,7 @@ public class TestHashJoinOperator
                 .addSequencePage(4, 30, 300)
                 .addSequencePage(4, 40, 400);
 
-        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, true, taskContext, buildPages, Ints.asList(0), Optional.of(filterFunction), true, buildSpillerFactory);
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, true, taskContext, buildPages, Ints.asList(0), Optional.of(filterFunction), true, buildSpillerFactory, carryHashes);
         JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager = buildSideSetup.getLookupSourceFactoryManager();
 
         // probe factory
@@ -1249,6 +1266,7 @@ public class TestHashJoinOperator
                 0,
                 ImmutableList.of(0),
                 ImmutableList.of(1),
+                OptionalInt.empty(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -1325,6 +1343,7 @@ public class TestHashJoinOperator
                 0,
                 ImmutableList.of(0),
                 ImmutableList.of(0),
+                OptionalInt.empty(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -1396,6 +1415,7 @@ public class TestHashJoinOperator
                 0,
                 ImmutableList.of(0),
                 ImmutableList.of(0),
+                OptionalInt.empty(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -1428,6 +1448,95 @@ public class TestHashJoinOperator
         finally {
             operatorContext.destroy();
         }
+    }
+
+    @Test
+    public void testCarriedHashesFollowIndexPages()
+    {
+        BuildMemory carried = buildCompactedIndex(true);
+        BuildMemory recomputed = buildCompactedIndex(false);
+        // the carried hashes are revocable with the index, and released once the lookup source is built
+        assertThat(carried.indexBytes()).isGreaterThan(recomputed.indexBytes());
+        assertThat(carried.lookupSourceBytes()).isEqualTo(recomputed.lookupSourceBytes());
+    }
+
+    /**
+     * Builds a lookup source from an empty page and pages the index compacts on revoke, checks
+     * that the lookup source finds every build row, and returns the memory held before and after
+     * the build.
+     */
+    private BuildMemory buildCompactedIndex(boolean carryHashes)
+    {
+        DriverTestContext contexts = createDriverTestContext();
+        OperatorContext operatorContext = contexts.operatorContext;
+        ImmutableList<Type> types = ImmutableList.of(VARCHAR);
+        PartitionedLookupSourceFactory lookupSourceFactory = new PartitionedLookupSourceFactory(types, types, types, 1, false, HASH_COMPILER);
+        Slice oversizedSlice = Slices.allocate(100000);
+        oversizedSlice.setByte(0, 'x');
+        List<Page> pages = ImmutableList.of(
+                new Page(new VariableWidthBlock(1, oversizedSlice, new int[] {0, 1}, Optional.empty())),
+                new Page(createStringsBlock()),
+                new Page(createStringsBlock("a", "b")));
+        if (carryHashes) {
+            pages = pages.stream()
+                    .map(TestHashJoinOperator::withCarriedHashes)
+                    .collect(toImmutableList());
+        }
+
+        try (HashBuilderOperator operator = new HashBuilderOperator(
+                operatorContext,
+                lookupSourceFactory,
+                0,
+                ImmutableList.of(0),
+                ImmutableList.of(0),
+                carryHashes ? OptionalInt.of(1) : OptionalInt.empty(),
+                Optional.empty(),
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                10_000,
+                new PagesIndex.TestingFactory(false),
+                true,
+                SINGLE_STREAM_SPILLER_FACTORY,
+                defaultHashArraySizeSupplier(),
+                1)) {
+            operator.addInput(pages.get(0));
+            operator.addInput(pages.get(1));
+            // a revoke compacts the index instead of spilling it
+            getFutureValue(operator.startMemoryRevoke());
+            operator.finishMemoryRevoke();
+            assertThat(operator.getState()).isEqualTo(HashBuilderOperator.State.CONSUMING_INPUT);
+            operator.addInput(pages.get(2));
+            long indexBytes = operatorContext.localRevocableMemoryContext().getBytes();
+            assertThat(indexBytes).isLessThan(oversizedSlice.length());
+
+            operator.finish();
+            assertThat(operator.getState()).isEqualTo(HashBuilderOperator.State.LOOKUP_SOURCE_BUILT);
+            Page probe = new Page(createStringsBlock("x", "a", "b", "c"));
+            try (LookupSourceProvider lookupSourceProvider = getFutureValue(lookupSourceFactory.createLookupSourceProvider())) {
+                lookupSourceProvider.withLease(lease -> {
+                    LookupSource lookupSource = lease.getLookupSource();
+                    assertThat(lookupSource.getJoinPosition(0, probe, probe)).isNotNegative();
+                    assertThat(lookupSource.getJoinPosition(1, probe, probe)).isNotNegative();
+                    assertThat(lookupSource.getJoinPosition(2, probe, probe)).isNotNegative();
+                    assertThat(lookupSource.getJoinPosition(3, probe, probe)).isNegative();
+                    return null;
+                });
+            }
+            return new BuildMemory(indexBytes, operatorContext.localRevocableMemoryContext().getBytes());
+        }
+        finally {
+            operatorContext.destroy();
+        }
+    }
+
+    private record BuildMemory(long indexBytes, long lookupSourceBytes) {}
+
+    private static Page withCarriedHashes(Page page)
+    {
+        // the hashes the local exchange computes to partition the build rows
+        long[] hashes = new long[page.getPositionCount()];
+        createChannelsHashGenerator(ImmutableList.of(VARCHAR), new int[] {0}, HASH_COMPILER).hash(page, 0, page.getPositionCount(), hashes);
+        return page.appendColumn(new LongArrayBlock(hashes.length, Optional.empty(), hashes));
     }
 
     @Test

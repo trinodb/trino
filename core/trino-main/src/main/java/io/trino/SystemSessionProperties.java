@@ -75,6 +75,7 @@ public final class SystemSessionProperties
     public static final String TASK_MAX_WRITER_COUNT = "task_max_writer_count";
     public static final String TASK_CONCURRENCY = "task_concurrency";
     public static final String TASK_SHARE_INDEX_LOADING = "task_share_index_loading";
+    public static final String TASK_LOCAL_EXCHANGE_HASH_CARRY_ENABLED = "task_local_exchange_hash_carry_enabled";
     public static final String QUERY_MAX_MEMORY = "query_max_memory";
     public static final String QUERY_MAX_TOTAL_MEMORY = "query_max_total_memory";
     public static final String QUERY_MAX_EXECUTION_TIME = "query_max_execution_time";
@@ -387,6 +388,11 @@ public final class SystemSessionProperties
                         "Share index join lookups and caching within a task",
                         taskManagerConfig.isShareIndexLoading(),
                         false),
+                booleanProperty(
+                        TASK_LOCAL_EXCHANGE_HASH_CARRY_ENABLED,
+                        "Reuse key hashes computed by a hash-partitioned local exchange in downstream join builds and aggregations",
+                        taskManagerConfig.isLocalExchangeHashCarryEnabled(),
+                        true),
                 durationProperty(
                         QUERY_MAX_RUN_TIME,
                         "Maximum run time of a query (includes the queueing time)",
@@ -1330,6 +1336,11 @@ public final class SystemSessionProperties
     public static boolean isShareIndexLoading(Session session)
     {
         return session.getSystemProperty(TASK_SHARE_INDEX_LOADING, Boolean.class);
+    }
+
+    public static boolean isLocalExchangeHashCarryEnabled(Session session)
+    {
+        return session.getSystemProperty(TASK_LOCAL_EXCHANGE_HASH_CARRY_ENABLED, Boolean.class);
     }
 
     public static boolean isDictionaryAggregationEnabled(Session session)

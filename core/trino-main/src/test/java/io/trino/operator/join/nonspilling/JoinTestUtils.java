@@ -25,6 +25,7 @@ import io.trino.operator.PipelineContext;
 import io.trino.operator.TaskContext;
 import io.trino.operator.ValuesOperator;
 import io.trino.operator.exchange.LocalExchange;
+import io.trino.operator.exchange.LocalExchange.HashCarry;
 import io.trino.operator.exchange.LocalExchangeSinkOperator;
 import io.trino.operator.exchange.LocalExchangeSourceOperator.LocalExchangeSourceOperatorFactory;
 import io.trino.operator.join.InternalJoinFilterFunction;
@@ -132,6 +133,19 @@ public final class JoinTestUtils
             Optional<InternalJoinFilterFunction> filterFunction,
             boolean enableSingleChannelBigintLookupSource)
     {
+        return setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, hashChannels, filterFunction, enableSingleChannelBigintLookupSource, false);
+    }
+
+    public static BuildSideSetup setupBuildSide(
+            PartitionFunctionProvider partitionFunctionProvider,
+            boolean parallelBuild,
+            TaskContext taskContext,
+            RowPagesBuilder buildPages,
+            List<Integer> hashChannels,
+            Optional<InternalJoinFilterFunction> filterFunction,
+            boolean enableSingleChannelBigintLookupSource,
+            boolean carryHashes)
+    {
         Optional<JoinFilterFunctionCompiler.JoinFilterFunctionFactory> filterFunctionFactory = filterFunction
                 .map(function -> (_, addresses, pages) -> new StandardJoinFilterFunction(function, addresses, pages));
 
@@ -148,6 +162,7 @@ public final class JoinTestUtils
                 OptionalInt.empty(),
                 hashChannels,
                 hashChannelTypes,
+                carryHashes ? HashCarry.JOIN_BUILD : HashCarry.NONE,
                 DataSize.of(32, DataSize.Unit.MEGABYTE),
                 newSimpleAggregatedMemoryContext(),
                 HASH_COMPILER,
@@ -194,6 +209,7 @@ public final class JoinTestUtils
                 lookupSourceFactoryManager,
                 rangeList(buildPages.getTypes().size()),
                 hashChannels,
+                carryHashes ? OptionalInt.of(types.size()) : OptionalInt.empty(),
                 filterFunctionFactory,
                 OptionalInt.empty(),
                 ImmutableList.of(),

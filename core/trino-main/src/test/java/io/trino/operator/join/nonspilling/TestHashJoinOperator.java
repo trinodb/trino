@@ -117,18 +117,20 @@ public class TestHashJoinOperator
     @Test
     public void testInnerJoin()
     {
-        testInnerJoin(false);
-        testInnerJoin(true);
+        testInnerJoin(false, false);
+        testInnerJoin(true, false);
+        testInnerJoin(false, true);
+        testInnerJoin(true, true);
     }
 
-    private void testInnerJoin(boolean parallelBuild)
+    private void testInnerJoin(boolean parallelBuild, boolean carryHashes)
     {
         TaskContext taskContext = createTaskContext();
 
         // build factory
         RowPagesBuilder buildPages = rowPagesBuilder(ImmutableList.of(VARCHAR, BIGINT, BIGINT))
                 .addSequencePage(10, 20, 30, 40);
-        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty());
+        BuildSideSetup buildSideSetup = setupBuildSide(partitionFunctionProvider, parallelBuild, taskContext, buildPages, Ints.asList(0), Optional.empty(), true, carryHashes);
         JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = buildSideSetup.getLookupSourceFactoryManager();
 
         // probe factory

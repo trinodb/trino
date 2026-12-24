@@ -71,7 +71,8 @@ public class JoinHashSupplier
             HashArraySizeSupplier hashArraySizeSupplier,
             OptionalInt singleBigintJoinChannel,
             List<Integer> joinChannels,
-            InterpretedHashGenerator hashGenerator)
+            InterpretedHashGenerator hashGenerator,
+            Optional<List<Block>> carriedHashes)
     {
         hashArraySizeSupplier = handleSizeLimit(hashArraySizeSupplier);
         this.session = requireNonNull(session, "session is null");
@@ -98,7 +99,7 @@ public class JoinHashSupplier
 
         this.pagesHash = switch (getPagesHashType(addresses, singleBigintJoinChannel)) {
             case BIGINT -> new BigintPagesHash(addresses, pagesHashStrategy, positionLinksFactoryBuilder, hashArraySizeSupplier, pages, singleBigintJoinChannel.orElseThrow());
-            case DEFAULT -> new DefaultPagesHash(addresses, pagesHashStrategy, channels, positionCounts, joinChannels, hashGenerator, positionLinksFactoryBuilder, hashArraySizeSupplier);
+            case DEFAULT -> new DefaultPagesHash(addresses, pagesHashStrategy, channels, positionCounts, joinChannels, hashGenerator, carriedHashes, positionLinksFactoryBuilder, hashArraySizeSupplier);
         };
         this.positionLinks = positionLinksFactoryBuilder.isEmpty() ? Optional.empty() : Optional.of(positionLinksFactoryBuilder.build());
     }

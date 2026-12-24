@@ -19,6 +19,7 @@ import io.trino.operator.PagesHashStrategy;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.LongArrayBlock;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
@@ -27,6 +28,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
@@ -65,6 +67,7 @@ public final class DefaultPagesHash
             IntArrayList positionCounts,
             List<Integer> joinChannels,
             InterpretedHashGenerator hashGenerator,
+            Optional<List<Block>> carriedHashes,
             PositionLinks.FactoryBuilder positionLinks,
             HashArraySizeSupplier hashArraySizeSupplier)
     {
@@ -84,6 +87,8 @@ public final class DefaultPagesHash
         positionToHashes = new byte[positionCount];
 
         int pageCount = positionCounts.size();
+        List<Block> carriedHashBlocks = requireNonNull(carriedHashes, "carriedHashes is null").orElse(null);
+        checkArgument(carriedHashBlocks == null || carriedHashBlocks.size() == pageCount, "Expected carried hashes for %s pages", pageCount);
         int maxPagePositions = 0;
         for (int pageIndex = 0; pageIndex < pageCount; pageIndex++) {
             maxPagePositions = Math.max(maxPagePositions, positionCounts.getInt(pageIndex));
@@ -107,13 +112,22 @@ public final class DefaultPagesHash
             Optional<int[]> nonNullPositions = NullablePositions.getNonNullPositions(
                     nullableBlocks, nullableCount, pagePositions);
 
+            if (carriedHashBlocks != null) {
+                // the local exchange computed the same hashes for these rows
+                LongArrayBlock hashBlock = (LongArrayBlock) carriedHashBlocks.get(pageIndex);
+                System.arraycopy(hashBlock.getRawValues(), hashBlock.getRawValuesOffset(), pageHashes, 0, pagePositions);
+            }
             if (nonNullPositions.isEmpty()) {
-                hashGenerator.hashBlocksBatched(joinBlocks, pageHashes, 0, pagePositions);
+                if (carriedHashBlocks == null) {
+                    hashGenerator.hashBlocksBatched(joinBlocks, pageHashes, 0, pagePositions);
+                }
                 indexRange(positionLinks, offset, pagePositions, pageHashes);
             }
             else {
                 int[] positions = nonNullPositions.get();
-                hashGenerator.hashNonNulls(joinBlocks, positions, pageHashes);
+                if (carriedHashBlocks == null) {
+                    hashGenerator.hashNonNulls(joinBlocks, positions, pageHashes);
+                }
                 indexPositions(positionLinks, offset, positions, pageHashes);
             }
             offset += pagePositions;

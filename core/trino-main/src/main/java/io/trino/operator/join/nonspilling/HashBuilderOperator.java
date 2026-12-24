@@ -24,6 +24,7 @@ import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.join.CarriedHashes;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.LookupSourceSupplier;
@@ -60,6 +61,7 @@ public class HashBuilderOperator
         private final JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager;
         private final List<Integer> outputChannels;
         private final List<Integer> hashChannels;
+        private final OptionalInt carriedHashChannel;
         private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
         private final OptionalInt sortChannel;
         private final List<JoinFilterFunctionFactory> searchFunctionFactories;
@@ -78,6 +80,7 @@ public class HashBuilderOperator
                 JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
                 List<Integer> outputChannels,
                 List<Integer> hashChannels,
+                OptionalInt carriedHashChannel,
                 Optional<JoinFilterFunctionFactory> filterFunctionFactory,
                 OptionalInt sortChannel,
                 List<JoinFilterFunctionFactory> searchFunctionFactories,
@@ -94,6 +97,7 @@ public class HashBuilderOperator
 
             this.outputChannels = ImmutableList.copyOf(requireNonNull(outputChannels, "outputChannels is null"));
             this.hashChannels = ImmutableList.copyOf(requireNonNull(hashChannels, "hashChannels is null"));
+            this.carriedHashChannel = requireNonNull(carriedHashChannel, "carriedHashChannel is null");
             this.filterFunctionFactory = requireNonNull(filterFunctionFactory, "filterFunctionFactory is null");
             this.sortChannel = sortChannel;
             this.searchFunctionFactories = ImmutableList.copyOf(searchFunctionFactories);
@@ -101,6 +105,12 @@ public class HashBuilderOperator
             this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
 
             this.expectedPositions = expectedPositions;
+        }
+
+        @VisibleForTesting
+        public OptionalInt getCarriedHashChannel()
+        {
+            return carriedHashChannel;
         }
 
         @Override
@@ -117,6 +127,7 @@ public class HashBuilderOperator
                     partitionIndex++,
                     outputChannels,
                     hashChannels,
+                    carriedHashChannel,
                     filterFunctionFactory,
                     sortChannel,
                     searchFunctionFactories,
@@ -167,6 +178,7 @@ public class HashBuilderOperator
 
     private final List<Integer> outputChannels;
     private final List<Integer> hashChannels;
+    private final CarriedHashes carriedHashes;
     private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
     private final OptionalInt sortChannel;
     private final List<JoinFilterFunctionFactory> searchFunctionFactories;
@@ -187,6 +199,7 @@ public class HashBuilderOperator
             int partitionIndex,
             List<Integer> outputChannels,
             List<Integer> hashChannels,
+            OptionalInt carriedHashChannel,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             OptionalInt sortChannel,
             List<JoinFilterFunctionFactory> searchFunctionFactories,
@@ -194,7 +207,7 @@ public class HashBuilderOperator
             PagesIndex.Factory pagesIndexFactory,
             HashArraySizeSupplier hashArraySizeSupplier)
     {
-        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, DEFAULT_GRANULARITY);
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, carriedHashChannel, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, DEFAULT_GRANULARITY);
     }
 
     @VisibleForTesting
@@ -204,6 +217,7 @@ public class HashBuilderOperator
             int partitionIndex,
             List<Integer> outputChannels,
             List<Integer> hashChannels,
+            OptionalInt carriedHashChannel,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             OptionalInt sortChannel,
             List<JoinFilterFunctionFactory> searchFunctionFactories,
@@ -227,6 +241,8 @@ public class HashBuilderOperator
 
         this.outputChannels = outputChannels;
         this.hashChannels = hashChannels;
+        carriedHashChannel.ifPresent(channel -> checkArgument(channel == lookupSourceFactory.getTypes().size(), "carried hash channel must follow the build channels"));
+        this.carriedHashes = CarriedHashes.create(carriedHashChannel);
 
         this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
     }
@@ -284,11 +300,12 @@ public class HashBuilderOperator
             index = pagesIndexFactory.newPagesIndex(lookupSourceFactory.getTypes(), expectedPositions);
         }
 
+        page = carriedHashes.addIndexPage(page);
         index.addPage(page);
 
-        if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes())) {
+        if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes() + carriedHashes.getRetainedSizeInBytes())) {
             index.compact();
-            localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+            localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes() + carriedHashes.getRetainedSizeInBytes());
         }
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
     }
@@ -344,7 +361,7 @@ public class HashBuilderOperator
         ListenableFuture<Void> reserved = localUserMemoryContext.setBytes(index.getEstimatedMemoryRequiredToCreateLookupSource(
                 hashArraySizeSupplier,
                 sortChannel,
-                hashChannels) + outerPositionTrackerSizeInBytes);
+                hashChannels) + carriedHashes.getRetainedSizeInBytes() + outerPositionTrackerSizeInBytes);
         if (!reserved.isDone() || !operatorContext.isWaitingForMemory().isDone()) {
             // Yield when not enough memory is available to proceed, finish is expected to be called again when some memory is freed
             return;
@@ -371,7 +388,7 @@ public class HashBuilderOperator
     private LookupSourceSupplier buildLookupSource()
     {
         checkState(index != null, "index is null");
-        LookupSourceSupplier partition = index.createLookupSourceSupplier(operatorContext.getSession(), hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.of(outputChannels), hashArraySizeSupplier);
+        LookupSourceSupplier partition = index.createLookupSourceSupplier(operatorContext.getSession(), hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.of(outputChannels), hashArraySizeSupplier, carriedHashes.take());
         checkState(lookupSourceSupplier == null, "lookupSourceSupplier is already set");
         this.lookupSourceSupplier = partition;
         return partition;
@@ -399,6 +416,7 @@ public class HashBuilderOperator
 
         lookupSourceSupplier = null;
         index = null;
+        carriedHashes.drop();
         localUserMemoryContext.setBytes(0);
         state = State.CLOSED;
     }

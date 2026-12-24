@@ -153,7 +153,8 @@ public class TestPagesIndex
                         sortChannel,
                         ImmutableList.of(filterFunctionFactory),
                         Optional.of(ImmutableList.of(0, 1)),
-                        defaultHashArraySizeSupplier()).get();
+                        defaultHashArraySizeSupplier(),
+                        Optional.empty()).get();
                 long actualLookupSourceSize = lookupSource.getInMemorySizeInBytes();
                 assertThat(estimatedLookupSourceSize).isGreaterThanOrEqualTo(actualLookupSourceSize);
                 assertThat(estimatedLookupSourceSize).isCloseTo(actualLookupSourceSize, withPercentage(1));

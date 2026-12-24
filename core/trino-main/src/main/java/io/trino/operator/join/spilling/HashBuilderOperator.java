@@ -31,6 +31,7 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.SpillMetrics;
+import io.trino.operator.join.CarriedHashes;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.LookupSourceSupplier;
 import io.trino.spi.Page;
@@ -78,6 +79,7 @@ public class HashBuilderOperator
         private final JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager;
         private final List<Integer> outputChannels;
         private final List<Integer> hashChannels;
+        private final OptionalInt carriedHashChannel;
         private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
         private final OptionalInt sortChannel;
         private final List<JoinFilterFunctionFactory> searchFunctionFactories;
@@ -98,6 +100,7 @@ public class HashBuilderOperator
                 JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
                 List<Integer> outputChannels,
                 List<Integer> hashChannels,
+                OptionalInt carriedHashChannel,
                 Optional<JoinFilterFunctionFactory> filterFunctionFactory,
                 OptionalInt sortChannel,
                 List<JoinFilterFunctionFactory> searchFunctionFactories,
@@ -116,6 +119,7 @@ public class HashBuilderOperator
 
             this.outputChannels = ImmutableList.copyOf(requireNonNull(outputChannels, "outputChannels is null"));
             this.hashChannels = ImmutableList.copyOf(requireNonNull(hashChannels, "hashChannels is null"));
+            this.carriedHashChannel = requireNonNull(carriedHashChannel, "carriedHashChannel is null");
             this.filterFunctionFactory = requireNonNull(filterFunctionFactory, "filterFunctionFactory is null");
             this.sortChannel = sortChannel;
             this.searchFunctionFactories = ImmutableList.copyOf(searchFunctionFactories);
@@ -125,6 +129,12 @@ public class HashBuilderOperator
             this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
 
             this.expectedPositions = expectedPositions;
+        }
+
+        @VisibleForTesting
+        public OptionalInt getCarriedHashChannel()
+        {
+            return carriedHashChannel;
         }
 
         @Override
@@ -142,6 +152,7 @@ public class HashBuilderOperator
                     partitionIndex - 1,
                     outputChannels,
                     hashChannels,
+                    carriedHashChannel,
                     filterFunctionFactory,
                     sortChannel,
                     searchFunctionFactories,
@@ -216,6 +227,8 @@ public class HashBuilderOperator
 
     private final List<Integer> outputChannels;
     private final List<Integer> hashChannels;
+    // dropped when the index spills, since the hashes are never spilled
+    private final CarriedHashes carriedHashes;
     private final Optional<JoinFilterFunctionFactory> filterFunctionFactory;
     private final OptionalInt sortChannel;
     private final List<JoinFilterFunctionFactory> searchFunctionFactories;
@@ -248,6 +261,7 @@ public class HashBuilderOperator
             int partitionIndex,
             List<Integer> outputChannels,
             List<Integer> hashChannels,
+            OptionalInt carriedHashChannel,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             OptionalInt sortChannel,
             List<JoinFilterFunctionFactory> searchFunctionFactories,
@@ -274,6 +288,8 @@ public class HashBuilderOperator
 
         this.outputChannels = outputChannels;
         this.hashChannels = hashChannels;
+        carriedHashChannel.ifPresent(channel -> checkArgument(channel == lookupSourceFactory.getTypes().size(), "carried hash channel must follow the build channels"));
+        this.carriedHashes = CarriedHashes.create(carriedHashChannel);
 
         this.spillEnabled = spillEnabled;
         this.singleStreamSpillerFactory = requireNonNull(singleStreamSpillerFactory, "singleStreamSpillerFactory is null");
@@ -332,7 +348,7 @@ public class HashBuilderOperator
         }
 
         if (state == State.SPILLING_INPUT) {
-            spillInput(page);
+            spillInput(carriedHashes.strip(page));
             return;
         }
 
@@ -342,18 +358,25 @@ public class HashBuilderOperator
 
     private void updateIndex(Page page)
     {
+        page = carriedHashes.addIndexPage(page);
         index.addPage(page);
 
+        // the carried hashes are dropped when the index spills, so they are as revocable as the index
         if (spillEnabled) {
-            localRevocableMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+            localRevocableMemoryContext.setBytes(getIndexSizeInBytes());
         }
         else {
-            if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes())) {
+            if (!localUserMemoryContext.trySetBytes(getIndexSizeInBytes())) {
                 index.compact();
-                localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
+                localUserMemoryContext.setBytes(getIndexSizeInBytes());
             }
         }
         operatorContext.recordOutput(page.getSizeInBytes(), page.getPositionCount());
+    }
+
+    private long getIndexSizeInBytes()
+    {
+        return index.getEstimatedSize().toBytes() + carriedHashes.getRetainedSizeInBytes();
     }
 
     private void spillInput(Page page)
@@ -374,9 +397,9 @@ public class HashBuilderOperator
         checkState(spillEnabled, "Spill not enabled, no revokable memory should be reserved");
 
         if (state == State.CONSUMING_INPUT) {
-            long indexSizeBeforeCompaction = index.getEstimatedSize().toBytes();
+            long indexSizeBeforeCompaction = getIndexSizeInBytes();
             index.compact();
-            long indexSizeAfterCompaction = index.getEstimatedSize().toBytes();
+            long indexSizeAfterCompaction = getIndexSizeInBytes();
             if (indexSizeAfterCompaction < indexSizeBeforeCompaction * INDEX_COMPACTION_ON_REVOCATION_TARGET) {
                 finishMemoryRevoke = Optional.of(() -> {});
                 localRevocableMemoryContext.setBytes(indexSizeAfterCompaction);
@@ -385,6 +408,8 @@ public class HashBuilderOperator
 
             finishMemoryRevoke = Optional.of(() -> {
                 index.clear();
+                // the lookup source is rebuilt from the unspilled index, which hashes the rows again
+                carriedHashes.drop();
                 localUserMemoryContext.setBytes(index.getEstimatedSize().toBytes());
                 localRevocableMemoryContext.setBytes(0);
                 lookupSourceFactory.setPartitionSpilledLookupSourceHandle(partitionIndex, spilledLookupSourceHandle);
@@ -510,7 +535,7 @@ public class HashBuilderOperator
         long memoryRequired = index.getEstimatedMemoryRequiredToCreateLookupSource(
                 hashArraySizeSupplier,
                 sortChannel,
-                hashChannels) + outerPositionTrackerSizeInBytes;
+                hashChannels) + carriedHashes.getRetainedSizeInBytes() + outerPositionTrackerSizeInBytes;
 
         ListenableFuture<Void> reserved;
         if (spillEnabled) {
@@ -663,7 +688,7 @@ public class HashBuilderOperator
 
     private LookupSourceSupplier buildLookupSource()
     {
-        LookupSourceSupplier partition = index.createLookupSourceSupplier(operatorContext.getSession(), hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.of(outputChannels), hashArraySizeSupplier);
+        LookupSourceSupplier partition = index.createLookupSourceSupplier(operatorContext.getSession(), hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.of(outputChannels), hashArraySizeSupplier, carriedHashes.take());
         checkState(lookupSourceSupplier == null, "lookupSourceSupplier is already set");
         this.lookupSourceSupplier = partition;
         return partition;
@@ -704,6 +729,7 @@ public class HashBuilderOperator
 
         lookupSourceSupplier = null;
         unspillInProgress = Optional.empty();
+        carriedHashes.drop();
         state = State.CLOSED;
         finishMemoryRevoke = finishMemoryRevoke.map(_ -> () -> {});
 

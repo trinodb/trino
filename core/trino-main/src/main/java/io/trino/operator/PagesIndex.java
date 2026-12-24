@@ -541,7 +541,7 @@ public class PagesIndex
             OptionalInt sortChannel,
             List<JoinFilterFunctionFactory> searchFunctionFactories)
     {
-        return createLookupSourceSupplier(session, joinChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.empty(), defaultHashArraySizeSupplier());
+        return createLookupSourceSupplier(session, joinChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.empty(), defaultHashArraySizeSupplier(), Optional.empty());
     }
 
     public PagesSpatialIndexSupplier createPagesSpatialIndex(
@@ -567,7 +567,8 @@ public class PagesIndex
             OptionalInt sortChannel,
             List<JoinFilterFunctionFactory> searchFunctionFactories,
             Optional<List<Integer>> outputChannels,
-            HashArraySizeSupplier hashArraySizeSupplier)
+            HashArraySizeSupplier hashArraySizeSupplier,
+            Optional<List<Block>> carriedHashes)
     {
         List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
         LookupSourceSupplierFactory lookupSourceFactory = joinCompiler.compileLookupSourceFactory(types, joinChannels, sortChannel, outputChannels);
@@ -585,7 +586,8 @@ public class PagesIndex
                 searchFunctionFactories,
                 hashArraySizeSupplier,
                 joinChannels,
-                hashGenerator);
+                hashGenerator,
+                carriedHashes);
     }
 
     private static List<Integer> rangeList(int endExclusive)

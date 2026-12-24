@@ -85,6 +85,7 @@ public class LocalExchange
         AGGREGATION,
     }
 
+    private final HashCarry hashCarry;
     private final Supplier<LocalExchanger> exchangerSupplier;
 
     private final List<LocalExchangeSource> sources;
@@ -151,7 +152,7 @@ public class LocalExchange
             DataSize writerScalingMinDataProcessed,
             Supplier<Long> totalMemoryUsed)
     {
-        requireNonNull(hashCarry, "hashCarry is null");
+        this.hashCarry = requireNonNull(hashCarry, "hashCarry is null");
         checkArgument(hashCarry == HashCarry.NONE || partitioning.equals(FIXED_HASH_DISTRIBUTION), "Only a hash partitioned exchange can carry the partition hashes: %s", partitioning);
         // the aggregation groups a single dictionary key by its dictionary, without the row hashes
         boolean skipSingleKeyDictionary = hashCarry == HashCarry.AGGREGATION && partitionChannels.size() == 1 && isDictionaryAggregationEnabled(session);
@@ -266,6 +267,12 @@ public class LocalExchange
     public int getBufferCount()
     {
         return sources.size();
+    }
+
+    @VisibleForTesting
+    public HashCarry getHashCarry()
+    {
+        return hashCarry;
     }
 
     public synchronized LocalExchangeSinkFactory createSinkFactory()

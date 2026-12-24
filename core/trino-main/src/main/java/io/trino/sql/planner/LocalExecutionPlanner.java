@@ -109,6 +109,7 @@ import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.OrderedWindowAccumulator;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.exchange.LocalExchange;
+import io.trino.operator.exchange.LocalExchange.HashCarry;
 import io.trino.operator.exchange.LocalExchangeSinkOperator.LocalExchangeSinkOperatorFactory;
 import io.trino.operator.exchange.LocalExchangeSourceOperator.LocalExchangeSourceOperatorFactory;
 import io.trino.operator.exchange.LocalMergeSourceOperator.LocalMergeSourceOperatorFactory;
@@ -340,6 +341,7 @@ import static io.trino.SystemSessionProperties.isColumnarProjectionEnabled;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
+import static io.trino.SystemSessionProperties.isLocalExchangeHashCarryEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
@@ -384,6 +386,7 @@ import static io.trino.sql.planner.SortExpressionExtractor.extractSortExpression
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
+import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
@@ -2988,7 +2991,15 @@ public class LocalExecutionPlanner
                             .containsAll(node.getRightOutputSymbols());
 
             LocalExecutionPlanContext buildContext = context.createSubContext();
-            PhysicalOperation buildSource = buildNode.accept(this, buildContext);
+            PhysicalOperation buildSource;
+            OptionalInt carriedHashChannel = OptionalInt.empty();
+            if (canCarryLocalExchangeHash(buildNode, buildSymbols)) {
+                buildSource = createLocalExchange((ExchangeNode) buildNode, buildContext, HashCarry.JOIN_BUILD);
+                carriedHashChannel = OptionalInt.of(buildSource.getTypes().size());
+            }
+            else {
+                buildSource = buildNode.accept(this, buildContext);
+            }
 
             List<Integer> buildOutputChannels = ImmutableList.copyOf(getChannelsForSymbols(node.getRightOutputSymbols(), buildSource.getLayout()));
             List<Integer> buildChannels = ImmutableList.copyOf(getChannelsForSymbols(buildSymbols, buildSource.getLayout()));
@@ -3067,6 +3078,7 @@ public class LocalExecutionPlanner
                         lookupSourceFactory,
                         buildOutputChannels,
                         buildChannels,
+                        carriedHashChannel,
                         filterFunctionFactory,
                         sortChannel,
                         searchFunctionFactories,
@@ -3122,6 +3134,7 @@ public class LocalExecutionPlanner
                         lookupSourceFactory,
                         buildOutputChannels,
                         buildChannels,
+                        carriedHashChannel,
                         filterFunctionFactory,
                         sortChannel,
                         searchFunctionFactories,
@@ -3761,7 +3774,37 @@ public class LocalExecutionPlanner
                 return createLocalMerge(node, context, OptionalLong.empty());
             }
 
-            return createLocalExchange(node, context);
+            return createLocalExchange(node, context, HashCarry.NONE);
+        }
+
+        /**
+         * A join build or aggregation hashes its keys with the function a hash partitioned local exchange
+         * partitions by, so the exchange can hand over the hashes it computes when it partitions on exactly
+         * the same keys in the same order. The exchange appends them as a trailing channel that no symbol
+         * maps to.
+         */
+        private boolean canCarryLocalExchangeHash(PlanNode source, List<Symbol> keySymbols)
+        {
+            if (!isLocalExchangeHashCarryEnabled(session) ||
+                    keySymbols.isEmpty() ||
+                    !(source instanceof ExchangeNode exchange) ||
+                    exchange.getScope() != LOCAL ||
+                    exchange.getOrderingScheme().isPresent()) {
+                return false;
+            }
+            Partitioning partitioning = exchange.getPartitioningScheme().getPartitioning();
+            if (!partitioning.getHandle().equals(FIXED_HASH_DISTRIBUTION) ||
+                    !partitioning.getArguments().stream().allMatch(Partitioning.ArgumentBinding::isVariable)) {
+                return false;
+            }
+            List<Symbol> partitionSymbols = partitioning.getArguments().stream()
+                    .map(Partitioning.ArgumentBinding::getColumn)
+                    .collect(toImmutableList());
+            if (!partitionSymbols.equals(keySymbols) || ImmutableSet.copyOf(keySymbols).size() != keySymbols.size()) {
+                return false;
+            }
+            // the single bigint hash tables do not use this hash function
+            return keySymbols.size() != 1 || !keySymbols.getFirst().type().equals(BIGINT);
         }
 
         private boolean isLocalScaledWriterExchange(PlanNode node)
@@ -3835,7 +3878,7 @@ public class LocalExecutionPlanner
             return new PhysicalOperation(operatorFactory, layout);
         }
 
-        private PhysicalOperation createLocalExchange(ExchangeNode node, LocalExecutionPlanContext context)
+        private PhysicalOperation createLocalExchange(ExchangeNode node, LocalExecutionPlanContext context, HashCarry hashCarry)
         {
             int driverInstanceCount;
             if (node.getType() == ExchangeNode.Type.GATHER) {
@@ -3875,6 +3918,7 @@ public class LocalExecutionPlanner
                     node.getPartitioningScheme().getBucketCount(),
                     partitionChannels,
                     partitionChannelTypes,
+                    hashCarry,
                     maxLocalExchangeBufferSize,
                     context.getTaskContext().aggregateUserMemoryContext(),
                     hashCompiler,
