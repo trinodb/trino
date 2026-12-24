@@ -458,6 +458,9 @@ public final class HttpRemoteTask
             this.taskInfoFetcher.addFinalTaskInfoListener(taskInfo -> {
                 addRuntimeConstraintWiring(taskInfo.runtimeConstraintWiringReport());
                 dynamicFilterService.taskRuntimeConstraintWiringFinished(taskId, planFragment.getId(), taskInfo.taskStatus().state() == FINISHED);
+                if (taskInfo.taskStatus().state() == FINISHED) {
+                    dynamicFilterService.taskRuntimeConstraintContributionsFinished(taskId, taskInfo.taskStatus().runtimeConstraintContributionsSequence());
+                }
             });
 
             partitionedSplitCountTracker.setPartitionedSplits(getPartitionedSplitsInfo());

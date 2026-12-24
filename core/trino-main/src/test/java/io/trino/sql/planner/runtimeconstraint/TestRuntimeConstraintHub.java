@@ -47,6 +47,7 @@ import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProducerGr
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.CLOSED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.PENDING;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestRuntimeConstraintHub
@@ -169,6 +170,48 @@ class TestRuntimeConstraintHub
 
         RuntimeMembershipPayload result = (RuntimeMembershipPayload) hub.get(CONSTRAINT_ID).payload().orElseThrow();
         assertThat(result.scalarDomains()).containsExactly(Domain.none(BIGINT));
+    }
+
+    @Test
+    void testGroupMissingPartitionOfFinishedStageIsDisabled()
+            throws Exception
+    {
+        RuntimeConstraintHub hub = hub(UNION_ALL_PARTITIONS, false);
+        CompletableFuture<RuntimeConstraintSnapshot> update = hub.waitForUpdate(CONSTRAINT_ID, 0);
+        hub.sealProducerStage(new PlanFragmentId("1"), ImmutableSet.of(0, 1));
+
+        hub.taskContributionsFinished(task(1, 0), 0);
+        hub.taskContributionsFinished(task(0, 0), 1);
+        assertThat(update).isNotDone();
+
+        hub.acceptContributions(task(0, 0), batch(0, 0, payload(11)));
+        assertThat(update.get(10, SECONDS).state()).isEqualTo(DISABLED);
+    }
+
+    @Test
+    void testEquivalentReplicaFromLaterFragmentOutlivesFinishedFragment()
+    {
+        RuntimeConstraintHub hub = new RuntimeConstraintHub(0, Long.MAX_VALUE, false, true);
+        register(hub, EQUIVALENT_REPLICAS);
+        hub.registerConsumers(ImmutableList.of(new RuntimeConstraintWiringReport.Binding(
+                new RuntimeConstraintRequest(CONSTRAINT_ID, 0),
+                new TestingColumnHandle("key"))));
+        hub.sealProducerStage(new PlanFragmentId("1"), ImmutableSet.of(0));
+        hub.taskContributionsFinished(task(0, 0), 0);
+
+        TaskId secondFragmentTask = new TaskId(new StageId(QUERY_ID, 2), 0, 0);
+        hub.registerSource(secondFragmentTask, new RuntimeConstraintWiringReport.Source(
+                SOURCE_ID,
+                ImmutableList.of(new CollectedConstraint(CONSTRAINT_ID, 0)),
+                ImmutableList.of(BIGINT),
+                EQUIVALENT_REPLICAS));
+        hub.acceptContributions(secondFragmentTask, batch(0, 0, payload(22)));
+        hub.sealProducerStage(new PlanFragmentId("2"), ImmutableSet.of(0));
+        hub.completeSourceRegistration(
+                ImmutableSet.of(CONSTRAINT_ID),
+                ImmutableSet.of(new PlanFragmentId("1"), new PlanFragmentId("2")));
+
+        assertThat(hub.get(CONSTRAINT_ID).payload()).contains(payload(22));
     }
 
     @Test

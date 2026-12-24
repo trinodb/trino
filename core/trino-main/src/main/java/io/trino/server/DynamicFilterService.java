@@ -364,6 +364,15 @@ public class DynamicFilterService
         }
     }
 
+    public void taskRuntimeConstraintContributionsFinished(TaskId taskId, long finalContributionSequence)
+    {
+        RuntimeConstraintState state = runtimeConstraintStates.get(taskId.queryId());
+        RuntimeConstraintHub hub = state == null ? null : state.hub();
+        if (hub != null) {
+            hub.taskContributionsFinished(taskId, finalContributionSequence);
+        }
+    }
+
     public void taskFinished(TaskId taskId, boolean successful, long finalContributionSequence)
     {
         RuntimeConstraintState state = runtimeConstraintStates.get(taskId.queryId());
