@@ -45,6 +45,12 @@ public class HashBucketFunction
         generator.getPartitions(bucketCount, positionOffset, page, length, buckets);
     }
 
+    /// Computes the buckets, and leaves in `rawHashes` the raw hash of each position, from which its bucket derives.
+    public void getBuckets(Page page, int positionOffset, int length, int[] buckets, long[] rawHashes)
+    {
+        generator.getPartitions(bucketCount, positionOffset, page, length, buckets, rawHashes);
+    }
+
     @Override
     public String toString()
     {
