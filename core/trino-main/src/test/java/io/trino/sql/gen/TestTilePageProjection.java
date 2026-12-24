@@ -13,9 +13,12 @@
  */
 package io.trino.sql.gen;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.DynamicSliceOutput;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.TestingSourcePage;
+import io.trino.operator.project.ConstantPageProjection;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.SelectedPositions;
@@ -26,7 +29,6 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockEncoding;
 import io.trino.spi.block.RunLengthEncodedBlock;
-import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -42,9 +44,9 @@ import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
-import java.util.Optional;
 import java.util.function.IntPredicate;
 import java.util.function.IntToLongFunction;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
@@ -62,8 +64,6 @@ import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.testing.TestingConnectorSession.SESSION;
-import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
-import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestTilePageProjection
@@ -75,6 +75,9 @@ final class TestTilePageProjection
     private static final Reference A = new Reference(INTEGER, "a");
     private static final Reference B = new Reference(INTEGER, "b");
     private static final Reference X = new Reference(INTEGER, "x");
+    private static final Reference WIDE = new Reference(createDecimalType(12, 2), "wide");
+    private static final Reference SMALL = new Reference(createDecimalType(7, 2), "small");
+    private static final Reference RIGHT = new Reference(BIGINT, "right");
 
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ColumnarProjectionAssertions GENERATED = new ColumnarProjectionAssertions(FUNCTIONS);
@@ -205,7 +208,7 @@ final class TestTilePageProjection
         TILES.assertEquivalent(TILES.cast(new Coalesce(A, integer(5)), BIGINT), boundaries);
         TILES.assertEquivalent(TILES.cast(new Coalesce(A, A), BIGINT), boundaries);
 
-        // The first argument reads both columns, so the others can be columns. It is null if either column is.
+        // The first argument reads both columns, so the fallbacks need no guards. It is null if either column is.
         Expression sumOrColumn = new Coalesce(TILES.operator(ADD, A, B), A, B);
         TILES.assertEquivalent(sumOrColumn, a, b);
         TILES.assertEquivalent(sumOrColumn, a, input(B, _ -> true, _ -> 0));
@@ -219,6 +222,10 @@ final class TestTilePageProjection
         // The values of the first argument are an intermediate result, and its nulls are those of the column
         TILES.assertEquivalent(new Coalesce(TILES.operator(ADD, A, integer(1)), integer(0)), a);
         TILES.assertEquivalent(new Coalesce(TILES.cast(A, BIGINT), new Constant(BIGINT, 0L)), a);
+
+        // The fallback is a column that is read in place
+        TILES.assertEquivalent(new Coalesce(TILES.operator(ADD, A, integer(1)), B), a, b);
+        TILES.assertEquivalent(new Coalesce(TILES.cast(A, BIGINT), RIGHT), a, input(RIGHT, position -> position % 3 == 1, position -> -3L * position));
 
         // The first argument has no nulls, and is a column that is read in place
         TILES.assertEquivalent(new Coalesce(X, TILES.operator(ADD, X, integer(1))), noNulls);
@@ -236,6 +243,64 @@ final class TestTilePageProjection
                 TILES.operator(SUBTRACT, new Coalesce(TILES.cast(small, wideType), TILES.cast(otherSmall, wideType)), otherSmall),
                 decimalInput(small, isNull),
                 input(otherSmall, position -> position % 11 == 5, position -> 3L * position));
+    }
+
+    /// Only one tile needs the fallback. The results of the others have the bitmap of the first argument, or none.
+    @Test
+    void testCoalesceWithFallbackForOneTile()
+    {
+        Block fallback = block(INTEGER, POSITIONS, position -> position % 11 == 5, position -> 3L * position);
+        Input x = input(X, position -> position % 5 == 2, position -> 7L * position);
+        for (int tile = 0; tile < 3; tile++) {
+            int nullTile = tile;
+            Input a = input(A, position -> position / 1024 == nullTile && position % 3 == 1, position -> position);
+            for (Block block : ImmutableList.of(
+                    fallback,
+                    region(INTEGER, fallback),
+                    dictionaryOverRegion(INTEGER, fallback),
+                    RunLengthEncodedBlock.create(INTEGER, 5L, POSITIONS),
+                    RunLengthEncodedBlock.create(INTEGER, null, POSITIONS))) {
+                Input b = new Input("b", INTEGER, block);
+                TILES.assertEquivalent(new Coalesce(A, TILES.operator(ADD, B, integer(1))), a, b);
+                // The rows where the first operand of a sum is null do not need the second one
+                TILES.assertEquivalent(TILES.operator(ADD, X, new Coalesce(A, B)), x, a, b);
+                TILES.assertEquivalent(new Coalesce(A, TILES.operator(ADD, B, X), TILES.operator(SUBTRACT, X, integer(1))), a, b, x);
+            }
+        }
+    }
+
+    /// Loading a column can be expensive, so a column that the row-wise code does not read must not be loaded.
+    @Test
+    void testUnusedColumnIsNotLoaded()
+    {
+        IntPredicate isNull = position -> position % 7 == 3;
+        Block noNulls = block(INTEGER, POSITIONS, NO_NULLS, position -> position);
+        Block withNulls = block(INTEGER, POSITIONS, isNull, position -> position);
+
+        Expression sumOrFallback = new Coalesce(A, TILES.operator(ADD, B, X));
+        assertProjection(sumOrFallback, noNulls, noNulls, null, null);
+        // The first operand of the sum is null in every row that needs the sum
+        assertProjection(sumOrFallback, withNulls, withNulls, withNulls, null);
+        Block allNull = RunLengthEncodedBlock.create(INTEGER, null, POSITIONS);
+        assertProjection(sumOrFallback, allNull, allNull, allNull, null);
+        // One row in the last tile needs both columns
+        assertProjection(
+                sumOrFallback,
+                block(INTEGER, POSITIONS, NO_NULLS, position -> position == POSITIONS - 1 ? 2L * position : position),
+                block(INTEGER, POSITIONS, position -> position == POSITIONS - 1, position -> position),
+                noNulls,
+                noNulls);
+
+        // The fallback is only needed in rows where the outer sum does not need it
+        assertProjection(
+                TILES.operator(ADD, A, new Coalesce(TILES.operator(ADD, A, integer(0)), B)),
+                block(INTEGER, POSITIONS, isNull, position -> 2L * position),
+                withNulls,
+                null);
+
+        // A wider type of the same scale adds no operation to the column
+        Block decimals = decimalInput(WIDE, NO_NULLS).block();
+        assertProjection(new Coalesce(WIDE, TILES.cast(SMALL, WIDE.type())), decimals, decimals, null);
     }
 
     @Test
@@ -283,6 +348,37 @@ final class TestTilePageProjection
                 a,
                 b,
                 input(X, position -> position == 2100, _ -> 0));
+
+        // The sum overflows in four rows of a tile, but only one of them needs it
+        IntPredicate fails = position -> position >= 2100 && position < 2104;
+        TILES.assertSameFailure(
+                new Coalesce(X, sum),
+                input(X, position -> position == 2102 || (position % 7 == 3 && !fails.test(position)), _ -> 0),
+                input(A, NO_NULLS, position -> fails.test(position) ? Integer.MAX_VALUE - position : 0),
+                input(B, NO_NULLS, position -> fails.test(position) ? Integer.MAX_VALUE : 0));
+    }
+
+    /// The row-wise code stops at the first argument, which is null, but tiles evaluate the sum. After three pages, the
+    /// projection stops using tiles. A constant stands in for the results of the generated projection.
+    @Test
+    void testRepeatedReplays()
+    {
+        PageProjection projection = tileProjection(
+                TILES.operator(ADD, X, TILES.operator(ADD, A, B)),
+                () -> new ConstantPageProjection(-1L, INTEGER));
+        Block replayed = RunLengthEncodedBlock.create(INTEGER, -1L, POSITIONS);
+        Block ones = block(INTEGER, POSITIONS, NO_NULLS, _ -> 1);
+        Page overflow = new Page(
+                block(INTEGER, POSITIONS, NO_NULLS, position -> position == 2100 ? Integer.MAX_VALUE : 1),
+                ones,
+                block(INTEGER, POSITIONS, position -> position == 2100, _ -> 1));
+        Page noOverflow = new Page(ones, ones, ones);
+        SelectedPositions allPositions = SelectedPositions.positionsRange(0, POSITIONS);
+        for (int replay = 0; replay < 3; replay++) {
+            assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(noOverflow), allPositions), block(INTEGER, POSITIONS, NO_NULLS, _ -> 3));
+            assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(overflow), allPositions), replayed);
+        }
+        assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(noOverflow), allPositions), replayed);
     }
 
     @Test
@@ -309,38 +405,24 @@ final class TestTilePageProjection
         Reference max = new Reference(maxType, "max");
         Expression product = TILES.operator(MULTIPLY, max, max);
         TILES.assertGenerated(new Coalesce(product, product), decimalInput(max, NO_NULLS));
-
-        // The second column is only loaded if the first one has a null
-        TILES.assertGenerated(new Coalesce(A, TILES.operator(ADD, B, integer(1))), a, b);
     }
 
     /// Generating the class is the cost that a tile projection avoids, so it must wait until a row fails.
     @Test
     void testClassIsNotGeneratedWithoutFailure()
     {
-        Expression sum = TILES.operator(ADD, A, B);
-        PageProjection projection = new TilePageProjection(
-                sum,
-                compileTileProgram(sum, ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1)).orElseThrow(),
-                new InputChannels(0, 1),
-                () -> {
-                    throw new AssertionError("Unexpected replay");
-                });
-
         IntPredicate isNull = position -> position % 7 == 3;
-        Page page = new Page(
+        assertProjection(
+                TILES.operator(ADD, A, B),
+                block(INTEGER, POSITIONS, isNull, position -> 3L * position),
                 block(INTEGER, POSITIONS, isNull, position -> position),
                 block(INTEGER, POSITIONS, NO_NULLS, position -> 2L * position));
-        assertBlockEquals(
-                INTEGER,
-                projection.project(SESSION, SourcePage.create(page), SelectedPositions.positionsRange(0, POSITIONS)),
-                block(INTEGER, POSITIONS, isNull, position -> 3L * position));
     }
 
-    /// An exchange leaves arbitrary values under nulls, and these can overflow on every page. After three such pages, the
-    /// projection stops using tiles.
+    /// An exchange leaves arbitrary values under nulls, and other rows do not need every operand. When only such rows fail, the
+    /// page is not replayed.
     @Test
-    void testArbitraryValuesUnderNulls()
+    void testFailuresOfUnneededRows()
     {
         IntPredicate isNull = position -> position % 2 == 1;
         IntArrayBlockEncoding encoding = new IntArrayBlockEncoding(false, false);
@@ -350,72 +432,48 @@ final class TestTilePageProjection
         assertThat(exchanged.isNull(1)).isTrue();
         assertThat(exchanged.getRawValues()[1]).isEqualTo(Integer.MAX_VALUE);
 
-        Expression sum = TILES.operator(ADD, A, B);
-        Map<Symbol, Integer> layout = ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1);
-        CountingProjection generated = new CountingProjection(FUNCTIONS.getPageFunctionCompiler()
-                .compileProjection(sum, layout, SQL_STANDARD, Optional.empty(), false, false)
-                .get());
-        PageProjection projection = new TilePageProjection(sum, compileTileProgram(sum, layout).orElseThrow(), new InputChannels(0, 1), () -> generated);
-        SelectedPositions allPositions = SelectedPositions.positionsRange(0, POSITIONS);
-
-        Page overflow = new Page(exchanged, block(INTEGER, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 1 : -position));
-        Block overflowSum = block(INTEGER, POSITIONS, isNull, position -> Integer.MAX_VALUE - position);
-        Page noOverflow = new Page(
-                block(INTEGER, POSITIONS, isNull, position -> position),
-                block(INTEGER, POSITIONS, NO_NULLS, position -> 2L * position));
-        Block noOverflowSum = block(INTEGER, POSITIONS, isNull, position -> 3L * position);
-        for (int replay = 1; replay <= 3; replay++) {
-            assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(noOverflow), allPositions), noOverflowSum);
-            assertThat(generated.calls).isEqualTo(replay - 1);
-            assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(overflow), allPositions), overflowSum);
-            assertThat(generated.calls).isEqualTo(replay);
-        }
-
-        // Tiles could evaluate this page
-        assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(noOverflow), allPositions), noOverflowSum);
-        assertThat(generated.calls).isEqualTo(4);
+        Block other = block(INTEGER, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 1 : -position);
+        Block sum = block(INTEGER, POSITIONS, isNull, position -> Integer.MAX_VALUE - position);
+        assertProjection(TILES.operator(ADD, A, B), sum, exchanged, other);
+        assertProjection(TILES.operator(ADD, B, A), sum, exchanged, other);
+        // Every row that needs the sum has a null operand
+        assertProjection(new Coalesce(A, TILES.operator(ADD, B, A)), exchanged, exchanged, other);
+        // The difference has too many digits only under a null
+        assertProjection(
+                TILES.cast(TILES.operator(SUBTRACT, A, B), createDecimalType(4, 0)),
+                block(createDecimalType(4, 0), POSITIONS, isNull, position -> position),
+                exchanged,
+                block(INTEGER, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 1 : Integer.MAX_VALUE - position));
 
         // The results have no nulls, so their blocks have no bitmap
         Block zeroForNull = block(BIGINT, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 0 : Integer.MAX_VALUE);
-        assertRepeatedProjection(TILES.cast(new Coalesce(A, integer(0)), BIGINT), overflow, zeroForNull);
-        assertRepeatedProjection(new Coalesce(TILES.cast(A, BIGINT), new Constant(BIGINT, 0L)), overflow, zeroForNull);
+        assertProjection(TILES.cast(new Coalesce(A, integer(0)), BIGINT), zeroForNull, exchanged);
+        assertProjection(new Coalesce(TILES.cast(A, BIGINT), new Constant(BIGINT, 0L)), zeroForNull, exchanged);
 
-        // The difference overflows only where the first argument is not null, so the row-wise code does not evaluate it
-        assertRepeatedProjection(
+        // The difference overflows only where the first argument is not null
+        assertProjection(
                 TILES.operator(ADD, new Coalesce(A, TILES.operator(SUBTRACT, B, integer(Integer.MAX_VALUE))), B),
-                overflow,
-                block(INTEGER, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 2 - Integer.MAX_VALUE : Integer.MAX_VALUE - position));
-    }
+                block(INTEGER, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 2 - Integer.MAX_VALUE : Integer.MAX_VALUE - position),
+                exchanged,
+                other);
 
-    private static final class CountingProjection
-            implements PageProjection
-    {
-        private final PageProjection delegate;
-        private int calls;
-
-        public CountingProjection(PageProjection delegate)
-        {
-            this.delegate = requireNonNull(delegate, "delegate is null");
-        }
-
-        @Override
-        public boolean isDeterministic()
-        {
-            return delegate.isDeterministic();
-        }
-
-        @Override
-        public InputChannels getInputChannels()
-        {
-            return delegate.getInputChannels();
-        }
-
-        @Override
-        public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
-        {
-            calls++;
-            return delegate.project(session, page, selectedPositions);
-        }
+        // The last sum overflows in every row that does not need it, and these are the first 70 rows of a tile
+        IntPredicate needsSum = position -> position % 1024 >= 70;
+        Expression lastSum = TILES.operator(ADD, X, integer(1));
+        Block zeroOrNull = block(INTEGER, POSITIONS, needsSum, _ -> 0);
+        Block maxIfUnneeded = block(INTEGER, POSITIONS, NO_NULLS, position -> needsSum.test(position) ? position : Integer.MAX_VALUE);
+        assertProjection(
+                new Coalesce(A, TILES.operator(ADD, B, lastSum)),
+                block(INTEGER, POSITIONS, NO_NULLS, position -> needsSum.test(position) ? 2L * position + 1 : 0),
+                zeroOrNull,
+                block(INTEGER, POSITIONS, NO_NULLS, position -> position),
+                maxIfUnneeded);
+        assertProjection(
+                new Coalesce(A, new Coalesce(B, lastSum)),
+                block(INTEGER, POSITIONS, NO_NULLS, position -> needsSum.test(position) ? position + 1L : 0),
+                zeroOrNull,
+                RunLengthEncodedBlock.create(INTEGER, null, POSITIONS),
+                maxIfUnneeded);
     }
 
     public static final class DecimalFunction
@@ -430,18 +488,31 @@ final class TestTilePageProjection
         }
     }
 
-    private static void assertRepeatedProjection(Expression expression, Page page, Block expected)
+    /// Asserts the result for the columns `a`, `b` and `x`, or `wide` and `small`. The projection must load exactly the columns
+    /// that are not null, and must not replay the page.
+    private static void assertProjection(Expression expression, Block expected, Block... blocks)
     {
-        PageProjection projection = FUNCTIONS.getPageFunctionCompiler()
-                .compileProjection(expression, ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1), SQL_STANDARD, Optional.empty(), true, true)
-                .get();
-        assertThat(projection).isInstanceOf(TilePageProjection.class);
-        // More pages than the projection replays before it only uses the generated projection
-        for (int call = 0; call < 5; call++) {
-            Block actual = projection.project(SESSION, SourcePage.create(page), SelectedPositions.positionsRange(0, POSITIONS));
-            assertBlockEquals(expression.type(), actual, expected);
-            assertThat(actual.mayHaveNull()).isEqualTo(expected.mayHaveNull());
+        PageProjection projection = tileProjection(expression, () -> {
+            throw new AssertionError("Unexpected replay");
+        });
+        TestingSourcePage page = new TestingSourcePage(POSITIONS, blocks);
+        Block actual = projection.project(SESSION, page, SelectedPositions.positionsRange(0, POSITIONS));
+        assertBlockEquals(expression.type(), actual, expected);
+        assertThat(actual.mayHaveNull()).isEqualTo(expected.mayHaveNull());
+        for (int channel = 0; channel < blocks.length; channel++) {
+            assertThat(page.wasLoaded(channel)).isEqualTo(blocks[channel] != null);
         }
+    }
+
+    private static PageProjection tileProjection(Expression expression, Supplier<PageProjection> generatedProjection)
+    {
+        Map<Symbol, Integer> layout = ImmutableMap.of(
+                Symbol.from(A), 0,
+                Symbol.from(B), 1,
+                Symbol.from(X), 2,
+                Symbol.from(WIDE), 0,
+                Symbol.from(SMALL), 1);
+        return new TilePageProjection(expression, compileTileProgram(expression, layout).orElseThrow(), new InputChannels(0, 1, 2), generatedProjection);
     }
 
     private static Constant integer(int value)

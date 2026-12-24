@@ -71,14 +71,14 @@ interface TileLoader
             }
             case ValueBlock _ when zeroOffset -> {
                 Object values = source.storage().allocate(capacity);
-                register.setValues(values, 0);
+                register.setValues(source.storage(), values, 0);
                 yield (start, length) -> {
                     System.arraycopy(source.values(), source.offset() + offset + start, values, 0, length);
                     register.setValidity(source.validity(), source.offset() + offset + start);
                 };
             }
             case ValueBlock _ -> (start, _) -> {
-                register.setValues(source.values(), source.offset() + offset + start);
+                register.setValues(source.storage(), source.values(), source.offset() + offset + start);
                 register.setValidity(source.validity(), source.offset() + offset + start);
             };
         };
@@ -134,7 +134,7 @@ interface TileLoader
         {
             this.source = source;
             this.values = source.storage().allocate(capacity);
-            register.setValues(values, 0);
+            register.setValues(source.storage(), values, 0);
             if (source.validity() == null) {
                 this.validity = null;
             }

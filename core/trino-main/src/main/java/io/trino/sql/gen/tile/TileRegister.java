@@ -21,12 +21,18 @@ import static java.util.Objects.requireNonNull;
 /// One operand or result of a kernel: consecutive rows of an array, which is part of a block, a constant, or scratch space.
 final class TileRegister
 {
+    private TileStorage storage;
     private Object values;
     private int offset;
     // Null when every row is valid
     @Nullable
     private long[] validity;
     private int validityOffset;
+
+    public TileStorage storage()
+    {
+        return storage;
+    }
 
     public Object values()
     {
@@ -70,8 +76,9 @@ final class TileRegister
         return getBits(validity, validityOffset, position, count);
     }
 
-    public void setValues(Object values, int offset)
+    public void setValues(TileStorage storage, Object values, int offset)
     {
+        this.storage = requireNonNull(storage, "storage is null");
         this.values = requireNonNull(values, "values is null");
         this.offset = offset;
     }
