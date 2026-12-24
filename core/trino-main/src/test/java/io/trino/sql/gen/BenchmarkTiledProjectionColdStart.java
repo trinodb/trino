@@ -82,7 +82,7 @@ public class BenchmarkTiledProjectionColdStart
     {
         compiler = createCompiler();
         projectedExpression = expression.create();
-        page = SourcePage.create(expression.createPage(0, false));
+        page = SourcePage.create(expression.createPage(expression.coldStartNullRate(), false));
         selectedPositions = SelectedPositions.positionsRange(0, page.getPositionCount());
         if (warmWorker) {
             warmUp();
@@ -94,7 +94,7 @@ public class BenchmarkTiledProjectionColdStart
     private void warmUp()
     {
         List<SourcePage> pages = Arrays.stream(BenchmarkExpression.values())
-                .map(other -> SourcePage.create(other.createPage(0, false)))
+                .map(other -> SourcePage.create(other.createPage(other.coldStartNullRate(), false)))
                 .collect(toImmutableList());
         for (int round = 0; round < warmupRounds; round++) {
             for (BenchmarkExpression other : BenchmarkExpression.values()) {

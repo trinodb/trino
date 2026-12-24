@@ -21,6 +21,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
+import io.trino.sql.gen.tile.TileKernel.NullRule;
 import io.trino.sql.gen.tile.TileProgram.Load;
 import io.trino.sql.gen.tile.TileProgram.Scratch;
 import io.trino.sql.gen.tile.TileProgram.Step;
@@ -33,7 +34,6 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static io.trino.spi.block.Bitmap.copyBits;
-import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.wordsForBits;
@@ -45,9 +45,9 @@ import static java.util.Objects.requireNonNull;
 ///
 /// Kernels do not raise errors. When one reports that a row may have failed, the output is discarded, and the generated
 /// projection evaluates the same positions. It either raises the error of the first row that fails, or returns the correct
-/// block, because a null argument kept it from evaluating the reported failure. Values under a null are arbitrary, so the
-/// second case can repeat for every page. After [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated
-/// projection.
+/// block, because it did not evaluate the reported failure: a call stops at a null argument, and `COALESCE` stops at the
+/// first argument that is not null. The second case can repeat for every page, for example because values under a null are
+/// arbitrary. After [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated projection.
 ///
 /// Scratch space is not kept between calls, as a query can have many projections in every driver.
 @NotThreadSafe
@@ -159,17 +159,24 @@ public final class TilePageProjection
                     return Optional.empty();
                 }
 
-                if (left.validity() == null) {
-                    result.setValidity(right.validity(), right.validityOffset());
-                }
-                else if (right.validity() == null || left == right) {
+                NullRule nullRule = step.kernel().nullRule();
+                if (left == right) {
                     result.setValidity(left.validity(), left.validityOffset());
+                }
+                else if (left.validity() == null || right.validity() == null) {
+                    switch (nullRule) {
+                        case ANY_NULL -> {
+                            TileRegister nullable = left.validity() == null ? right : left;
+                            result.setValidity(nullable.validity(), nullable.validityOffset());
+                        }
+                        case BOTH_NULL -> result.setValidity(null, 0);
+                    }
                 }
                 else {
                     if (stepValidity[index] == null) {
                         stepValidity[index] = new long[wordsForBits(capacity)];
                     }
-                    intersectValidity(left, right, stepValidity[index], length);
+                    combineValidity(nullRule, left, right, stepValidity[index], length);
                     result.setValidity(stepValidity[index], 0);
                 }
             }
@@ -191,12 +198,16 @@ public final class TilePageProjection
         return Optional.of(program.outputStorage().createBlock(positionCount, Optional.of(outputValidity), outputValues));
     }
 
-    private static void intersectValidity(TileRegister left, TileRegister right, long[] output, int length)
+    private static void combineValidity(NullRule nullRule, TileRegister left, TileRegister right, long[] output, int length)
     {
         for (int position = 0; position < length; position += Long.SIZE) {
             int count = Math.min(Long.SIZE, length - position);
-            output[position / Long.SIZE] = getBits(left.validity(), left.validityOffset(), position, count) &
-                    getBits(right.validity(), right.validityOffset(), position, count);
+            long leftBits = left.validityBits(position, count);
+            long rightBits = right.validityBits(position, count);
+            output[position / Long.SIZE] = switch (nullRule) {
+                case ANY_NULL -> leftBits & rightBits;
+                case BOTH_NULL -> leftBits | rightBits;
+            };
         }
     }
 

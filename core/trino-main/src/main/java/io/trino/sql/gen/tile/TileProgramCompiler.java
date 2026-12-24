@@ -21,6 +21,7 @@ import io.trino.sql.gen.tile.TileProgram.Scratch;
 import io.trino.sql.gen.tile.TileProgram.Step;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
@@ -133,6 +134,7 @@ public final class TileProgramCompiler
         return switch (expression) {
             case Call call when call.arguments().size() == 2 -> compileCall(call);
             case Cast cast when cast.kind() == Cast.Kind.CONVERT -> compileCast(cast);
+            case Coalesce coalesce -> compileCoalesce(coalesce);
             default -> Optional.empty();
         };
     }
@@ -154,6 +156,26 @@ public final class TileProgramCompiler
         if (kernel.isEmpty()) {
             return Optional.empty();
         }
+        return compileOperation(kernel.orElseThrow(), left, right);
+    }
+
+    /// Three operands are evaluated as `COALESCE(COALESCE(a, b), c)`, and so on.
+    private Optional<Operation> compileCoalesce(Coalesce coalesce)
+    {
+        Optional<TileKernel> kernel = coalesceKernel(coalesce.type());
+        if (kernel.isEmpty()) {
+            return Optional.empty();
+        }
+        List<Expression> operands = coalesce.operands();
+        Expression left = operands.getFirst();
+        if (operands.size() > 2) {
+            left = new Coalesce(operands.subList(0, operands.size() - 1));
+        }
+        return compileOperation(kernel.orElseThrow(), left, operands.getLast());
+    }
+
+    private Optional<Operation> compileOperation(TileKernel kernel, Expression left, Expression right)
+    {
         OptionalInt leftRegister = compileOperand(left);
         if (leftRegister.isEmpty()) {
             return Optional.empty();
@@ -162,7 +184,7 @@ public final class TileProgramCompiler
         if (rightRegister.isEmpty()) {
             return Optional.empty();
         }
-        return Optional.of(new Operation(kernel.orElseThrow(), leftRegister.orElseThrow(), rightRegister.orElseThrow()));
+        return Optional.of(new Operation(kernel, leftRegister.orElseThrow(), rightRegister.orElseThrow()));
     }
 
     private Optional<Operation> compileCast(Cast cast)
@@ -233,6 +255,15 @@ public final class TileProgramCompiler
             return Optional.of(new IntegerToShortDecimalKernel(decimalType));
         }
         return Optional.empty();
+    }
+
+    private static Optional<TileKernel> coalesceKernel(Type type)
+    {
+        return storageOf(type).flatMap(storage -> switch (storage) {
+            case INT -> Optional.of(new IntCoalesceKernel());
+            case LONG -> Optional.of(new LongCoalesceKernel());
+            case INT128 -> Optional.empty();
+        });
     }
 
     private int loadRegister(int channel)

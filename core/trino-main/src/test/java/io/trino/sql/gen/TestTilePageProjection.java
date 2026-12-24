@@ -34,6 +34,7 @@ import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
@@ -188,6 +189,56 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testCoalesce()
+    {
+        // The period of the nulls does not divide the size of a tile, so every tile has them at other rows
+        IntPredicate isNull = position -> position % 7 == 3;
+        Input a = input(A, isNull, position -> position);
+        Input b = input(B, position -> position % 3 == 1, position -> -3L * position - 1);
+        Input noNulls = input(X, NO_NULLS, position -> 7L * position);
+
+        Input boundaries = input(A, isNull, position -> switch (position % 5) {
+            case 0 -> Integer.MIN_VALUE;
+            case 1 -> Integer.MAX_VALUE;
+            default -> position - 1000;
+        });
+        TILES.assertEquivalent(TILES.cast(new Coalesce(A, integer(5)), BIGINT), boundaries);
+        TILES.assertEquivalent(TILES.cast(new Coalesce(A, A), BIGINT), boundaries);
+
+        // The first argument reads both columns, so the others can be columns. It is null if either column is.
+        Expression sumOrColumn = new Coalesce(TILES.operator(ADD, A, B), A, B);
+        TILES.assertEquivalent(sumOrColumn, a, b);
+        TILES.assertEquivalent(sumOrColumn, a, input(B, _ -> true, _ -> 0));
+        TILES.assertEquivalent(sumOrColumn, a, input(B, NO_NULLS, position -> 7L * position));
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, new Coalesce(A, B), B), a, b);
+
+        // The outer operation combines the nulls of its operands, which COALESCE can have removed
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, B, new Coalesce(A, integer(0))), b, a);
+        TILES.assertEquivalent(TILES.cast(new Coalesce(TILES.operator(ADD, A, B), A), BIGINT), a, b);
+
+        // The values of the first argument are an intermediate result, and its nulls are those of the column
+        TILES.assertEquivalent(new Coalesce(TILES.operator(ADD, A, integer(1)), integer(0)), a);
+        TILES.assertEquivalent(new Coalesce(TILES.cast(A, BIGINT), new Constant(BIGINT, 0L)), a);
+
+        // The first argument has no nulls, and is a column that is read in place
+        TILES.assertEquivalent(new Coalesce(X, TILES.operator(ADD, X, integer(1))), noNulls);
+
+        DecimalType maxType = createDecimalType(18, 2);
+        Reference large = new Reference(createDecimalType(17, 2), "large");
+        Expression largeOrMin = new Coalesce(TILES.cast(large, maxType), new Constant(maxType, 1 - longTenToNth(18)));
+        TILES.assertEquivalent(largeOrMin, decimalInput(large, isNull));
+        TILES.assertEquivalent(largeOrMin, decimalInput(large, NO_NULLS));
+
+        Reference small = new Reference(createDecimalType(7, 2), "small");
+        Reference otherSmall = new Reference(createDecimalType(7, 2), "otherSmall");
+        DecimalType wideType = createDecimalType(12, 2);
+        TILES.assertEquivalent(
+                TILES.operator(SUBTRACT, new Coalesce(TILES.cast(small, wideType), TILES.cast(otherSmall, wideType)), otherSmall),
+                decimalInput(small, isNull),
+                input(otherSmall, position -> position % 11 == 5, position -> 3L * position));
+    }
+
+    @Test
     void testInputEncodings()
     {
         // The assertions encode the first input, and the second input does not start at the first position of its arrays
@@ -225,6 +276,13 @@ final class TestTilePageProjection
         Input nulls = input(X, _ -> true, _ -> 0);
         TILES.assertEquivalent(TILES.operator(ADD, X, sum), nulls, a, b);
         TILES.assertSameFailure(TILES.operator(ADD, sum, X), a, b, nulls);
+
+        // The sum overflows for both rows, but only the later row needs it, as the first argument is null there
+        TILES.assertSameFailure(
+                new Coalesce(TILES.operator(ADD, TILES.operator(SUBTRACT, A, B), X), sum),
+                a,
+                b,
+                input(X, position -> position == 2100, _ -> 0));
     }
 
     @Test
@@ -244,6 +302,16 @@ final class TestTilePageProjection
         decimalFunction.assertGenerated(decimalFunction.function("second_decimal", new Constant(left.type(), 12345L), right), decimalInput(right, NO_NULLS));
 
         TILES.assertGenerated(TILES.operator(ADD, right, new Constant(createDecimalType(3, 1), null)), decimalInput(right, NO_NULLS));
+
+        DecimalType maxType = createDecimalType(18, 2);
+        TILES.assertGenerated(new Coalesce(TILES.cast(right, maxType), new Constant(maxType, null)), decimalInput(right, NO_NULLS));
+        // The product is a long decimal
+        Reference max = new Reference(maxType, "max");
+        Expression product = TILES.operator(MULTIPLY, max, max);
+        TILES.assertGenerated(new Coalesce(product, product), decimalInput(max, NO_NULLS));
+
+        // The second column is only loaded if the first one has a null
+        TILES.assertGenerated(new Coalesce(A, TILES.operator(ADD, B, integer(1))), a, b);
     }
 
     /// Generating the class is the cost that a tile projection avoids, so it must wait until a row fails.
@@ -306,6 +374,17 @@ final class TestTilePageProjection
         // Tiles could evaluate this page
         assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(noOverflow), allPositions), noOverflowSum);
         assertThat(generated.calls).isEqualTo(4);
+
+        // The results have no nulls, so their blocks have no bitmap
+        Block zeroForNull = block(BIGINT, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 0 : Integer.MAX_VALUE);
+        assertRepeatedProjection(TILES.cast(new Coalesce(A, integer(0)), BIGINT), overflow, zeroForNull);
+        assertRepeatedProjection(new Coalesce(TILES.cast(A, BIGINT), new Constant(BIGINT, 0L)), overflow, zeroForNull);
+
+        // The difference overflows only where the first argument is not null, so the row-wise code does not evaluate it
+        assertRepeatedProjection(
+                TILES.operator(ADD, new Coalesce(A, TILES.operator(SUBTRACT, B, integer(Integer.MAX_VALUE))), B),
+                overflow,
+                block(INTEGER, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 2 - Integer.MAX_VALUE : Integer.MAX_VALUE - position));
     }
 
     private static final class CountingProjection
@@ -348,6 +427,20 @@ final class TestTilePageProjection
         public static long secondDecimal(@SqlType("decimal(5,4)") long left, @SqlType("decimal(5,2)") long right)
         {
             return right;
+        }
+    }
+
+    private static void assertRepeatedProjection(Expression expression, Page page, Block expected)
+    {
+        PageProjection projection = FUNCTIONS.getPageFunctionCompiler()
+                .compileProjection(expression, ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1), SQL_STANDARD, Optional.empty(), true, true)
+                .get();
+        assertThat(projection).isInstanceOf(TilePageProjection.class);
+        // More pages than the projection replays before it only uses the generated projection
+        for (int call = 0; call < 5; call++) {
+            Block actual = projection.project(SESSION, SourcePage.create(page), SelectedPositions.positionsRange(0, POSITIONS));
+            assertBlockEquals(expression.type(), actual, expected);
+            assertThat(actual.mayHaveNull()).isEqualTo(expected.mayHaveNull());
         }
     }
 
