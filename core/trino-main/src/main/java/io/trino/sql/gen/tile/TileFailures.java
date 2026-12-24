@@ -65,7 +65,7 @@ final class TileFailures
         TileRegister result = new TileRegister();
         int offset = operand.offset();
         switch (operand.storage()) {
-            case INT -> {
+            case INT, BOOLEAN -> {
                 int[] values = operand.ints();
                 int[] results = new int[length];
                 int replacement = values[offset + neededRow];

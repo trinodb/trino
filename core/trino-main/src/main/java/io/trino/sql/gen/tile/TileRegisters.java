@@ -48,6 +48,7 @@ final class TileRegisters
         }
         for (TileProgram.Constant constant : program.constants()) {
             registers[constant.register()].setValues(constant.storage(), constant.values(), 0);
+            registers[constant.register()].setValidity(constant.validity(), 0);
         }
         for (Scratch scratch : program.scratch()) {
             registers[scratch.register()].setValues(scratch.storage(), scratch.storage().allocate(capacity), 0);

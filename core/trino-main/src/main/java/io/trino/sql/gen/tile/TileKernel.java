@@ -54,5 +54,11 @@ interface TileKernel
         ANY_NULL,
         /// The result is null only if both operands are null.
         BOTH_NULL,
+        /// The result is never null.
+        NEVER_NULL,
+        /// The result is null if an operand is null, unless the other operand is false.
+        AND,
+        /// The result is null if an operand is null, unless the other operand is true.
+        OR,
     }
 }

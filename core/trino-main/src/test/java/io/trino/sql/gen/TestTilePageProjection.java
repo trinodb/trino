@@ -23,6 +23,7 @@ import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageProjection;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
+import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
@@ -30,20 +31,27 @@ import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockEncoding;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.IntPredicate;
 import java.util.function.IntToLongFunction;
 import java.util.function.Supplier;
@@ -53,17 +61,29 @@ import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.spi.block.Bitmap.set;
+import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.EQUAL;
+import static io.trino.spi.function.OperatorType.LESS_THAN;
+import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
+import static io.trino.sql.gen.tile.TileProgramCompiler.MAX_EXPRESSION_SIZE;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
+import static io.trino.sql.ir.Logical.Operator.AND;
+import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestTilePageProjection
@@ -75,6 +95,9 @@ final class TestTilePageProjection
     private static final Reference A = new Reference(INTEGER, "a");
     private static final Reference B = new Reference(INTEGER, "b");
     private static final Reference X = new Reference(INTEGER, "x");
+    private static final Reference P = new Reference(BOOLEAN, "p");
+    private static final Reference Q = new Reference(BOOLEAN, "q");
+    private static final Reference R = new Reference(BOOLEAN, "r");
     private static final Reference WIDE = new Reference(createDecimalType(12, 2), "wide");
     private static final Reference SMALL = new Reference(createDecimalType(7, 2), "small");
     private static final Reference LEFT = new Reference(BIGINT, "left");
@@ -256,6 +279,7 @@ final class TestTilePageProjection
         Expression largeOrMin = new Coalesce(TILES.cast(large, maxType), new Constant(maxType, 1 - longTenToNth(18)));
         TILES.assertEquivalent(largeOrMin, decimalInput(large, isNull));
         TILES.assertEquivalent(largeOrMin, decimalInput(large, NO_NULLS));
+        TILES.assertEquivalent(new Coalesce(TILES.cast(large, maxType), new Constant(maxType, null)), decimalInput(large, isNull));
 
         Reference small = new Reference(createDecimalType(7, 2), "small");
         Reference otherSmall = new Reference(createDecimalType(7, 2), "otherSmall");
@@ -290,6 +314,168 @@ final class TestTilePageProjection
         }
     }
 
+    @Test
+    void testComparisons()
+    {
+        assertComparisons(INTEGER, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        assertComparisons(DATE, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        assertComparisons(BIGINT, Long.MIN_VALUE, Long.MAX_VALUE);
+        assertComparisons(createDecimalType(18, 2), 1 - longTenToNth(18), longTenToNth(18) - 1);
+    }
+
+    private static void assertComparisons(Type type, long min, long max)
+    {
+        Reference left = new Reference(type, "left");
+        Reference right = new Reference(type, "right");
+        // Every pair of these values, whose difference often overflows
+        long[] values = {min, min + 1, -1, 0, 1, max - 1, max};
+        Input leftInput = input(left, position -> position % 11 == 5, position -> values[position % 7]);
+        Input rightInput = input(right, position -> position % 13 == 7, position -> values[position / 7 % 7]);
+        for (OperatorType operator : ImmutableList.of(EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL)) {
+            // NOT is true for the nulls if the comparison stores them as true, or as false without a bitmap
+            Expression comparison = TILES.operator(operator, left, right);
+            TILES.assertEquivalent(not(comparison), leftInput, rightInput);
+            // The results differ in several bits, and a condition must select all of them
+            TILES.assertEquivalent(caseWhen(comparison, integer(10), integer(4)), leftInput, rightInput);
+        }
+    }
+
+    @Test
+    void testLogicalOperations()
+    {
+        // Every combination of false, true and null in each tile
+        Input p = booleanInput(P, position -> position % 3);
+        Input q = booleanInput(Q, position -> position / 3 % 3);
+        Input r = booleanInput(R, position -> position / 9 % 3);
+        // One value for each tile, so that some tiles do not need the later terms
+        Input tiles = booleanInput(P, position -> position / 1024);
+        for (Logical.Operator operator : Logical.Operator.values()) {
+            Expression logical = new Logical(operator, ImmutableList.of(P, Q, R));
+            TILES.assertEquivalent(logical, p, q, r);
+            TILES.assertEquivalent(logical, tiles, q, r);
+            TILES.assertEquivalent(not(logical), p, q, r);
+            TILES.assertEquivalent(new IsNull(logical), p, q, r);
+            // A condition is true only if the whole expression is, and not if it is null
+            TILES.assertEquivalent(caseWhen(logical, integer(1), integer(0)), p, q, r);
+            // Only one of the terms can be null
+            TILES.assertEquivalent(new Logical(operator, ImmutableList.of(new IsNull(P), Q)), p, q);
+            TILES.assertEquivalent(new Logical(operator, ImmutableList.of(Q, new IsNull(P))), q, p);
+            TILES.assertEquivalent(new Logical(operator, ImmutableList.of(P, new Constant(BOOLEAN, null))), p);
+        }
+        // Only the nulls of a long decimal are read
+        TILES.assertEquivalent(new IsNull(TILES.operator(MULTIPLY, WIDE, WIDE)), decimalInput(WIDE, position -> position % 7 == 3));
+        // The operand is computed, and has no nulls
+        TILES.assertEquivalent(new IsNull(new Coalesce(TILES.operator(ADD, A, integer(1)), integer(0))), input(A, position -> position % 7 == 3, position -> position));
+    }
+
+    @Test
+    void testBooleanColumns()
+    {
+        Input p = booleanInput(P, position -> position % 5 % 3);
+        Input noNulls = booleanInput(P, position -> position % 5 % 2);
+        Block values = booleanInput(Q, position -> position % 7 % 3).block();
+        Input r = booleanInput(R, position -> position % 11 % 3);
+        for (Block block : ImmutableList.of(
+                values,
+                region(BOOLEAN, values),
+                dictionaryOverRegion(BOOLEAN, values),
+                RunLengthEncodedBlock.create(BOOLEAN, true, POSITIONS),
+                RunLengthEncodedBlock.create(BOOLEAN, null, POSITIONS))) {
+            Input q = new Input("q", BOOLEAN, block);
+            TILES.assertEquivalent(caseWhen(P, Q, R), p, q, r);
+            TILES.assertEquivalent(caseWhen(P, Q, R), noNulls, q, r);
+            TILES.assertEquivalent(not(new Coalesce(P, Q)), p, q);
+            TILES.assertEquivalent(not(caseWhen(P, new Constant(BOOLEAN, true), Q)), p, q);
+            TILES.assertEquivalent(caseWhen(new Coalesce(Q, new Constant(BOOLEAN, true)), integer(10), integer(4)), q);
+        }
+
+        // An exchange leaves arbitrary values under nulls, and a condition must not take them for true
+        long[] valid = new long[wordsForBits(POSITIONS)];
+        long[] allTrue = new long[wordsForBits(POSITIONS)];
+        Arrays.fill(valid, 0x5555_5555_5555_5555L);
+        Arrays.fill(allTrue, -1);
+        Block trueUnderNulls = new BitArrayBlock(POSITIONS, Optional.of(valid), allTrue);
+        for (Block block : ImmutableList.of(trueUnderNulls, DictionaryBlock.create(POSITIONS, trueUnderNulls, IntStream.range(0, POSITIONS).toArray()))) {
+            assertProjection(caseWhen(P, integer(1), integer(0)), block(INTEGER, POSITIONS, NO_NULLS, position -> 1 - position % 2), block);
+        }
+    }
+
+    /// The bits of a result that do not belong to a value are zero, and so are those of nulls.
+    @Test
+    void testBooleanResult()
+    {
+        BitArrayBlock result = (BitArrayBlock) tileProjection(not(TILES.operator(LESS_THAN, A, integer(0))), () -> {
+            throw new AssertionError("Unexpected replay");
+        }).project(
+                SESSION,
+                SourcePage.create(block(INTEGER, POSITIONS, position -> position % 2 == 1, position -> position)),
+                SelectedPositions.positionsRange(0, POSITIONS));
+        long[] expected = new long[wordsForBits(POSITIONS)];
+        for (int position = 0; position < POSITIONS; position += 2) {
+            set(expected, 0, position);
+        }
+        assertThat(result.getRawValues()).isEqualTo(expected);
+        assertThat(result.getRawValueIsValid()).isEqualTo(expected);
+    }
+
+    @Test
+    void testCase()
+    {
+        Input a = input(A, position -> position % 7 == 3, position -> position % 100);
+        Input b = input(B, position -> position % 11 == 5, position -> position % 90);
+        Input x = input(X, position -> position % 13 == 7, position -> 3L * position);
+        Expression aIsSmaller = TILES.operator(LESS_THAN, A, B);
+        Expression sum = TILES.operator(ADD, B, X);
+        Constant nullInteger = new Constant(INTEGER, null);
+
+        // Branches are columns, constants and operations, and can be null
+        TILES.assertEquivalent(caseWhen(aIsSmaller, X, nullInteger), a, b, x);
+        TILES.assertEquivalent(caseWhen(aIsSmaller, nullInteger, sum), a, b, x);
+        TILES.assertEquivalent(caseWhen(aIsSmaller, sum, X), a, b, x);
+        TILES.assertEquivalent(caseWhen(aIsSmaller, integer(1), integer(0)), a, b);
+        // The branches compute booleans, as the condition does
+        TILES.assertEquivalent(caseWhen(aIsSmaller, TILES.operator(LESS_THAN, B, X), new IsNull(A)), a, b, x);
+
+        // CASE inside of arithmetic and COALESCE, and COALESCE inside of CASE
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, caseWhen(aIsSmaller, X, nullInteger), sum), a, b, x);
+        TILES.assertEquivalent(new Coalesce(caseWhen(aIsSmaller, X, nullInteger), sum, integer(7)), a, b, x);
+        TILES.assertEquivalent(caseWhen(aIsSmaller, new Coalesce(X, sum), new Coalesce(sum, B)), a, b, x);
+
+        // The storage of the other types
+        TILES.assertEquivalent(TILES.cast(caseWhen(aIsSmaller, sum, integer(0)), BIGINT), a, b, x);
+        TILES.assertEquivalent(caseWhen(aIsSmaller, TILES.cast(X, BIGINT), new Constant(BIGINT, null)), a, b, x);
+        for (Type type : ImmutableList.of(DATE, BIGINT, createDecimalType(12, 2))) {
+            Reference left = new Reference(type, "left");
+            Reference right = new Reference(type, "right");
+            TILES.assertEquivalent(
+                    caseWhen(TILES.operator(LESS_THAN, left, new Constant(type, 500L)), right, left),
+                    input(left, position -> position % 7 == 3, position -> position % 1000),
+                    input(right, position -> position % 11 == 5, position -> -position));
+        }
+    }
+
+    /// Each branch is needed by one tile, or by every other tile, so the other tiles do not evaluate it.
+    @Test
+    void testCaseWithBranchForSomeTiles()
+    {
+        Input b = input(B, position -> position % 11 == 5, position -> 3L * position);
+        Input x = input(X, NO_NULLS, position -> 7L * position);
+        for (int tile = 0; tile < 3; tile++) {
+            int trueTile = tile;
+            Input a = input(A, NO_NULLS, position -> position / 1024 == trueTile ? 1 : 0);
+            Expression condition = TILES.operator(EQUAL, A, integer(1));
+            Expression withNulls = TILES.operator(ADD, B, integer(1));
+            Expression withoutNulls = TILES.operator(ADD, X, integer(1));
+            TILES.assertEquivalent(caseWhen(condition, withNulls, withoutNulls), a, b, x);
+            TILES.assertEquivalent(caseWhen(condition, withoutNulls, withNulls), a, x, b);
+            TILES.assertEquivalent(caseWhen(condition, B, X), a, b, x);
+
+            // The comparison is true in one tile. The others do not need its second argument, and must not reuse that result.
+            Input oneTile = input(A, position -> position / 1024 != trueTile, _ -> -1);
+            TILES.assertEquivalent(caseWhen(TILES.operator(LESS_THAN, A, new Coalesce(B, X)), integer(1), integer(0)), oneTile, b, x);
+        }
+    }
+
     /// Loading a column can be expensive, so a column that the row-wise code does not read must not be loaded.
     @Test
     void testUnusedColumnIsNotLoaded()
@@ -311,6 +497,29 @@ final class TestTilePageProjection
                 block(INTEGER, POSITIONS, position -> position == POSITIONS - 1, position -> position),
                 noNulls,
                 noNulls);
+
+        // Every row, or no row, takes the branch
+        Expression isNegative = TILES.operator(LESS_THAN, A, integer(0));
+        assertProjection(caseWhen(isNegative, TILES.operator(ADD, B, X), A), noNulls, noNulls, null, null);
+        assertProjection(caseWhen(not(isNegative), A, TILES.operator(ADD, B, X)), noNulls, noNulls, null, null);
+        assertProjection(caseWhen(isNegative, B, X), noNulls, noNulls, null, noNulls);
+        assertProjection(caseWhen(not(isNegative), B, X), noNulls, noNulls, noNulls, null);
+        // No row needs the CASE
+        assertProjection(new Coalesce(A, caseWhen(TILES.operator(LESS_THAN, B, X), B, X)), noNulls, noNulls, null, null);
+        // A null condition does not take the branch
+        assertProjection(caseWhen(isNegative, B, X), noNulls, allNull, null, noNulls);
+        // The first term decides the result of the others
+        assertProjection(new Logical(AND, ImmutableList.of(isNegative, Q)), RunLengthEncodedBlock.create(BOOLEAN, false, POSITIONS), noNulls, null);
+        assertProjection(new Logical(OR, ImmutableList.of(not(isNegative), Q)), RunLengthEncodedBlock.create(BOOLEAN, true, POSITIONS), noNulls, null);
+        // No row reaches the inner terms
+        Expression inner = new Logical(AND, ImmutableList.of(TILES.operator(LESS_THAN, A, integer(100)), Q));
+        assertProjection(new Logical(OR, ImmutableList.of(not(isNegative), inner)), RunLengthEncodedBlock.create(BOOLEAN, true, POSITIONS), noNulls, null);
+        // Only the rows that reach the inner terms have a first term that is false
+        assertProjection(
+                new Logical(OR, ImmutableList.of(new IsNull(A), new Logical(AND, ImmutableList.of(isNegative, Q)))),
+                block(BOOLEAN, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 1 : 0),
+                withNulls,
+                null);
 
         // The fallback is only needed in rows where the outer sum does not need it
         assertProjection(
@@ -389,6 +598,44 @@ final class TestTilePageProjection
                 input(B, NO_NULLS, position -> fails.test(position) ? Integer.MAX_VALUE : 0));
     }
 
+    /// A failure only counts in the rows that evaluate it.
+    @Test
+    void testFailuresOfBranches()
+    {
+        // The sum overflows in every tile, for rows that do not take the branch
+        Block values = block(INTEGER, POSITIONS, NO_NULLS, position -> position % 3 == 1 ? Integer.MAX_VALUE : position);
+        Expression sum = TILES.operator(ADD, A, integer(1));
+        Expression overflows = TILES.operator(EQUAL, A, integer(Integer.MAX_VALUE));
+        Block expected = block(INTEGER, POSITIONS, NO_NULLS, position -> position % 3 == 1 ? 0 : position + 1);
+        assertProjection(caseWhen(overflows, integer(0), sum), expected, values);
+        assertProjection(caseWhen(not(overflows), sum, integer(0)), expected, values);
+        assertProjection(
+                new Logical(OR, ImmutableList.of(overflows, TILES.operator(LESS_THAN, sum, integer(0)))),
+                block(BOOLEAN, POSITIONS, NO_NULLS, position -> position % 3 == 1 ? 1 : 0),
+                values);
+        assertProjection(
+                new Logical(AND, ImmutableList.of(not(overflows), TILES.operator(LESS_THAN, integer(0), sum))),
+                block(BOOLEAN, POSITIONS, NO_NULLS, position -> position % 3 == 1 ? 0 : 1),
+                values);
+        // The rows that overflow meet the condition before the sum too, but do not reach it
+        Expression isLargeSum = new Logical(AND, ImmutableList.of(TILES.operator(LESS_THAN_OR_EQUAL, integer(0), A), TILES.operator(LESS_THAN, integer(1000), sum)));
+        assertProjection(
+                new Logical(OR, ImmutableList.of(overflows, isLargeSum)),
+                block(BOOLEAN, POSITIONS, NO_NULLS, position -> position % 3 == 1 || position >= 1000 ? 1 : 0),
+                values);
+
+        // One of the rows that overflow takes the branch
+        TILES.assertSameFailure(
+                caseWhen(TILES.operator(EQUAL, B, integer(0)), integer(0), TILES.operator(ADD, A, B)),
+                new Input("a", INTEGER, values),
+                input(B, NO_NULLS, position -> position % 3 == 1 && position != 2101 ? 0 : 1));
+        // A null does not stop AND, so the third term fails
+        TILES.assertSameFailure(
+                new Logical(AND, ImmutableList.of(TILES.operator(EQUAL, B, integer(0)), overflows, TILES.operator(EQUAL, sum, integer(0)))),
+                new Input("a", INTEGER, values),
+                input(B, position -> position == 2101, _ -> 1));
+    }
+
     /// The row-wise code stops at the first argument, which is null, but tiles evaluate the sum. After three pages, the
     /// projection stops using tiles. A constant stands in for the results of the generated projection.
     @Test
@@ -418,6 +665,7 @@ final class TestTilePageProjection
         Input a = input(A, NO_NULLS, position -> position);
         Input b = input(B, NO_NULLS, position -> position);
         TILES.assertGenerated(TILES.operator(ADD, A, TILES.operator(MULTIPLY, A, B)), a, b);
+        TILES.assertGenerated(TILES.operator(EQUAL, P, Q), booleanInput(P, position -> position % 3), booleanInput(Q, position -> position % 2));
         GENERATED.assertGenerated(TILES.operator(ADD, A, B), a, b);
 
         // Unlike a sum, the result of another function can have a smaller scale than its arguments
@@ -428,14 +676,42 @@ final class TestTilePageProjection
         decimalFunction.assertGenerated(decimalFunction.function("second_decimal", left, right), decimalInput(left, NO_NULLS), decimalInput(right, NO_NULLS));
         decimalFunction.assertGenerated(decimalFunction.function("second_decimal", new Constant(left.type(), 12345L), right), decimalInput(right, NO_NULLS));
 
-        TILES.assertGenerated(TILES.operator(ADD, right, new Constant(createDecimalType(3, 1), null)), decimalInput(right, NO_NULLS));
-
-        DecimalType maxType = createDecimalType(18, 2);
-        TILES.assertGenerated(new Coalesce(TILES.cast(right, maxType), new Constant(maxType, null)), decimalInput(right, NO_NULLS));
         // The product is a long decimal
-        Reference max = new Reference(maxType, "max");
+        Reference max = new Reference(createDecimalType(18, 2), "max");
         Expression product = TILES.operator(MULTIPLY, max, max);
         TILES.assertGenerated(new Coalesce(product, product), decimalInput(max, NO_NULLS));
+        TILES.assertGenerated(caseWhen(TILES.operator(LESS_THAN, max, max), product, new Constant(product.type(), null)), decimalInput(max, NO_NULLS));
+        TILES.assertGenerated(TILES.operator(EQUAL, product, product), decimalInput(max, NO_NULLS));
+        // Tiles cannot load a long decimal, not even to read its nulls
+        Reference longDecimal = new Reference(product.type(), "longDecimal");
+        TILES.assertGenerated(
+                caseWhen(new IsNull(longDecimal), integer(1), integer(0)),
+                new Input("longDecimal", longDecimal.type(), RunLengthEncodedBlock.create(longDecimal.type(), null, POSITIONS)));
+    }
+
+    /// Both limits count every level of the expression.
+    @Test
+    void testExpressionLimits()
+    {
+        Input a = input(A, position -> position % 7 == 3, position -> position);
+        TILES.assertEquivalent(coalesceOfSize(MAX_EXPRESSION_SIZE), a);
+        TILES.assertGenerated(coalesceOfSize(MAX_EXPRESSION_SIZE + 1), a);
+
+        Expression isNegative = TILES.operator(LESS_THAN, A, integer(0));
+        Expression oneClause = caseWhen(isNegative, integer(0), A);
+        TILES.assertGenerated(new Case(nCopies(2, new WhenClause(isNegative, integer(0))), A), a);
+        TILES.assertGenerated(caseWhen(isNegative, integer(0), oneClause), a);
+        TILES.assertGenerated(TILES.operator(ADD, oneClause, oneClause), a);
+    }
+
+    private static Expression coalesceOfSize(int size)
+    {
+        Expression sum = TILES.operator(ADD, A, integer(1));
+        return new Coalesce(ImmutableList.<Expression>builder()
+                .add(sum)
+                .addAll(nCopies(size - 5, A))
+                .add(integer(0))
+                .build());
     }
 
     /// Generating the class is the cost that a tile projection avoids, so it must wait until a row fails.
@@ -532,7 +808,7 @@ final class TestTilePageProjection
         }
     }
 
-    /// Asserts the result for the columns `a`, `b` and `x`, or `left` and `right`, or `wide` and `small`. The projection must load
+    /// Asserts the result for the columns `a`, `b` and `x`, or the other columns of [#tileProjection]. The projection must load
     /// exactly the columns that are not null, and must not replay the page.
     private static void assertProjection(Expression expression, Block expected, Block... blocks)
     {
@@ -554,11 +830,23 @@ final class TestTilePageProjection
                 Symbol.from(A), 0,
                 Symbol.from(B), 1,
                 Symbol.from(X), 2,
+                Symbol.from(P), 0,
+                Symbol.from(Q), 1,
                 Symbol.from(LEFT), 0,
                 Symbol.from(RIGHT), 1,
                 Symbol.from(WIDE), 0,
                 Symbol.from(SMALL), 1);
         return new TilePageProjection(expression, compileTileProgram(expression, layout).orElseThrow(), new InputChannels(0, 1, 2), generatedProjection);
+    }
+
+    private static Expression not(Expression operand)
+    {
+        return TILES.function(NOT_FUNCTION_NAME, operand);
+    }
+
+    private static Expression caseWhen(Expression condition, Expression result, Expression defaultValue)
+    {
+        return new Case(ImmutableList.of(new WhenClause(condition, result)), defaultValue);
     }
 
     private static Constant integer(int value)
@@ -574,6 +862,12 @@ final class TestTilePageProjection
     private static Input input(Reference reference, IntPredicate isNull, IntToLongFunction value)
     {
         return new Input(reference.name(), reference.type(), block(reference.type(), POSITIONS, isNull, value));
+    }
+
+    /// The value is 0 for false, 1 for true, and 2 for null.
+    private static Input booleanInput(Reference reference, IntToLongFunction value)
+    {
+        return input(reference, position -> value.applyAsLong(position) == 2, value);
     }
 
     /// The largest value, the smallest value, and small values.
@@ -593,6 +887,9 @@ final class TestTilePageProjection
         for (int position = 0; position < positionCount; position++) {
             if (isNull.test(position)) {
                 builder.appendNull();
+            }
+            else if (type.equals(BOOLEAN)) {
+                BOOLEAN.writeBoolean(builder, value.applyAsLong(position) == 1);
             }
             else {
                 type.writeLong(builder, value.applyAsLong(position));

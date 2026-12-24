@@ -14,6 +14,7 @@
 package io.trino.sql.gen.tile;
 
 import io.trino.operator.project.SelectedPositions;
+import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.IntArrayBlock;
@@ -31,8 +32,8 @@ interface TileLoader
     /// Loads the selected rows from `start` to `start + length`.
     void load(int start, int length);
 
-    /// Only a range of a flat block is read in place, or copied if the register needs offset 0. Other rows are gathered. Copied
-    /// and gathered rows are in scratch space for `capacity` rows, which is the size of the largest tile.
+    /// A range of a flat block is read in place, or copied if the register needs offset 0. Booleans are unpacked instead, and other
+    /// rows are gathered. All but the first use scratch space for `capacity` rows, which is the size of the largest tile.
     static TileLoader createTileLoader(TileRegister register, boolean zeroOffset, Block block, SelectedPositions selectedPositions, int capacity)
     {
         RawValues source = rawValues(block.getUnderlyingValueBlock());
@@ -69,6 +70,16 @@ interface TileLoader
                 Gatherer gatherer = new Gatherer(register, source, capacity);
                 yield (start, length) -> gatherer.gather(positions, offset + start, length);
             }
+            case BitArrayBlock _ -> {
+                int[] values = new int[capacity];
+                register.setValues(TileStorage.BOOLEAN, values, 0);
+                yield (start, length) -> {
+                    int valuesOffset = source.offset() + offset + start;
+                    unpackBooleans((long[]) source.values(), valuesOffset, values, length);
+                    register.setValidity(source.validity(), valuesOffset);
+                    register.clearNullBooleans(length);
+                };
+            }
             case ValueBlock _ when zeroOffset -> {
                 Object values = source.storage().allocate(capacity);
                 register.setValues(source.storage(), values, 0);
@@ -89,6 +100,7 @@ interface TileLoader
         return switch (block) {
             case IntArrayBlock ints -> new RawValues(TileStorage.INT, ints.getRawValues(), ints.getRawValuesOffset(), ints.getRawValueIsValid());
             case LongArrayBlock longs -> new RawValues(TileStorage.LONG, longs.getRawValues(), longs.getRawValuesOffset(), longs.getRawValueIsValid());
+            case BitArrayBlock booleans -> new RawValues(TileStorage.BOOLEAN, booleans.getRawValues(), booleans.getRawValuesOffset(), booleans.getRawValueIsValid());
             default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
         };
     }
@@ -104,6 +116,22 @@ interface TileLoader
     {
         for (int row = 0; row < length; row++) {
             output[row] = values[valuesOffset + positions[positionsOffset + row]];
+        }
+    }
+
+    private static void gatherBooleans(long[] values, int valuesOffset, int[] positions, int positionsOffset, int[] output, int length)
+    {
+        for (int row = 0; row < length; row++) {
+            int index = valuesOffset + positions[positionsOffset + row];
+            output[row] = -(int) ((values[index >>> 6] >>> index) & 1);
+        }
+    }
+
+    private static void unpackBooleans(long[] values, int valuesOffset, int[] output, int length)
+    {
+        for (int row = 0; row < length; row++) {
+            int index = valuesOffset + row;
+            output[row] = -(int) ((values[index >>> 6] >>> index) & 1);
         }
     }
 
@@ -125,6 +153,7 @@ interface TileLoader
 
     final class Gatherer
     {
+        private final TileRegister register;
         private final RawValues source;
         private final Object values;
         @Nullable
@@ -132,6 +161,7 @@ interface TileLoader
 
         private Gatherer(TileRegister register, RawValues source, int capacity)
         {
+            this.register = register;
             this.source = source;
             this.values = source.storage().allocate(capacity);
             register.setValues(source.storage(), values, 0);
@@ -149,10 +179,14 @@ interface TileLoader
             switch (source.storage()) {
                 case INT -> gatherInts((int[]) source.values(), source.offset(), positions, positionsOffset, (int[]) values, length);
                 case LONG -> gatherLongs((long[]) source.values(), source.offset(), positions, positionsOffset, (long[]) values, length);
+                case BOOLEAN -> gatherBooleans((long[]) source.values(), source.offset(), positions, positionsOffset, (int[]) values, length);
                 case INT128 -> throw new UnsupportedOperationException();
             }
             if (validity != null) {
                 gatherValidity(source.validity(), source.offset(), positions, positionsOffset, validity, length);
+                if (source.storage() == TileStorage.BOOLEAN) {
+                    register.clearNullBooleans(length);
+                }
             }
         }
     }
