@@ -348,6 +348,10 @@ const METADATA_CHANGE = /^\s*(create|drop|alter|comment)\b/i
  * Runs a statement for a tab, appending rows as pages arrive. Fetching stops, and the
  * query is canceled on the server, once the row, memory or time limit is reached.
  */
+// Set while the query area is mounted, so that the data explorer can add a statement to the open tab
+// Returns false when the tab cannot take it, which is while it runs a query.
+export const openEditor: { append?: (sql: string) => boolean } = {}
+
 export async function executeStatement(tabId: string, sql: string, origin: Position): Promise<void> {
     cancelRun(tabId)
     const controller = new AbortController()

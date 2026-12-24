@@ -51,7 +51,16 @@ import { ResultsPanel, ResultsTab } from './ResultsPanel'
 import { Splitter } from './Splitter'
 import { isDestructive, splitStatements, statementAt } from './sql'
 import { queryAll, Session } from './statementClient'
-import { cancelRun, executeStatement, isDirty, PlanState, Position, useRunStore, useWorkbenchStore } from './store'
+import {
+    cancelRun,
+    executeStatement,
+    isDirty,
+    openEditor,
+    PlanState,
+    Position,
+    useRunStore,
+    useWorkbenchStore,
+} from './store'
 
 const ROW_LIMITS = [100, 1_000, 10_000, 100_000, 1_000_000]
 const MARKER_OWNER = 'trino'
@@ -171,6 +180,40 @@ export const QueryArea = () => {
         } catch (error) {
             showSnackbar(`Unable to format: ${(error as Error).message.split('\n')[0]}`, 'error')
         }
+    }
+
+    // adds the statement after the text of the tab, on a line of its own, and runs it
+    openEditor.append = (sql: string) => {
+        const editor = editorRef.current
+        const model = editor?.getModel()
+        // running it here would cancel the query the tab is running
+        if (!editor || !model || run?.status === 'running') return false
+        const text = model.getValue().trimEnd()
+        // The statement before it is ended, so that each one can be run again on its own.
+        // After a line comment the semicolon needs its own line, or it would be part of the comment.
+        const separator = text.slice(text.lastIndexOf('\n') + 1).includes('--') ? '\n;\n' : ';\n'
+        const lead = text === '' ? '' : text.endsWith(';') ? '\n' : separator
+        const end = model.getPositionAt(text.length)
+        const last = model.getFullModelRange()
+        editor.pushUndoStop()
+        editor.executeEdits('explorer', [
+            {
+                range: {
+                    startLineNumber: end.lineNumber,
+                    startColumn: end.column,
+                    endLineNumber: last.endLineNumber,
+                    endColumn: last.endColumn,
+                },
+                text: `${lead}${sql};`,
+            },
+        ])
+        editor.pushUndoStop()
+        // counted in lines, as the length of a line end depends on the model
+        const origin = lead === '' ? end : { lineNumber: end.lineNumber + lead.split('\n').length - 1, column: 1 }
+        editor.setPosition(origin)
+        editor.revealLine(origin.lineNumber)
+        execute({ sql, origin })
+        return true
     }
 
     // the editor keeps the commands registered at mount, so they call through a ref to the latest closures
