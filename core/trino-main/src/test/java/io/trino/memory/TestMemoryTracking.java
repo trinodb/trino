@@ -20,6 +20,9 @@ import io.trino.ExceededMemoryLimitException;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStateMachine;
+import io.trino.execution.v2.memory.DynamicQueryBudget;
+import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
+import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.DriverContext;
@@ -44,6 +47,8 @@ import java.util.concurrent.ScheduledExecutorService;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.SPILL_AT_BUDGET;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -318,6 +323,77 @@ public class TestMemoryTracking
         assertThat(operatorContext.getOperatorMemoryContext().getUserMemory()).isEqualTo(400_000);
         operatorContext.destroy();
         assertOperatorMemoryAllocations(operatorContext.getOperatorMemoryContext(), 0, 0);
+    }
+
+    @Test
+    public void testV2QueryContextBudgetWiringAndStockUntouched()
+    {
+        // Stock queryContext created in setUpTest has no DynamicQueryBudget and preserves 1 MiB guaranteed memory
+        assertThat(queryContext.getDynamicQueryBudget()).isEmpty();
+
+        TaskId fillerTask = new TaskId(new StageId("filler", 0), 0, 0);
+        assertThat(memoryPool.reserve(fillerTask, "filler", memoryPool.getMaxBytes()).isDone()).isFalse();
+        LocalMemoryContext stockLocal = taskContext.aggregateUserMemoryContext().newLocalMemoryContext("stockOp");
+        assertThat(stockLocal.setBytes(1024).isDone()).isTrue();
+        stockLocal.close();
+
+        // V2 query: guaranteedMemory = 0 so 1 byte blocks when pool is full, shares one budget across V2 tasks
+        QueryId v2QueryId = new QueryId("v2_query");
+        MaintenanceHeadroom headroom = new MaintenanceHeadroom(DataSize.of(1, MEGABYTE).toBytes());
+        QueryContext v2Query = new QueryContext(
+                v2QueryId,
+                DataSize.of(4, MEGABYTE),
+                memoryPool,
+                new TestingGcMonitor(),
+                notificationExecutor,
+                DriverYieldScanner.NOOP,
+                timeoutExecutor,
+                queryMaxSpillSize,
+                spillSpaceTracker,
+                headroom);
+        assertThat(v2Query.getDynamicQueryBudget()).isEmpty();
+        assertThat(v2Query.getMaintenanceHeadroom()).isSameAs(headroom);
+
+        TaskContext v2Task1 = v2Query.addV2TaskContext(
+                new TaskStateMachine(new TaskId(new StageId(v2QueryId, 0), 0, 0), notificationExecutor),
+                ImmutableMap.of(),
+                testSessionBuilder().build(),
+                () -> {},
+                false,
+                false,
+                BudgetMode.SPILL_AT_BUDGET);
+        DynamicQueryBudget budget = v2Query.getDynamicQueryBudget().orElseThrow();
+        assertThat(budget.mode()).isEqualTo(SPILL_AT_BUDGET);
+        assertThat(budget.budgetBytes()).isEqualTo(DataSize.of(4, MEGABYTE).toBytes());
+
+        TaskContext v2Task2 = v2Query.addV2TaskContext(
+                new TaskStateMachine(new TaskId(new StageId(v2QueryId, 1), 0, 0), notificationExecutor),
+                ImmutableMap.of(),
+                testSessionBuilder().build(),
+                () -> {},
+                false,
+                false,
+                BudgetMode.SPILL_AT_BUDGET);
+        assertThat(v2Query.getDynamicQueryBudget().orElseThrow()).isSameAs(budget);
+
+        LocalMemoryContext v2Local1 = v2Task1.aggregateUserMemoryContext().newLocalMemoryContext("v2Op1");
+        assertThat(v2Local1.setBytes(1).isDone()).isFalse();
+
+        memoryPool.free(fillerTask, "filler", memoryPool.getMaxBytes());
+
+        LocalMemoryContext v2Local2 = v2Task2.aggregateUserMemoryContext().newLocalMemoryContext("v2Op2");
+        assertThat(v2Local2.setBytes(2048).isDone()).isTrue();
+        assertThat(budget.usedBytes()).isEqualTo(2049);
+        assertThat(memoryPool.getInfo().getQueryMemoryReservations().get(v2QueryId)).isEqualTo(2049);
+        assertThat(memoryPool.getInfo().getReservedRevocableBytes()).isEqualTo(0);
+
+        v2Query.initializeMemoryLimits(false, 8192);
+        assertThat(budget.budgetBytes()).isEqualTo(8192);
+        assertThat(budget.hardCapBytes()).isEqualTo(8192);
+
+        v2Local1.close();
+        v2Local2.close();
+        assertThat(budget.usedBytes()).isEqualTo(0);
     }
 
     private void assertStats(
