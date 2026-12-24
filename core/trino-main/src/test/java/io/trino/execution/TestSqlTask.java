@@ -46,6 +46,7 @@ import io.trino.spi.QueryId;
 import io.trino.spi.predicate.Domain;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.LocalExecutionPlanner;
+import io.trino.sql.planner.PlanFragment;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -62,7 +63,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
@@ -520,12 +524,105 @@ public class TestSqlTask
         assertThat(sqlTask.getTaskStatus().dynamicFiltersVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION);
     }
 
+    enum CleanupCase
+    {
+        CANCEL_BEFORE_EXECUTION(TaskState.CANCELING, TaskState.CANCELED, BufferState.FINISHED),
+        // the execution completes termination while the terminating notification's cleanup is gated, so the done notification must wait for that cleanup
+        CANCEL_DURING_CREATION(TaskState.CANCELED, TaskState.CANCELED, BufferState.FINISHED),
+        FAIL_BEFORE_EXECUTION(TaskState.FAILING, TaskState.FAILED, BufferState.ABORTED),
+        ABORT_BEFORE_EXECUTION(TaskState.ABORTING, TaskState.ABORTED, BufferState.ABORTED);
+
+        final TaskState stateWhileGated;
+        final TaskState terminalState;
+        final BufferState bufferState;
+
+        CleanupCase(TaskState stateWhileGated, TaskState terminalState, BufferState bufferState)
+        {
+            this.stateWhileGated = stateWhileGated;
+            this.terminalState = terminalState;
+            this.bufferState = bufferState;
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(CleanupCase.class)
+    @Timeout(30)
+    public void testTaskCompletesAfterOutputBufferCleanup(CleanupCase testCase)
+            throws Exception
+    {
+        CountDownLatch cleanupEntered = new CountDownLatch(1);
+        CountDownLatch releaseCleanup = new CountDownLatch(1);
+        try {
+            SettableFuture<BufferState> bufferStateAtOnDone = SettableFuture.create();
+            AtomicReference<SqlTask> taskRef = new AtomicReference<>();
+            SqlTask sqlTask = createInitialTask(
+                    taskNotificationExecutor,
+                    _ -> {
+                        // cancel during execution creation, and create the execution only once the terminating notification is gated in cleanup
+                        taskRef.get().cancel();
+                        assertThat(awaitUninterruptibly(cleanupEntered, 10, SECONDS)).isTrue();
+                    },
+                    task -> bufferStateAtOnDone.set(task.getTaskInfo().outputBuffers().state()));
+            taskRef.set(sqlTask);
+
+            // cleanup completes a pending read inline, so this listener holds the cleanup open
+            sqlTask.getTaskResults(OUT, 0, DataSize.of(1, MEGABYTE)).addListener(() -> {
+                cleanupEntered.countDown();
+                awaitUninterruptibly(releaseCleanup);
+            }, directExecutor());
+
+            OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds();
+            switch (testCase) {
+                case CANCEL_BEFORE_EXECUTION -> sqlTask.cancel();
+                case CANCEL_DURING_CREATION -> updateTask(sqlTask, EMPTY_SPLIT_ASSIGNMENTS, outputBuffers);
+                case FAIL_BEFORE_EXECUTION -> sqlTask.failed(new Exception("test"));
+                case ABORT_BEFORE_EXECUTION -> sqlTask.abort();
+            }
+            assertThat(cleanupEntered.await(10, SECONDS)).isTrue();
+            // the task's state while its output buffer cleanup is gated
+            assertThat(sqlTask.getTaskInfo().taskStatus().state()).isEqualTo(testCase.stateWhileGated);
+            // the output buffer is already terminal, but onDone must not run until its cleanup finishes; wait a bit so a done notification that skipped the wait would be seen
+            assertThatThrownBy(() -> bufferStateAtOnDone.get(1, SECONDS))
+                    .isInstanceOf(TimeoutException.class);
+            releaseCleanup.countDown();
+
+            assertThat(bufferStateAtOnDone.get(10, SECONDS)).isEqualTo(testCase.bufferState);
+            assertThat(sqlTask.getTaskInfo().taskStatus().state()).isEqualTo(testCase.terminalState);
+        }
+        finally {
+            releaseCleanup.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testTaskCompletesAfterFailedOutputBufferCleanup()
+            throws Exception
+    {
+        SettableFuture<TaskState> stateAtOnDone = SettableFuture.create();
+        SqlTask sqlTask = createInitialTask(taskNotificationExecutor, _ -> {}, task -> stateAtOnDone.set(task.getTaskInfo().taskStatus().state()));
+        // cleanup completes a pending read inline, so an error thrown by this listener fails the cleanup
+        sqlTask.getTaskResults(OUT, 0, DataSize.of(1, MEGABYTE)).addListener(() -> {
+            throw new AssertionError("cleanup failure");
+        }, directExecutor());
+        sqlTask.cancel();
+        assertThat(stateAtOnDone.get(10, SECONDS)).isEqualTo(TaskState.CANCELED);
+    }
+
     private SqlTask createInitialTask()
     {
         return createInitialTask(taskNotificationExecutor);
     }
 
     private SqlTask createInitialTask(ExecutorService notificationExecutor)
+    {
+        return createInitialTask(notificationExecutor, _ -> {}, _ -> {});
+    }
+
+    private SqlTask createInitialTask(
+            ExecutorService notificationExecutor,
+            Consumer<PlanFragment> onPlan,
+            Consumer<SqlTask> onDone)
     {
         TaskId taskId = new TaskId(new StageId("query", 0), nextTaskId.incrementAndGet(), 0);
         URI location = URI.create("fake://task/" + taskId);
@@ -551,8 +648,8 @@ public class TestSqlTask
                 noopTracer(),
                 sqlTaskExecutionFactory,
                 notificationExecutor,
-                _ -> {},
-                _ -> {},
+                onPlan,
+                onDone,
                 DataSize.of(32, MEGABYTE),
                 DataSize.of(200, MEGABYTE),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
