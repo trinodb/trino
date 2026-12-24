@@ -14,20 +14,10 @@
 package io.trino.operator;
 
 import io.trino.spi.block.Block;
-import io.trino.spi.block.BlockBuilder;
 
 public interface FlatHashStrategy
+        extends FlatRowCodec
 {
-    boolean isAnyVariableWidth();
-
-    int getTotalFlatFixedLength();
-
-    int getTotalVariableWidth(Block[] blocks, int position);
-
-    void readFlat(byte[] fixedChunk, int fixedOffset, byte[] variableChunk, int variableOffset, BlockBuilder[] blockBuilders);
-
-    void writeFlat(Block[] blocks, int position, byte[] fixedChunk, int fixedOffset, byte[] variableChunk, int variableOffset);
-
     boolean valueIdentical(
             byte[] leftFixedChunk,
             int leftFixedOffset,

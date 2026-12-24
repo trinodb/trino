@@ -17,6 +17,10 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
@@ -24,6 +28,7 @@ import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.operator.FixedSizeRecords.MAX_SLAB_BYTES;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestFixedSizeRecords
 {
@@ -70,5 +75,93 @@ public class TestFixedSizeRecords
         assertThat(records.appendRows(1)).isZero();
         // slab 0 starts small again
         assertThat(records.slabs()[0].length).isEqualTo(64 * 24);
+    }
+
+    @Test
+    public void testBytesRequiredToAppend()
+    {
+        // record size, expected rows, then batches: slab 0 starts at the expected rows, at least 64, and then grows
+        // by 1.5x into full slabs; one record larger than a slab gets a slab per row
+        int[][] cases = {
+                {24, 0, 10, 500, 40_000, 3},
+                {24, 1000, 10, 2000, 16_384 * 3},
+                {100, 100_000, 1, 1},
+                {MAX_SLAB_BYTES + 8, 0, 1, 2, 3},
+        };
+        for (int[] testCase : cases) {
+            int recordSize = testCase[0];
+            int expectedRows = testCase[1];
+            FixedSizeRecords records = new FixedSizeRecords(recordSize, expectedRows);
+            for (int batch = 2; batch < testCase.length; batch++) {
+                int count = testCase[batch];
+                byte[][] slabsBefore = records.slabs();
+                Set<byte[]> arraysBefore = Collections.newSetFromMap(new IdentityHashMap<>());
+                arraysBefore.addAll(Arrays.asList(slabsBefore));
+                long required = records.bytesRequiredToAppend(count);
+                int firstRow = records.appendRows(count);
+                assertThat(records.rowCount()).isEqualTo(firstRow + count);
+                // exactly the arrays the append allocated
+                long allocated = records.slabs() == slabsBefore ? 0 : sizeOfObjectArray(records.slabs().length);
+                for (int slabIndex = 0; slabIndex < records.slabCount(); slabIndex++) {
+                    byte[] slab = records.slabs()[slabIndex];
+                    if (!arraysBefore.contains(slab)) {
+                        allocated += sizeOfByteArray(slab.length);
+                    }
+                    if (recordSize <= MAX_SLAB_BYTES) {
+                        assertThat(sizeOfByteArray(slab.length)).isLessThan(G1_HUMONGOUS_LIMIT);
+                    }
+                }
+                assertThat(required).isEqualTo(allocated);
+                if (batch == 2) {
+                    assertThat(records.slabs()[0].length).isEqualTo(recordSize * Math.min(records.rowsPerSlab(), Math.max(64, Math.max(expectedRows, count))));
+                }
+            }
+            assertThat(records.bytesRequiredToAppend(0)).isZero();
+        }
+    }
+
+    @Test
+    public void testFromSlabsUsedBytesAndFreeSlab()
+    {
+        FixedSizeRecords records = new FixedSizeRecords(24);
+        int rowCount = 16_384 + 100;
+        records.appendRows(rowCount);
+        for (int row = 0; row < rowCount; row++) {
+            INT_HANDLE.set(records.slab(row), records.offset(row), row);
+        }
+        assertThat(records.slabCount()).isEqualTo(2);
+        assertThat(records.usedBytes(0)).isEqualTo(16_384 * 24);
+        assertThat(records.usedBytes(1)).isEqualTo(100 * 24);
+        assertThatThrownBy(() -> records.usedBytes(2)).isInstanceOf(IndexOutOfBoundsException.class);
+
+        // the slabs written out raw and adopted again, at their lengths
+        byte[][] copies = new byte[records.slabCount()][];
+        long copiedBytes = sizeOfObjectArray(copies.length);
+        for (int slabIndex = 0; slabIndex < copies.length; slabIndex++) {
+            copies[slabIndex] = records.slabs()[slabIndex].clone();
+            copiedBytes += sizeOfByteArray(copies[slabIndex].length);
+        }
+        FixedSizeRecords reloaded = FixedSizeRecords.fromSlabs(24, copies, rowCount);
+        assertThat(reloaded.slabs()).isSameAs(copies);
+        assertThat(reloaded.rowCount()).isEqualTo(rowCount);
+        assertThat(reloaded.retainedSizeInBytes()).isEqualTo(INSTANCE_SIZE + copiedBytes);
+        for (int row = 0; row < rowCount; row++) {
+            assertThat((int) INT_HANDLE.get(reloaded.slab(row), reloaded.offset(row))).isEqualTo(row);
+        }
+        reloaded.freeSlab(0);
+        reloaded.freeSlab(0);
+        assertThat(reloaded.retainedSizeInBytes()).isEqualTo(INSTANCE_SIZE + copiedBytes - sizeOfByteArray(16_384 * 24));
+        reloaded.release();
+        assertThat(reloaded.retainedSizeInBytes()).isEqualTo(INSTANCE_SIZE);
+
+        // a single slab may hold just the rows, but every slab of several is full size
+        assertThat(FixedSizeRecords.fromSlabs(24, new byte[][] {new byte[3 * 24]}, 3).usedBytes(0)).isEqualTo(3 * 24);
+        assertThat(FixedSizeRecords.fromSlabs(24, new byte[0][], 0).retainedSizeInBytes()).isEqualTo(INSTANCE_SIZE);
+        assertThatThrownBy(() -> FixedSizeRecords.fromSlabs(24, new byte[][] {new byte[3 * 24]}, 4))
+                .hasMessage("slab holds 3 rows, not 4");
+        assertThatThrownBy(() -> FixedSizeRecords.fromSlabs(24, new byte[][] {new byte[24]}, 16_385))
+                .hasMessage("1 slabs for 16385 rows");
+        assertThatThrownBy(() -> FixedSizeRecords.fromSlabs(24, new byte[][] {new byte[24], new byte[16_384 * 24]}, 16_385))
+                .hasMessage("slab 0 is not full size");
     }
 }
