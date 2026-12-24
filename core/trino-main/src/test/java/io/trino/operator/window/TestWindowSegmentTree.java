@@ -34,6 +34,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
+import java.util.Objects;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
@@ -48,6 +49,7 @@ import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.IntervalField.SECOND;
 import static io.trino.spi.type.NumberType.NUMBER;
@@ -55,6 +57,7 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 import static io.trino.type.TDigestType.TDIGEST;
+import static java.lang.Math.abs;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -89,8 +92,9 @@ public class TestWindowSegmentTree
     public void testFrames()
     {
         // the first argument shows which of the rows with equal keys is selected
-        assertMatchesFreshAggregation(
+        assertIsCloseToFreshAggregation(
                 "min_by",
+                0,
                 FRAME_SEQUENCES,
                 ImmutableList.copyOf(FrameExclusion.values()),
                 new Column(BIGINT, row -> (long) row),
@@ -113,12 +117,53 @@ public class TestWindowSegmentTree
         assertMatchesFreshAggregation("avg", new Column(createDecimalType(38), withNulls(row -> Int128.valueOf(LARGE_DECIMAL.add(BigInteger.valueOf(random(row, 1000)))))));
     }
 
-    private void assertMatchesFreshAggregation(String name, Column... columns)
+    @Test
+    public void testRoundingAggregations()
     {
-        assertMatchesFreshAggregation(name, ImmutableList.of(SLIDING_FRAMES), ImmutableList.of(FrameExclusion.NO_OTHERS, FrameExclusion.CURRENT_ROW), columns);
+        // the values are skewed, so that no result is close to zero
+        Column x = new Column(DOUBLE, withNulls(row -> 0.1 + Math.pow(random(row, 1000), 8)));
+        Column y = new Column(DOUBLE, withNulls(row -> 0.1 + Math.pow(random(row, 1000), 2)));
+        for (String name : ImmutableList.of("var_pop", "skewness", "kurtosis", "geometric_mean")) {
+            assertIsCloseToFreshAggregation(name, 1e-12, x);
+        }
+        for (String name : ImmutableList.of("covar_pop", "corr", "regr_slope")) {
+            assertIsCloseToFreshAggregation(name, 1e-12, y, x);
+        }
+        assertIsCloseToFreshAggregation("avg", 1e-12, new Column(BIGINT, withNulls(row -> Long.MAX_VALUE / (1 + random(row, 1000)))));
+
+        // the variance of equal values is exactly zero, and a result that is divided by it is undefined
+        Column equalValues = new Column(DOUBLE, withNulls(_ -> 0.3));
+        assertMatchesFreshAggregation("var_pop", equalValues);
+        assertMatchesFreshAggregation("skewness", equalValues);
+        assertMatchesFreshAggregation("corr", y, equalValues);
+        assertMatchesFreshAggregation("regr_slope", y, equalValues);
     }
 
-    private void assertMatchesFreshAggregation(String name, List<FrameSequence> sequences, List<FrameExclusion> exclusions, Column... columns)
+    @Test
+    public void testPeersHaveEqualResults()
+    {
+        // the rows of a peer group have the same frame, so even the last digits of their results are equal
+        int rows = 400;
+        WindowIndex partition = new PagesWindowIndex(createPagesIndex(rows, new Column(DOUBLE, row -> 0.1 + random(row, 1000))), 0, rows);
+        ResolvedFunction variance = resolveFunction("var_pop", DOUBLE);
+        WindowFunction function = createSupplier(variance, variance.signature()).createWindowFunction(false, ImmutableList.of());
+        List<Object> results = evaluate(function, DOUBLE, partition, createFrames(rows, (_, last) -> new Frame(0, last)), FrameExclusion.GROUP);
+        for (int row = 0; row < rows; row++) {
+            assertThat(results.get(row)).describedAs("row %s", row).isEqualTo(results.get(row - (row % PEER_GROUP_SIZE)));
+        }
+    }
+
+    private void assertMatchesFreshAggregation(String name, Column... columns)
+    {
+        assertIsCloseToFreshAggregation(name, 0, columns);
+    }
+
+    private void assertIsCloseToFreshAggregation(String name, double relativeTolerance, Column... columns)
+    {
+        assertIsCloseToFreshAggregation(name, relativeTolerance, ImmutableList.of(SLIDING_FRAMES), ImmutableList.of(FrameExclusion.NO_OTHERS, FrameExclusion.CURRENT_ROW), columns);
+    }
+
+    private void assertIsCloseToFreshAggregation(String name, double relativeTolerance, List<FrameSequence> sequences, List<FrameExclusion> exclusions, Column... columns)
     {
         ResolvedFunction resolvedFunction = resolveFunction(name, Stream.of(columns).map(Column::type).toArray(Type[]::new));
         AggregationWindowFunctionSupplier supplier = createSupplier(resolvedFunction, resolvedFunction.signature());
@@ -140,10 +185,19 @@ public class TestWindowSegmentTree
                     List<Object> expected = evaluateFresh(() -> supplier.createWindowAccumulator(ImmutableList.of()), outputType, partition, frames, exclusion);
                     assertThat(actual)
                             .describedAs("%s over %s frames of %s rows, exclude %s", name, sequence.name(), partitionSize, exclusion)
+                            .usingElementComparator((left, right) -> isClose(left, right, relativeTolerance) ? 0 : 1)
                             .containsExactlyElementsOf(expected);
                 }
             }
         }
+    }
+
+    private static boolean isClose(Object actual, Object expected, double relativeTolerance)
+    {
+        if (relativeTolerance > 0 && actual instanceof Double actualDouble && expected instanceof Double expectedDouble) {
+            return abs(actualDouble - expectedDouble) <= abs(expectedDouble) * relativeTolerance;
+        }
+        return Objects.equals(actual, expected);
     }
 
     @Test
