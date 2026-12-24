@@ -15,9 +15,6 @@ package io.trino.util;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
-import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.ParameterizedType;
 import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassCompiler;
 import io.airlift.classfile.ClassModel;
@@ -31,14 +28,10 @@ import io.airlift.classfile.StandardClassDefiner;
 import io.airlift.classfile.tool.ClassFileDiagnostics;
 import io.airlift.log.Logger;
 import jakarta.annotation.Nullable;
-import org.objectweb.asm.LimitExceededException;
-import org.objectweb.asm.MethodTooLargeException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.lang.constant.ClassDesc;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.MethodHandles.Lookup;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -55,14 +48,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.HiddenClassGenerator.hiddenClassGenerator;
-import static io.airlift.bytecode.ParameterizedType.typeFromJavaClassName;
-import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static java.lang.String.format;
 import static java.lang.constant.ConstantDescs.CD_void;
-import static java.lang.reflect.AccessFlag.FINAL;
-import static java.lang.reflect.AccessFlag.PUBLIC;
-import static java.lang.reflect.AccessFlag.STATIC;
 import static java.time.ZoneOffset.UTC;
 import static java.util.Objects.requireNonNull;
 
@@ -89,79 +76,55 @@ public final class CompilerUtils
 
     // hiddenClassDefinerBuilder creates classfile's synthetic host class in io.trino.$gen
     private static final StandardClassDefiner GENERATED_CLASS_DEFINER = StandardClassDefiner.builder(CompilerUtils.class.getClassLoader()).build();
-    private static final Lookup GENERATED_CLASS_LOOKUP = createGeneratedClassLookup(GENERATED_CLASS_DEFINER);
     private static final HiddenClassDefiner GENERATED_HIDDEN_CLASS_DEFINER = GENERATED_CLASS_DEFINER
             .hiddenClassDefinerBuilder(GENERATED_PACKAGE)
             .build();
 
     // Generated classes that implement plugin interfaces (e.g. aggregation state classes) must
     // be defined by a lookup whose loader sees both the plugin and the engine classes.
-    // Contexts are shared per ClassLoader via a weak map and pinned by ClassValue on accessed
+    // Definers are shared per ClassLoader via a weak map and pinned by ClassValue on accessed
     // classes, so there is one loader/CompilationTarget cache per plugin ClassLoader and no
     // static strong reference preventing plugin classloader unloading.
-    private static final Map<ClassLoader, WeakReference<AccessibleClassContext>> ACCESSIBLE_LOADER_CONTEXTS = new WeakHashMap<>();
-    private static final ClassValue<AccessibleClassContext> ACCESSIBLE_CLASS_CONTEXTS = new ClassValue<>()
+    private static final Map<ClassLoader, WeakReference<HiddenClassDefiner>> ACCESSIBLE_LOADER_DEFINERS = new WeakHashMap<>();
+    private static final ClassValue<HiddenClassDefiner> ACCESSIBLE_CLASS_DEFINERS = new ClassValue<>()
     {
         @Override
-        protected AccessibleClassContext computeValue(Class<?> type)
+        protected HiddenClassDefiner computeValue(Class<?> type)
         {
             ClassLoader loader = type.getClassLoader();
-            synchronized (ACCESSIBLE_LOADER_CONTEXTS) {
-                AccessibleClassContext existing = existingAccessibleContext(loader);
+            synchronized (ACCESSIBLE_LOADER_DEFINERS) {
+                HiddenClassDefiner existing = existingAccessibleDefiner(loader);
                 if (existing != null) {
                     return existing;
                 }
             }
 
             // Build outside the global lock so overrideLoader classloading cannot deadlock or serialize unrelated loaders
-            StandardClassDefiner classDefiner = StandardClassDefiner.builder(CompilerUtils.class.getClassLoader())
+            HiddenClassDefiner created = StandardClassDefiner.builder(CompilerUtils.class.getClassLoader())
                     .overrideLoader(loader)
+                    .build()
+                    .hiddenClassDefinerBuilder(GENERATED_PACKAGE)
                     .build();
-            Lookup lookup = createGeneratedClassLookup(classDefiner);
-            HiddenClassDefiner hiddenDefiner = classDefiner.hiddenClassDefinerBuilder(GENERATED_PACKAGE).build();
-            AccessibleClassContext created = new AccessibleClassContext(lookup, hiddenDefiner);
 
-            synchronized (ACCESSIBLE_LOADER_CONTEXTS) {
-                AccessibleClassContext existing = existingAccessibleContext(loader);
+            synchronized (ACCESSIBLE_LOADER_DEFINERS) {
+                HiddenClassDefiner existing = existingAccessibleDefiner(loader);
                 if (existing != null) {
                     return existing;
                 }
-                ACCESSIBLE_LOADER_CONTEXTS.put(loader, new WeakReference<>(created));
+                ACCESSIBLE_LOADER_DEFINERS.put(loader, new WeakReference<>(created));
                 return created;
             }
         }
     };
 
     @Nullable
-    private static AccessibleClassContext existingAccessibleContext(ClassLoader loader)
+    private static HiddenClassDefiner existingAccessibleDefiner(ClassLoader loader)
     {
-        WeakReference<AccessibleClassContext> reference = ACCESSIBLE_LOADER_CONTEXTS.get(loader);
+        WeakReference<HiddenClassDefiner> reference = ACCESSIBLE_LOADER_DEFINERS.get(loader);
         return reference == null ? null : reference.get();
     }
 
-    private record AccessibleClassContext(Lookup lookup, HiddenClassDefiner definer) {}
-
     private CompilerUtils() {}
-
-    private static Lookup createGeneratedClassLookup(StandardClassDefiner definer)
-    {
-        io.airlift.classfile.ClassDefinition anchor = io.airlift.classfile.ClassDefinition.define(ClassDesc.of(PACKAGE_PREFIX + "GeneratedClassLookupAnchor"))
-                .access(PUBLIC, FINAL);
-        // MethodHandles.lookup() is caller sensitive: invoked from the anchor, it returns
-        // a full-privilege lookup of the anchor class
-        anchor.method("lookup", Lookup.class)
-                .access(PUBLIC, STATIC)
-                .body()
-                .ret(invokeStatic(MethodHandles.class, "lookup", Lookup.class));
-
-        Class<?> anchorClass = definer.defineClass(anchor.build());
-        try {
-            return (Lookup) anchorClass.getMethod("lookup").invoke(null);
-        }
-        catch (ReflectiveOperationException e) {
-            throw new AssertionError(e);
-        }
-    }
 
     public static String toJavaIdentifierString(String name)
     {
@@ -237,16 +200,6 @@ public final class CompilerUtils
     public static ClassDesc makeClassDesc(String baseName, Optional<String> suffix)
     {
         return ClassDesc.of(makeFullClassName(baseName, suffix));
-    }
-
-    public static ParameterizedType makeClassName(String baseName, Optional<String> suffix)
-    {
-        return typeFromJavaClassName(makeFullClassName(baseName, suffix));
-    }
-
-    public static ParameterizedType makeClassName(String baseName)
-    {
-        return makeClassName(baseName, Optional.empty());
     }
 
     public static void returnExpression(CodeBlock.Builder body, BytecodeExpression expression)
@@ -400,17 +353,7 @@ public final class CompilerUtils
         if (isEngineOrAncestorLoader(accessedLoader)) {
             return GENERATED_HIDDEN_CLASS_DEFINER;
         }
-        return ACCESSIBLE_CLASS_CONTEXTS.get(accessedClass).definer();
-    }
-
-    private static Lookup lookupFor(Class<?> accessedClass)
-    {
-        requireNonNull(accessedClass, "accessedClass is null");
-        ClassLoader accessedLoader = accessedClass.getClassLoader();
-        if (isEngineOrAncestorLoader(accessedLoader)) {
-            return GENERATED_CLASS_LOOKUP;
-        }
-        return ACCESSIBLE_CLASS_CONTEXTS.get(accessedClass).lookup();
+        return ACCESSIBLE_CLASS_DEFINERS.get(accessedClass);
     }
 
     private static boolean isEngineOrAncestorLoader(ClassLoader candidate)
@@ -426,50 +369,14 @@ public final class CompilerUtils
         return false;
     }
 
-    public static byte[] generateHiddenClassBytes(ClassDefinition classDefinition)
-    {
-        return hiddenClassGenerator(GENERATED_CLASS_LOOKUP)
-                .omitDebugInfo(true)
-                .generateBytes(classDefinition);
-    }
-
-    public static <T> Class<? extends T> defineHiddenClassFromBytes(byte[] bytecode, Class<T> superType, List<Object> classData)
-    {
-        return hiddenClassGenerator(GENERATED_CLASS_LOOKUP)
-                .defineHiddenClass(bytecode, superType, Optional.of(ImmutableList.copyOf(classData)));
-    }
-
-    public static <T> Class<? extends T> defineHiddenClass(ClassDefinition classDefinition, Class<T> superType, List<Object> classData)
-    {
-        return defineHiddenClass(classDefinition, superType, GENERATED_CLASS_LOOKUP, classData);
-    }
-
-    public static <T> Class<? extends T> defineHiddenClass(ClassDefinition classDefinition, Class<T> superType, Class<?> accessedClass, List<Object> classData)
-    {
-        return defineHiddenClass(classDefinition, superType, lookupFor(accessedClass), classData);
-    }
-
-    private static <T> Class<? extends T> defineHiddenClass(ClassDefinition classDefinition, Class<T> superType, Lookup lookup, List<Object> classData)
-    {
-        log.debug("Defining hidden class: %s", classDefinition.getName());
-
-        // production servers never inspect SourceFile, LineNumberTable, or LocalVariableTable
-        return hiddenClassGenerator(lookup)
-                .omitDebugInfo(DUMP_CLASSES_DIRECTORY.isEmpty())
-                .dumpClassFilesTo(DUMP_CLASSES_DIRECTORY)
-                .defineHiddenClass(classDefinition, superType, Optional.of(ImmutableList.copyOf(classData)));
-    }
-
     /**
      * Returns whether bytecode generation failed because the generated code exceeds a class
-     * file, classfile compiler, or ASM limit, e.g. because the expression being compiled is
-     * too large or complex.
+     * file or compiler limit, e.g. because the expression being compiled is too large or
+     * complex.
      */
     public static boolean isCompilerLimitExceeded(Throwable throwable)
     {
         return getCausalChain(throwable).stream()
-                .anyMatch(cause -> cause instanceof CompilationLimitException ||
-                        cause instanceof MethodTooLargeException ||
-                        cause instanceof LimitExceededException);
+                .anyMatch(CompilationLimitException.class::isInstance);
     }
 }
