@@ -15,6 +15,7 @@ package io.trino.sql.gen.tile;
 
 import jakarta.annotation.Nullable;
 
+import static io.trino.spi.block.Bitmap.getBits;
 import static java.util.Objects.requireNonNull;
 
 /// One operand or result of a kernel: consecutive rows of an array, which is part of a block, a constant, or scratch space.
@@ -58,6 +59,15 @@ final class TileRegister
     public int validityOffset()
     {
         return validityOffset;
+    }
+
+    /// Returns a bit for each of up to 64 rows from `position`, which is set if the row is not null.
+    public long validityBits(int position, int count)
+    {
+        if (validity == null) {
+            return -1L >>> (Long.SIZE - count);
+        }
+        return getBits(validity, validityOffset, position, count);
     }
 
     public void setValues(Object values, int offset)
