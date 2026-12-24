@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.deltalake.transactionlog.checkpoint;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
@@ -21,7 +20,6 @@ import io.airlift.json.JsonCodec;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoOutputFile;
-import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.deltalake.DeltaLakeConfig;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
@@ -38,6 +36,7 @@ import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtoco
 import io.trino.plugin.deltalake.transactionlog.TransactionEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointWriter.CheckpointFileWriter;
+import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
@@ -53,7 +52,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -61,7 +59,7 @@ import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isParquetWriterPageIndexEnabled;
+import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterOptions;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.LAST_CHECKPOINT_FILENAME;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogDir;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.ADD;
@@ -82,12 +80,13 @@ public class CheckpointWriterManager
     private final TypeManager typeManager;
     private final CheckpointSchemaManager checkpointSchemaManager;
     private final DeltaLakeFileSystemFactory fileSystemFactory;
-    private final Function<ConnectorSession, CheckpointWriter> checkpointWriterFactory;
+    private final String trinoVersion;
     private final TransactionLogAccess transactionLogAccess;
     private final FileFormatDataSourceStats fileFormatDataSourceStats;
     private final JsonCodec<LastCheckpoint> lastCheckpointCodec;
     private final Executor executorService;
     private final int checkpointProcessingParallelism;
+    private final boolean useDeltaLengthByteArrayEncoding;
 
     @Inject
     public CheckpointWriterManager(
@@ -99,42 +98,19 @@ public class CheckpointWriterManager
             FileFormatDataSourceStats fileFormatDataSourceStats,
             JsonCodec<LastCheckpoint> lastCheckpointCodec,
             DeltaLakeConfig deltaLakeConfig,
+            ParquetWriterConfig parquetWriterConfig,
             @ForDeltaLakeMetadata ExecutorService executorService)
-    {
-        this(typeManager,
-                checkpointSchemaManager,
-                fileSystemFactory,
-                session -> new CheckpointWriter(typeManager, checkpointSchemaManager, nodeVersion.toString(), ParquetWriterOptions.builder()
-                        .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
-                        .build()),
-                transactionLogAccess,
-                fileFormatDataSourceStats,
-                lastCheckpointCodec,
-                deltaLakeConfig,
-                executorService);
-    }
-
-    @VisibleForTesting
-    CheckpointWriterManager(
-            TypeManager typeManager,
-            CheckpointSchemaManager checkpointSchemaManager,
-            DeltaLakeFileSystemFactory fileSystemFactory,
-            Function<ConnectorSession, CheckpointWriter> checkpointWriterFactory,
-            TransactionLogAccess transactionLogAccess,
-            FileFormatDataSourceStats fileFormatDataSourceStats,
-            JsonCodec<LastCheckpoint> lastCheckpointCodec,
-            DeltaLakeConfig deltaLakeConfig,
-            ExecutorService executorService)
     {
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.checkpointSchemaManager = requireNonNull(checkpointSchemaManager, "checkpointSchemaManager is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
-        this.checkpointWriterFactory = requireNonNull(checkpointWriterFactory, "checkpointWriterFactory is null");
+        this.trinoVersion = nodeVersion.toString();
         this.transactionLogAccess = requireNonNull(transactionLogAccess, "transactionLogAccess is null");
         this.fileFormatDataSourceStats = requireNonNull(fileFormatDataSourceStats, "fileFormatDataSourceStats is null");
         this.lastCheckpointCodec = requireNonNull(lastCheckpointCodec, "lastCheckpointCodec is null");
         this.executorService = requireNonNull(executorService, "ExecutorService is null");
         this.checkpointProcessingParallelism = deltaLakeConfig.getCheckpointProcessingParallelism();
+        this.useDeltaLengthByteArrayEncoding = parquetWriterConfig.isDeltaLengthByteArrayEncodingEnabled();
     }
 
     public void writeCheckpoint(ConnectorSession session, TableSnapshot snapshot, Optional<DeltaLakeTableCredentials> tableCredentials)
@@ -204,7 +180,7 @@ public class CheckpointWriterManager
             Location targetFile = transactionLogDir.appendPath("%020d.checkpoint.parquet".formatted(newCheckpointVersion));
             TrinoOutputFile checkpointFile = fileSystem.newOutputFile(targetFile);
             long checkpointEntryCount;
-            CheckpointWriter checkpointWriter = checkpointWriterFactory.apply(session);
+            CheckpointWriter checkpointWriter = new CheckpointWriter(typeManager, checkpointSchemaManager, trinoVersion, getParquetWriterOptions(session, useDeltaLengthByteArrayEncoding));
             try (CheckpointFileWriter checkpointFileWriter = checkpointWriter.createWriter(logTailEntries.metadataEntry(), logTailEntries.protocolEntry(), checkpointFile)) {
                 for (TransactionEntry transactionEntry : logTailEntries.transactionEntries()) {
                     checkpointFileWriter.writeTransaction(transactionEntry);
