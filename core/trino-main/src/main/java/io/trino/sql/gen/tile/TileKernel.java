@@ -20,6 +20,9 @@ interface TileKernel
     ///
     /// A kernel checks rows without regard to nulls, so it may report a failure for a null row, but it must not miss a row
     /// that the row-wise operation rejects. The operands of a unary kernel are the same register.
+    ///
+    /// If no row needs the right operand, a kernel with the null rule `BOTH_NULL`, `AND` or `OR` gets the left register as both
+    /// operands. It must write a copy of it to the output, and return false.
     boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length);
 
     /// Decides which rows of the output are null. The caller applies this, so kernels only write values.
@@ -54,5 +57,11 @@ interface TileKernel
         ANY_NULL,
         /// The result is null only if both operands are null.
         BOTH_NULL,
+        /// The result is never null.
+        NEVER_NULL,
+        /// The result is null if an operand is null, unless the other operand is false.
+        AND,
+        /// The result is null if an operand is null, unless the other operand is true.
+        OR,
     }
 }

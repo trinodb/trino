@@ -14,6 +14,7 @@
 package io.trino.sql.gen.tile;
 
 import com.google.common.collect.ImmutableList;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 
@@ -22,11 +23,13 @@ import static java.util.Objects.requireNonNull;
 
 /// An expression as a sequence of kernels over numbered registers. A program is immutable and shared by all drivers.
 ///
-/// The last step writes the result, and its output register is neither read by another step nor backed by scratch space.
+/// The last step writes the result, and no step reads it. Its output register is part of the result block, except for booleans,
+/// which are converted from scratch space.
 ///
 /// The row-wise code evaluates some operands only for a part of the rows, for example the second operand of `COALESCE` where
-/// the first one is null. A guard is that part of the rows, and is named by a number. A step is skipped in a tile where no row
-/// is in its guard. Otherwise it evaluates the whole tile, and its results are arbitrary outside of the guard.
+/// the first one is null, or a branch of `CASE` where its condition is true. A guard is that part of the rows, and is named by
+/// a number. A step is skipped in a tile where no row is in its guard. Otherwise it evaluates the whole tile, and its results
+/// are arbitrary outside of the guard.
 public record TileProgram(
         int registerCount,
         int guardCount,
@@ -65,13 +68,16 @@ public record TileProgram(
     }
 
     /// A register whose array holds the same value for every row of a tile, so kernels need no separate form for constants.
-    record Constant(int register, TileStorage storage, Object values) {}
+    /// The validity is null unless the constant is null.
+    record Constant(int register, TileStorage storage, Object values, @Nullable long[] validity) {}
 
     /// A register for intermediate results, which later steps reuse after the last read.
     record Scratch(int register, TileStorage storage) {}
 
     sealed interface Step
-            permits GuardStep, KernelStep {}
+            permits GuardStep,
+                    KernelStep,
+                    SelectStep {}
 
     /// Computes a guard: the rows of the parent guard where the operand meets the condition.
     record GuardStep(int parent, int operand, GuardCondition condition, int guard)
@@ -82,9 +88,19 @@ public record TileProgram(
     record KernelStep(TileKernel kernel, int left, int right, int output, int guard, int rightGuard)
             implements Step {}
 
+    /// Selects the left operand where the condition is true, and the right one elsewhere. Each operand has the guard of the rows
+    /// that need it.
+    record SelectStep(TileSelectKernel kernel, int condition, int left, int right, int output, int guard, int leftGuard, int rightGuard)
+            implements Step {}
+
     enum GuardCondition
     {
         IS_NULL,
         IS_NOT_NULL,
+        IS_TRUE,
+        /// The operand is false or null.
+        IS_NOT_TRUE,
+        /// The operand is true or null.
+        IS_NOT_FALSE,
     }
 }

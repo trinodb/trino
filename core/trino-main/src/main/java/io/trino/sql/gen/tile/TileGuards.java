@@ -22,6 +22,7 @@ import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.sql.gen.tile.NullMasks.intNullMask;
 import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
+import static io.trino.sql.gen.tile.TileRegister.maskBits;
 
 /// The rows of one tile for which a program needs its steps, by guard.
 final class TileGuards
@@ -34,8 +35,8 @@ final class TileGuards
     }
 
     private final int capacity;
-    /// A mask has -1 for each row that is needed and 0 for the others. It is null if every row is needed,
-    /// and [#NO_ROWS] if none is.
+    /// A mask has -1 for each row that is needed and 0 for the others. It is always [#NO_ROWS] if no row is needed, and can be
+    /// null if every row is.
     private final int[][] masks;
     /// The arrays for masks, which are created on the first use, because many guards only ever have every row or no row.
     private final int[][] scratch;
@@ -60,11 +61,7 @@ final class TileGuards
         if (mask == null) {
             return -1L >>> (Long.SIZE - count);
         }
-        long bits = 0;
-        for (int bit = 0; bit < count; bit++) {
-            bits |= (mask[position + bit] & 1L) << bit;
-        }
-        return bits;
+        return maskBits(mask, position, count);
     }
 
     /// A guard inside of an empty guard is empty as well.
@@ -76,21 +73,24 @@ final class TileGuards
     public void evaluate(GuardStep step, TileRegister operand, int length)
     {
         int[] parent = masks[step.parent()];
-        boolean hasNull = hasUnsetBit(operand.validity(), operand.validityOffset(), length);
-        boolean hasValue = hasSetBit(operand.validity(), operand.validityOffset(), length);
         masks[step.guard()] = switch (step.condition()) {
             case IS_NULL -> {
-                if (!hasNull) {
+                if (!hasUnsetBit(operand.validity(), operand.validityOffset(), length)) {
                     yield NO_ROWS;
                 }
+                boolean hasValue = hasSetBit(operand.validity(), operand.validityOffset(), length);
                 yield hasValue ? selectByValidity(step.guard(), parent, operand, true, length) : parent;
             }
             case IS_NOT_NULL -> {
-                if (!hasValue) {
+                if (!hasSetBit(operand.validity(), operand.validityOffset(), length)) {
                     yield NO_ROWS;
                 }
+                boolean hasNull = hasUnsetBit(operand.validity(), operand.validityOffset(), length);
                 yield hasNull ? selectByValidity(step.guard(), parent, operand, false, length) : parent;
             }
+            case IS_TRUE -> selectByValue(step.guard(), parent, operand, true, length);
+            case IS_NOT_TRUE -> selectByValue(step.guard(), parent, operand, false, length);
+            case IS_NOT_FALSE -> selectTrueOrNull(step.guard(), parent, operand, length);
         };
     }
 
@@ -106,6 +106,45 @@ final class TileGuards
             int groupValidity = (int) operand.validityBits(start, end - start) ^ flip;
             for (int row = start; row < end; row++) {
                 int needed = intNullMask(groupValidity, row) & parentMask[row];
+                mask[row] = needed;
+                any |= needed;
+            }
+        }
+        return any == 0 ? NO_ROWS : mask;
+    }
+
+    /// Selects the rows of the parent that are true, or those that are false or null. A null is stored as false.
+    private int[] selectByValue(int guard, @Nullable int[] parent, TileRegister operand, boolean selectTrue, int length)
+    {
+        int[] mask = scratch(guard);
+        int[] parentMask = parent == null ? EVERY_ROW : parent;
+        int[] values = operand.ints();
+        int flip = selectTrue ? 0 : -1;
+        int any = 0;
+        for (int row = 0; row < length; row++) {
+            int needed = (values[row] ^ flip) & parentMask[row];
+            mask[row] = needed;
+            any |= needed;
+        }
+        return any == 0 ? NO_ROWS : mask;
+    }
+
+    /// Selects the rows of the parent that are true or null.
+    private int[] selectTrueOrNull(int guard, @Nullable int[] parent, TileRegister operand, int length)
+    {
+        if (operand.validity() == null) {
+            return selectByValue(guard, parent, operand, true, length);
+        }
+
+        int[] mask = scratch(guard);
+        int[] parentMask = parent == null ? EVERY_ROW : parent;
+        int[] values = operand.ints();
+        int any = 0;
+        for (int start = 0; start < length; start += Integer.SIZE) {
+            int end = Math.min(start + Integer.SIZE, length);
+            int groupValidity = (int) operand.validityBits(start, end - start);
+            for (int row = start; row < end; row++) {
+                int needed = (values[row] | intNullMask(groupValidity, row)) & parentMask[row];
                 mask[row] = needed;
                 any |= needed;
             }
