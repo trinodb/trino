@@ -116,6 +116,7 @@ class TestFlatHashStrategy
             List<Type> types = bigTypeSet.subList(0, typeCount);
             boolean usesStringSlots = typeCount <= maxStringSlotTypes;
             FlatHashStrategy flatHashStrategy = compiler.getFlatHashStrategy(types);
+            FlatJoinKeyStrategy joinKeyStrategy = compiler.getFlatJoinKeyStrategy(types);
             assertThat(flatHashStrategy.usesVariableWidthData()).isEqualTo(types.stream().anyMatch(Type::isFlatVariableWidth));
             assertThat(flatHashStrategy.usesSharedPointer()).isEqualTo(types.stream().anyMatch(type -> type.isFlatVariableWidth() && !(usesStringSlots && isVarcharOrVarbinary(type))));
             int flatFixedLength = flatHashStrategy.getTotalFlatFixedLength();
@@ -123,6 +124,9 @@ class TestFlatHashStrategy
             assertThat(flatFixedLength).isEqualTo(types.stream().mapToInt(type -> isVarcharOrVarbinary(type) ? stringSize : 1 + type.getFlatFixedSize()).sum());
 
             Block[] blocks = createRandomData(types, 10, 0.0f);
+            byte[] otherFixedChunk = new byte[joinKeyStrategy.getTotalFlatFixedLength()];
+            byte[] otherVariableChunk = new byte[joinKeyStrategy.getTotalVariableWidth(blocks, 3)];
+            joinKeyStrategy.writeFlat(blocks, 3, otherFixedChunk, 0, otherVariableChunk, 0);
             for (int position : List.of(0, 5, 9)) {
                 int variableWidth = flatHashStrategy.getTotalVariableWidth(blocks, position);
                 assertThat(variableWidth).isEqualTo(manualGetTotalVariableWidth(types, usesStringSlots, blocks, position));
@@ -141,6 +145,19 @@ class TestFlatHashStrategy
                 assertThat(flatHashStrategy.hash(fixedChunk, FIXED_CHUNK_OFFSET, variableWidthData, variableChunk, VARIABLE_CHUNK_OFFSET)).isEqualTo(manualHash(types, blocks, position));
                 assertThat(flatHashStrategy.valueIdentical(fixedChunk, FIXED_CHUNK_OFFSET, variableWidthData, variableChunk, VARIABLE_CHUNK_OFFSET, blocks, position)).isTrue();
                 assertThat(flatHashStrategy.valueIdentical(fixedChunk, FIXED_CHUNK_OFFSET, variableWidthData, variableChunk, VARIABLE_CHUNK_OFFSET, blocks, 3)).isFalse();
+
+                // the random values hold no NULL or NaN, so = agrees with IS NOT DISTINCT FROM
+                byte[] joinFixedChunk = new byte[joinKeyStrategy.getTotalFlatFixedLength() + FIXED_CHUNK_OFFSET];
+                byte[] joinVariableChunk = new byte[joinKeyStrategy.getTotalVariableWidth(blocks, position) + VARIABLE_CHUNK_OFFSET];
+                joinKeyStrategy.writeFlat(blocks, position, joinFixedChunk, FIXED_CHUNK_OFFSET, joinVariableChunk, VARIABLE_CHUNK_OFFSET);
+                assertThat(joinKeyStrategy.valueEqual(joinFixedChunk, FIXED_CHUNK_OFFSET, joinVariableChunk, VARIABLE_CHUNK_OFFSET, blocks, position)).isTrue();
+                assertThat(joinKeyStrategy.valueEqual(joinFixedChunk, FIXED_CHUNK_OFFSET, joinVariableChunk, VARIABLE_CHUNK_OFFSET, blocks, 3)).isFalse();
+                byte[] copyFixedChunk = new byte[joinKeyStrategy.getTotalFlatFixedLength()];
+                byte[] copyVariableChunk = new byte[joinKeyStrategy.getTotalVariableWidth(blocks, position)];
+                joinKeyStrategy.writeFlat(blocks, position, copyFixedChunk, 0, copyVariableChunk, 0);
+                assertThat(joinKeyStrategy.flatValueEqual(joinFixedChunk, FIXED_CHUNK_OFFSET, joinVariableChunk, VARIABLE_CHUNK_OFFSET, copyFixedChunk, 0, copyVariableChunk, 0)).isTrue();
+                assertThat(joinKeyStrategy.flatValueEqual(joinFixedChunk, FIXED_CHUNK_OFFSET, joinVariableChunk, VARIABLE_CHUNK_OFFSET, otherFixedChunk, 0, otherVariableChunk, 0)).isFalse();
+                assertThat(joinKeyStrategy.hash(joinFixedChunk, FIXED_CHUNK_OFFSET, joinVariableChunk, VARIABLE_CHUNK_OFFSET)).isEqualTo(manualHash(types, blocks, position));
 
                 BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, 1)).toArray(BlockBuilder[]::new);
                 flatHashStrategy.readFlat(fixedChunk, FIXED_CHUNK_OFFSET, variableWidthData, variableChunk, VARIABLE_CHUNK_OFFSET, blockBuilders);
