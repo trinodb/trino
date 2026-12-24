@@ -397,8 +397,8 @@ public class DeduplicatingDirectExchangeBuffer
         closeAndUnblock();
     }
 
-    @GuardedBy("this")
-    private void throwIfFailed()
+    @Override
+    public synchronized void throwIfFailed()
     {
         if (failure != null) {
             throwIfUnchecked(failure);

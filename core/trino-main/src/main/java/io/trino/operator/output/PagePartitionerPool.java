@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.io.Closer;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.operator.OperatorContext;
+import io.trino.operator.output.PagePartitioner.OutputRecorder;
 import io.trino.spi.metrics.Metrics;
 
 import java.io.IOException;
@@ -81,9 +82,19 @@ public class PagePartitionerPool
      */
     public Metrics release(PagePartitioner pagePartitioner, OperatorContext operatorContext)
     {
+        return release(pagePartitioner, () -> pagePartitioner.prepareForRelease(operatorContext));
+    }
+
+    public Metrics release(PagePartitioner pagePartitioner, OutputRecorder outputRecorder)
+    {
+        return release(pagePartitioner, () -> pagePartitioner.prepareForRelease(outputRecorder));
+    }
+
+    private Metrics release(PagePartitioner pagePartitioner, Supplier<Metrics> prepareForRelease)
+    {
         Metrics metrics;
         try {
-            metrics = pagePartitioner.prepareForRelease(operatorContext);
+            metrics = prepareForRelease.get();
         }
         catch (Throwable e) {
             closeAfterFailure(e, pagePartitioner);

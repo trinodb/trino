@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.http.client.HttpStatus;
 import io.airlift.http.client.Request;
@@ -65,6 +66,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
@@ -1155,6 +1158,135 @@ public class TestDirectExchangeClient
         int clientCount = exchangeClient.scheduleRequestIfNecessary();
         assertThat(clientCount).isEqualTo(2);
         assertThat(exchangeClient.getRunningClients()).hasSize(2);
+    }
+
+    @Test
+    public void testFetchGateStopsNewGetsAllowsDeleteAndCoalesces()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(1, Unit.MEGABYTE);
+        URI locationInFlight = URI.create("http://localhost:8080");
+        URI locationCompleting = URI.create("http://localhost:8081");
+        URI locationGatedOne = URI.create("http://localhost:8082");
+        URI locationGatedTwo = URI.create("http://localhost:8083");
+
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+        processor.addPage(locationInFlight, createSerializedPage(10));
+        processor.setComplete(locationInFlight);
+        processor.setComplete(locationCompleting);
+        processor.addPage(locationGatedOne, createSerializedPage(20));
+        processor.setComplete(locationGatedOne);
+        processor.addPage(locationGatedTwo, createSerializedPage(30));
+        processor.setComplete(locationGatedTwo);
+
+        CountDownLatch inFlightStarted = new CountDownLatch(2);
+        CountDownLatch releaseInFlight = new CountDownLatch(1);
+        AtomicInteger inFlightGets = new AtomicInteger();
+        AtomicInteger completingGets = new AtomicInteger();
+        AtomicInteger completingDeletes = new AtomicInteger();
+        AtomicInteger gatedOneGets = new AtomicInteger();
+        AtomicInteger gatedTwoGets = new AtomicInteger();
+
+        AtomicBoolean open = new AtomicBoolean(true);
+        SettableFuture<Void> reopen = SettableFuture.create();
+        AtomicInteger whenOpenCalls = new AtomicInteger();
+        DirectExchangeClient.FetchGate gate = new DirectExchangeClient.FetchGate()
+        {
+            @Override
+            public boolean isOpen()
+            {
+                return open.get();
+            }
+
+            @Override
+            public ListenableFuture<Void> whenOpen()
+            {
+                whenOpenCalls.incrementAndGet();
+                return reopen;
+            }
+        };
+
+        StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(scheduler, DataSize.of(4, Unit.MEGABYTE));
+        SimpleLocalMemoryContext memoryContext = new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test");
+        try (ExecutorService httpExecutor = newCachedThreadPool(daemonThreadsNamed("test-fetch-gate-http-%s"));
+                TestingHttpClient httpClient = new TestingHttpClient(request -> {
+                    String uri = request.getUri().toString();
+                    if (request.getMethod().equals("DELETE") && uri.startsWith(locationCompleting.toString())) {
+                        completingDeletes.incrementAndGet();
+                    }
+                    else if (request.getMethod().equals("GET")) {
+                        if ((uri.startsWith(locationInFlight.toString()) && inFlightGets.incrementAndGet() == 1)
+                                || (uri.startsWith(locationCompleting.toString()) && completingGets.incrementAndGet() == 1)) {
+                            inFlightStarted.countDown();
+                            try {
+                                assertThat(releaseInFlight.await(10, SECONDS)).isTrue();
+                            }
+                            catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
+                            }
+                        }
+                        else if (uri.startsWith(locationGatedOne.toString())) {
+                            gatedOneGets.incrementAndGet();
+                        }
+                        else if (uri.startsWith(locationGatedTwo.toString())) {
+                            gatedTwoGets.incrementAndGet();
+                        }
+                    }
+                    return processor.handle(request);
+                }, httpExecutor);
+                DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                        "localhost",
+                        DataIntegrityVerification.ABORT,
+                        buffer,
+                        maxResponseSize,
+                        MAX_RESPONSE_CONTENT_LENGTH,
+                        2,
+                        new Duration(10, SECONDS),
+                        false,
+                        httpClient,
+                        scheduler,
+                        memoryContext,
+                        pageBufferClientCallbackExecutor,
+                        (_, _) -> {})) {
+            exchangeClient.setFetchGate(gate);
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), locationInFlight, "node-instance");
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 1, 0), locationCompleting, "node-instance");
+            assertThat(inFlightStarted.await(10, SECONDS)).isTrue();
+
+            // Close gate while both GETs are in flight; adding more locations must not GET and must coalesce whenOpen().
+            open.set(false);
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 2, 0), locationGatedOne, "node-instance");
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 3, 0), locationGatedTwo, "node-instance");
+            exchangeClient.noMoreLocations();
+
+            releaseInFlight.countDown();
+            assertEventually(() -> {
+                assertThat(buffer.getBufferedPageCount()).isEqualTo(1);
+                assertThat(completingDeletes).hasValue(1);
+                assertThat(memoryContext.getBytes()).isEqualTo(buffer.getRetainedSizeInBytes()).isPositive();
+            });
+            pageBufferClientCallbackExecutor.submit(() -> {}).get(10, SECONDS);
+            assertThat(inFlightGets).hasValue(1);
+            assertThat(gatedOneGets).hasValue(0);
+            assertThat(gatedTwoGets).hasValue(0);
+            assertThat(whenOpenCalls).hasValue(1);
+
+            // Reopening resumes all gated clients via the coalesced callback.
+            open.set(true);
+            reopen.set(null);
+            int pagesRead = 0;
+            while (!exchangeClient.isFinished()) {
+                Slice page = getNextPage(exchangeClient);
+                if (page != null) {
+                    pagesRead++;
+                }
+            }
+            assertThat(pagesRead).isEqualTo(3);
+            assertThat(gatedOneGets.get()).isGreaterThanOrEqualTo(1);
+            assertThat(gatedTwoGets.get()).isGreaterThanOrEqualTo(1);
+        }
+        assertThat(memoryContext.getBytes()).isZero();
     }
 
     private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, HttpPageBufferClient.ClientCallback callback)
