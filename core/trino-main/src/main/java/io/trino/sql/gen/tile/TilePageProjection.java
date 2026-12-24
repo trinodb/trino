@@ -54,6 +54,9 @@ import static java.util.Objects.requireNonNull;
 /// argument if it reads a column that may not have to be loaded. The second case can repeat for every page. After
 /// [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated projection.
 ///
+/// A replay is also successful if only an intermediate result of the tiles was too large. For example, a long decimal division scales
+/// the dividend first, and that value may not fit in 128 bits although the quotient does.
+///
 /// The generated projection also evaluates the pages that [TileProgram#prefersGeneratedCode] selects. For a small page, see
 /// [TileProgram#isSmallPage], it is only used if this instance already has it, or after [TileProgram#MAX_SMALL_PAGES] small
 /// pages in tiles, because a driver starts with small pages, which are not worth generating a class. None of these are replays.
