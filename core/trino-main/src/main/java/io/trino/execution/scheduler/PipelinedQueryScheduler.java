@@ -69,6 +69,7 @@ import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SplitSourceFactory;
 import io.trino.sql.planner.SubPlan;
+import io.trino.sql.planner.SystemPartitioningHandle;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -569,6 +570,7 @@ public class PipelinedQueryScheduler
                         taskLifecycleListener,
                         nodeManager,
                         executor,
+                        OptionalInt.empty(),
                         bucketToPartitionForStagesConsumedByCoordinator.get(stage.getFragment().getId()).bucketToPartition(),
                         OptionalInt.empty(),
                         0);
@@ -931,6 +933,7 @@ public class PipelinedQueryScheduler
                         taskLifecycleListener,
                         nodeManager,
                         executor,
+                        getInputPartitionCount(fragment, queryStateMachine.getSession(), partitioningCache),
                         bucketToPartition.bucketToPartition(),
                         skewedBucketCount,
                         attempt);
@@ -990,19 +993,39 @@ public class PipelinedQueryScheduler
 
         private static BucketToPartition getBucketToPartition(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
         {
+            return getNodePartitionMap(fragment, session, partitioningCache)
+                    .map(NodePartitionMap::getBucketToPartition)
+                    .orElse(SINGLE_PARTITION);
+        }
+
+        /// The number of partitions the stage's input exchanges partition rows into, one per task, for a stage with
+        /// system partitioning whose tasks are the partitions of its [NodePartitionMap]. Only the coordinator chooses
+        /// it, so its tasks learn it from their fragment.
+        private static OptionalInt getInputPartitionCount(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
+        {
+            if (!(fragment.getPartitioning().getConnectorHandle() instanceof SystemPartitioningHandle)) {
+                return OptionalInt.empty();
+            }
+            return getNodePartitionMap(fragment, session, partitioningCache)
+                    .map(nodePartitionMap -> OptionalInt.of(nodePartitionMap.getPartitionToNode().size()))
+                    .orElse(OptionalInt.empty());
+        }
+
+        private static Optional<NodePartitionMap> getNodePartitionMap(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
+        {
             PartitioningHandle partitioningHandle = fragment.getPartitioning();
             if (partitioningHandle.equals(SOURCE_DISTRIBUTION) || partitioningHandle.equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
-                return SINGLE_PARTITION;
+                return Optional.empty();
             }
             if (searchFrom(fragment.getRoot()).where(node -> node instanceof TableScanNode).matches() &&
                     fragment.getRemoteSourceNodes().stream().allMatch(node -> node.getExchangeType() == REPLICATE)) {
-                return SINGLE_PARTITION;
+                return Optional.empty();
             }
             NodePartitionMap nodePartitionMap = partitioningCache.apply(new PartitioningKey(partitioningHandle, getFragmentMaxPartitionCount(session, fragment)));
             List<InternalNode> partitionToNode = nodePartitionMap.getPartitionToNode();
             // todo this should asynchronously wait a standard timeout period before failing
             checkCondition(!partitionToNode.isEmpty(), NO_NODES_AVAILABLE, "No worker nodes available");
-            return nodePartitionMap.getBucketToPartition();
+            return Optional.of(nodePartitionMap);
         }
 
         private static Map<PlanFragmentId, PipelinedOutputBufferManager> createOutputBufferManagers(

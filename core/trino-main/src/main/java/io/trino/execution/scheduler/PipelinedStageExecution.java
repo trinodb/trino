@@ -116,6 +116,8 @@ public class PipelinedStageExecution
     private final Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers;
     private final TaskLifecycleListener taskLifecycleListener;
     private final InternalNodeManager nodeManager;
+    // the partition count of the stage's input exchanges, which its tasks learn from their fragment
+    private final OptionalInt partitionCount;
     private final int[] bucketToPartition;
     private final OptionalInt skewedBucketCount;
     private final Map<PlanFragmentId, RemoteSourceNode> exchangeSources;
@@ -143,6 +145,7 @@ public class PipelinedStageExecution
             TaskLifecycleListener taskLifecycleListener,
             InternalNodeManager nodeManager,
             Executor executor,
+            OptionalInt partitionCount,
             int[] bucketToPartition,
             OptionalInt skewedBucketCount,
             int attempt)
@@ -160,6 +163,7 @@ public class PipelinedStageExecution
                 outputBufferManagers,
                 taskLifecycleListener,
                 nodeManager,
+                partitionCount,
                 bucketToPartition,
                 skewedBucketCount,
                 exchangeSources.buildOrThrow(),
@@ -174,6 +178,7 @@ public class PipelinedStageExecution
             Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers,
             TaskLifecycleListener taskLifecycleListener,
             InternalNodeManager nodeManager,
+            OptionalInt partitionCount,
             int[] bucketToPartition,
             OptionalInt skewedBucketCount,
             Map<PlanFragmentId, RemoteSourceNode> exchangeSources,
@@ -184,6 +189,7 @@ public class PipelinedStageExecution
         this.outputBufferManagers = ImmutableMap.copyOf(requireNonNull(outputBufferManagers, "outputBufferManagers is null"));
         this.taskLifecycleListener = requireNonNull(taskLifecycleListener, "taskLifecycleListener is null");
         this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
+        this.partitionCount = requireNonNull(partitionCount, "partitionCount is null");
         this.bucketToPartition = requireNonNull(bucketToPartition, "bucketToPartition is null");
         this.skewedBucketCount = requireNonNull(skewedBucketCount, "skewedBucketCount is null");
         this.exchangeSources = ImmutableMap.copyOf(requireNonNull(exchangeSources, "exchangeSources is null"));
@@ -304,6 +310,7 @@ public class PipelinedStageExecution
                 node,
                 partition,
                 attempt,
+                partitionCount,
                 Optional.of(bucketToPartition),
                 skewedBucketCount,
                 outputBuffers,

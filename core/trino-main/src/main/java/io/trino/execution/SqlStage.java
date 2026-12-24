@@ -285,6 +285,24 @@ public final class SqlStage
             Optional<DataSize> estimatedMemory,
             boolean speculative)
     {
+        return createTask(node, partition, attempt, OptionalInt.empty(), bucketToPartition, skewedBucketCount, outputBuffers, splits, noMoreSplits, estimatedMemory, speculative);
+    }
+
+    /// Creates a task whose fragment carries `partitionCount`, the number of partitions of the stage's input exchanges,
+    /// when it is present.
+    public synchronized Optional<RemoteTask> createTask(
+            InternalNode node,
+            int partition,
+            int attempt,
+            OptionalInt partitionCount,
+            Optional<int[]> bucketToPartition,
+            OptionalInt skewedBucketCount,
+            OutputBuffers outputBuffers,
+            Multimap<PlanNodeId, Split> splits,
+            Set<PlanNodeId> noMoreSplits,
+            Optional<DataSize> estimatedMemory,
+            boolean speculative)
+    {
         if (stateMachine.getState().isDone()) {
             return Optional.empty();
         }
@@ -300,6 +318,9 @@ public final class SqlStage
         // set partitioning information on coordinator side
         PlanFragment fragment = stateMachine.getFragment();
         fragment = fragment.withOutputPartitioning(bucketToPartition, skewedBucketCount);
+        if (partitionCount.isPresent()) {
+            fragment = fragment.withPartitionCount(partitionCount);
+        }
         PlanNode newRoot = fragment.getRoot();
         LocalExchangePartitionRewriter rewriter = new LocalExchangePartitionRewriter(handle -> bucketCountProvider.getBucketCount(session, handle));
         newRoot = SimplePlanRewriter.rewriteWith(rewriter, newRoot);
