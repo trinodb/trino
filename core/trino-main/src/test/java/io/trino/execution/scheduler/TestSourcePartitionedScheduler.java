@@ -816,6 +816,7 @@ public class TestSourcePartitionedScheduler
                 TaskLifecycleListener.NO_OP,
                 TestingInternalNodeManager.createDefault(),
                 queryExecutor,
+                OptionalInt.empty(),
                 new int[] {0},
                 OptionalInt.empty(),
                 0);

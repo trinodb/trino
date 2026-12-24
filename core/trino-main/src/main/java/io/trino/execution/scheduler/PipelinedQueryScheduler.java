@@ -13,6 +13,7 @@
  */
 package io.trino.execution.scheduler;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -69,6 +70,7 @@ import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SplitSourceFactory;
 import io.trino.sql.planner.SubPlan;
+import io.trino.sql.planner.SystemPartitioningHandle;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -591,6 +593,7 @@ public class PipelinedQueryScheduler
                         taskLifecycleListener,
                         nodeManager,
                         queryStateMachine.getStateMachineExecutor(),
+                        OptionalInt.empty(),
                         bucketToPartitionForStagesConsumedByCoordinator.get(stage.getFragment().getId()).bucketToPartition(),
                         OptionalInt.empty(),
                         0);
@@ -864,7 +867,7 @@ public class PipelinedQueryScheduler
      * The implementation is responsible for task creation and orchestration as well as
      * split enumeration, split assignment and state transitioning for the tasks scheduled.
      */
-    private static class DistributedStagesScheduler
+    static class DistributedStagesScheduler
     {
         private final DistributedStagesSchedulerStateMachine stateMachine;
         private final QueryStateMachine queryStateMachine;
@@ -953,6 +956,7 @@ public class PipelinedQueryScheduler
                         taskLifecycleListener,
                         nodeManager,
                         queryStateMachine.getStateMachineExecutor(),
+                        getInputPartitionCount(fragment, queryStateMachine.getSession(), partitioningCache),
                         bucketToPartition.bucketToPartition(),
                         skewedBucketCount,
                         attempt);
@@ -1012,19 +1016,40 @@ public class PipelinedQueryScheduler
 
         private static BucketToPartition getBucketToPartition(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
         {
+            return getNodePartitionMap(fragment, session, partitioningCache)
+                    .map(NodePartitionMap::getBucketToPartition)
+                    .orElse(SINGLE_PARTITION);
+        }
+
+        /// The number of partitions the stage's input exchanges partition rows into, one per task, for a stage with
+        /// system partitioning whose tasks are the partitions of its [NodePartitionMap]. The coordinator chooses it
+        /// when it schedules the stage, so its tasks learn it from their fragment.
+        @VisibleForTesting
+        static OptionalInt getInputPartitionCount(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
+        {
+            if (!(fragment.getPartitioning().getConnectorHandle() instanceof SystemPartitioningHandle)) {
+                return OptionalInt.empty();
+            }
+            return getNodePartitionMap(fragment, session, partitioningCache)
+                    .map(nodePartitionMap -> OptionalInt.of(nodePartitionMap.getPartitionToNode().size()))
+                    .orElse(OptionalInt.empty());
+        }
+
+        private static Optional<NodePartitionMap> getNodePartitionMap(PlanFragment fragment, Session session, Function<PartitioningKey, NodePartitionMap> partitioningCache)
+        {
             PartitioningHandle partitioningHandle = fragment.getPartitioning();
             if (partitioningHandle.equals(SOURCE_DISTRIBUTION) || partitioningHandle.equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
-                return SINGLE_PARTITION;
+                return Optional.empty();
             }
             if (searchFrom(fragment.getRoot()).where(node -> node instanceof TableScanNode).matches() &&
                     fragment.getRemoteSourceNodes().stream().allMatch(node -> node.getExchangeType() == REPLICATE)) {
-                return SINGLE_PARTITION;
+                return Optional.empty();
             }
             NodePartitionMap nodePartitionMap = partitioningCache.apply(new PartitioningKey(partitioningHandle, getFragmentMaxPartitionCount(session, fragment)));
             List<InternalNode> partitionToNode = nodePartitionMap.getPartitionToNode();
             // todo this should asynchronously wait a standard timeout period before failing
             checkCondition(!partitionToNode.isEmpty(), NO_NODES_AVAILABLE, "No worker nodes available");
-            return nodePartitionMap.getBucketToPartition();
+            return Optional.of(nodePartitionMap);
         }
 
         private static Map<PlanFragmentId, PipelinedOutputBufferManager> createOutputBufferManagers(
@@ -1617,7 +1642,7 @@ public class PipelinedQueryScheduler
         }
     }
 
-    private record PartitioningKey(PartitioningHandle handle, int partitionCount)
+    record PartitioningKey(PartitioningHandle handle, int partitionCount)
     {
         public PartitioningKey(PartitioningHandle handle, int partitionCount)
         {
