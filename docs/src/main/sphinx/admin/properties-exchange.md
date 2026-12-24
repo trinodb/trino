@@ -43,7 +43,10 @@ network utilization.
 
 The compression codec to use for [](file-compression) when exchanging data
 between nodes and the exchange storage with [](/admin/fault-tolerant-execution)
-mode.
+mode. When [](prop-exchange-packed-block-encodings-enabled) is `true`, `NONE`
+and `LZ4` compress compressible blocks individually with LZ4, and `LZ4` also
+compresses the parts of the page that the packed block encodings do not
+handle, such as columns with default encodings.
 
 ## `exchange.data-integrity-verification`
 
@@ -90,6 +93,26 @@ Increasing the value may improve network throughput, if there is high
 latency. Decreasing the value may improve query performance for large
 clusters as it reduces skew, due to the exchange client buffer holding
 responses for more tasks, rather than hold more data from fewer tasks.
+
+(prop-exchange-packed-block-encodings-enabled)=
+## `exchange.packed-block-encodings.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+- **Session property:** `exchange_packed_block_encodings_enabled`
+
+Serialize exchange data with packed block encodings, which bit-pack integers,
+lengths, and dictionary ids. With [](prop-exchange-compression-codec) set to
+`NONE` or `LZ4`, compressible text and numbers that do not pack, such as
+`DOUBLE` values, are compressed with LZ4 block by block. With `LZ4`, the parts of
+the page the packed block encodings do not handle, such as small blocks and
+types without a packed encoding, are also compressed with LZ4. With `ZSTD`,
+per-block LZ4 is disabled and the page is compressed with ZSTD instead. Nodes
+with different `exchange.packed-block-encodings.enabled` settings can exchange
+data as long as they use the same compression codec, because every node reads
+both the packed and the default encodings. When upgrading from a release without
+packed block encodings, enable the property only after every node runs a release
+that reads them.
 
 ## `sink.max-buffer-size`
 
