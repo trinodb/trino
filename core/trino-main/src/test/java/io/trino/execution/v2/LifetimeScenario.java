@@ -15,12 +15,16 @@ package io.trino.execution.v2;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.execution.SplitRunner.BlockedReason;
+import io.trino.memory.context.LocalMemoryContext;
+import io.trino.spi.Page;
 import jakarta.annotation.Nullable;
 
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.execution.SplitRunner.BlockedReason.MEMORY;
 import static io.trino.execution.SplitRunner.BlockedReason.OUTPUT;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -32,6 +36,7 @@ public final class LifetimeScenario
         FINISH,
         STOP,
         FAIL,
+        CANCEL_MEMORY,
         CANCEL_OUTPUT,
     }
 
@@ -48,6 +53,10 @@ public final class LifetimeScenario
     private final List<OperatorFactory> operators;
     private final Map<BlockedReason, BlockedCheck> checks = new EnumMap<>(BlockedReason.class);
     @Nullable
+    private EndpointFactory<Source> source;
+    @Nullable
+    private Long freeBytes;
+    @Nullable
     private BlockedCheck afterDone;
 
     private LifetimeScenario(V2DriverHarness harness, List<OperatorFactory> operators)
@@ -59,6 +68,19 @@ public final class LifetimeScenario
     public static LifetimeScenario of(V2DriverHarness harness, OperatorFactory... operators)
     {
         return new LifetimeScenario(harness, ImmutableList.copyOf(operators));
+    }
+
+    public LifetimeScenario input(List<Page> pages)
+    {
+        source = V2DriverHarness.values(pages);
+        return this;
+    }
+
+    public LifetimeScenario pressure(long freeBytes)
+    {
+        checkArgument(freeBytes >= 0, "freeBytes is negative");
+        this.freeBytes = freeBytes;
+        return this;
     }
 
     public LifetimeScenario at(BlockedReason reason, BlockedCheck check)
@@ -77,28 +99,54 @@ public final class LifetimeScenario
             throws Exception
     {
         requireNonNull(outcome, "outcome is null");
-        EndpointFactory<Source> inputSource = V2DriverHarness.values(ImmutableList.of());
+        checkArgument(outcome != Outcome.CANCEL_MEMORY || freeBytes != null, "CANCEL_MEMORY requires pressure()");
+        EndpointFactory<Source> inputSource = source != null ? source : V2DriverHarness.values(ImmutableList.of());
+
+        var pool = harness.memoryPool();
+        LocalMemoryContext pressure = freeBytes == null ? null : harness.task().aggregateUserMemoryContext().newLocalMemoryContext("pressure");
+        if (pressure != null) {
+            pressure.setBytes(pool.getFreeBytes() - freeBytes);
+        }
         var sink = V2DriverHarness.gatedSink(V2DriverHarness.sinkId(inputSource, operators)).stopOnEmit(outcome == Outcome.STOP);
-        var running = harness.submit(inputSource, operators, sink.factory(harness.memoryPool()));
-        var state = new Blocked(running, sink);
-        running.assertBlocked(OUTPUT);
-        runCheck(OUTPUT, state);
-        switch (outcome) {
-            case FINISH, STOP -> {
-                sink.credit().set(null);
-                running.awaitSuccess();
+        try {
+            var running = harness.submit(inputSource, operators, sink.factory(pool));
+            var state = new Blocked(running, sink);
+            if (pressure != null) {
+                running.assertBlocked(MEMORY);
+                runCheck(MEMORY, state);
+                if (outcome == Outcome.CANCEL_MEMORY) {
+                    running.cancel();
+                    sink.credit().set(null);
+                    verifyDone(state, pressure.getBytes());
+                    return;
+                }
+                pressure.setBytes(0);
             }
-            case FAIL -> {
-                var failure = new IllegalStateException("output failed");
-                sink.credit().setException(failure);
-                running.assertFailedWith(failure);
+            running.assertBlocked(OUTPUT);
+            runCheck(OUTPUT, state);
+            switch (outcome) {
+                case FINISH, STOP -> {
+                    sink.credit().set(null);
+                    running.awaitSuccess();
+                }
+                case FAIL -> {
+                    var failure = new IllegalStateException("output failed");
+                    sink.credit().setException(failure);
+                    running.assertFailedWith(failure);
+                }
+                case CANCEL_OUTPUT -> {
+                    running.cancel();
+                    sink.credit().set(null);
+                }
+                case CANCEL_MEMORY -> throw new AssertionError();
             }
-            case CANCEL_OUTPUT -> {
-                running.cancel();
-                sink.credit().set(null);
+            verifyDone(state, pressure == null ? 0 : pressure.getBytes());
+        }
+        finally {
+            if (pressure != null) {
+                pressure.close();
             }
         }
-        verifyDone(state);
     }
 
     private void runCheck(BlockedReason reason, Blocked state)
@@ -110,11 +158,11 @@ public final class LifetimeScenario
         }
     }
 
-    private void verifyDone(Blocked state)
+    private void verifyDone(Blocked state, long expectedPoolBytes)
             throws Exception
     {
         assertThat(state.driver().driver().getMemoryUsage()).isZero();
-        assertThat(harness.memoryPool().getReservedBytes()).isZero();
+        assertThat(harness.memoryPool().getReservedBytes()).isEqualTo(expectedPoolBytes);
         if (afterDone != null) {
             afterDone.check(state);
         }
