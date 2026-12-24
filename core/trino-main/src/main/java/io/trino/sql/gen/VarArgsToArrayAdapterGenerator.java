@@ -102,6 +102,7 @@ public final class VarArgsToArrayAdapterGenerator
         requireNonNull(function, "function is null");
         requireNonNull(userStateFactory, "userStateFactory is null");
 
+        checkArgument(argsLength >= 0, "argsLength must be non-negative");
         checkCondition(argsLength <= 253, NOT_SUPPORTED, "Too many arguments for vararg function");
 
         MethodType methodType = function.type();
@@ -152,7 +153,7 @@ public final class VarArgsToArrayAdapterGenerator
                                 .add(VarArgsToArrayAdapterState.class)
                                 .addAll(nCopies(argsLength, javaType))
                                 .build()
-                                .toArray(new Class<?>[argsLength])),
+                                .toArray(Class<?>[]::new)),
                 Reflection.methodHandle(generatedClass, "createState"));
     }
 

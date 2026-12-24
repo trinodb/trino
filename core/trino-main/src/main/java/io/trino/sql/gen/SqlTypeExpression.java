@@ -21,10 +21,10 @@ import io.trino.spi.type.Type;
 
 import java.lang.constant.ClassDesc;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.classfile.BytecodeExpressions.boundConstant;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
 import static io.airlift.classfile.DescriptorUtils.methodType;
+import static io.trino.sql.gen.ExpressionCompilerUtils.castIfNeeded;
 import static io.trino.util.CompilerUtils.accessibleType;
 import static java.util.Objects.requireNonNull;
 
@@ -47,31 +47,6 @@ public final class SqlTypeExpression
     {
         requireNonNull(type, "type is null");
         return new SqlTypeExpression(type, accessibleType(type.getJavaType()), boundConstant(type, Type.class));
-    }
-
-    public static SqlTypeExpression typeExpression(Type type, BytecodeExpression expression)
-    {
-        requireNonNull(type, "type is null");
-        requireNonNull(expression, "expression is null");
-        checkArgument(isTypeExpression(expression.type()), "Expected Type expression, got %s", expression.type());
-        return new SqlTypeExpression(type, accessibleType(type.getJavaType()), expression);
-    }
-
-    private static boolean isTypeExpression(ClassDesc type)
-    {
-        if (type.equals(TYPE)) {
-            return true;
-        }
-        if (type.isPrimitive() || type.isArray()) {
-            return false;
-        }
-        String binaryName = type.packageName().isEmpty() ? type.displayName() : type.packageName() + "." + type.displayName();
-        try {
-            return Type.class.isAssignableFrom(Class.forName(binaryName, false, SqlTypeExpression.class.getClassLoader()));
-        }
-        catch (ClassNotFoundException | LinkageError _) {
-            return false;
-        }
     }
 
     public BytecodeExpression expression()
@@ -123,17 +98,5 @@ public final class SqlTypeExpression
     private BytecodeExpression invokeWrite(String methodName, Class<?> valueType, BytecodeExpression blockBuilder, BytecodeExpression value)
     {
         return expression.invokeInterface(TYPE, methodName, methodType(void.class, BlockBuilder.class, valueType), blockBuilder, castIfNeeded(value, valueType));
-    }
-
-    private static BytecodeExpression castIfNeeded(BytecodeExpression value, Class<?> targetType)
-    {
-        ClassDesc target = classDesc(targetType);
-        if (value.type().equals(target)) {
-            return value;
-        }
-        if (targetType == Object.class && !value.type().isPrimitive()) {
-            return value;
-        }
-        return value.cast(target);
     }
 }
