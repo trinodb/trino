@@ -23,6 +23,7 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShortArrayBlock;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Constructor;
 import java.util.Arrays;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -48,6 +49,123 @@ public class TestAggregationMaskCompiler
             throw new RuntimeException(e);
         }
     };
+
+    @Test
+    public void testChannelCountBoundaries()
+            throws ReflectiveOperationException
+    {
+        int positionCount = 130;
+        for (int channelCount : new int[] {0, 1, 512}) {
+            int[] channels = IntStream.range(0, channelCount).toArray();
+            Constructor<? extends AggregationMaskBuilder> constructor = generateAggregationMaskBuilder(channels);
+            // Mutate caller's channel array after compilation to verify isolation
+            Arrays.fill(channels, -1);
+
+            AggregationMaskBuilder builder = constructor.newInstance();
+            assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(0));
+
+            // Empty page
+            assertAggregationMaskAll(builder.buildAggregationMask(buildMultiColumnPageAllNotNull(channelCount, 0), Optional.empty()), 0);
+            assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(0));
+
+            // All not-null page with no mask
+            Page allNotNullPage = buildMultiColumnPageAllNotNull(channelCount, positionCount);
+            assertAggregationMaskAll(builder.buildAggregationMask(allNotNullPage, Optional.empty()), positionCount);
+            assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(0));
+
+            // RLE masks on all-not-null page
+            assertAggregationMaskAll(builder.buildAggregationMask(allNotNullPage, Optional.of(createMaskBlockRle(positionCount, (byte) 1))), positionCount);
+            assertAggregationMaskPositions(builder.buildAggregationMask(allNotNullPage, Optional.of(createMaskBlockRle(positionCount, (byte) 0))), positionCount);
+            assertAggregationMaskPositions(builder.buildAggregationMask(allNotNullPage, Optional.of(createMaskBlockNullsRle(positionCount, true))), positionCount);
+
+            // BitArrayBlock mask selecting positions across 64-bit word boundaries
+            byte[] mask = new byte[positionCount];
+            mask[1] = 1;
+            mask[2] = 1;
+            mask[64] = 1;
+            mask[128] = 1;
+            mask[129] = 1;
+            Block bitArrayMask = createMaskBlock(positionCount, mask);
+            Block dictionaryMask = createMaskBlockAsDictionary(positionCount, mask);
+
+            if (channelCount == 0) {
+                assertAggregationMaskPositions(builder.buildAggregationMask(allNotNullPage, Optional.of(bitArrayMask)), positionCount, 1, 2, 64, 128, 129);
+                assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(positionCount));
+                assertAggregationMaskPositions(builder.buildAggregationMask(allNotNullPage, Optional.of(dictionaryMask)), positionCount, 1, 2, 64, 128, 129);
+            }
+            else {
+                // ValueBlock with nulls in last channel (and channel 0 when channelCount > 1) exercises
+                // selectPositionsByWord multi-bitmap intersection across multiple nullable channels
+                boolean[] lastChannelNulls = new boolean[positionCount];
+                Arrays.fill(lastChannelNulls, true);
+                lastChannelNulls[1] = false;
+                lastChannelNulls[2] = false;
+                lastChannelNulls[64] = false;
+                lastChannelNulls[129] = false;
+                Block lastValueBlock = new IntArrayBlock(positionCount, Optional.of(toValidity(lastChannelNulls)), new int[positionCount]);
+
+                Page valueNullPage;
+                if (channelCount > 1) {
+                    boolean[] firstChannelNulls = new boolean[positionCount];
+                    Arrays.fill(firstChannelNulls, true);
+                    firstChannelNulls[1] = false;
+                    firstChannelNulls[64] = false;
+                    firstChannelNulls[128] = false;
+                    firstChannelNulls[129] = false;
+                    Block firstValueBlock = new IntArrayBlock(positionCount, Optional.of(toValidity(firstChannelNulls)), new int[positionCount]);
+                    valueNullPage = buildMultiColumnPageWithFirstAndLastChannels(channelCount, positionCount, firstValueBlock, lastValueBlock);
+                }
+                else {
+                    lastChannelNulls[2] = true;
+                    lastValueBlock = new IntArrayBlock(positionCount, Optional.of(toValidity(lastChannelNulls)), new int[positionCount]);
+                    valueNullPage = buildMultiColumnPageWithLastChannel(channelCount, positionCount, lastValueBlock);
+                }
+                assertAggregationMaskPositions(builder.buildAggregationMask(valueNullPage, Optional.empty()), positionCount, 1, 64, 129);
+                assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(positionCount));
+
+                // Dictionary mask combined with multiple nullable argument channels
+                assertAggregationMaskPositions(builder.buildAggregationMask(valueNullPage, Optional.of(dictionaryMask)), positionCount, 1, 64, 129);
+
+                // DictionaryBlock argument forces selectPositionsByWord to return -1 and exercises scalar fallback
+                Block dictionaryValues = new IntArrayBlock(2, Optional.of(toValidity(new boolean[] {false, true})), new int[2]);
+                int[] lastIds = new int[positionCount];
+                Arrays.fill(lastIds, 1);
+                lastIds[2] = 0;
+                lastIds[64] = 0;
+                lastIds[65] = 0;
+                lastIds[128] = 0;
+                Block lastDictBlock = DictionaryBlock.create(positionCount, dictionaryValues, lastIds);
+
+                Page dictionaryArgPage;
+                if (channelCount > 1) {
+                    int[] firstIds = new int[positionCount];
+                    Arrays.fill(firstIds, 1);
+                    firstIds[1] = 0;
+                    firstIds[2] = 0;
+                    firstIds[65] = 0;
+                    firstIds[128] = 0;
+                    Block firstDictBlock = DictionaryBlock.create(positionCount, dictionaryValues, firstIds);
+                    dictionaryArgPage = buildMultiColumnPageWithFirstAndLastChannels(channelCount, positionCount, firstDictBlock, lastDictBlock);
+                }
+                else {
+                    lastIds[64] = 1;
+                    lastDictBlock = DictionaryBlock.create(positionCount, dictionaryValues, lastIds);
+                    dictionaryArgPage = buildMultiColumnPageWithLastChannel(channelCount, positionCount, lastDictBlock);
+                }
+                assertAggregationMaskPositions(builder.buildAggregationMask(dictionaryArgPage, Optional.empty()), positionCount, 2, 65, 128);
+                assertAggregationMaskPositions(builder.buildAggregationMask(dictionaryArgPage, Optional.of(bitArrayMask)), positionCount, 2, 128);
+
+                // RLE all-null argument channel short-circuits to select none
+                Block rleNullBlock = RunLengthEncodedBlock.create(new IntArrayBlock(1, Optional.of(toValidity(new boolean[] {true})), new int[1]), positionCount);
+                Page rleNullPage = buildMultiColumnPageWithLastChannel(channelCount, positionCount, rleNullBlock);
+                assertAggregationMaskPositions(builder.buildAggregationMask(rleNullPage, Optional.empty()), positionCount);
+            }
+
+            // Selected-positions buffer is retained across subsequent smaller select-all pages
+            assertAggregationMaskAll(builder.buildAggregationMask(buildMultiColumnPageAllNotNull(channelCount, 3), Optional.empty()), 3);
+            assertThat(builder.getRetainedSizeInBytes()).isEqualTo(sizeOfIntArray(positionCount));
+        }
+    }
 
     @Test
     public void testSupplier()
@@ -312,6 +430,36 @@ public class TestAggregationMaskCompiler
         return new Page(
                 new ShortArrayBlock(positionCount, Optional.of(toValidity(ignoredColumnNulls)), new short[positionCount]),
                 RunLengthEncodedBlock.create(new IntArrayBlock(1, nulls, new int[positionCount]), positionCount));
+    }
+
+    private static Page buildMultiColumnPageAllNotNull(int channelCount, int positionCount)
+    {
+        if (channelCount == 0) {
+            return new Page(positionCount);
+        }
+        Block notNullBlock = new IntArrayBlock(positionCount, Optional.empty(), new int[positionCount]);
+        Block[] blocks = new Block[channelCount];
+        Arrays.fill(blocks, notNullBlock);
+        return new Page(positionCount, blocks);
+    }
+
+    private static Page buildMultiColumnPageWithLastChannel(int channelCount, int positionCount, Block lastChannelBlock)
+    {
+        Block notNullBlock = new IntArrayBlock(positionCount, Optional.empty(), new int[positionCount]);
+        Block[] blocks = new Block[channelCount];
+        Arrays.fill(blocks, notNullBlock);
+        blocks[channelCount - 1] = lastChannelBlock;
+        return new Page(positionCount, blocks);
+    }
+
+    private static Page buildMultiColumnPageWithFirstAndLastChannels(int channelCount, int positionCount, Block firstChannelBlock, Block lastChannelBlock)
+    {
+        Block notNullBlock = new IntArrayBlock(positionCount, Optional.empty(), new int[positionCount]);
+        Block[] blocks = new Block[channelCount];
+        Arrays.fill(blocks, notNullBlock);
+        blocks[0] = firstChannelBlock;
+        blocks[channelCount - 1] = lastChannelBlock;
+        return new Page(positionCount, blocks);
     }
 
     private static void assertAggregationMaskAll(AggregationMask aggregationMask, int expectedPositionCount)
