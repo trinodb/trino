@@ -34,12 +34,14 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.columnar.FilterEvaluator;
 import io.trino.sql.gen.columnar.PageFilterEvaluator;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
@@ -66,6 +68,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Random;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntFunction;
 import java.util.function.IntToLongFunction;
@@ -76,6 +79,8 @@ import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -136,6 +141,9 @@ public class BenchmarkColumnarScalarFunctions
             "length_varbinary",
             "row_field",
             "row_constructor",
+            "coalesce_integer",
+            "coalesce_bigint",
+            "coalesce_decimal",
     })
     public String function;
 
@@ -329,6 +337,22 @@ public class BenchmarkColumnarScalarFunctions
             pageSupplier = () -> new Page(Arrays.stream(blocks).map(block -> encode(block, encoding)).toArray(Block[]::new));
             layout = layoutBuilder.buildOrThrow();
         }
+        else if (function.startsWith("coalesce_")) {
+            inputType = switch (function) {
+                case "coalesce_integer" -> INTEGER;
+                case "coalesce_bigint" -> BIGINT;
+                case "coalesce_decimal" -> createDecimalType(38, 2);
+                default -> throw new IllegalArgumentException("Unknown function: " + function);
+            };
+            Object fallback = 0L;
+            if (inputType.getJavaType() == Int128.class) {
+                fallback = Int128.ZERO;
+            }
+            expression = new Coalesce(new Reference(inputType, "input"), new Constant(inputType, fallback));
+            Block values = createNumbersBlockWithNulls(inputType);
+            pageSupplier = () -> new Page(encode(values, encoding));
+            layout = ImmutableMap.of(new Symbol(inputType, "input"), 0);
+        }
         else {
             inputType = new MapType(BIGINT, VARCHAR, TYPE_OPERATORS);
             expression = call(
@@ -450,6 +474,25 @@ public class BenchmarkColumnarScalarFunctions
         return builder.build();
     }
 
+    private static Block createNumbersBlockWithNulls(Type type)
+    {
+        // 10% of the values are null, at random positions, because branches on a regular pattern are predictable
+        Random random = new Random(42);
+        BlockBuilder builder = type.createBlockBuilder(null, POSITION_COUNT);
+        for (int position = 0; position < POSITION_COUNT; position++) {
+            if (random.nextInt(10) == 0) {
+                builder.appendNull();
+            }
+            else if (type.getJavaType() == Int128.class) {
+                type.writeObject(builder, Int128.valueOf(position, random.nextLong()));
+            }
+            else {
+                type.writeLong(builder, random.nextInt(1_000_000));
+            }
+        }
+        return builder.build();
+    }
+
     private static Block createRowBlock()
     {
         Block[] fields = new Block[4];
@@ -543,7 +586,7 @@ public class BenchmarkColumnarScalarFunctions
     @Test
     public void testBenchmark()
     {
-        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "normalize", "length_varchar", "length_varbinary", "row_field", "row_constructor")) {
+        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "normalize", "length_varchar", "length_varbinary", "row_field", "row_constructor", "coalesce_integer", "coalesce_bigint", "coalesce_decimal")) {
             for (String encoding : ImmutableList.of("flat", "dictionary", "fresh_dictionary", "rle")) {
                 for (String selection : ImmutableList.of("all", "sparse", "very_sparse")) {
                     this.function = function;
