@@ -55,6 +55,7 @@ import {
     executeStatement,
     openEditor,
     Preferences,
+    useRunStore,
     useWorkbenchStore,
 } from './store'
 
@@ -208,7 +209,17 @@ const PANELS = [
     ['history', 'Query history', <HistoryIcon fontSize="small" key="history" />],
 ] as const
 
+/** Shows the workbench once the state kept in the browser is known to belong to the user who is logged in. */
 export const Workbench = () => {
+    const { authInfo } = useAuth()
+    const user = authInfo?.username ?? ''
+    const owner = useWorkbenchStore((state) => state.owner)
+    const claim = useWorkbenchStore((state) => state.claim)
+    useEffect(() => claim(user), [claim, user])
+    return owner === user ? <WorkbenchContent /> : null
+}
+
+const WorkbenchContent = () => {
     const { authInfo, logout } = useAuth()
     const status = useClusterStatus()
     const config = useConfigStore()
@@ -235,6 +246,8 @@ export const Workbench = () => {
         return () => {
             window.removeEventListener('pagehide', leave)
             leave()
+            // results are not kept for whoever logs in next
+            useRunStore.setState({ runs: {} })
         }
     }, [])
 
