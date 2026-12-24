@@ -132,7 +132,8 @@ public class TestDruidTypeMapping
                     "float_negative_infinity")) {
                 assertThatThrownBy(() -> getQueryRunner().execute("SELECT __time, " + column + " FROM " + testTable.getName()))
                         .as("column %s", column)
-                        .hasMessageMatching(".*class java.lang.String cannot be cast to class java.lang.Number.*");
+                        // The first message comes from Avatica, the second from the Druid JDBC driver
+                        .hasMessageMatching(".*(class java.lang.String cannot be cast to class java.lang.Number|Cannot read value\\[.*] of column\\[" + column + "] as declared type\\[.*]).*");
             }
         }
     }
