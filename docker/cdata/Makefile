@@ -60,12 +60,16 @@ logs:
 # on BASE_IMAGE. This is a shortcut for local work that is only valid while BASE_IMAGE was built from
 # the same Trino version: the full build is ./mvnw install followed by core/docker/build.sh.
 # Needs bun for the Web UI build; Maven runs in a JDK container, so no local JDK is needed.
+# Each module is built on its own, so that the others are taken as JARs from the local Maven repository.
+# Built together with -pl, Maven takes them from their target/classes folders, which a plugin cannot be packaged from.
 image:
 	cd "$(WEBAPP)" && bun install --frozen-lockfile && bun run build
 	docker run --rm -v "$(REPO)":/w -v trino-cdata-m2:/root/.m2 -w /w eclipse-temurin:25-jdk bash -c \
 		'apt-get update -qq >/dev/null && apt-get install -y -qq git >/dev/null && git config --global --add safe.directory /w && \
 		rm -rf core/trino-web-ui/target/classes/webapp && \
-		./mvnw -nsu -B -q -pl core/trino-web-ui,core/trino-main,plugin/trino-cdata,plugin/trino-databricks,plugin/trino-snowflake package -DskipTests -Dair.check.skip-all=true -Dskip.bun -Dskip.installbun'
+		for module in core/trino-web-ui core/trino-main plugin/trino-cdata plugin/trino-databricks plugin/trino-snowflake; do \
+			./mvnw -nsu -B -q -f $$module/pom.xml package -Dmaven.test.skip=true -Dair.check.skip-all=true -Dskip.bun -Dskip.installbun || exit 1; \
+		done'
 	rm -rf .workbench && mkdir .workbench
 	cp "$(REPO)/core/trino-main/target/trino-main-$(VERSION).jar" "$(REPO)/core/trino-web-ui/target/trino-web-ui-$(VERSION).jar" "$(REPO)/plugin/trino-cdata/target/trino-cdata-$(VERSION).jar" .workbench/
 	for plugin in databricks snowflake; do unzip -q "$(REPO)/plugin/trino-$$plugin/target/trino-$$plugin-$(VERSION).zip" -d .workbench && mv ".workbench/trino-$$plugin-$(VERSION)" ".workbench/$$plugin" || exit 1; done
