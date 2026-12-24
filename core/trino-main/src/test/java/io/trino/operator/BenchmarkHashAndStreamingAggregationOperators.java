@@ -23,6 +23,7 @@ import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.HashAggregationOperator.HashAggregationOperatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -67,6 +68,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
+import static io.trino.SystemSessionProperties.FUSED_AGGREGATION_UPDATE_ENABLED;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
@@ -149,6 +151,11 @@ public class BenchmarkHashAndStreamingAggregationOperators
 
         @Param({"false", "true"})
         public boolean flatAggregationState;
+
+        // fused updates apply only to flat state rows that fit in cache, as with -p rowsPerGroup=1000;
+        // -p fusedAggregationUpdate=false,true compares them
+        @Param("true")
+        public boolean fusedAggregationUpdate;
 
         // sequential: each group's rows are contiguous and groups arrive in key order
         // shuffled: SHUFFLED_TOTAL_ROWS rows in random order, so each group is revisited after others
@@ -365,6 +372,7 @@ public class BenchmarkHashAndStreamingAggregationOperators
                     succinctBytes(Integer.MAX_VALUE),
                     spillerFactory,
                     new FlatHashStrategyCompiler(TYPE_OPERATORS, hashCompiler),
+                    new FusedAggregationCompiler(),
                     Optional.empty(),
                     DEFAULT_GRANULARITY);
         }
@@ -388,6 +396,7 @@ public class BenchmarkHashAndStreamingAggregationOperators
         {
             Session session = Session.builder(TEST_SESSION)
                     .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, Boolean.toString(flatAggregationState))
+                    .setSystemProperty(FUSED_AGGREGATION_UPDATE_ENABLED, Boolean.toString(fusedAggregationUpdate))
                     .build();
             // the default 1 GB memory pool would block the operator at about 8 million groups
             return TestingTaskContext.builder(executor, scheduledExecutor, session)
@@ -456,25 +465,25 @@ public class BenchmarkHashAndStreamingAggregationOperators
     public void verifyStreaming()
     {
         for (String aggregations : AGGREGATION_MIXES) {
-            verify(1, "streaming", "bigint", aggregations, false);
+            verify(1, "streaming", "bigint", aggregations, false, false);
         }
-        verify(10, "streaming", "varchar", "count_sum", false);
-        verify(1000, "streaming", "mixed", "count_sum", false);
+        verify(10, "streaming", "varchar", "count_sum", false, false);
+        verify(1000, "streaming", "mixed", "count_sum", false, false);
     }
 
     @Test
     public void verifyHash()
     {
         for (String aggregations : AGGREGATION_MIXES) {
-            for (boolean flatAggregationState : new boolean[] {false, true}) {
-                verify(1, "hash", "bigint", aggregations, flatAggregationState);
-            }
+            verify(1, "hash", "bigint", aggregations, false, false);
+            verify(1, "hash", "bigint", aggregations, true, false);
+            verify(1, "hash", "bigint", aggregations, true, true);
         }
-        verify(10, "hash", "varchar", "count_sum", true);
-        verify(1000, "hash", "mixed", "count_sum", true);
+        verify(10, "hash", "varchar", "count_sum", true, true);
+        verify(1000, "hash", "mixed", "count_sum", true, true);
     }
 
-    private void verify(int rowsPerGroup, String operatorType, String groupByTypes, String aggregations, boolean flatAggregationState)
+    private void verify(int rowsPerGroup, String operatorType, String groupByTypes, String aggregations, boolean flatAggregationState, boolean fusedAggregationUpdate)
     {
         Context context = new Context();
         context.operatorType = operatorType;
@@ -482,6 +491,7 @@ public class BenchmarkHashAndStreamingAggregationOperators
         context.groupByTypes = groupByTypes;
         context.aggregations = aggregations;
         context.flatAggregationState = flatAggregationState;
+        context.fusedAggregationUpdate = fusedAggregationUpdate;
         context.rowOrder = "sequential";
         context.setup();
 
@@ -493,6 +503,19 @@ public class BenchmarkHashAndStreamingAggregationOperators
                 operator.addInput(context.getPages().getFirst());
                 InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) operator.getAggregationBuilder();
                 assertThat(aggregationBuilder.getStateRows().isPresent()).isEqualTo(flatAggregationState);
+                // and, with both flags on, every one but min and max is a member of the fused update,
+                // which needs at least two such aggregations
+                int fusedAggregations = 0;
+                if (flatAggregationState && fusedAggregationUpdate) {
+                    fusedAggregations = switch (aggregations) {
+                        case "count_sum", "mix4" -> 2;
+                        case "mix10" -> 8;
+                        case "decimal" -> 3;
+                        case "object_min_max" -> 0;
+                        default -> throw new IllegalArgumentException(aggregations);
+                    };
+                }
+                assertThat(aggregationBuilder.getFusedBatches().stream().mapToInt(List::size).sum()).isEqualTo(fusedAggregations);
             }
         }
 

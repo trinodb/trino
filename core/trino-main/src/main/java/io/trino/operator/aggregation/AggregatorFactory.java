@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.AggregationMetrics;
+import io.trino.operator.aggregation.AccumulatorFactory.RawInputFunction;
 import io.trino.operator.aggregation.state.FlatStateFactory;
 import io.trino.spi.function.AggregationImplementation.AccumulatorStateDescriptor;
 import io.trino.spi.function.GroupedAccumulatorState;
@@ -131,6 +132,15 @@ public class AggregatorFactory
             factories.add(flatStateFactory);
         }
         return Optional.of(factories.build());
+    }
+
+    /**
+     * Returns the input function of the accumulator for a caller that adds raw input to the
+     * aggregator's states itself (see {@link AccumulatorFactory#getRawInputFunction()}).
+     */
+    public Optional<RawInputFunction> getRawInputFunction()
+    {
+        return accumulatorFactory.getRawInputFunction();
     }
 
     public boolean isSpillable()

@@ -21,6 +21,7 @@ import io.trino.memory.context.CoarseGrainLocalMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.aggregation.Aggregator;
 import io.trino.operator.aggregation.AggregatorFactory;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.builder.HashAggregationBuilder;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.operator.aggregation.builder.SpillableHashAggregationBuilder;
@@ -71,6 +72,7 @@ public class HashAggregationOperator
         private final DataSize memoryLimitForMergeWithMemory;
         private final SpillerFactory spillerFactory;
         private final FlatHashStrategyCompiler hashStrategyCompiler;
+        private final FusedAggregationCompiler fusedAggregationCompiler;
         private final Optional<PartialAggregationController> partialAggregationController;
         private final long memorySyncThreshold;
 
@@ -89,6 +91,7 @@ public class HashAggregationOperator
                 int expectedGroups,
                 Optional<DataSize> maxPartialMemory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
+                FusedAggregationCompiler fusedAggregationCompiler,
                 Optional<PartialAggregationController> partialAggregationController)
         {
             this(operatorId,
@@ -109,6 +112,7 @@ public class HashAggregationOperator
                         throw new UnsupportedOperationException();
                     },
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController,
                     DEFAULT_GRANULARITY);
         }
@@ -129,6 +133,7 @@ public class HashAggregationOperator
                 DataSize unspillMemoryLimit,
                 SpillerFactory spillerFactory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
+                FusedAggregationCompiler fusedAggregationCompiler,
                 Optional<PartialAggregationController> partialAggregationController)
         {
             this(operatorId,
@@ -147,6 +152,7 @@ public class HashAggregationOperator
                     DataSize.succinctBytes((long) (unspillMemoryLimit.toBytes() * MERGE_WITH_MEMORY_RATIO)),
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController,
                     DEFAULT_GRANULARITY);
         }
@@ -169,6 +175,7 @@ public class HashAggregationOperator
                 DataSize memoryLimitForMergeWithMemory,
                 SpillerFactory spillerFactory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
+                FusedAggregationCompiler fusedAggregationCompiler,
                 Optional<PartialAggregationController> partialAggregationController,
                 long memorySyncThreshold)
         {
@@ -188,6 +195,7 @@ public class HashAggregationOperator
             this.memoryLimitForMergeWithMemory = requireNonNull(memoryLimitForMergeWithMemory, "memoryLimitForMergeWithMemory is null");
             this.spillerFactory = requireNonNull(spillerFactory, "spillerFactory is null");
             this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
+            this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
             this.partialAggregationController = requireNonNull(partialAggregationController, "partialAggregationController is null");
             this.memorySyncThreshold = memorySyncThreshold;
         }
@@ -214,6 +222,7 @@ public class HashAggregationOperator
                     memoryLimitForMergeWithMemory,
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController,
                     memorySyncThreshold);
         }
@@ -244,6 +253,7 @@ public class HashAggregationOperator
                     memoryLimitForMergeWithMemory,
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController.map(PartialAggregationController::duplicate),
                     memorySyncThreshold);
         }
@@ -265,6 +275,7 @@ public class HashAggregationOperator
     private final DataSize memoryLimitForMergeWithMemory;
     private final SpillerFactory spillerFactory;
     private final FlatHashStrategyCompiler flatHashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final long memorySyncThreshold;
     private final AggregationMetrics aggregationMetrics = new AggregationMetrics();
 
@@ -297,6 +308,7 @@ public class HashAggregationOperator
             DataSize memoryLimitForMergeWithMemory,
             SpillerFactory spillerFactory,
             FlatHashStrategyCompiler flatHashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             Optional<PartialAggregationController> partialAggregationController,
             long memorySyncThreshold)
     {
@@ -321,6 +333,7 @@ public class HashAggregationOperator
         this.memoryLimitForMergeWithMemory = requireNonNull(memoryLimitForMergeWithMemory, "memoryLimitForMergeWithMemory is null");
         this.spillerFactory = requireNonNull(spillerFactory, "spillerFactory is null");
         this.flatHashStrategyCompiler = requireNonNull(flatHashStrategyCompiler, "hashStrategyCompiler is null");
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.memorySyncThreshold = memorySyncThreshold;
 
         this.memoryContext = new CoarseGrainLocalMemoryContext(operatorContext.localUserMemoryContext(), memorySyncThreshold);
@@ -412,6 +425,7 @@ public class HashAggregationOperator
                         operatorContext,
                         maxPartialMemory,
                         flatHashStrategyCompiler,
+                        fusedAggregationCompiler,
                         () -> {
                             memoryContext.setBytes(((InMemoryHashAggregationBuilder) aggregationBuilder).getSizeInMemory());
                             if (step.isOutputPartial() && maxPartialMemory.isPresent()) {
@@ -434,6 +448,7 @@ public class HashAggregationOperator
                         memoryLimitForMergeWithMemory,
                         spillerFactory,
                         flatHashStrategyCompiler,
+                        fusedAggregationCompiler,
                         aggregationMetrics,
                         memorySyncThreshold);
             }

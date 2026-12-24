@@ -50,6 +50,7 @@ public class MergingHashAggregationBuilder
     private final long memoryLimitForMerge;
     private final int overwriteIntermediateChannelOffset;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final AggregationMetrics aggregationMetrics;
 
     public MergingHashAggregationBuilder(
@@ -63,6 +64,7 @@ public class MergingHashAggregationBuilder
             long memoryLimitForMerge,
             int overwriteIntermediateChannelOffset,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             AggregationMetrics aggregationMetrics)
     {
         ImmutableList.Builder<Integer> groupByPartialChannels = ImmutableList.builderWithExpectedSize(groupByTypes.size());
@@ -81,6 +83,7 @@ public class MergingHashAggregationBuilder
         this.memoryLimitForMerge = memoryLimitForMerge;
         this.overwriteIntermediateChannelOffset = overwriteIntermediateChannelOffset;
         this.hashStrategyCompiler = hashStrategyCompiler;
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
 
         rebuildHashAggregationBuilder();
@@ -154,6 +157,7 @@ public class MergingHashAggregationBuilder
                 Optional.of(DataSize.succinctBytes(0)),
                 Optional.of(overwriteIntermediateChannelOffset),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 // TODO: merging should also yield on memory reservations
                 () -> true,
                 aggregationMetrics);

@@ -30,6 +30,7 @@ import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexManager;
 import io.trino.server.protocol.spooling.QueryDataEncoders;
@@ -183,6 +184,7 @@ public final class TaskTestUtils
                 new PagesIndex.TestingFactory(false),
                 new JoinCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 new FlatHashStrategyCompiler(PLANNER_CONTEXT.getTypeOperators(), hashCompiler),
+                new FusedAggregationCompiler(),
                 new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 new FlatSortCodecCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 new DynamicFilterConfig(),

@@ -133,6 +133,7 @@ import io.trino.operator.OutputFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
 import io.trino.operator.TaskContext;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexManager;
 import io.trino.operator.scalar.json.JsonExistsFunction;
@@ -832,6 +833,7 @@ public class PlanTester
                 new PagesIndex.TestingFactory(false),
                 joinCompiler,
                 hashStrategyCompiler,
+                new FusedAggregationCompiler(),
                 new OrderingCompiler(plannerContext.getTypeOperators()),
                 new FlatSortCodecCompiler(plannerContext.getTypeOperators()),
                 new DynamicFilterConfig(),
