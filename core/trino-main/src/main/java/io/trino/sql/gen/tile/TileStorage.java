@@ -14,8 +14,10 @@
 package io.trino.sql.gen.tile;
 
 import io.trino.spi.block.Block;
+import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 
 import java.util.Arrays;
@@ -29,7 +31,9 @@ import static java.lang.Math.toIntExact;
 enum TileStorage
 {
     INT,
-    LONG;
+    LONG,
+    /// Two elements for each value. Only results can have this storage, because no kernel reads it.
+    INT128;
 
     public static Optional<TileStorage> storageOf(Type type)
     {
@@ -39,14 +43,25 @@ enum TileStorage
         if (type.equals(BIGINT)) {
             return Optional.of(LONG);
         }
+        if (type instanceof DecimalType decimalType) {
+            return Optional.of(decimalType.isShort() ? LONG : INT128);
+        }
         return Optional.empty();
+    }
+
+    public int elementsPerValue()
+    {
+        return switch (this) {
+            case INT, LONG -> 1;
+            case INT128 -> 2;
+        };
     }
 
     public Object allocate(int rows)
     {
         return switch (this) {
             case INT -> new int[rows];
-            case LONG -> new long[rows];
+            case LONG, INT128 -> new long[rows * elementsPerValue()];
         };
     }
 
@@ -63,6 +78,7 @@ enum TileStorage
                 Arrays.fill(values, value);
                 yield values;
             }
+            case INT128 -> throw new UnsupportedOperationException();
         };
     }
 
@@ -71,6 +87,7 @@ enum TileStorage
         return switch (this) {
             case INT -> new IntArrayBlock(positionCount, validity, (int[]) values);
             case LONG -> new LongArrayBlock(positionCount, validity, (long[]) values);
+            case INT128 -> new Int128ArrayBlock(positionCount, validity, (long[]) values);
         };
     }
 }

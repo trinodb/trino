@@ -63,7 +63,10 @@ import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.MULTIPLY;
+import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.ir.IrExpressions.call;
@@ -95,6 +98,41 @@ public class BenchmarkTiledProjection
             Expression createOther()
             {
                 return new Cast(operator(ADD, new Constant(INTEGER, 2L), input(0)), BIGINT);
+            }
+        },
+        /// price * (1 - discount)
+        DISCOUNTED_PRICE(createDecimalType(12, 2), createDecimalType(12, 2)) {
+            @Override
+            Expression create()
+            {
+                return operator(MULTIPLY, input(0), operator(SUBTRACT, new Constant(createDecimalType(10, 0), 1L), input(1)));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, input(0), operator(SUBTRACT, input(1), new Constant(createDecimalType(10, 0), 2L)));
+            }
+
+            /// Discounts are 0.00 to 0.10, as in TPC-H. Larger ones would make the sign of the product vary by row.
+            @Override
+            int valueBound(int channel)
+            {
+                return channel == 1 ? 11 : super.valueBound(channel);
+            }
+        },
+        /// CAST(quantity AS decimal(10,0)) * price
+        QUANTITY_TIMES_PRICE(INTEGER, createDecimalType(7, 2)) {
+            @Override
+            Expression create()
+            {
+                return operator(MULTIPLY, new Cast(input(0), createDecimalType(10, 0)), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, new Cast(input(0), createDecimalType(11, 0)), input(1));
             }
         };
 
@@ -149,9 +187,10 @@ public class BenchmarkTiledProjection
         Page createPage(double nullRate, boolean dictionary)
         {
             Random random = new Random(42);
-            Block[] blocks = inputTypes.stream()
-                    .map(type -> createBlock(type, random, nullRate))
-                    .toArray(Block[]::new);
+            Block[] blocks = new Block[inputTypes.size()];
+            for (int channel = 0; channel < blocks.length; channel++) {
+                blocks[channel] = createBlock(inputTypes.get(channel), random, valueBound(channel), nullRate);
+            }
             if (dictionary) {
                 blocks[0] = DictionaryBlock.create(
                         POSITIONS,
@@ -159,6 +198,12 @@ public class BenchmarkTiledProjection
                         IntStream.generate(() -> random.nextInt(1000)).limit(POSITIONS).toArray());
             }
             return new Page(blocks);
+        }
+
+        /// The unscaled values are from zero to this bound, exclusive.
+        int valueBound(int channel)
+        {
+            return 10_000;
         }
 
         Reference input(int channel)
@@ -292,7 +337,7 @@ public class BenchmarkTiledProjection
         return call(FUNCTIONS.resolveOperator(operator, ImmutableList.of(left.type(), right.type())), left, right);
     }
 
-    private static Block createBlock(Type type, Random random, double nullRate)
+    private static Block createBlock(Type type, Random random, int valueBound, double nullRate)
     {
         BlockBuilder builder = type.createBlockBuilder(null, POSITIONS);
         for (int position = 0; position < POSITIONS; position++) {
@@ -300,7 +345,7 @@ public class BenchmarkTiledProjection
                 builder.appendNull();
             }
             else {
-                type.writeLong(builder, random.nextInt(10_000));
+                type.writeLong(builder, random.nextInt(valueBound));
             }
         }
         return builder.build();

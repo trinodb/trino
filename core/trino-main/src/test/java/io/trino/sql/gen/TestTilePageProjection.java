@@ -28,6 +28,9 @@ import io.trino.spi.block.IntArrayBlockEncoding;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SqlType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.TilePageProjection;
@@ -45,11 +48,14 @@ import java.util.stream.IntStream;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
+import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
@@ -108,6 +114,80 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testShortDecimalOperations()
+    {
+        DecimalType smallType = createDecimalType(7, 2);
+        DecimalType wideType = createDecimalType(12, 4);
+        DecimalType maxType = createDecimalType(18, 2);
+        Reference small = new Reference(smallType, "small");
+        Reference wide = new Reference(wideType, "wide");
+        Reference otherWide = new Reference(createDecimalType(7, 4), "otherWide");
+        Reference max = new Reference(maxType, "max");
+        Input smallInput = decimalInput(small, position -> position % 7 == 3);
+        Input wideInput = decimalInput(wide, position -> position % 11 == 5);
+        Input otherWideInput = decimalInput(otherWide, position -> position % 7 == 3);
+
+        // Each operand is scaled in one of the two orders
+        TILES.assertEquivalent(TILES.operator(ADD, small, wide), smallInput, wideInput);
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, small, wide), smallInput, wideInput);
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, wide, small), wideInput, smallInput);
+        TILES.assertEquivalent(TILES.operator(ADD, wide, new Constant(createDecimalType(3, 1), 995L)), wideInput);
+
+        // Operands with the scale of the result
+        TILES.assertEquivalent(TILES.operator(ADD, wide, otherWide), wideInput, otherWideInput);
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, wide, otherWide), wideInput, otherWideInput);
+        TILES.assertEquivalent(TILES.operator(ADD, wide, wide), wideInput);
+
+        TILES.assertEquivalent(TILES.operator(MULTIPLY, small, new Constant(createDecimalType(11, 0), 99_999_999_999L)), smallInput);
+        TILES.assertEquivalent(TILES.operator(MULTIPLY, small, wide), smallInput, wideInput);
+        TILES.assertEquivalent(TILES.operator(MULTIPLY, max, max), decimalInput(max, position -> position % 7 == 3));
+
+        // price * (1 - discount), where a wider type of the same scale adds no operation
+        TILES.assertEquivalent(
+                TILES.operator(
+                        MULTIPLY,
+                        TILES.cast(small, createDecimalType(12, 2)),
+                        TILES.operator(SUBTRACT, new Constant(createDecimalType(10, 0), 1L), wide)),
+                smallInput,
+                wideInput);
+
+        // The projection is that of the sum
+        TILES.assertEquivalent(TILES.cast(TILES.operator(ADD, small, wide), createDecimalType(18, 4)), smallInput, wideInput);
+    }
+
+    @Test
+    void testIntegerToShortDecimal()
+    {
+        Input integers = input(A, position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> Integer.MIN_VALUE;
+            case 1 -> Integer.MAX_VALUE;
+            default -> position - 1000;
+        });
+        TILES.assertEquivalent(TILES.cast(A, createDecimalType(10, 0)), integers);
+        TILES.assertEquivalent(TILES.cast(A, createDecimalType(18, 8)), integers);
+        TILES.assertEquivalent(TILES.cast(A, createDecimalType(3, 3)), input(A, position -> position % 7 == 3, _ -> 0));
+
+        // The same positions when the assertions reverse the input
+        IntPredicate outOfRange = position -> position % 500 == 249 || position % 500 == 250;
+        TILES.assertEquivalentForValidPositions(
+                TILES.cast(A, createDecimalType(5, 2)),
+                outOfRange,
+                NUMERIC_VALUE_OUT_OF_RANGE,
+                input(A, NO_NULLS, position -> outOfRange.test(position) ? 1000 : position % 2 == 0 ? 999 : -999));
+
+        TILES.assertSameFailure(TILES.cast(A, createDecimalType(3, 3)), input(A, NO_NULLS, position -> position == 2100 ? -1 : 0));
+        TILES.assertSameFailure(TILES.cast(A, createDecimalType(18, 9)), input(A, NO_NULLS, position -> position == 2100 ? Integer.MIN_VALUE : 0));
+        // The product wraps to a value that fits the precision
+        TILES.assertSameFailure(TILES.cast(A, createDecimalType(18, 10)), input(A, NO_NULLS, position -> position == 2100 ? 1_844_674_407 : 0));
+
+        // The subtraction needs a copy of the column that the first cast could read in place
+        DecimalType type = createDecimalType(10, 0);
+        TILES.assertEquivalent(
+                TILES.operator(ADD, TILES.cast(A, type), TILES.cast(TILES.operator(SUBTRACT, A, integer(1)), type)),
+                input(A, position -> position % 7 == 3, position -> position));
+    }
+
+    @Test
     void testInputEncodings()
     {
         // The assertions encode the first input, and the second input does not start at the first position of its arrays
@@ -154,6 +234,16 @@ final class TestTilePageProjection
         Input b = input(B, NO_NULLS, position -> position);
         TILES.assertGenerated(TILES.operator(ADD, A, TILES.operator(MULTIPLY, A, B)), a, b);
         GENERATED.assertGenerated(TILES.operator(ADD, A, B), a, b);
+
+        // Unlike a sum, the result of another function can have a smaller scale than its arguments
+        ColumnarProjectionAssertions decimalFunction = new ColumnarProjectionAssertions(new TestingFunctionResolution(extractFunctions(DecimalFunction.class)))
+                .withVectorizedExpressions();
+        Reference left = new Reference(createDecimalType(5, 4), "left");
+        Reference right = new Reference(createDecimalType(5, 2), "right");
+        decimalFunction.assertGenerated(decimalFunction.function("second_decimal", left, right), decimalInput(left, NO_NULLS), decimalInput(right, NO_NULLS));
+        decimalFunction.assertGenerated(decimalFunction.function("second_decimal", new Constant(left.type(), 12345L), right), decimalInput(right, NO_NULLS));
+
+        TILES.assertGenerated(TILES.operator(ADD, right, new Constant(createDecimalType(3, 1), null)), decimalInput(right, NO_NULLS));
     }
 
     /// Generating the class is the cost that a tile projection avoids, so it must wait until a row fails.
@@ -249,6 +339,18 @@ final class TestTilePageProjection
         }
     }
 
+    public static final class DecimalFunction
+    {
+        private DecimalFunction() {}
+
+        @ScalarFunction("second_decimal")
+        @SqlType("decimal(5,2)")
+        public static long secondDecimal(@SqlType("decimal(5,4)") long left, @SqlType("decimal(5,2)") long right)
+        {
+            return right;
+        }
+    }
+
     private static Constant integer(int value)
     {
         return new Constant(INTEGER, (long) value);
@@ -257,6 +359,17 @@ final class TestTilePageProjection
     private static Input input(Reference reference, IntPredicate isNull, IntToLongFunction value)
     {
         return new Input(reference.name(), reference.type(), block(reference.type(), POSITIONS, isNull, value));
+    }
+
+    /// The largest value, the smallest value, and small values.
+    private static Input decimalInput(Reference reference, IntPredicate isNull)
+    {
+        long maxValue = longTenToNth(((DecimalType) reference.type()).getPrecision()) - 1;
+        return input(reference, isNull, position -> switch (position % 5) {
+            case 0 -> maxValue;
+            case 1 -> -maxValue;
+            default -> position - 1000;
+        });
     }
 
     private static Block block(Type type, int positionCount, IntPredicate isNull, IntToLongFunction value)
