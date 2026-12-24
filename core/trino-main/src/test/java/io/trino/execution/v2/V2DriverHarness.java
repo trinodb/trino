@@ -16,6 +16,7 @@ package io.trino.execution.v2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
 import io.trino.Session;
@@ -38,12 +39,16 @@ import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -52,6 +57,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.execution.SplitRunner.BlockedReason.OUTPUT;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.SPILL_AT_BUDGET;
 import static java.util.Objects.requireNonNull;
@@ -288,6 +294,11 @@ public final class V2DriverHarness
         return new EndpointFactory<>(id, SINK_ID, "collect", _ -> batch -> into.add(TestingBatches.copy(batch)));
     }
 
+    public static GatedSink gatedSink(int id)
+    {
+        return new GatedSink(id);
+    }
+
     public static OperatorFactory operator(int id, Function<ExecutionContext, Operator> factory)
     {
         return new OperatorFactory(id, new PlanNodeId("node_" + id), "test", factory);
@@ -364,5 +375,89 @@ public final class V2DriverHarness
         scheduler.close();
         executor.shutdownNow();
         assertReservation(0);
+    }
+
+    public static final class GatedSink
+    {
+        private final int id;
+        private final SettableFuture<Void> credit = SettableFuture.create();
+        private final AtomicReference<Page> pending = new AtomicReference<>();
+        private final List<Page> delivered = new ArrayList<>();
+        private final AtomicBoolean finished = new AtomicBoolean();
+        private final AtomicLong bytesAtClose = new AtomicLong(-1);
+        private boolean stopOnEmit;
+
+        private GatedSink(int id)
+        {
+            this.id = id;
+        }
+
+        public GatedSink stopOnEmit(boolean stopOnEmit)
+        {
+            this.stopOnEmit = stopOnEmit;
+            return this;
+        }
+
+        public SettableFuture<Void> credit()
+        {
+            return credit;
+        }
+
+        @Nullable
+        public Page pending()
+        {
+            return pending.get();
+        }
+
+        public List<Page> delivered()
+        {
+            return delivered;
+        }
+
+        public boolean finished()
+        {
+            return finished.get();
+        }
+
+        public long bytesAtClose()
+        {
+            return bytesAtClose.get();
+        }
+
+        public EndpointFactory<Sink> factory(MemoryPool pool)
+        {
+            return new EndpointFactory<>(id, SINK_ID, "gated", context -> new Sink()
+            {
+                @Override
+                public boolean emit(Batch batch)
+                {
+                    Page stable = batch.stablePage();
+                    if (stable != null) {
+                        pending.set(stable);
+                        delivered.add(stable);
+                        context.await(credit, OUTPUT);
+                        return !stopOnEmit;
+                    }
+                    return context.emitCopy(page -> {
+                        pending.set(page);
+                        delivered.add(page);
+                        context.await(credit, OUTPUT);
+                        return !stopOnEmit;
+                    }, batch);
+                }
+
+                @Override
+                public void finish()
+                {
+                    finished.set(true);
+                }
+
+                @Override
+                public void close()
+                {
+                    bytesAtClose.set(pool.getReservedBytes());
+                }
+            });
+        }
     }
 }
