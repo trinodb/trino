@@ -71,6 +71,7 @@ import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
@@ -385,6 +386,66 @@ public class BenchmarkTiledProjection
             {
                 return operator(MULTIPLY, input(0), new Constant(createDecimalType(17, 6), 900_000L));
             }
+        },
+        /// sum / CAST(integer AS decimal(10,0)), as in TPC-DS query 66
+        DIVIDE_BY_INTEGER(createDecimalType(38, 2), INTEGER) {
+            @Override
+            Expression create()
+            {
+                return operator(DIVIDE, input(0), new Cast(input(1), createDecimalType(10, 0)));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(DIVIDE, input(0), new Cast(input(1), createDecimalType(11, 0)));
+            }
+
+            @Override
+            int minValue()
+            {
+                return 1;
+            }
+        },
+        /// The ratio of two sums, as in TPC-DS query 59
+        LONG_RATIO(createDecimalType(38, 2), createDecimalType(38, 2)) {
+            @Override
+            Expression create()
+            {
+                return operator(DIVIDE, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(DIVIDE, input(1), input(0));
+            }
+
+            @Override
+            int minValue()
+            {
+                return 1;
+            }
+        },
+        /// The ratio of two short decimals, as in TPC-DS query 49. The dividend is scaled by 10^20, so it has more than 64 bits.
+        SHORT_RATIO(createDecimalType(15, 4), createDecimalType(15, 4)) {
+            @Override
+            Expression create()
+            {
+                return operator(DIVIDE, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(DIVIDE, input(1), input(0));
+            }
+
+            @Override
+            int minValue()
+            {
+                return 1;
+            }
         };
 
         /// Most sales have no return.
@@ -466,10 +527,16 @@ public class BenchmarkTiledProjection
 
         Block createInput(int channel, Random random, int positions, double nullRate, double matchRate, WideValues wideValues)
         {
-            return createBlock(inputTypes.get(channel), random, positions, valueBound(channel), nullRate(channel, nullRate), wideValues, wideOffset(channel));
+            return createBlock(inputTypes.get(channel), random, positions, minValue(), valueBound(channel), nullRate(channel, nullRate), wideValues, wideOffset(channel));
         }
 
-        /// The unscaled values are from zero to this bound, exclusive.
+        /// The smallest unscaled value. Divisions use one, because a zero divisor would fail.
+        int minValue()
+        {
+            return 0;
+        }
+
+        /// The unscaled values are from the minimum to this bound, exclusive.
         int valueBound(int channel)
         {
             return 10_000;
@@ -657,7 +724,7 @@ public class BenchmarkTiledProjection
         return call(FUNCTIONS.resolveOperator(operator, ImmutableList.of(left.type(), right.type())), left, right);
     }
 
-    private static Block createBlock(Type type, Random random, int positions, int valueBound, double nullRate, WideValues wideValues, BigInteger wideOffset)
+    private static Block createBlock(Type type, Random random, int positions, int minValue, int valueBound, double nullRate, WideValues wideValues, BigInteger wideOffset)
     {
         BlockBuilder builder = type.createBlockBuilder(null, positions);
         for (int position = 0; position < positions; position++) {
@@ -665,7 +732,7 @@ public class BenchmarkTiledProjection
                 builder.appendNull();
                 continue;
             }
-            BigInteger value = BigInteger.valueOf(random.nextInt(valueBound));
+            BigInteger value = BigInteger.valueOf(random.nextInt(minValue, valueBound));
             if (wideValues.isWide(position)) {
                 value = value.add(wideOffset);
             }

@@ -74,6 +74,7 @@ import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
@@ -708,6 +709,141 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testLongDecimalDivide()
+    {
+        for (List<DecimalType> types : ImmutableList.of(
+                ImmutableList.of(createDecimalType(15, 4), createDecimalType(15, 4)),
+                ImmutableList.of(createDecimalType(18, 0), createDecimalType(20, 2)),
+                ImmutableList.of(createDecimalType(30, 2), createDecimalType(18, 2)),
+                ImmutableList.of(createDecimalType(32, 2), createDecimalType(38, 2)),
+                ImmutableList.of(createDecimalType(38, 6), createDecimalType(10, 0)))) {
+            Reference left = new Reference(types.getFirst(), "left");
+            Reference right = new Reference(types.getLast(), "right");
+            List<BigInteger> divisors = extremes(types.getLast()).stream()
+                    .filter(value -> value.signum() != 0)
+                    .collect(toImmutableList());
+            assertAllPairs(TILES.operator(DIVIDE, left, right), left, extremes(types.getFirst()), right, divisors);
+        }
+
+        // The dividend is not scaled, so these are the values that are divided
+        Reference dividend = new Reference(createDecimalType(38, 6), "dividend");
+        Reference divisor = new Reference(createDecimalType(38, 0), "divisor");
+        for (BigInteger value : ImmutableList.of(BigInteger.valueOf(7), BigInteger.TEN, TWO.pow(32).subtract(ONE), TWO.pow(63), TWO.pow(64).subtract(ONE), TWO.pow(64), TWO.pow(64).add(ONE), BigInteger.TEN.pow(37))) {
+            List<BigInteger> dividends = roundingValues(value, BigInteger.TEN.pow(38).divide(value).subtract(ONE));
+            assertAllPairs(TILES.operator(DIVIDE, dividend, divisor), dividend, dividends, divisor, positiveAndNegative(value));
+        }
+
+        DecimalType sumType = createDecimalType(38, 2);
+        Reference left = new Reference(sumType, "left");
+        Reference right = new Reference(sumType, "right");
+        Expression ratio = TILES.operator(DIVIDE, left, right);
+        assertThat(ratio.type()).isEqualTo(createDecimalType(38, 6));
+        // The result is -10^38
+        TILES.assertSameFailure(ratio, decimalInput(left, BigInteger.TEN.pow(32)), decimalInput(right, ONE.negate()));
+        // The scaled dividend does not fit in 128 bits, but this is not an error
+        TILES.assertEquivalent(ratio, decimalInput(left, maxUnscaledValue(sumType)), decimalInput(right, BigInteger.TEN.pow(30)));
+
+        Input values = decimalInput(left, position -> position % 7 == 3, positiveAndNegative(ONE, BigInteger.valueOf(150), TWO.pow(64)));
+        assertEvaluatedInTiles(TILES.operator(DIVIDE, left, new Constant(createDecimalType(10, 0), -3L)), values);
+        assertEvaluatedInTiles(TILES.operator(DIVIDE, new Constant(createDecimalType(20, 0), Int128.valueOf(TWO.pow(64))), left), values);
+
+        // The share of one of three channels in a sum, divided by three, as in TPC-DS query 58
+        Reference store = new Reference(sumType, "store");
+        Reference catalog = new Reference(sumType, "catalog");
+        Reference web = new Reference(sumType, "web");
+        Expression share = TILES.operator(DIVIDE, store, TILES.operator(ADD, TILES.operator(ADD, store, catalog), web));
+        Expression thirdOfShare = TILES.operator(DIVIDE, share, new Constant(createDecimalType(10, 0), 3L));
+        assertEvaluatedInTiles(
+                TILES.cast(TILES.operator(MULTIPLY, thirdOfShare, new Constant(createDecimalType(10, 0), 100L)), createDecimalType(7, 2)),
+                decimalInput(store, position -> position % 7 == 3, position -> BigInteger.valueOf(position + 1)),
+                decimalInput(catalog, position -> position % 11 == 5, position -> BigInteger.valueOf(3L * position)),
+                decimalInput(web, position -> position % 13 == 6, position -> BigInteger.valueOf(POSITIONS - position)));
+    }
+
+    @Test
+    void testDivisionByZero()
+    {
+        DecimalType type = createDecimalType(38, 2);
+        Reference left = new Reference(type, "left");
+        Reference right = new Reference(type, "right");
+        Expression ratio = TILES.operator(DIVIDE, left, right);
+        IntFunction<BigInteger> dividend = position -> BigInteger.valueOf(position - 1000);
+
+        // A block builder stores zero under a null divisor
+        Input dividends = decimalInput(left, position -> position % 7 == 3, dividend);
+        Block divisors = decimalInput(right, position -> position % 11 == 5, position -> BigInteger.valueOf(position + 1)).block();
+        for (Block block : ImmutableList.of(divisors, region(type, divisors), dictionaryOverRegion(type, divisors))) {
+            assertEvaluatedInTiles(ratio, dividends, new Input("right", type, block));
+        }
+
+        // These zero divisors are valid, but the dividend is null, also when the assertions repeat position 2 or reverse the dividends
+        IntPredicate isNullDividend = position -> position == 2 || position == POSITIONS - 3;
+        assertEvaluatedInTiles(
+                ratio,
+                decimalInput(left, isNullDividend, dividend),
+                decimalInput(right, NO_NULLS, position -> isNullDividend.test(position) ? ZERO : ONE));
+
+        // A row without nulls fails, even if other rows have nulls
+        Input validDividends = decimalInput(left, NO_NULLS, dividend);
+        IntFunction<BigInteger> zeroDivisor = position -> position == 2100 ? ZERO : ONE;
+        Input zeroDivisors = decimalInput(right, NO_NULLS, zeroDivisor);
+        TILES.assertSameFailure(ratio, validDividends, zeroDivisors);
+        TILES.assertSameFailure(ratio, decimalInput(left, TWO.pow(64)), zeroDivisors);
+        TILES.assertSameFailure(ratio, dividends, zeroDivisors);
+        TILES.assertSameFailure(ratio, validDividends, decimalInput(right, position -> position % 11 == 5, zeroDivisor));
+        // The region starts at another position, so its row 2100 is not the null
+        Block nullAtFailure = decimalInput(left, position -> position == 2100, dividend).block();
+        TILES.assertSameFailure(ratio, new Input("left", type, region(type, nullAtFailure)), zeroDivisors);
+    }
+
+    @Test
+    void testDivisionInBranch()
+    {
+        Reference left = new Reference(createDecimalType(38, 2), "left");
+        Reference right = new Reference(createDecimalType(7, 2), "right");
+        Expression ratio = TILES.cast(TILES.operator(DIVIDE, left, right), INTEGER);
+        Constant nullInteger = new Constant(INTEGER, null);
+        Input dividends = decimalInput(left, position -> position % 7 == 3, position -> BigInteger.valueOf(position - 1000));
+        Input divisors = decimalInput(right, position -> position % 11 == 5, position -> BigInteger.valueOf(position % 4));
+
+        // Only a zero divisor in a row that needs the quotient is a failure
+        assertEvaluatedInTiles(
+                caseWhen(TILES.operator(EQUAL, right, new Constant(right.type(), 0L)), nullInteger, ratio),
+                dividends,
+                divisors);
+        assertEvaluatedInTiles(
+                caseWhen(TILES.operator(LESS_THAN, new Constant(right.type(), 0L), right), ratio, integer(0)),
+                dividends,
+                divisors);
+        TILES.assertSameFailure(
+                caseWhen(TILES.operator(EQUAL, right, new Constant(right.type(), 1L)), nullInteger, ratio),
+                dividends,
+                divisors);
+    }
+
+    @Test
+    void testCastToInteger()
+    {
+        BigInteger min = BigInteger.valueOf(Integer.MIN_VALUE);
+        BigInteger max = BigInteger.valueOf(Integer.MAX_VALUE);
+        Reference whole = new Reference(createDecimalType(38, 0), "whole");
+        assertEvaluatedInTiles(TILES.cast(whole, INTEGER), decimalInput(whole, position -> position % 7 == 3, ImmutableList.of(min, ONE.negate(), ZERO, max)));
+        // The low 32 or 64 bits of the last three would fit
+        for (BigInteger value : ImmutableList.of(min.subtract(ONE), max.add(ONE), TWO.pow(32), TWO.pow(64), TWO.pow(64).add(ONE).negate())) {
+            TILES.assertSameFailure(TILES.cast(whole, INTEGER), decimalInput(whole, value));
+        }
+
+        Reference fraction = new Reference(createDecimalType(38, 2), "fraction");
+        BigInteger hundred = BigInteger.valueOf(100);
+        BigInteger lowest = min.multiply(hundred).subtract(BigInteger.valueOf(49));
+        BigInteger highest = max.multiply(hundred).add(BigInteger.valueOf(49));
+        assertEvaluatedInTiles(TILES.cast(fraction, INTEGER), decimalInput(fraction, position -> position % 7 == 3, ImmutableList.of(lowest, highest)));
+        assertEvaluatedInTiles(TILES.cast(fraction, INTEGER), decimalInput(fraction, position -> position % 7 == 3, roundingValues(11, 2)));
+        TILES.assertSameFailure(TILES.cast(fraction, INTEGER), decimalInput(fraction, lowest.subtract(ONE)));
+        TILES.assertSameFailure(TILES.cast(fraction, INTEGER), decimalInput(fraction, highest.add(ONE)));
+    }
+
+    @Test
     void testCastToLongDecimal()
     {
         Input integers = input(A, position -> position % 7 == 3, position -> switch (position % 5) {
@@ -805,6 +941,16 @@ final class TestTilePageProjection
                 assertEvaluatedInTiles(TILES.operator(MULTIPLY, left, right), randomInput(left, random, leftBits), randomInput(right, random, rightBits));
             }
         }
+
+        Reference dividend = new Reference(createDecimalType(38, 6), "dividend");
+        Reference divisor = new Reference(createDecimalType(38, 0), "divisor");
+        assertEvaluatedInTiles(
+                TILES.operator(DIVIDE, dividend, divisor),
+                randomInput(dividend, random, 126),
+                decimalInput(divisor, NO_NULLS, _ -> {
+                    BigInteger magnitude = new BigInteger(random.nextInt(127), random).add(ONE);
+                    return random.nextBoolean() ? magnitude : magnitude.negate();
+                }));
     }
 
     @Test
@@ -1014,8 +1160,12 @@ final class TestTilePageProjection
         TILES.assertGenerated(new Coalesce(product, product), decimalInput(max, NO_NULLS));
         TILES.assertGenerated(caseWhen(TILES.operator(LESS_THAN, max, max), product, new Constant(product.type(), null)), decimalInput(max, NO_NULLS));
         TILES.assertGenerated(TILES.operator(EQUAL, product, product), decimalInput(max, NO_NULLS));
-        // Reducing the scale of a short decimal
+        // Reducing the scale of a short decimal, a quotient that is a short decimal, and a dividend that is scaled by 38 digits
         TILES.assertGenerated(TILES.cast(left, right.type()), decimalInput(left, NO_NULLS));
+        TILES.assertGenerated(TILES.operator(DIVIDE, right, new Constant(createDecimalType(1, 0), 3L)), decimalInput(right, NO_NULLS));
+        Reference digit = new Reference(createDecimalType(1, 0), "digit");
+        Reference smallest = new Reference(createDecimalType(32, 32), "smallest");
+        TILES.assertGenerated(TILES.operator(DIVIDE, digit, smallest), decimalInput(digit, ZERO), decimalInput(smallest, ONE));
     }
 
     /// Both limits count every level of the expression.
@@ -1136,7 +1286,7 @@ final class TestTilePageProjection
         // Rows after the position count only provide such values.
         Block block = decimalInput(value, position -> position % 2 == 1, position -> {
             if (position < positionCount) {
-                return BigInteger.valueOf(position);
+                return BigInteger.valueOf(position + 1);
             }
             return position % 8 == 2 ? Int128.MIN_VALUE.toBigInteger() : ONE.negate();
         }).block();
@@ -1155,6 +1305,14 @@ final class TestTilePageProjection
         assertEvaluatedInTiles(TILES.cast(value, createDecimalType(38, 19)), input);
         assertEvaluatedInTiles(TILES.operator(ADD, value, value), input);
         assertEvaluatedInTiles(TILES.operator(MULTIPLY, value, value), input);
+        assertEvaluatedInTiles(TILES.cast(value, INTEGER), input);
+        // The dividend is not scaled
+        Reference dividend = new Reference(createDecimalType(38, 6), "dividend");
+        Reference divisor = new Reference(createDecimalType(38, 0), "divisor");
+        assertEvaluatedInTiles(
+                TILES.operator(DIVIDE, dividend, divisor),
+                new Input("dividend", dividend.type(), input.block()),
+                new Input("divisor", divisor.type(), input.block()));
 
         // The other operand has different nulls, and one or two elements for each value
         for (DecimalType otherType : ImmutableList.of(createDecimalType(5, 0), createDecimalType(38, 20))) {
@@ -1235,14 +1393,19 @@ final class TestTilePageProjection
         for (int channel = 0; channel < inputs.length; channel++) {
             layout.put(new Symbol(inputs[channel].type(), inputs[channel].name()), channel);
         }
-        new TilePageProjection(
+        PageProjection projection = new TilePageProjection(
                 expression,
                 compileTileProgram(expression, layout.buildOrThrow()).orElseThrow(),
                 new InputChannels(IntStream.range(0, inputs.length).toArray()),
                 () -> {
                     throw new AssertionError("Unexpected replay: " + expression);
                 })
-                .project(SESSION, SourcePage.create(new Page(Stream.of(inputs).map(Input::block).toArray(Block[]::new))), SelectedPositions.positionsRange(0, inputs[0].block().getPositionCount()));
+                .withAlwaysTryTiles();
+        SourcePage page = SourcePage.create(new Page(Stream.of(inputs).map(Input::block).toArray(Block[]::new)));
+        int positionCount = page.getPositionCount();
+        projection.project(SESSION, page, SelectedPositions.positionsRange(0, positionCount));
+        int[] evenPositions = IntStream.range(0, positionCount).filter(position -> position % 2 == 0).toArray();
+        projection.project(SESSION, page, SelectedPositions.positionsList(evenPositions, 0, evenPositions.length));
     }
 
     private static void assertAllPairs(Expression expression, Reference left, List<BigInteger> leftValues, Reference right, List<BigInteger> rightValues)
@@ -1293,14 +1456,18 @@ final class TestTilePageProjection
     /// Values just below, at, and just above half of the last digit that is left after the scale is reduced.
     private static List<BigInteger> roundingValues(int precision, int removedDigits)
     {
-        BigInteger unit = bigIntegerTenToNth(removedDigits);
-        BigInteger half = unit.shiftRight(1);
-        BigInteger maxQuotient = bigIntegerTenToNth(precision - removedDigits).subtract(ONE);
+        return roundingValues(bigIntegerTenToNth(removedDigits), bigIntegerTenToNth(precision - removedDigits).subtract(ONE));
+    }
+
+    /// Values just below, at, and just above half of the divisor from a multiple of it.
+    private static List<BigInteger> roundingValues(BigInteger divisor, BigInteger maxQuotient)
+    {
+        BigInteger half = divisor.shiftRight(1);
         // The largest low half carries into the high half when it is rounded up
         return positiveAndNegative(Stream.of(ZERO, ONE, TWO.pow(64).subtract(ONE), maxQuotient)
                 .filter(quotient -> quotient.compareTo(maxQuotient) <= 0)
-                .map(unit::multiply)
-                .flatMap(value -> Stream.of(ZERO, half.subtract(ONE), half, half.add(ONE), unit.subtract(ONE)).map(value::add))
+                .map(divisor::multiply)
+                .flatMap(value -> Stream.of(ZERO, half.subtract(ONE), half, half.add(ONE), divisor.subtract(ONE)).map(value::add))
                 .toArray(BigInteger[]::new));
     }
 

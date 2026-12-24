@@ -18,9 +18,10 @@ interface TileKernel
 {
     /// Computes the first `length` rows of the output, and returns true if a row may have failed.
     ///
-    /// A kernel does not know which operands are null, so it may report a failure for a null row, but it must not miss a
-    /// row that the row-wise operation rejects. The operands of a unary kernel are the same register. The output never
-    /// overlaps an operand, so a kernel can read its operands again after it has written results.
+    /// A kernel may ignore nulls and report a failure for a null row, but it must not miss a row that the row-wise operation
+    /// rejects. Only division checks for nulls, because the value under a null divisor is usually zero.
+    /// The operands of a unary kernel are the same register. The output never overlaps an operand, so a kernel can read its
+    /// operands again after it has written results.
     boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length);
 
     /// Decides which rows of the output are null. The caller applies this, so kernels only write values.

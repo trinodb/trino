@@ -18,6 +18,7 @@ import io.trino.spi.type.Int128;
 import java.math.BigInteger;
 
 import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
+import static java.lang.Math.unsignedMultiplyHigh;
 
 /// Arithmetic on the high and low half of a 128-bit integer, for kernels that work on raw arrays without allocating.
 /// Only division branches on the data.
@@ -143,6 +144,36 @@ final class Int128Arithmetic
             }
         }
         return quotient;
+    }
+
+    /// Divides two magnitudes of at most 2^127, and rounds half up. The divisor must be at least 2^64, so the result is at most
+    /// 2^63, which is an unsigned number. The two differences whose sign bit is tested below are at least -2^127 and less than
+    /// 2^127, so this bit is their sign.
+    public static long divideByLargeAndRound(long dividendHigh, long dividendLow, long divisorHigh, long divisorLow)
+    {
+        // Hacker's Delight 9-5 (udivdi3): dividing by only the top 64 bits of the divisor gives the quotient or one more.
+        // Halving the dividend keeps its high half smaller than these bits.
+        int shift = Long.numberOfLeadingZeros(divisorHigh);
+        long divisorTop = (divisorHigh << shift) | (divisorLow >>> 1 >>> (63 - shift));
+        long quotient = divideUnsigned(dividendHigh >>> 1, (dividendHigh << 63) | (dividendLow >>> 1), divisorTop) >>> (63 - shift);
+        // Subtract one unless this is zero. The estimate is then never too large, so the remainder cannot be negative.
+        quotient += nonZero(quotient) >> 63;
+
+        long productLow = quotient * divisorLow;
+        long remainderHigh = dividendHigh - unsignedMultiplyHigh(quotient, divisorLow) - quotient * divisorHigh - borrow(dividendLow, productLow);
+        long remainderLow = dividendLow - productLow;
+        long excessHigh = remainderHigh - divisorHigh - borrow(remainderLow, divisorLow);
+        if (excessHigh >= 0) {
+            quotient++;
+            remainderHigh = excessHigh;
+            remainderLow -= divisorLow;
+        }
+
+        // Round up if remainder >= divisor - remainder
+        long complementHigh = divisorHigh - remainderHigh - borrow(divisorLow, remainderLow);
+        long complementLow = divisorLow - remainderLow;
+        long differenceHigh = remainderHigh - complementHigh - borrow(remainderLow, complementLow);
+        return quotient + (~differenceHigh >>> 63);
     }
 
     /// Returns 1 if the remainder of an unsigned division is at least half of the divisor, and 0 otherwise.

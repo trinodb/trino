@@ -58,6 +58,7 @@ import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
@@ -66,6 +67,7 @@ import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.Decimals.MAX_SHORT_PRECISION;
 import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
 import static io.trino.spi.type.Decimals.longTenToNth;
@@ -250,6 +252,9 @@ public final class TileProgramCompiler
             if (name.equals(builtinFunctionName(MULTIPLY)) && !(leftType.isShort() && rightType.isShort())) {
                 return compileLongDecimalProduct(left, right, resultType, guard);
             }
+            if (name.equals(builtinFunctionName(DIVIDE))) {
+                return compileLongDecimalQuotient(left, right, resultType, guard);
+            }
         }
         if ((name.equals(builtinFunctionName(ADD)) || name.equals(builtinFunctionName(SUBTRACT))) &&
                 call.type() instanceof DecimalType resultType && resultType.isShort() &&
@@ -340,6 +345,29 @@ public final class TileProgramCompiler
         Int128 limit = resultType.getScale() < scale ? Int128.MAX_VALUE : maxUnscaledValue(resultType);
         TileKernel kernel = leftType.isShort() || rightType.isShort() ? new LongDecimalMultiplyShortKernel(limit, leftType.isShort()) : new LongDecimalMultiplyKernel(limit);
         return Optional.of(scaleDown(new KernelOperation(kernel, leftRegister.orElseThrow(), rightRegister.orElseThrow(), guard, rightGuard), scale, resultType));
+    }
+
+    /// Divides after scaling the dividend, so that the quotient has the scale of the result. A scaled dividend that does not fit
+    /// in 128 bits can have a valid quotient, but the scaling step reports it, so the row-wise code evaluates the page.
+    private Optional<Operation> compileLongDecimalQuotient(Expression left, Expression right, DecimalType resultType, int guard)
+    {
+        int leftScale = ((DecimalType) left.type()).getScale();
+        int rightScale = ((DecimalType) right.type()).getScale();
+        int scaleIncrease = resultType.getScale() - leftScale + rightScale;
+        // The row-wise code cannot scale by 38 digits or more, and fails for every row without a null, even for a zero dividend
+        if (scaleIncrease < 0 || scaleIncrease >= MAX_PRECISION) {
+            return Optional.empty();
+        }
+        OptionalInt leftRegister = compileScaledOperand(left, leftScale + scaleIncrease, guard);
+        if (leftRegister.isEmpty()) {
+            return Optional.empty();
+        }
+        int rightGuard = guardRightOperand(ANY_NULL, leftRegister.orElseThrow(), right, guard);
+        OptionalInt rightRegister = compileScaledOperand(right, rightScale, rightGuard);
+        if (rightRegister.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new KernelOperation(new LongDecimalDivideKernel(maxUnscaledValue(resultType)), leftRegister.orElseThrow(), rightRegister.orElseThrow(), guard, rightGuard));
     }
 
     /// Rounds the long decimal result of an operation if its scale is larger than that of the result type.
@@ -481,12 +509,20 @@ public final class TileProgramCompiler
         return expression.children().stream().anyMatch(this::readsLazyColumn);
     }
 
+    private static boolean isLongDecimalToInteger(Cast cast)
+    {
+        return cast.expression().type() instanceof DecimalType source && !source.isShort() && cast.type().equals(INTEGER);
+    }
+
     private Optional<Operation> compileCast(Cast cast, int guard)
     {
         Type source = cast.expression().type();
         if (cast.type() instanceof DecimalType target &&
                 (source.equals(BIGINT) || source instanceof DecimalType || (source.equals(INTEGER) && !target.isShort()))) {
             return compileDecimalCast(cast.expression(), target, guard);
+        }
+        if (source instanceof DecimalType decimalType && isLongDecimalToInteger(cast)) {
+            return compileLongDecimalToInteger(cast.expression(), decimalType.getScale(), guard);
         }
 
         Optional<TileKernel> kernel = castKernel(cast.expression().type(), cast.type());
@@ -555,6 +591,19 @@ public final class TileProgramCompiler
             kernel = new LongDecimalToShortKernel();
         }
         return Optional.of(new KernelOperation(kernel, register, register, guard, guard));
+    }
+
+    private Optional<Operation> compileLongDecimalToInteger(Expression expression, int scale, int guard)
+    {
+        OptionalInt operand = compileOperand(expression, guard);
+        if (operand.isEmpty()) {
+            return Optional.empty();
+        }
+        int register = operand.orElseThrow();
+        if (scale > 0) {
+            register = addIntermediateStep(new LongDecimalScaleDownKernel(scale, Int128.MAX_VALUE), register, TileStorage.INT128, guard);
+        }
+        return Optional.of(new KernelOperation(new LongDecimalToIntegerKernel(), register, register, guard, guard));
     }
 
     /// Scales a constant operand of a short decimal sum once, instead of for every row. The scaled value fits in a long,
