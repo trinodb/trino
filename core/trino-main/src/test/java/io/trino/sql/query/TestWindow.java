@@ -364,6 +364,27 @@ public class TestWindow
                             (2, ARRAY[3, 2, 1]),
                             (2, ARRAY[3, 2, 1])
                         """);
+
+        // sliding frame, for aggregates that can always, sometimes, and never remove rows
+        assertThat(assertions.query(
+                """
+                SELECT b, COUNT(DISTINCT c) OVER w, SUM(DISTINCT c) OVER w, SUM(DISTINCT IF(b = 2, infinity(), c)) OVER w, ARRAY_AGG(DISTINCT c) OVER w
+                FROM (VALUES (1, 1), (2, 2), (3, 1), (4, NULL), (5, 2), (6, NULL), (7, NULL), (8, NULL), (9, 1)) AS t(b, c)
+                WINDOW w AS (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '1', BIGINT '1', DOUBLE '1', ARRAY[1]),
+                            (2, BIGINT '2', BIGINT '3', infinity(), ARRAY[1, 2]),
+                            (3, BIGINT '2', BIGINT '3', infinity(), ARRAY[1, 2]),
+                            (4, BIGINT '2', BIGINT '3', infinity(), ARRAY[2, 1, NULL]),
+                            (5, BIGINT '2', BIGINT '3', DOUBLE '3', ARRAY[1, NULL, 2]),
+                            (6, BIGINT '1', BIGINT '2', DOUBLE '2', ARRAY[NULL, 2]),
+                            (7, BIGINT '1', BIGINT '2', DOUBLE '2', ARRAY[2, NULL]),
+                            (8, BIGINT '0', NULL, NULL, ARRAY[NULL]),
+                            (9, BIGINT '1', BIGINT '1', DOUBLE '1', ARRAY[NULL, 1])
+                        """);
     }
 
     @Test
