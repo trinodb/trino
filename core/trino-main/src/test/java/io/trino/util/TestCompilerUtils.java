@@ -36,6 +36,7 @@ import io.trino.sql.gen.SqlTypeExpression;
 import org.junit.jupiter.api.Test;
 
 import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
@@ -44,10 +45,8 @@ import java.util.function.IntUnaryOperator;
 import java.util.function.LongSupplier;
 import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
-import static io.airlift.classfile.BytecodeExpressions.boundConstant;
-import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
-import static io.airlift.classfile.BytecodeExpressions.classData;
 import static io.airlift.classfile.BytecodeExpressions.constantClass;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantLong;
@@ -59,6 +58,7 @@ import static io.airlift.classfile.BytecodeExpressions.placeholder;
 import static io.airlift.classfile.BytecodeExpressions.placeholderHandle;
 import static io.airlift.classfile.BytecodeExpressions.setStatic;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
+import static io.airlift.classfile.DescriptorUtils.methodType;
 import static io.airlift.classfile.Parameter.arg;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -67,11 +67,10 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
 import static io.trino.sql.gen.SqlTypeExpression.constantType;
-import static io.trino.sql.gen.SqlTypeExpression.typeExpression;
+import static io.trino.util.CompilerUtils.accessibleType;
 import static io.trino.util.CompilerUtils.compileHiddenClassUnit;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.defineHiddenClassUnit;
-import static io.trino.util.CompilerUtils.defineHiddenClassWithClassData;
 import static io.trino.util.CompilerUtils.defineNamedClass;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.CompilerUtils.makeClassDesc;
@@ -95,61 +94,6 @@ final class TestCompilerUtils
     private static long addTen(long value)
     {
         return value + 10;
-    }
-
-    @Test
-    void testReusableCompiledUnitWithSwappedClassData()
-            throws ReflectiveOperationException
-    {
-        MethodHandle addTenHandle = lookup().findStatic(TestCompilerUtils.class, "addTen", MethodType.methodType(long.class, long.class));
-
-        ClassDefinition definition = ClassDefinition.define(makeClassDesc("TemplatedHiddenClass"))
-                .access(PUBLIC, FINAL)
-                .addInterface(LongUnaryOperator.class);
-        definition.defaultConstructor().access(PUBLIC);
-
-        Parameter input = arg("input", long.class);
-        BytecodeExpression offset = classData(Long.class).invoke("longValue", long.class);
-        BytecodeExpression fixedFactor = boundConstant(2L, Long.class).invoke("longValue", long.class);
-        definition.method("applyAsLong", long.class, input)
-                .access(PUBLIC)
-                .body()
-                .ret(boundMethodHandle(addTenHandle).invoke(input).multiply(fixedFactor).add(offset));
-
-        CompiledUnit unit = compileHiddenClassUnit(definition.build());
-
-        LongUnaryOperator first = defineHiddenClassUnit(unit, LongUnaryOperator.class, 100L)
-                .getDeclaredConstructor()
-                .newInstance();
-        LongUnaryOperator second = defineHiddenClassUnit(unit, LongUnaryOperator.class, 500L)
-                .getDeclaredConstructor()
-                .newInstance();
-
-        assertThat(first.getClass()).isNotSameAs(second.getClass());
-        // (5 + 10) * 2 + 100 = 130
-        assertThat(first.applyAsLong(5)).isEqualTo(130L);
-        // (5 + 10) * 2 + 500 = 530
-        assertThat(second.applyAsLong(5)).isEqualTo(530L);
-    }
-
-    @Test
-    void testDefineHiddenClassWithClassDataAcceptingClassInstance()
-            throws ReflectiveOperationException
-    {
-        ClassDefinition definition = ClassDefinition.define(makeClassDesc("ClassDataClassValue"))
-                .access(PUBLIC, FINAL)
-                .addInterface(Supplier.class);
-        definition.defaultConstructor().access(PUBLIC);
-        definition.method("get", Object.class)
-                .access(PUBLIC)
-                .body()
-                .ret(classData(Class.class));
-
-        @SuppressWarnings("unchecked")
-        Supplier<Class<?>> supplier = defineHiddenClassWithClassData(definition.build(), Supplier.class, String.class)
-                .getDeclaredConstructor()
-                .newInstance();
-        assertThat(supplier.get()).isSameAs(String.class);
     }
 
     @Test
@@ -304,13 +248,7 @@ final class TestCompilerUtils
     void testSqlTypeExpression()
             throws ReflectiveOperationException
     {
-        assertThatThrownBy(() -> typeExpression(BIGINT, constantInt(1)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Expected Type expression");
-
         ArrayType arrayType = new ArrayType(BIGINT);
-        assertThat(typeExpression(arrayType, boundConstant(arrayType, ArrayType.class)).expression().type())
-                .isEqualTo(classDesc(ArrayType.class));
 
         assertThat(sqlTypeRoundTrip(BIGINT, 42L)).isEqualTo(42L);
         assertThat(sqlTypeRoundTrip(BOOLEAN, true)).isEqualTo(true);
@@ -348,37 +286,6 @@ final class TestCompilerUtils
                 .getDeclaredConstructor()
                 .newInstance();
         return roundTrip.apply(type.createBlockBuilder(null, 1), value);
-    }
-
-    @Test
-    void testSplitCompiledUnitWithSwappedClassData()
-            throws ReflectiveOperationException
-    {
-        ClassDefinition definition = ClassDefinition.define(makeClassDesc("SplitTemplatedHiddenClass"))
-                .access(PUBLIC, FINAL)
-                .addInterface(LongUnaryOperator.class);
-        definition.defaultConstructor().access(PUBLIC);
-
-        Parameter input = arg("input", long.class);
-        MethodDefinition apply = definition.method("applyAsLong", long.class, input).access(PUBLIC);
-        BytecodeExpression offset = classData(Long.class).invoke("longValue", long.class);
-        Variable accumulator = apply.body().declare("accumulator", input);
-        for (int i = 0; i < 30; i++) {
-            apply.body().append(accumulator.set(accumulator.add(constantLong(1))));
-        }
-        apply.body().ret(accumulator.add(offset));
-
-        CompiledUnit splitUnit = compileHiddenClassUnit(definition.build(), SPLITTING_POLICY);
-        assertThat(splitUnit.report().classes().getFirst().methods().size()).isGreaterThan(2);
-
-        LongUnaryOperator first = defineHiddenClassUnit(splitUnit, LongUnaryOperator.class, 100L)
-                .getDeclaredConstructor()
-                .newInstance();
-        LongUnaryOperator second = defineHiddenClassUnit(splitUnit, LongUnaryOperator.class, 200L)
-                .getDeclaredConstructor()
-                .newInstance();
-        assertThat(first.applyAsLong(5)).isEqualTo(135L);
-        assertThat(second.applyAsLong(5)).isEqualTo(235L);
     }
 
     @Test
@@ -454,36 +361,78 @@ final class TestCompilerUtils
     }
 
     @Test
-    void testDefineHiddenClassWithAccessedClassAndClassData()
+    void testAccessedClassesInSameLoaderShareGeneratedContext()
             throws ReflectiveOperationException
     {
-        // Define a marker interface in a separate child classloader to simulate a plugin class
-        ClassDefinition pluginInterface = ClassDefinition.defineInterface(ClassDesc.of("io.trino.test.plugin.PluginMarker"))
-                .access(PUBLIC);
-        Class<?> pluginType = StandardClassDefiner.builder(CompilerUtils.class.getClassLoader())
-                .build()
-                .defineClass(pluginInterface.build());
+        StandardClassDefiner pluginDefiner = StandardClassDefiner.builder(CompilerUtils.class.getClassLoader()).build();
+        Class<?> firstPluginType = pluginDefiner.defineClass(
+                ClassDefinition.defineInterface(ClassDesc.of("io.trino.test.plugin.FirstMarker")).access(PUBLIC).build());
+        Class<?> secondPluginType = pluginDefiner.defineClass(
+                ClassDefinition.defineInterface(ClassDesc.of("io.trino.test.plugin.SecondMarker")).access(PUBLIC).build());
+        assertThat(firstPluginType.getClassLoader()).isSameAs(secondPluginType.getClassLoader());
 
-        ClassDefinition definition = ClassDefinition.define(makeClassDesc("PluginHiddenClassWithData"))
+        ClassDefinition firstDefinition = ClassDefinition.define(makeClassDesc("PluginUserOne"))
                 .access(PUBLIC, FINAL)
-                .addInterface(LongUnaryOperator.class)
-                .addInterface(pluginType);
+                .addInterface(firstPluginType);
+        firstDefinition.defaultConstructor().access(PUBLIC);
+        ClassDefinition secondDefinition = ClassDefinition.define(makeClassDesc("PluginUserTwo"))
+                .access(PUBLIC, FINAL)
+                .addInterface(secondPluginType);
+        secondDefinition.defaultConstructor().access(PUBLIC);
+
+        Class<?> firstGenerated = defineHiddenClass(firstDefinition.build(), Object.class, firstPluginType);
+        Class<?> secondGenerated = defineHiddenClass(secondDefinition.build(), Object.class, secondPluginType);
+
+        assertThat(firstPluginType.isAssignableFrom(firstGenerated)).isTrue();
+        assertThat(secondPluginType.isAssignableFrom(secondGenerated)).isTrue();
+        assertThat(firstGenerated.getClassLoader()).isSameAs(secondGenerated.getClassLoader());
+    }
+
+    @Test
+    void testLambdaMetafactoryWithErasedSamAndConcreteInstantiatedType()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("ErasedSamLambdaHost"))
+                .access(PUBLIC, FINAL)
+                .addInterface(Supplier.class);
         definition.defaultConstructor().access(PUBLIC);
 
-        Parameter input = arg("input", long.class);
-        BytecodeExpression offset = classData(Long.class).invoke("longValue", long.class);
-        BytecodeExpression factor = boundConstant(3L, Long.class).invoke("longValue", long.class);
-        definition.method("applyAsLong", long.class, input)
+        Parameter captured = arg("captured", long.class);
+        Parameter input = arg("input", Long.class);
+        MethodDefinition target = definition.method("add", Long.class, captured, input)
+                .access(PRIVATE, STATIC);
+        target.body().ret(invokeStatic(Long.class, "valueOf", Long.class, captured.add(input.invoke("longValue", long.class))));
+
+        MethodTypeDesc instantiatedType = methodType(Long.class, Long.class);
+        definition.method("get", Object.class)
                 .access(PUBLIC)
                 .body()
-                .ret(input.multiply(factor).add(offset));
+                .ret(generateMetafactory(definition.type(), UnaryOperator.class, instantiatedType, target, ImmutableList.of(constantLong(10L))));
 
-        Class<? extends LongUnaryOperator> firstClass = defineHiddenClassWithClassData(definition.build(), LongUnaryOperator.class, pluginType, 10L);
-        Class<? extends LongUnaryOperator> secondClass = defineHiddenClassWithClassData(definition.build(), LongUnaryOperator.class, pluginType, 20L);
-
-        assertThat(pluginType.isAssignableFrom(firstClass)).isTrue();
-        assertThat(firstClass.getClassLoader()).isSameAs(secondClass.getClassLoader());
-        assertThat(firstClass.getDeclaredConstructor().newInstance().applyAsLong(5)).isEqualTo(25L);
-        assertThat(secondClass.getDeclaredConstructor().newInstance().applyAsLong(5)).isEqualTo(35L);
+        @SuppressWarnings("unchecked")
+        Supplier<UnaryOperator<Long>> host = defineHiddenClass(definition.build(), Supplier.class)
+                .getDeclaredConstructor()
+                .newInstance();
+        assertThat(host.get().apply(32L)).isEqualTo(42L);
     }
+
+    @Test
+    void testAccessibleTypeErasesInaccessiblePluginTypes()
+            throws ReflectiveOperationException
+    {
+        ClassDefinition pluginValueDef = ClassDefinition.define(ClassDesc.of("io.trino.test.plugin.PluginValue"))
+                .access(PUBLIC, FINAL);
+        pluginValueDef.defaultConstructor().access(PUBLIC);
+        Class<?> pluginValueType = StandardClassDefiner.builder(CompilerUtils.class.getClassLoader())
+                .build()
+                .defineClass(pluginValueDef.build());
+
+        assertThat(accessibleType(pluginValueType)).isSameAs(Object.class);
+        assertThat(accessibleType(PrivateValue.class)).isSameAs(Object.class);
+        assertThat(accessibleType(PrivateValue[].class)).isSameAs(Object.class);
+        assertThat(accessibleType(String[].class)).isSameAs(String[].class);
+        assertThat(accessibleType(Class.forName("jdk.internal.misc.Unsafe"))).isSameAs(Object.class);
+    }
+
+    private static final class PrivateValue {}
 }

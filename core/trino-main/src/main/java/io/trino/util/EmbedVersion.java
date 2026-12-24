@@ -42,6 +42,17 @@ import static java.util.Objects.requireNonNull;
 public class EmbedVersion
         implements VersionEmbedder
 {
+    // Cap normalized version by modified UTF-8 bytes well below the JVM 65,535-byte class name
+    // limit so the package, prefix, and "___Runnable"/"___Callable" suffixes are never truncated
+    // off and colliding long versions share a single cached class pair.
+    private static final int MAX_VERSION_NAME_BYTES = 50_000;
+
+    // the version classes are named, and a name can only be defined once in the shared
+    // generated class loader, so instances with the same version share the classes
+    private static final ConcurrentMap<String, VersionClasses> CLASSES = new ConcurrentHashMap<>();
+
+    private record VersionClasses(Class<?> runnableClass, Class<?> callableClass) {}
+
     private final MethodHandle runnableConstructor;
     private final MethodHandle callableConstructor;
 
@@ -51,30 +62,46 @@ public class EmbedVersion
         this(version.version());
     }
 
-    // the version classes are named, and a name can only be defined once in the shared
-    // generated class loader, so instances with the same version share the classes
-    private static final ConcurrentMap<String, VersionClasses> CLASSES = new ConcurrentHashMap<>();
-
-    private record VersionClasses(Class<?> runnableClass, Class<?> callableClass) {}
-
     public EmbedVersion(String version)
     {
         // two version strings can normalize to the same generated class name (e.g. through
-        // non-identifier characters), so key the shared map on the normalized base name
-        // rather than the raw version to avoid a duplicate class definition failure. The key
-        // omits the suffix makeClassDesc appends when class dumping is on, which is unique
-        // per call and would otherwise make every instance miss and leak a class pair.
-        String classKey = toJavaIdentifierString(format("Trino_%s___Runnable", version));
-        VersionClasses classes = CLASSES.computeIfAbsent(classKey, _ -> createClasses(version));
+        // non-identifier characters or length truncation), so key the shared map on the
+        // normalized, bounded version string to avoid duplicate class definition failures.
+        String normalizedVersion = normalizeVersion(version);
+        VersionClasses classes = CLASSES.computeIfAbsent(normalizedVersion, EmbedVersion::createClasses);
         this.runnableConstructor = constructorMethodHandle(classes.runnableClass(), Runnable.class);
         this.callableConstructor = constructorMethodHandle(classes.callableClass(), Callable.class);
     }
 
-    private static VersionClasses createClasses(String version)
+    private static String normalizeVersion(String version)
+    {
+        String normalized = toJavaIdentifierString(String.valueOf(version));
+        int encodedBytes = 0;
+        for (int index = 0; index < normalized.length(); index++) {
+            char ch = normalized.charAt(index);
+            int charBytes;
+            if (ch >= 0x0001 && ch <= 0x007F) {
+                charBytes = 1;
+            }
+            else if (ch <= 0x07FF) {
+                charBytes = 2;
+            }
+            else {
+                charBytes = 3;
+            }
+            if (encodedBytes + charBytes > MAX_VERSION_NAME_BYTES) {
+                return normalized.substring(0, index);
+            }
+            encodedBytes += charBytes;
+        }
+        return normalized;
+    }
+
+    private static VersionClasses createClasses(String normalizedVersion)
     {
         return new VersionClasses(
-                createWrapperClass(format("Trino_%s___Runnable", version), Runnable.class, "run", void.class),
-                createWrapperClass(format("Trino_%s___Callable", version), Callable.class, "call", Object.class));
+                createWrapperClass(format("Trino_%s___Runnable", normalizedVersion), Runnable.class, "run", void.class),
+                createWrapperClass(format("Trino_%s___Callable", normalizedVersion), Callable.class, "call", Object.class));
     }
 
     private static Class<?> createWrapperClass(String baseClassName, Class<?> interfaceType, String methodName, Class<?> returnType)
