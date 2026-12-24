@@ -16,6 +16,7 @@ import { persist } from 'zustand/middleware'
 import { metadataCache } from './metadataCache'
 import { PlanStage } from './plan'
 import { metricsOfStatement, RunMetrics } from './profile'
+import { stripLeadingComments } from './sql'
 import {
     Column,
     runStatement,
@@ -205,6 +206,8 @@ export const useWorkbenchStore = create<WorkbenchState>()(
 
             closeTab(id) {
                 cancelRun(id)
+                // the canceled run would otherwise write its rows back once its request ends
+                controllers.delete(id)
                 useRunStore.getState().clearRun(id)
                 const { tabs, activeTabId, tabCounter } = get()
                 const index = tabs.findIndex((tab) => tab.id === id)
@@ -380,7 +383,8 @@ export function cancelAllRuns(): void {
     controllers.forEach((controller) => controller.abort())
 }
 
-const METADATA_CHANGE = /^\s*(create|drop|alter|comment)\b/i
+// statements after which the lists and access checks of the data explorer can be out of date
+const METADATA_CHANGE = /^(create|drop|alter|comment|grant|revoke|deny)\b/i
 
 /**
  * Runs a statement for a tab, appending rows as pages arrive. Fetching stops, and the
@@ -480,7 +484,7 @@ export async function executeStatement(tabId: string, sql: string, origin: Posit
             error: run.error?.message,
             metrics: run.stats && metricsOfStatement(run.stats),
         })
-        if (run.status === 'finished' && METADATA_CHANGE.test(sql)) {
+        if (run.status === 'finished' && METADATA_CHANGE.test(stripLeadingComments(sql))) {
             metadataCache.invalidate()
         }
     }

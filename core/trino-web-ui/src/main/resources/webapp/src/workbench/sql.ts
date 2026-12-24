@@ -62,7 +62,7 @@ export function statementAt(sql: string, offset: number): SqlStatement | undefin
     return statements.find((s) => offset <= s.end) ?? statements[statements.length - 1]
 }
 
-function stripLeadingComments(sql: string): string {
+export function stripLeadingComments(sql: string): string {
     let text = sql.trimStart()
     for (;;) {
         if (text.startsWith('--')) {

@@ -16,7 +16,7 @@ import { compareCells, isDestructive, qualifiedName, splitStatements, statementA
 import { MetadataCache } from './metadataCache'
 import { flattenTree, keyOf } from './explorerTree'
 import { estimateOf, parsePlan } from './plan'
-import { isDirty, useRunStore, useWorkbenchStore } from './store'
+import { executeStatement, isDirty, useRunStore, useWorkbenchStore } from './store'
 import { crc32, toXlsx } from './xlsx'
 import {
     applySessionHeaders,
@@ -534,6 +534,26 @@ describe('store', () => {
         store().addHistory({ sql: 'SELECT 1', startedAt: 0, elapsedMillis: 1, status: 'finished', rows: 1 })
         store().removeHistory(store().history[0].id)
         expect(store().history).toHaveLength(0)
+    })
+
+    test('keeps no result for a tab that is closed while its query runs', async () => {
+        const store = () => useWorkbenchStore.getState()
+        const original = globalThis.fetch
+        // a request that only ends when it is aborted
+        globalThis.fetch = ((_url: string, init: { signal: AbortSignal }) =>
+            new Promise((_resolve, reject) =>
+                init.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+            )) as unknown as typeof fetch
+        try {
+            const tab = store().openTab()
+            const finished = executeStatement(tab.id, 'SELECT 1', { lineNumber: 1, column: 1 })
+            expect(useRunStore.getState().runs[tab.id].status).toBe('running')
+            store().closeTab(tab.id)
+            await finished
+            expect(useRunStore.getState().runs[tab.id]).toBeUndefined()
+        } finally {
+            globalThis.fetch = original
+        }
     })
 
     test('gives another user a clean state', () => {
