@@ -62,6 +62,24 @@ public abstract class AbstractTestIndexedQueries
     }
 
     @Test
+    public void testIndexJoinOutputPositions()
+    {
+        assertQueryStats(
+                getSession(),
+                """
+                SELECT *
+                FROM (
+                  SELECT *
+                  FROM lineitem
+                  WHERE partkey % 8 = 0) l
+                JOIN orders o
+                  ON l.orderkey = o.orderkey
+                """,
+                queryStats -> assertThat(queryStats.getOutputPositions()).isEqualTo(7367),
+                results -> assertThat(results.getRowCount()).isEqualTo(7367));
+    }
+
+    @Test
     public void testBasicIndexJoin()
     {
         assertQuery(
