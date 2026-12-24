@@ -25,9 +25,11 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.tile.FunctionKernelCompiler;
 import io.trino.sql.gen.tile.TilePageProjection;
@@ -36,6 +38,7 @@ import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
@@ -530,6 +533,34 @@ public class BenchmarkTiledProjection
             {
                 return 1;
             }
+        },
+        /// CAST(a + b.field AS bigint)
+        COLUMN_ADD_ROW_FIELD_TO_BIGINT(INTEGER, RowType.anonymous(ImmutableList.of(INTEGER))) {
+            @Override
+            Expression create()
+            {
+                return new Cast(operator(ADD, input(0), new FieldReference(input(1), 0)), BIGINT);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return new Cast(operator(ADD, operator(ADD, input(0), new FieldReference(input(1), 0)), new Constant(INTEGER, 1L)), BIGINT);
+            }
+        },
+        /// CAST(a.field + b.field AS bigint)
+        ROW_FIELDS_ADD_TO_BIGINT(RowType.anonymous(ImmutableList.of(INTEGER)), RowType.anonymous(ImmutableList.of(INTEGER))) {
+            @Override
+            Expression create()
+            {
+                return new Cast(operator(ADD, new FieldReference(input(0), 0), new FieldReference(input(1), 0)), BIGINT);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return new Cast(operator(ADD, operator(ADD, new FieldReference(input(0), 0), new FieldReference(input(1), 0)), new Constant(INTEGER, 1L)), BIGINT);
+            }
         };
 
         /// Most sales have no return.
@@ -821,6 +852,11 @@ public class BenchmarkTiledProjection
 
     private static Block createBlock(Type type, Random random, int positions, int minValue, int valueBound, double nullRate, WideValues wideValues, BigInteger wideOffset)
     {
+        if (type instanceof RowType rowType) {
+            return RowBlock.fromFieldBlocks(positions, rowType.getFieldTypes().stream()
+                    .map(fieldType -> createBlock(fieldType, random, positions, minValue, valueBound, nullRate, wideValues, wideOffset))
+                    .toArray(Block[]::new));
+        }
         BlockBuilder builder = type.createBlockBuilder(null, positions);
         for (int position = 0; position < positions; position++) {
             if (random.nextDouble() < nullRate) {

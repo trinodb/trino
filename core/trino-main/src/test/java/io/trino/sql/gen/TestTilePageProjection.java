@@ -31,6 +31,7 @@ import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.Int128ArrayBlockEncoding;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockEncoding;
+import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -40,6 +41,7 @@ import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.FunctionKernelCompiler;
@@ -49,6 +51,7 @@ import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
@@ -134,6 +137,7 @@ final class TestTilePageProjection
     private static final Reference A = new Reference(INTEGER, "a");
     private static final Reference B = new Reference(INTEGER, "b");
     private static final Reference X = new Reference(INTEGER, "x");
+    private static final Reference ITEM = new Reference(RowType.anonymous(ImmutableList.of(INTEGER)), "item");
     private static final Reference P = new Reference(BOOLEAN, "p");
     private static final Reference Q = new Reference(BOOLEAN, "q");
     private static final Reference R = new Reference(BOOLEAN, "r");
@@ -625,6 +629,8 @@ final class TestTilePageProjection
         assertProjection(caseWhen(not(isNegative), A, TILES.operator(ADD, B, X)), noNulls, noNulls, null, null);
         assertProjection(caseWhen(isNegative, B, X), noNulls, noNulls, null, noNulls);
         assertProjection(caseWhen(not(isNegative), B, X), noNulls, noNulls, noNulls, null);
+        // The branch reads a field of a row
+        assertProjection(caseWhen(isNegative, new FieldReference(ITEM, 0), A), noNulls, noNulls, null);
         // No row needs the CASE
         assertProjection(new Coalesce(A, caseWhen(TILES.operator(LESS_THAN, B, X), B, X)), noNulls, noNulls, null, null);
         // A null condition does not take the branch
@@ -1365,6 +1371,40 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testRowFields()
+    {
+        DecimalType priceType = createDecimalType(7, 2);
+        RowType itemType = RowType.anonymous(ImmutableList.of(priceType, INTEGER));
+        RowType orderType = RowType.anonymous(ImmutableList.of(INTEGER, itemType));
+        Block prices = decimalInput(new Reference(priceType, "price"), position -> position % 7 == 3).block();
+        Block quantities = block(INTEGER, POSITIONS, position -> position % 11 == 5, position -> position);
+        Input item = new Input("item", itemType, rowBlock(itemType, position -> position % 13 == 6, prices, quantities));
+        Input order = new Input("order", orderType, rowBlock(orderType, position -> position % 5 == 4, quantities, item.block()));
+
+        // The page processor unwraps the encoding of a single input, so the tiles only see it if there is a second one
+        Input a = input(A, NO_NULLS, position -> position);
+        // item.price * (item.quantity + a)
+        Reference itemReference = new Reference(itemType, "item");
+        TILES.assertEquivalent(
+                TILES.operator(MULTIPLY, new FieldReference(itemReference, 0), TILES.cast(TILES.operator(ADD, new FieldReference(itemReference, 1), A), createDecimalType(10, 0))),
+                item,
+                a);
+        // The field is a fallback, which is read for the rows that need it
+        TILES.assertEquivalent(TILES.operator(ADD, new Coalesce(B, new FieldReference(itemReference, 1)), A), input(B, position -> position % 3 == 1, position -> -position), item, a);
+        // The field is a branch
+        TILES.assertEquivalent(caseWhen(TILES.operator(LESS_THAN, A, integer(1500)), new FieldReference(itemReference, 1), A), item, a);
+        // Both fields have the same index, one in the order and one in its item
+        Reference orderReference = new Reference(orderType, "order");
+        TILES.assertEquivalent(
+                TILES.operator(
+                        MULTIPLY,
+                        new FieldReference(new FieldReference(orderReference, 1), 0),
+                        TILES.cast(TILES.operator(ADD, new FieldReference(orderReference, 0), A), createDecimalType(10, 0))),
+                order,
+                a);
+    }
+
+    @Test
     void testFailures()
     {
         Expression sum = TILES.operator(ADD, A, B);
@@ -1859,6 +1899,7 @@ final class TestTilePageProjection
                 Symbol.from(A), 0,
                 Symbol.from(B), 1,
                 Symbol.from(X), 2,
+                Symbol.from(ITEM), 1,
                 Symbol.from(P), 0,
                 Symbol.from(Q), 1,
                 Symbol.from(LEFT), 0,
@@ -2001,6 +2042,24 @@ final class TestTilePageProjection
             case 1 -> -maxValue;
             default -> position - 1000;
         });
+    }
+
+    private static Block rowBlock(RowType type, IntPredicate isNull, Block... fields)
+    {
+        RowBlockBuilder builder = type.createBlockBuilder(null, POSITIONS);
+        for (int position = 0; position < POSITIONS; position++) {
+            if (isNull.test(position)) {
+                builder.appendNull();
+                continue;
+            }
+            int row = position;
+            builder.buildEntry(fieldBuilders -> {
+                for (int field = 0; field < fields.length; field++) {
+                    fieldBuilders.get(field).append(fields[field].getUnderlyingValueBlock(), fields[field].getUnderlyingValuePosition(row));
+                }
+            });
+        }
+        return builder.build();
     }
 
     private static Input decimalInput(Reference reference, BigInteger value)

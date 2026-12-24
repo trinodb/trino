@@ -73,12 +73,18 @@ public record TileProgram(
         return (conditional && selectedPositions.isList()) || selectedPositions.size() < minRows;
     }
 
-    /// Makes the rows of an input channel available in a register, which has offset 0 if a kernel needs that.
-    record Load(int channel, int register, boolean zeroOffset)
+    /// Makes the rows of an input channel available in a register, or those of a row field in it. The path of the field starts at
+    /// the outermost row, and is empty for the channel itself. The register has offset 0 if a kernel needs that.
+    record Load(int channel, List<Integer> fields, int register, boolean zeroOffset)
     {
+        Load
+        {
+            fields = ImmutableList.copyOf(fields);
+        }
+
         Load withZeroOffset()
         {
-            return new Load(channel, register, true);
+            return new Load(channel, fields, register, true);
         }
     }
 

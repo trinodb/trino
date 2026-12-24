@@ -19,6 +19,7 @@ import io.trino.sql.gen.tile.TileProgram.Load;
 import io.trino.sql.gen.tile.TileProgram.Scratch;
 import jakarta.annotation.Nullable;
 
+import static io.trino.operator.project.RowFieldPageProjection.getRowField;
 import static io.trino.sql.gen.tile.TileLoader.createTileLoader;
 
 /// The registers of a program for one page.
@@ -99,7 +100,7 @@ final class TileRegisters
                 return;
             }
             if (loader == null) {
-                loader = createTileLoader(register, load.zeroOffset(), page.getBlock(load.channel()), selectedPositions, capacity);
+                loader = createTileLoader(register, load.zeroOffset(), getRowField(page.getBlock(load.channel()), load.fields()), selectedPositions, capacity);
             }
             loader.load(start, length);
             loadedStart = start;

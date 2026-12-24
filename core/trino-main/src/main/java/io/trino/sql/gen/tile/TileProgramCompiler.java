@@ -36,6 +36,7 @@ import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
@@ -218,12 +219,8 @@ public final class TileProgramCompiler
         if (storage.isEmpty()) {
             return OptionalInt.empty();
         }
-        if (expression instanceof Reference reference) {
-            Integer channel = layout.get(Symbol.from(reference));
-            if (channel == null) {
-                return OptionalInt.empty();
-            }
-            return OptionalInt.of(loadRegister(channel));
+        if (expression instanceof Reference || expression instanceof FieldReference) {
+            return compileLoad(expression);
         }
         if (expression instanceof Constant constant) {
             return OptionalInt.of(constantRegister(storage.orElseThrow(), storedValue(constant), constant.value() == null));
@@ -242,6 +239,24 @@ public final class TileProgramCompiler
         int output = scratchRegister(storage.orElseThrow());
         addStep(operation.orElseThrow(), output);
         return OptionalInt.of(output);
+    }
+
+    private OptionalInt compileLoad(Expression expression)
+    {
+        List<Integer> fields = new ArrayList<>();
+        Expression base = expression;
+        while (base instanceof FieldReference field) {
+            fields.addFirst(field.field());
+            base = field.base();
+        }
+        if (!(base instanceof Reference reference)) {
+            return OptionalInt.empty();
+        }
+        Integer channel = layout.get(Symbol.from(reference));
+        if (channel == null) {
+            return OptionalInt.empty();
+        }
+        return OptionalInt.of(loadRegister(channel, fields));
     }
 
     private Optional<Operation> compileOperation(Expression expression, int guard)
@@ -542,7 +557,7 @@ public final class TileProgramCompiler
     {
         return switch (operand) {
             case Constant _ -> true;
-            case Reference _ -> !readsLazyColumn(operand);
+            case Reference _, FieldReference _ -> !readsLazyColumn(operand);
             case Cast cast when cast.kind() == Cast.Kind.REINTERPRET -> isAvailable(cast.expression());
             default -> false;
         };
@@ -800,15 +815,15 @@ public final class TileProgramCompiler
         });
     }
 
-    private int loadRegister(int channel)
+    private int loadRegister(int channel, List<Integer> fields)
     {
         for (Load load : loads) {
-            if (load.channel() == channel) {
+            if (load.channel() == channel && load.fields().equals(fields)) {
                 return load.register();
             }
         }
         int register = registerCount++;
-        loads.add(new Load(channel, register, false));
+        loads.add(new Load(channel, fields, register, false));
         return register;
     }
 
