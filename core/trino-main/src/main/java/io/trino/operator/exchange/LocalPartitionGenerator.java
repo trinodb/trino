@@ -51,12 +51,24 @@ public class LocalPartitionGenerator
     @Override
     public void getPartitions(Page page, int positionOffset, int length, int[] partitions)
     {
+        // checked before allocating; the overload checks the rest
+        checkArgument(length >= 0, "Invalid length: %s", length);
+        getPartitions(page, positionOffset, length, partitions, new long[length]);
+    }
+
+    /**
+     * Assigns partitions like {@link #getPartitions(Page, int, int, int[])}, and leaves the raw hash
+     * of each position in {@code rawHashes}. A hash table keyed on the partition channels computes
+     * the same raw hash, so it can use these instead of hashing the keys again.
+     */
+    public void getPartitions(Page page, int positionOffset, int length, int[] partitions, long[] rawHashes)
+    {
         checkArgument(positionOffset >= 0, "Invalid positionOffset: %s", positionOffset);
         checkArgument(length >= 0, "Invalid length: %s", length);
         checkArgument(positionOffset + length <= page.getPositionCount(), "End position exceeds page position count: %s > %s", positionOffset + length, page.getPositionCount());
         checkArgument(length <= partitions.length, "Length exceeds partitions length: %s > %s", length, partitions.length);
+        checkArgument(length <= rawHashes.length, "Length exceeds raw hashes length: %s > %s", length, rawHashes.length);
 
-        long[] rawHashes = new long[length];
         hashGenerator.hash(page, positionOffset, length, rawHashes);
         for (int i = 0; i < length; i++) {
             partitions[i] = processRawHash(rawHashes[i]) & hashMask;
