@@ -40,16 +40,7 @@ public final class PageValidations
             return;
         }
 
-        if (page.getChannelCount() != expectedTypes.size()) {
-            throw new TrinoException(
-                    GENERIC_INTERNAL_ERROR,
-                    "Invalid number of channels; got %s expected %s; context=%s; blocks=%s; types=%s".formatted(
-                            page.getChannelCount(),
-                            expectedTypes.size(),
-                            debugContextSupplier.get(),
-                            blocksDebugInfo(page),
-                            expectedTypes));
-        }
+        validateOutputChannelCount(page.getChannelCount(), expectedTypes, () -> "%s; blocks=%s".formatted(debugContextSupplier.get(), blocksDebugInfo(page)));
 
         // Avoid allocation on the happy path
         List<String> mismatches = null;
@@ -60,7 +51,7 @@ public final class PageValidations
                 if (mismatches == null) {
                     mismatches = new ArrayList<>();
                 }
-                mismatches.add("Bad block %s for channel %s of type %s".formatted(blockDebugInfo(block), channel, type));
+                mismatches.add(blockMismatch(block, channel, type));
             }
         }
         if (mismatches != null) {
@@ -71,6 +62,42 @@ public final class PageValidations
                             expectedTypes,
                             mismatches));
         }
+    }
+
+    /**
+     * Validates the channel count of a nonempty page without reading its blocks.
+     */
+    public static void validateOutputChannelCount(int channelCount, List<Type> expectedTypes, Supplier<String> debugContextSupplier)
+    {
+        if (channelCount != expectedTypes.size()) {
+            throw new TrinoException(
+                    GENERIC_INTERNAL_ERROR,
+                    "Invalid number of channels; got %s expected %s; context=%s; types=%s".formatted(
+                            channelCount,
+                            expectedTypes.size(),
+                            debugContextSupplier.get(),
+                            expectedTypes));
+        }
+    }
+
+    /**
+     * Validates one block of a nonempty page as a consumer reads it, without
+     * reading the page's other blocks.
+     */
+    public static void validateOutputBlockType(Block block, int channel, Type expectedType, Supplier<String> debugContextSupplier)
+    {
+        if (!isBlockValidForType(block, expectedType)) {
+            throw new TrinoException(
+                    GENERIC_INTERNAL_ERROR,
+                    "Bad block type found for context %s; mismatch=%s".formatted(
+                            debugContextSupplier.get(),
+                            blockMismatch(block, channel, expectedType)));
+        }
+    }
+
+    private static String blockMismatch(Block block, int channel, Type type)
+    {
+        return "Bad block %s for channel %s of type %s".formatted(blockDebugInfo(block), channel, type);
     }
 
     private static boolean isBlockValidForType(Block block, Type type)
