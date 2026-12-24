@@ -37,6 +37,7 @@ import io.trino.spi.connector.SortOrder;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
 import io.trino.spiller.Spiller;
 import io.trino.spiller.SpillerFactory;
@@ -68,6 +69,7 @@ import static io.trino.sql.planner.plan.FrameBoundType.FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static io.trino.util.MergeSortedPages.mergeSortedPages;
+import static java.lang.Math.min;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
@@ -633,10 +635,16 @@ public class WindowOperator
             implements Transformation<WindowPartition, Page>
     {
         final PageBuilder pageBuilder;
+        final int maxBatchRows;
 
         WindowPartitionsToOutputPages()
         {
             pageBuilder = new PageBuilder(outputTypes);
+            boolean fixedWidthResults = outputTypes.subList(outputChannels.length, outputTypes.size()).stream()
+                    .allMatch(FixedWidthType.class::isInstance);
+            // The size of a variable width result is not known before it is computed, so check the page after each row.
+            // Fixed width values are not counted, because one batch of them exceeds the page size only by a little.
+            maxBatchRows = fixedWidthResults ? 128 : 1;
         }
 
         @Override
@@ -655,7 +663,7 @@ public class WindowOperator
             }
 
             while (!pageBuilder.isFull() && partition.hasNext()) {
-                partition.processNextRow(pageBuilder);
+                partition.processNextRows(pageBuilder, min(maxBatchRows, Integer.MAX_VALUE - pageBuilder.getPositionCount()));
             }
             if (!pageBuilder.isFull()) {
                 return needsMoreData();

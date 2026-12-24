@@ -19,14 +19,16 @@ import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexComparator;
 import io.trino.operator.WindowOperator.FrameBoundKey;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
 import io.trino.sql.planner.plan.FrameExclusion;
 
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.operator.WindowOperator.FrameBoundKey.Type.END;
 import static io.trino.operator.WindowOperator.FrameBoundKey.Type.START;
@@ -53,7 +55,7 @@ public final class RegularWindowPartition
     private int currentPosition;
 
     private final List<FrameInfo> frames;
-    private final Map<Integer, Framing> framings = new HashMap<>();
+    private final List<Framing> framings = new ArrayList<>();
 
     public RegularWindowPartition(
             PagesIndex pagesIndex,
@@ -126,7 +128,7 @@ public final class RegularWindowPartition
                 default -> throw new UnsupportedOperationException("not yet implemented");
             }
 
-            framings.put(i, framing);
+            framings.add(framing);
         }
     }
 
@@ -139,29 +141,46 @@ public final class RegularWindowPartition
     @Override
     public void processNextRow(PageBuilder pageBuilder)
     {
+        processNextRows(pageBuilder, 1);
+    }
+
+    @Override
+    public void processNextRows(PageBuilder pageBuilder, int maxRows)
+    {
         checkState(hasNext(), "No more rows in partition");
+        checkArgument(maxRows > 0, "maxRows must be positive");
 
         // copy output channels
-        pageBuilder.declarePosition();
-        int channel = 0;
-        while (channel < outputChannels.length) {
-            pagesIndex.appendTo(outputChannels[channel], currentPosition, pageBuilder.getBlockBuilder(channel));
-            channel++;
-        }
+        int rowCount = pagesIndex.appendRows(outputChannels, currentPosition, min(maxRows, partitionEnd - currentPosition), pageBuilder);
 
-        // check for new peer group
-        if (currentPosition == peerGroupEnd) {
-            updatePeerGroup();
-        }
+        int batchEnd = currentPosition + rowCount;
+        while (currentPosition < batchEnd) {
+            // check for new peer group
+            if (currentPosition == peerGroupEnd) {
+                updatePeerGroup();
+            }
 
-        for (int i = 0; i < windowFunctions.size(); i++) {
-            WindowFunction windowFunction = windowFunctions.get(i);
-            Framing.Range range = framings.get(i).getRange(currentPosition, currentGroupIndex, peerGroupStart, peerGroupEnd);
+            // process the rows of the peer group that are in this batch
+            int endPosition = min(peerGroupEnd, batchEnd);
+            for (int i = 0; i < windowFunctions.size(); i++) {
+                processRows(i, currentPosition, endPosition, pageBuilder.getBlockBuilder(outputChannels.length + i));
+            }
+            currentPosition = endPosition;
+        }
+    }
+
+    private void processRows(int functionIndex, int startPosition, int endPosition, BlockBuilder output)
+    {
+        WindowFunction windowFunction = windowFunctions.get(functionIndex);
+        Framing framing = framings.get(functionIndex);
+        FrameExclusion frameExclusion = frames.get(functionIndex).getExclusion();
+        for (int position = startPosition; position < endPosition; position++) {
+            Framing.Range range = framing.getRange(position, currentGroupIndex, peerGroupStart, peerGroupEnd);
             int frameStart = range.getStart();
             int frameEnd = range.getEnd();
-            Exclusion exclusion = exclusion(frames.get(i).getExclusion(), frameStart, frameEnd);
+            Exclusion exclusion = exclusion(frameExclusion, position - partitionStart, frameStart, frameEnd);
             windowFunction.processRow(
-                    pageBuilder.getBlockBuilder(channel),
+                    output,
                     peerGroupStart - partitionStart,
                     peerGroupEnd - partitionStart - 1,
                     frameStart,
@@ -169,24 +188,19 @@ public final class RegularWindowPartition
                     exclusion.start(),
                     exclusion.end(),
                     exclusion.keptRow());
-            channel++;
         }
-
-        currentPosition++;
     }
 
     /// Resolves the frame exclusion into the range of positions to remove from the current row's
     /// frame `[frameStart, frameEnd]`. The excluded range is the current row or its peer group
     /// (per the `EXCLUDE` clause), intersected with the frame. `EXCLUDE TIES` keeps the
     /// current row, reported as `keptRow`. All positions are relative to the partition start.
-    private Exclusion exclusion(FrameExclusion frameExclusion, int frameStart, int frameEnd)
+    private Exclusion exclusion(FrameExclusion frameExclusion, int currentRow, int frameStart, int frameEnd)
     {
         if (frameStart < 0 || frameExclusion == FrameExclusion.NO_OTHERS) {
             // empty frame, or no rows to exclude
             return NO_EXCLUSION;
         }
-
-        int currentRow = currentPosition - partitionStart;
 
         int excludedStart;
         int excludedEnd;
