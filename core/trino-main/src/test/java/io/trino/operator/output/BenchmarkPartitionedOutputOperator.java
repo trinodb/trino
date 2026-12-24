@@ -29,6 +29,7 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.operator.BucketPartitionFunction;
 import io.trino.operator.DriverContext;
+import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PageTestUtils;
 import io.trino.operator.PartitionFunction;
 import io.trino.operator.PrecomputedHashGenerator;
@@ -448,7 +449,8 @@ public class BenchmarkPartitionedOutputOperator
                     Optional.empty(),
                     newSimpleAggregatedMemoryContext(),
                     0,
-                    Optional.empty());
+                    Optional.empty(),
+                    new NullSafeHashCompiler(new TypeOperators()));
             return (PartitionedOutputOperator) operatorFactory
                     .createOutputOperator(0, new PlanNodeId("plan-node-0"), types, Function.identity(), serdeFactory)
                     .createOperator(createDriverContext());

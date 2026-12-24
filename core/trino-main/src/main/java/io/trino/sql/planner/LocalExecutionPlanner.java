@@ -52,6 +52,7 @@ import io.trino.metadata.TableExecuteHandle;
 import io.trino.metadata.TableHandle;
 import io.trino.operator.AggregationOperator.AggregationOperatorFactory;
 import io.trino.operator.AssignUniqueIdOperator;
+import io.trino.operator.BloomFilterBuildSource;
 import io.trino.operator.DevNullOperator.DevNullOperatorFactory;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.DistinctLimitOperator.DistinctLimitOperatorFactory;
@@ -347,6 +348,7 @@ import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarProjectionEnabled;
+import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
@@ -466,6 +468,7 @@ public class LocalExecutionPlanner
     private final int partitionedRangeRowLimitPerDriver;
     private final DataSize maxSizePerOperator;
     private final DataSize maxRuntimeConstraintSizePerFilter;
+    private final DataSize maxBloomFilterSize;
     private final DataSize partitionedMaxSizePerOperator;
     private final BlockTypeOperators blockTypeOperators;
     private final TypeOperators typeOperators;
@@ -547,6 +550,7 @@ public class LocalExecutionPlanner
         this.partitionedRangeRowLimitPerDriver = dynamicFilterConfig.getPartitionedRangeRowLimitPerDriver();
         this.maxSizePerOperator = dynamicFilterConfig.getMaxSizePerOperator();
         this.maxRuntimeConstraintSizePerFilter = dynamicFilterConfig.getMaxSizePerFilter();
+        this.maxBloomFilterSize = dynamicFilterConfig.getBloomFilterMaxSize();
         this.partitionedMaxSizePerOperator = dynamicFilterConfig.getPartitionedMaxSizePerOperator();
         this.partitionedMaxDistinctValuesPerDriver = dynamicFilterConfig.getPartitionedMaxDistinctValuesPerDriver();
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
@@ -559,9 +563,11 @@ public class LocalExecutionPlanner
         this.specializeAggregationLoops = compilerConfig.isSpecializeAggregationLoops();
     }
 
+    /// @param partitionCount the partition count of the fragment's stage, when the coordinator tells its tasks
     public LocalExecutionPlan plan(
             TaskContext taskContext,
             PlanNode plan,
+            OptionalInt partitionCount,
             PartitioningScheme partitioningScheme,
             OptionalInt outputSkewedBucketCount,
             List<PlanNodeId> partitionedSourceOrder,
@@ -574,7 +580,7 @@ public class LocalExecutionPlanner
                 partitioningScheme.getPartitioning().getHandle().equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION) ||
                 partitioningScheme.getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION) ||
                 partitioningScheme.getPartitioning().getHandle().equals(COORDINATOR_DISTRIBUTION)) {
-            return plan(taskContext, plan, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
+            return plan(taskContext, plan, partitionCount, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
         }
 
         // We can convert the symbols directly into channels, because the root must be a sink and therefore the layout is fixed
@@ -640,6 +646,7 @@ public class LocalExecutionPlanner
         return plan(
                 taskContext,
                 plan,
+                partitionCount,
                 outputLayout,
                 partitionedSourceOrder,
                 new PartitionedOutputFactory(
@@ -654,7 +661,8 @@ public class LocalExecutionPlanner
                         exchangeEncryptionKey,
                         taskContext.newAggregateMemoryContext(),
                         getPagePartitioningBufferPoolSize(taskContext.getSession()),
-                        skewedPartitionRebalancer));
+                        skewedPartitionRebalancer,
+                        hashCompiler));
     }
 
     public LocalExecutionPlan plan(
@@ -664,10 +672,21 @@ public class LocalExecutionPlanner
             List<PlanNodeId> partitionedSourceOrder,
             OutputFactory outputOperatorFactory)
     {
+        return plan(taskContext, plan, OptionalInt.empty(), outputLayout, partitionedSourceOrder, outputOperatorFactory);
+    }
+
+    private LocalExecutionPlan plan(
+            TaskContext taskContext,
+            PlanNode plan,
+            OptionalInt partitionCount,
+            List<Symbol> outputLayout,
+            List<PlanNodeId> partitionedSourceOrder,
+            OutputFactory outputOperatorFactory)
+    {
         Session session = taskContext.getSession();
         LocalExecutionPlanContext context = new LocalExecutionPlanContext(taskContext);
 
-        Visitor visitor = new Visitor(session);
+        Visitor visitor = new Visitor(session, partitionCount);
         PhysicalOperation physicalOperation = plan.accept(visitor, context);
         Function<Page, Page> pagePreprocessor = isSpooledOutput(session, physicalOperation) ? LocalExecutionPlanner::validateSpooledLayoutProcessor : enforceLoadedLayoutProcessor(outputLayout, physicalOperation.getLayout());
 
@@ -951,12 +970,15 @@ public class LocalExecutionPlanner
             extends PlanVisitor<PhysicalOperation, LocalExecutionPlanContext>
     {
         private final Session session;
+        // the partition count of the stage, which the producers of its repartitioned inputs shuffle rows into
+        private final OptionalInt stagePartitionCount;
         private final IrExpressionEvaluator evaluator;
         private final FunctionPreimages preimages;
 
-        private Visitor(Session session)
+        private Visitor(Session session, OptionalInt stagePartitionCount)
         {
             this.session = session;
+            this.stagePartitionCount = requireNonNull(stagePartitionCount, "stagePartitionCount is null");
             evaluator = plannerContext.getExpressionEvaluator();
             preimages = new FunctionPreimages(metadata, plannerContext.getFunctionManager(), plannerContext.getTypeManager());
         }
@@ -3217,6 +3239,18 @@ public class LocalExecutionPlanner
 
                 localDynamicFilter.ifPresent(filter -> abandonDynamicFilterWhenBuildNotNeeded(filter, partitioned, lookupSourceFactory));
 
+                // LEFT and FULL joins keep every probe row, so they originate no probe constraints
+                Optional<BloomFilterBuildSource> bloomFilterSource = Optional.empty();
+                if (node.getType() == INNER || node.getType() == RIGHT) {
+                    bloomFilterSource = createBloomFilterSource(
+                            node.getId(),
+                            node.getDistributionType().orElse(null) == JoinNode.DistributionType.PARTITIONED,
+                            buildChannels,
+                            buildChannels.stream().map(buildTypes::get).collect(toImmutableList()),
+                            probeJoinChannels.stream().map(probeTypes::get).collect(toImmutableList()),
+                            partitionCount);
+                }
+
                 OperatorFactory hashBuilderOperatorFactory = new HashBuilderOperator.HashBuilderOperatorFactory(
                         buildContext.getNextOperatorId(),
                         node.getId(),
@@ -3237,7 +3271,8 @@ public class LocalExecutionPlanner
                         typeOperators,
                         partitioned
                                 ? DistributedCompletionPolicy.UNION_ALL_PARTITIONS
-                                : DistributedCompletionPolicy.EQUIVALENT_REPLICAS);
+                                : DistributedCompletionPolicy.EQUIVALENT_REPLICAS,
+                        bloomFilterSource);
 
                 context.addDriverFactory(
                         false,
@@ -3256,7 +3291,8 @@ public class LocalExecutionPlanner
                         probeJoinChannels,
                         Optional.of(probeOutputChannels),
                         hashCompiler,
-                        filterFunctionFactory);
+                        filterFunctionFactory,
+                        bloomFilterSource.isPresent());
             }
 
             ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
@@ -3436,11 +3472,19 @@ public class LocalExecutionPlanner
             int buildChannel = buildSource.getLayout().get(node.getFilteringSourceJoinSymbol());
 
             boolean partitioned = !isBuildSideReplicated(node);
+            Type buildType = buildSource.getTypes().get(buildChannel);
+            Optional<BloomFilterBuildSource> bloomFilterSource = createBloomFilterSource(
+                    node.getId(),
+                    node.getDistributionType().orElse(null) == SemiJoinNode.DistributionType.PARTITIONED,
+                    ImmutableList.of(buildChannel),
+                    ImmutableList.of(buildType),
+                    ImmutableList.of(probeSource.getTypes().get(probeChannel)),
+                    partitionCount);
 
             SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
                     buildContext.getNextOperatorId(),
                     node.getId(),
-                    buildSource.getTypes().get(buildChannel),
+                    buildType,
                     buildChannel,
                     10_000,
                     joinCompiler,
@@ -3452,7 +3496,8 @@ public class LocalExecutionPlanner
                             getDynamicFilteringMaxSizePerOperator(partitioned)),
                     partitioned
                             ? DistributedCompletionPolicy.UNION_ALL_PARTITIONS
-                            : DistributedCompletionPolicy.EQUIVALENT_REPLICAS);
+                            : DistributedCompletionPolicy.EQUIVALENT_REPLICAS,
+                    bloomFilterSource);
             SetSupplier setProvider = setBuilderOperatorFactory.getSetProvider();
             context.addDriverFactory(
                     false,
@@ -3465,8 +3510,41 @@ public class LocalExecutionPlanner
                     .put(node.getSemiJoinOutput(), probeSource.getLayout().size())
                     .buildOrThrow();
 
-            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setProvider, probeSource.getTypes(), probeChannel);
+            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setProvider, probeSource.getTypes(), probeChannel, bloomFilterSource.isPresent());
             return new PhysicalOperation(operator, outputMappings, probeSource);
+        }
+
+        /// The Bloom filter of a partitioned join's build keys, which the partitioner of the join's probe side applies before
+        /// it shuffles rows to the join's tasks. The join must run in runtime constraint mode, distribute its build by its
+        /// keys without task retries, and not spill: a spilled build would have to give up its filter. Each task's filter
+        /// covers one partition of the stage, so the task must know the stage's partition count.
+        private Optional<BloomFilterBuildSource> createBloomFilterSource(
+                PlanNodeId nodeId,
+                boolean partitioned,
+                List<Integer> buildKeyChannels,
+                List<Type> buildKeyTypes,
+                List<Type> probeKeyTypes,
+                int buildDriverCount)
+        {
+            if (!isEnableBloomDynamicFiltering(session) ||
+                    !isRuntimeConstraintPropagationEnabled(session) ||
+                    getRetryPolicy(session) == TASK ||
+                    !partitioned ||
+                    stagePartitionCount.isEmpty() ||
+                    // a join without equi-join keys, such as a right join on an inequality, has no keys to filter on
+                    buildKeyChannels.isEmpty() ||
+                    // the partitioner hashes the probe keys, so only equal types hash equal keys alike
+                    !buildKeyTypes.equals(probeKeyTypes)) {
+                return Optional.empty();
+            }
+            return Optional.of(new BloomFilterBuildSource(
+                    nodeId,
+                    buildKeyTypes,
+                    buildKeyChannels,
+                    stagePartitionCount.orElseThrow(),
+                    maxBloomFilterSize.toBytes(),
+                    buildDriverCount,
+                    hashCompiler));
         }
 
         private PhysicalOperation visitLegacySemiJoin(SemiJoinNode node, LocalExecutionPlanContext context)

@@ -55,6 +55,8 @@ public final class RuntimeConstraintHub
 {
     private final long generation;
     private final long maxRetainedBytes;
+    // see #reserveBudgetedBytesLocked
+    private final long maxBudgetedRetainedBytes;
     private final boolean taskRetriesEnabled;
     private final int queryAttempt;
     private final Set<RuntimeConstraintId> lazyConstraintIds;
@@ -83,29 +85,38 @@ public final class RuntimeConstraintHub
 
     private boolean closed;
     private long retainedBytes;
+    private long budgetedRetainedBytes;
 
     public RuntimeConstraintHub(long generation, long maxRetainedBytes)
     {
-        this(generation, maxRetainedBytes, false, 0, false);
+        this(generation, maxRetainedBytes, Long.MAX_VALUE, false, 0, false);
     }
 
     public RuntimeConstraintHub(long generation, long maxRetainedBytes, boolean taskRetriesEnabled)
     {
-        this(generation, maxRetainedBytes, taskRetriesEnabled, 0, false);
+        this(generation, maxRetainedBytes, Long.MAX_VALUE, taskRetriesEnabled, 0, false);
     }
 
     public RuntimeConstraintHub(long generation, long maxRetainedBytes, boolean taskRetriesEnabled, boolean sourceRegistrationBarrierEnabled)
     {
-        this(generation, maxRetainedBytes, taskRetriesEnabled, 0, sourceRegistrationBarrierEnabled);
+        this(generation, maxRetainedBytes, Long.MAX_VALUE, taskRetriesEnabled, sourceRegistrationBarrierEnabled);
     }
 
-    private RuntimeConstraintHub(long generation, long maxRetainedBytes, boolean taskRetriesEnabled, int queryAttempt, boolean sourceRegistrationBarrierEnabled)
+    /// `maxBudgetedRetainedBytes` bounds the total of the collected values of all sources that declare their own budget.
+    public RuntimeConstraintHub(long generation, long maxRetainedBytes, long maxBudgetedRetainedBytes, boolean taskRetriesEnabled, boolean sourceRegistrationBarrierEnabled)
+    {
+        this(generation, maxRetainedBytes, maxBudgetedRetainedBytes, taskRetriesEnabled, 0, sourceRegistrationBarrierEnabled);
+    }
+
+    private RuntimeConstraintHub(long generation, long maxRetainedBytes, long maxBudgetedRetainedBytes, boolean taskRetriesEnabled, int queryAttempt, boolean sourceRegistrationBarrierEnabled)
     {
         checkArgument(generation >= 0, "generation is negative");
         checkArgument(maxRetainedBytes >= 0, "maxRetainedBytes is negative");
+        checkArgument(maxBudgetedRetainedBytes >= 0, "maxBudgetedRetainedBytes is negative");
         checkArgument(queryAttempt >= 0, "queryAttempt is negative");
         this.generation = generation;
         this.maxRetainedBytes = maxRetainedBytes;
+        this.maxBudgetedRetainedBytes = maxBudgetedRetainedBytes;
         this.taskRetriesEnabled = taskRetriesEnabled;
         this.queryAttempt = queryAttempt;
         this.sourceRegistrationBarrierEnabled = sourceRegistrationBarrierEnabled;
@@ -257,7 +268,7 @@ public final class RuntimeConstraintHub
     {
         checkArgument(!taskRetriesEnabled, "query retry is incompatible with task retries");
         checkArgument(queryAttempt == this.queryAttempt + 1, "query attempt is not consecutive");
-        return new RuntimeConstraintHub(generation + 1, maxRetainedBytes, false, queryAttempt, sourceRegistrationBarrierEnabled);
+        return new RuntimeConstraintHub(generation + 1, maxRetainedBytes, maxBudgetedRetainedBytes, false, queryAttempt, sourceRegistrationBarrierEnabled);
     }
 
     public int getQueryAttempt()
@@ -301,6 +312,7 @@ public final class RuntimeConstraintHub
                         derivations.getFirst().constraintId(),
                         state,
                         summary,
+                        payloadSummary(derivedSnapshots),
                         derivations.stream().map(RuntimeConstraintDerivation::constraintId).anyMatch(lazyConstraintIds::contains),
                         group.spec.replicated(),
                         Optional.ofNullable(group.collectionDuration)));
@@ -332,6 +344,15 @@ public final class RuntimeConstraintHub
             return Optional.of(Domain.all(group.spec.collectedLanes().get(lane).type()));
         }
         return Optional.empty();
+    }
+
+    /// The summary of a published payload whose kind summarizes itself, as a Bloom filter does.
+    private static Optional<String> payloadSummary(List<RuntimeConstraintSnapshot> derivedSnapshots)
+    {
+        if (derivedSnapshots.size() != 1 || derivedSnapshots.getFirst().state() != RuntimeConstraintPublicationState.FINAL) {
+            return Optional.empty();
+        }
+        return derivedSnapshots.getFirst().payload().orElseThrow().statisticsSummary();
     }
 
     public synchronized long getRetainedBytes()
@@ -805,6 +826,10 @@ public final class RuntimeConstraintHub
         RuntimeConstraintPayload previous = group.aggregate;
         // TODO union the partition contributions in one batch at completion, as LegacyDynamicFilterService does, instead of pairwise under the hub lock
         RuntimeConstraintPayload aggregate = mergePayloads(group, previous, contribution.payload());
+        if (!reserveBudgetedBytesLocked(group, aggregate)) {
+            disableGroupLocked(group, completions);
+            return;
+        }
         if (previous != null) {
             retainedBytes -= previous.getRetainedSizeInBytes();
         }
@@ -851,6 +876,7 @@ public final class RuntimeConstraintHub
                 .map(snapshots::get)
                 .allMatch(snapshot -> snapshot.state() != PENDING)) {
             releaseGroupContributionsLocked(group);
+            releaseBudgetedBytesLocked(group);
             group.state = DISABLED;
         }
     }
@@ -858,6 +884,7 @@ public final class RuntimeConstraintHub
     private void disableGroupLocked(GroupContext group, List<Completion> completions)
     {
         releaseGroupContributionsLocked(group);
+        releaseBudgetedBytesLocked(group);
         group.spec.derivations().stream()
                 .map(RuntimeConstraintDerivation::constraintId)
                 .map(snapshots::get)
@@ -924,6 +951,35 @@ public final class RuntimeConstraintHub
                 .allMatch(snapshot -> snapshot.state() == RuntimeConstraintPublicationState.DISABLED)
                 ? DISABLED
                 : FINAL;
+        if (group.state == DISABLED) {
+            releaseBudgetedBytesLocked(group);
+        }
+    }
+
+    /// A source that declares its own budget may collect a value far larger than the default per-constraint budget, such
+    /// as a Bloom filter over a partitioned build. Each one is bounded by its budget, but a query with many such sources
+    /// could hold many budgets on the coordinator. Their values count toward one query-wide total from the first
+    /// contribution until the group is disabled or the hub closes; a published value stays counted, as its snapshot holds
+    /// it. A group whose value would take the total past the limit is disabled instead.
+    private boolean reserveBudgetedBytesLocked(GroupContext group, RuntimeConstraintPayload aggregate)
+    {
+        if (group.spec.maxRetainedBytes().isEmpty()) {
+            return true;
+        }
+        long bytes = aggregate.getRetainedSizeInBytes();
+        long total = budgetedRetainedBytes - group.budgetedRetainedBytes + bytes;
+        if (total > maxBudgetedRetainedBytes) {
+            return false;
+        }
+        budgetedRetainedBytes = total;
+        group.budgetedRetainedBytes = bytes;
+        return true;
+    }
+
+    private void releaseBudgetedBytesLocked(GroupContext group)
+    {
+        budgetedRetainedBytes -= group.budgetedRetainedBytes;
+        group.budgetedRetainedBytes = 0;
     }
 
     private Completion finishConstraintLocked(RuntimeConstraintId constraintId, RuntimeConstraintPublicationState state, RuntimeConstraintPayload payload)
@@ -1063,8 +1119,10 @@ public final class RuntimeConstraintHub
             finishedTaskFinalSequences.clear();
             drainedProducerPartitions.clear();
             initiallyUnblocked.clear();
+            budgetedRetainedBytes = 0;
             groups.values().forEach(group -> {
                 group.pendingContributionBytes = 0;
+                group.budgetedRetainedBytes = 0;
                 group.committedPartitions.clear();
                 group.aggregate = null;
                 group.state = CLOSED;
@@ -1109,6 +1167,7 @@ public final class RuntimeConstraintHub
         private final Set<ProducerPartition> committedPartitions = new HashSet<>();
         private boolean sourceRegistrationComplete;
         private long pendingContributionBytes;
+        private long budgetedRetainedBytes;
         private RuntimeConstraintPayload aggregate;
         private List<Domain> compatibilitySummaries;
 
@@ -1160,6 +1219,7 @@ public final class RuntimeConstraintHub
             RuntimeConstraintId constraintId,
             RuntimeConstraintPublicationState state,
             Optional<Domain> summary,
+            Optional<String> payloadSummary,
             boolean lazy,
             boolean replicated,
             Optional<Duration> collectionDuration) {}

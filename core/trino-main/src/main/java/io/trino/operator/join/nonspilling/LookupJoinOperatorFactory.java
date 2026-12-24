@@ -58,6 +58,7 @@ public class LookupJoinOperatorFactory
     private final JoinProbeFactory joinProbeFactory;
     private final List<Integer> probeJoinChannels;
     private final List<RuntimeConstraintComparison> runtimeConstraintComparisons;
+    private final boolean bloomFilter;
     private final List<Integer> probeOutputChannels;
     private final Optional<OperatorFactory> outerOperatorFactory;
     private final JoinBridgeManager<? extends PartitionedLookupSourceFactory> joinBridgeManager;
@@ -92,6 +93,24 @@ public class LookupJoinOperatorFactory
             List<Integer> probeJoinChannels,
             List<RuntimeConstraintComparison> runtimeConstraintComparisons)
     {
+        this(operatorId, planNodeId, lookupSourceFactoryManager, probeTypes, probeOutputTypes, buildOutputTypes, joinOperatorType, finishOnEmptyBuild, joinProbeFactory, probeJoinChannels, runtimeConstraintComparisons, false);
+    }
+
+    /// With `bloomFilter` the join also requests the Bloom filter of its build keys for the partitioner of its probe side.
+    public LookupJoinOperatorFactory(
+            int operatorId,
+            PlanNodeId planNodeId,
+            JoinBridgeManager<? extends PartitionedLookupSourceFactory> lookupSourceFactoryManager,
+            List<Type> probeTypes,
+            List<Type> probeOutputTypes,
+            List<Type> buildOutputTypes,
+            JoinOperatorType joinOperatorType,
+            boolean finishOnEmptyBuild,
+            JoinProbeFactory joinProbeFactory,
+            List<Integer> probeJoinChannels,
+            List<RuntimeConstraintComparison> runtimeConstraintComparisons,
+            boolean bloomFilter)
+    {
         this.operatorId = operatorId;
         this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
         this.probeTypes = ImmutableList.copyOf(requireNonNull(probeTypes, "probeTypes is null"));
@@ -103,6 +122,7 @@ public class LookupJoinOperatorFactory
         this.joinProbeFactory = requireNonNull(joinProbeFactory, "joinProbeFactory is null");
         this.probeJoinChannels = ImmutableList.copyOf(requireNonNull(probeJoinChannels, "probeJoinChannels is null"));
         this.runtimeConstraintComparisons = ImmutableList.copyOf(requireNonNull(runtimeConstraintComparisons, "runtimeConstraintComparisons is null"));
+        this.bloomFilter = bloomFilter;
         this.probeOutputChannels = ImmutableList.copyOf(joinProbeFactory.getOutputChannels());
 
         this.joinBridgeManager = lookupSourceFactoryManager;
@@ -137,6 +157,7 @@ public class LookupJoinOperatorFactory
         joinProbeFactory = other.joinProbeFactory;
         probeJoinChannels = other.probeJoinChannels;
         runtimeConstraintComparisons = other.runtimeConstraintComparisons;
+        bloomFilter = other.bloomFilter;
         probeOutputChannels = other.probeOutputChannels;
         outerOperatorFactory = other.outerOperatorFactory;
         joinBridgeManager = other.joinBridgeManager;
@@ -193,7 +214,7 @@ public class LookupJoinOperatorFactory
     @Override
     public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
     {
-        return LookupJoinRuntimeConstraints.probeRequests(joinType, planNodeId, probeTypes, probeJoinChannels, runtimeConstraintComparisons);
+        return LookupJoinRuntimeConstraints.probeRequests(joinType, planNodeId, probeTypes, probeJoinChannels, runtimeConstraintComparisons, bloomFilter);
     }
 
     @Override

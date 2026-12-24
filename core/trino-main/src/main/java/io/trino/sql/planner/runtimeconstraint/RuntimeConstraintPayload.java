@@ -87,4 +87,11 @@ public interface RuntimeConstraintPayload
     {
         return Optional.empty();
     }
+
+    /// A summary of the payload for query statistics, for a kind whose membership projection says nothing useful about
+    /// it. Empty for a kind summarized by its projection.
+    default Optional<String> statisticsSummary()
+    {
+        return Optional.empty();
+    }
 }

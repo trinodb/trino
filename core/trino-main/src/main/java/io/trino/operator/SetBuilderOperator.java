@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
 import io.trino.operator.ChannelSet.ChannelSetBuilder;
@@ -32,6 +33,7 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.Coll
 import jakarta.annotation.Nullable;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -47,6 +49,10 @@ public class SetBuilderOperator
         private final Type type;
         private final SettableFuture<ChannelSet> channelSetFuture = SettableFuture.create();
         private volatile boolean runtimeConstraintEnabled;
+        @GuardedBy("this")
+        private boolean bloomFilterDecided;
+        @GuardedBy("this")
+        private boolean bloomFilterCollected;
 
         public SetSupplier(Type type)
         {
@@ -78,6 +84,29 @@ public class SetBuilderOperator
         {
             return runtimeConstraintEnabled;
         }
+
+        /// Whether the build collects the Bloom filter of its keys for a semi join that requests its runtime constraint.
+        /// The build decides when its wiring completes, so a request that arrives later, from a fragment above the semi
+        /// join's, gets no filter: the build registered no source for it, and a filter nothing contributes would only keep
+        /// the probe side waiting.
+        public synchronized boolean collectsBloomFilter()
+        {
+            return !bloomFilterDecided || bloomFilterCollected;
+        }
+
+        /// Decides, as the build's wiring completes, whether the build collects the Bloom filter of its keys: only when the
+        /// semi join requested its runtime constraint by then.
+        synchronized boolean decideBloomFilter()
+        {
+            bloomFilterDecided = true;
+            bloomFilterCollected = runtimeConstraintEnabled;
+            return bloomFilterCollected;
+        }
+
+        synchronized boolean isBloomFilterCollected()
+        {
+            return bloomFilterCollected;
+        }
     }
 
     public static class SetBuilderOperatorFactory
@@ -93,9 +122,11 @@ public class SetBuilderOperator
         private final TypeOperators typeOperators;
         private final RuntimeConstraintCollectionLimits runtimeConstraintLimits;
         private final DistributedCompletionPolicy runtimeConstraintCompletionPolicy;
+        private final Optional<BloomFilterBuildSource> bloomFilterSource;
         private final AtomicReference<TaskRuntimeConstraintManager> runtimeConstraintManager = new AtomicReference<>();
         private LocalRuntimeConstraintConsumer runtimeConstraintConsumer;
         private int operatorCount;
+        private int bloomFilterCollectorCount;
         private boolean runtimeConstraintCollectionRelocated;
 
         public SetBuilderOperatorFactory(
@@ -142,6 +173,23 @@ public class SetBuilderOperator
                 RuntimeConstraintCollectionLimits runtimeConstraintLimits,
                 DistributedCompletionPolicy runtimeConstraintCompletionPolicy)
         {
+            this(operatorId, planNodeId, type, setChannel, expectedPositions, joinCompiler, typeOperators, runtimeConstraintLimits, runtimeConstraintCompletionPolicy, Optional.empty());
+        }
+
+        /// With a `bloomFilterSource` the build also contributes the Bloom filter of its keys for the probe side's
+        /// partitioner, whenever the semi join requests its runtime constraint.
+        public SetBuilderOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                Type type,
+                int setChannel,
+                int expectedPositions,
+                JoinCompiler joinCompiler,
+                TypeOperators typeOperators,
+                RuntimeConstraintCollectionLimits runtimeConstraintLimits,
+                DistributedCompletionPolicy runtimeConstraintCompletionPolicy,
+                Optional<BloomFilterBuildSource> bloomFilterSource)
+        {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             checkArgument(setChannel >= 0, "setChannel is negative");
@@ -152,6 +200,7 @@ public class SetBuilderOperator
             this.typeOperators = requireNonNull(typeOperators, "blockTypeOperators is null");
             this.runtimeConstraintLimits = requireNonNull(runtimeConstraintLimits, "runtimeConstraintLimits is null");
             this.runtimeConstraintCompletionPolicy = requireNonNull(runtimeConstraintCompletionPolicy, "runtimeConstraintCompletionPolicy is null");
+            this.bloomFilterSource = requireNonNull(bloomFilterSource, "bloomFilterSource is null");
         }
 
         public SetSupplier getSetProvider()
@@ -165,6 +214,11 @@ public class SetBuilderOperator
             checkState(!closed, "Factory is already closed");
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, SetBuilderOperator.class.getSimpleName());
             Operator runtimeConstraintCollector = null;
+            BloomFilterBuildSource.Collector bloomFilterCollector = null;
+            if (bloomFilterSource.isPresent() && setProvider.isBloomFilterCollected()) {
+                bloomFilterCollectorCount++;
+                bloomFilterCollector = bloomFilterSource.get().createCollector(driverContext);
+            }
             if (setProvider.isRuntimeConstraintEnabled() && !runtimeConstraintCollectionRelocated) {
                 TaskRuntimeConstraintManager manager = driverContext.getPipelineContext().getTaskContext().getRuntimeConstraintManager();
                 runtimeConstraintManager.compareAndSet(null, manager);
@@ -179,7 +233,7 @@ public class SetBuilderOperator
                         runtimeConstraintLimits.minMaxCollectionLimit(),
                         typeOperators);
             }
-            return new SetBuilderOperator(operatorContext, setProvider, setChannel, typeOperators, runtimeConstraintCollector);
+            return new SetBuilderOperator(operatorContext, setProvider, setChannel, typeOperators, runtimeConstraintCollector, bloomFilterCollector);
         }
 
         @Override
@@ -189,6 +243,7 @@ public class SetBuilderOperator
             if (runtimeConstraintConsumer != null && operatorCount > 0) {
                 runtimeConstraintConsumer.setPartitionCount(operatorCount);
             }
+            bloomFilterSource.ifPresent(source -> source.noMoreCollectors(bloomFilterCollectorCount));
         }
 
         @Override
@@ -198,6 +253,9 @@ public class SetBuilderOperator
                 return;
             }
             context.defer(() -> {
+                if (setProvider.decideBloomFilter()) {
+                    bloomFilterSource.ifPresent(source -> source.completeWiring(context));
+                }
                 if (!setProvider.isRuntimeConstraintEnabled()) {
                     return;
                 }
@@ -233,6 +291,7 @@ public class SetBuilderOperator
         @Override
         public OperatorFactory duplicate()
         {
+            checkState(bloomFilterSource.isEmpty(), "a set build with a Bloom filter cannot be duplicated");
             return new SetBuilderOperatorFactory(operatorId, planNodeId, setProvider.getType(), setChannel, expectedPositions, joinCompiler, typeOperators, runtimeConstraintLimits, runtimeConstraintCompletionPolicy);
         }
     }
@@ -244,6 +303,8 @@ public class SetBuilderOperator
     private final ChannelSetBuilder channelSetBuilder;
     @Nullable
     private final Operator runtimeConstraintCollector;
+    @Nullable
+    private final BloomFilterBuildSource.Collector bloomFilterCollector;
 
     private boolean finished;
 
@@ -255,7 +316,7 @@ public class SetBuilderOperator
             JoinCompiler joinCompiler,
             TypeOperators typeOperators)
     {
-        this(operatorContext, setSupplier, setChannel, typeOperators, null);
+        this(operatorContext, setSupplier, setChannel, typeOperators, null, null);
         checkArgument(expectedPositions >= 0, "expectedPositions is negative");
         requireNonNull(joinCompiler, "joinCompiler is null");
     }
@@ -265,7 +326,8 @@ public class SetBuilderOperator
             SetSupplier setSupplier,
             int setChannel,
             TypeOperators typeOperators,
-            @Nullable Operator runtimeConstraintCollector)
+            @Nullable Operator runtimeConstraintCollector,
+            @Nullable BloomFilterBuildSource.Collector bloomFilterCollector)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.setSupplier = requireNonNull(setSupplier, "setSupplier is null");
@@ -278,6 +340,7 @@ public class SetBuilderOperator
                 requireNonNull(typeOperators, "typeOperators is null"),
                 operatorContext.localUserMemoryContext());
         this.runtimeConstraintCollector = runtimeConstraintCollector;
+        this.bloomFilterCollector = bloomFilterCollector;
     }
 
     @Override
@@ -295,6 +358,9 @@ public class SetBuilderOperator
 
         if (runtimeConstraintCollector != null) {
             runtimeConstraintCollector.finish();
+        }
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.finish();
         }
         ChannelSet channelSet = channelSetBuilder.build();
         setSupplier.setChannelSet(channelSet);
@@ -326,6 +392,9 @@ public class SetBuilderOperator
             runtimeConstraintCollector.addInput(page);
             runtimeConstraintCollector.getOutput();
         }
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.addInput(page);
+        }
 
         channelSetBuilder.addAll(page.getBlock(setChannel));
     }
@@ -340,6 +409,9 @@ public class SetBuilderOperator
     public void close()
             throws Exception
     {
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.close();
+        }
         if (runtimeConstraintCollector != null) {
             runtimeConstraintCollector.close();
         }

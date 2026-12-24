@@ -37,6 +37,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
+import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintNullMatchMode.ORDINARY;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
@@ -313,6 +314,23 @@ public final class PartitionedBloomPayload
             return Optional.of(this);
         }
         return Optional.of(passAll(partitionCount, keyTypes));
+    }
+
+    /// The partition count, the size of the filters, and how many partitions pass every key.
+    @Override
+    public Optional<String> statisticsSummary()
+    {
+        long passAll = 0;
+        long slabBytes = 0;
+        for (int partition = 0; partition < partitionCount; partition++) {
+            if (isPassAll(partition)) {
+                passAll++;
+            }
+            else {
+                slabBytes += partitions[partition].slabSizeInBytes();
+            }
+        }
+        return Optional.of("bloom: %s partitions, %s, %s pass-all".formatted(partitionCount, succinctBytes(slabBytes), passAll));
     }
 
     @Override

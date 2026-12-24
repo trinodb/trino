@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.trino.memory.context.CoarseGrainLocalMemoryContext;
+import io.trino.operator.BloomFilterBuildSource;
 import io.trino.operator.DriverContext;
 import io.trino.operator.HashArraySizeSupplier;
 import io.trino.operator.Operator;
@@ -45,6 +46,7 @@ import java.util.function.Consumer;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static java.util.Objects.requireNonNull;
 
@@ -72,6 +74,7 @@ public class HashBuilderOperator
         private final int expectedPositions;
         private final HashArraySizeSupplier hashArraySizeSupplier;
         private final HashBuildRuntimeConstraintSource runtimeConstraintSource;
+        private final Optional<BloomFilterBuildSource> bloomFilterSource;
 
         private int partitionIndex;
 
@@ -140,6 +143,27 @@ public class HashBuilderOperator
                 TypeOperators typeOperators,
                 DistributedCompletionPolicy runtimeConstraintCompletionPolicy)
         {
+            this(operatorId, planNodeId, lookupSourceFactoryManager, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, runtimeConstraintLimits, typeOperators, runtimeConstraintCompletionPolicy, Optional.empty());
+        }
+
+        /// With a `bloomFilterSource` the build also contributes the Bloom filter of its keys for the probe side's partitioner.
+        public HashBuilderOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager,
+                List<Integer> outputChannels,
+                List<Integer> hashChannels,
+                Optional<JoinFilterFunctionFactory> filterFunctionFactory,
+                OptionalInt sortChannel,
+                List<JoinFilterFunctionFactory> searchFunctionFactories,
+                int expectedPositions,
+                PagesIndex.Factory pagesIndexFactory,
+                HashArraySizeSupplier hashArraySizeSupplier,
+                RuntimeConstraintCollectionLimits runtimeConstraintLimits,
+                TypeOperators typeOperators,
+                DistributedCompletionPolicy runtimeConstraintCompletionPolicy,
+                Optional<BloomFilterBuildSource> bloomFilterSource)
+        {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             requireNonNull(sortChannel, "sortChannel cannot be null");
@@ -166,6 +190,9 @@ public class HashBuilderOperator
                     runtimeConstraintLimits,
                     typeOperators,
                     runtimeConstraintCompletionPolicy);
+            this.bloomFilterSource = requireNonNull(bloomFilterSource, "bloomFilterSource is null");
+            // a build that is no longer needed once its probe finished has no probe rows left to filter
+            bloomFilterSource.ifPresent(source -> lookupSourceFactoryManager.whenDestroyed().addListener(source::abandon, directExecutor()));
         }
 
         @Override
@@ -178,6 +205,9 @@ public class HashBuilderOperator
             verify(partitionIndex < lookupSourceFactory.partitions());
             partitionIndex++;
             Operator runtimeConstraintCollector = runtimeConstraintSource.createCollector(driverContext, operatorContext);
+            BloomFilterBuildSource.Collector bloomFilterCollector = bloomFilterSource
+                    .map(source -> source.createCollector(driverContext))
+                    .orElse(null);
             return new HashBuilderOperator(
                     operatorContext,
                     lookupSourceFactory,
@@ -190,7 +220,8 @@ public class HashBuilderOperator
                     expectedPositions,
                     pagesIndexFactory,
                     hashArraySizeSupplier,
-                    runtimeConstraintCollector);
+                    runtimeConstraintCollector,
+                    bloomFilterCollector);
         }
 
         @Override
@@ -198,12 +229,14 @@ public class HashBuilderOperator
         {
             closed = true;
             runtimeConstraintSource.noMoreOperators(partitionIndex);
+            bloomFilterSource.ifPresent(source -> source.noMoreCollectors(partitionIndex));
         }
 
         @Override
         public void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context)
         {
             runtimeConstraintSource.completeWiring(context);
+            bloomFilterSource.ifPresent(source -> source.completeWiring(context));
         }
 
         @Override
@@ -264,6 +297,8 @@ public class HashBuilderOperator
     private final HashArraySizeSupplier hashArraySizeSupplier;
     @Nullable
     private final Operator runtimeConstraintCollector;
+    @Nullable
+    private final BloomFilterBuildSource.Collector bloomFilterCollector;
 
     private State state = State.CONSUMING_INPUT;
     @Nullable
@@ -285,7 +320,7 @@ public class HashBuilderOperator
             PagesIndex.Factory pagesIndexFactory,
             HashArraySizeSupplier hashArraySizeSupplier)
     {
-        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, null, DEFAULT_GRANULARITY);
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, null, null, DEFAULT_GRANULARITY);
     }
 
     private HashBuilderOperator(
@@ -300,9 +335,10 @@ public class HashBuilderOperator
             int expectedPositions,
             PagesIndex.Factory pagesIndexFactory,
             HashArraySizeSupplier hashArraySizeSupplier,
-            Operator runtimeConstraintCollector)
+            Operator runtimeConstraintCollector,
+            BloomFilterBuildSource.Collector bloomFilterCollector)
     {
-        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, runtimeConstraintCollector, DEFAULT_GRANULARITY);
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, runtimeConstraintCollector, bloomFilterCollector, DEFAULT_GRANULARITY);
     }
 
     @VisibleForTesting
@@ -320,7 +356,7 @@ public class HashBuilderOperator
             HashArraySizeSupplier hashArraySizeSupplier,
             long memorySyncThreshold)
     {
-        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, null, memorySyncThreshold);
+        this(operatorContext, lookupSourceFactory, partitionIndex, outputChannels, hashChannels, filterFunctionFactory, sortChannel, searchFunctionFactories, expectedPositions, pagesIndexFactory, hashArraySizeSupplier, null, null, memorySyncThreshold);
     }
 
     private HashBuilderOperator(
@@ -336,6 +372,7 @@ public class HashBuilderOperator
             PagesIndex.Factory pagesIndexFactory,
             HashArraySizeSupplier hashArraySizeSupplier,
             Operator runtimeConstraintCollector,
+            BloomFilterBuildSource.Collector bloomFilterCollector,
             long memorySyncThreshold)
     {
         requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
@@ -356,6 +393,7 @@ public class HashBuilderOperator
 
         this.hashArraySizeSupplier = requireNonNull(hashArraySizeSupplier, "hashArraySizeSupplier is null");
         this.runtimeConstraintCollector = runtimeConstraintCollector;
+        this.bloomFilterCollector = bloomFilterCollector;
     }
 
     @Override
@@ -402,6 +440,9 @@ public class HashBuilderOperator
         if (runtimeConstraintCollector != null) {
             runtimeConstraintCollector.addInput(page);
             runtimeConstraintCollector.getOutput();
+        }
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.addInput(page);
         }
         updateIndex(page);
     }
@@ -455,6 +496,9 @@ public class HashBuilderOperator
     {
         if (runtimeConstraintCollector != null) {
             runtimeConstraintCollector.finish();
+        }
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.finish();
         }
         checkState(state == State.CONSUMING_INPUT);
         if (lookupSourceFactoryDestroyed.isDone()) {
@@ -523,6 +567,9 @@ public class HashBuilderOperator
         lookupSourceSupplier = null;
         index = null;
         localUserMemoryContext.setBytes(0);
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.close();
+        }
         if (runtimeConstraintCollector != null) {
             try {
                 runtimeConstraintCollector.close();

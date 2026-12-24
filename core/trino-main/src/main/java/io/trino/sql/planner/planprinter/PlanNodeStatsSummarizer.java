@@ -23,6 +23,8 @@ import io.trino.operator.OperatorStats;
 import io.trino.operator.PipelineStats;
 import io.trino.operator.TaskStats;
 import io.trino.operator.WindowInfo;
+import io.trino.operator.output.PartitionedOutputOperator;
+import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.ArrayList;
@@ -91,6 +93,12 @@ public final class PlanNodeStatsSummarizer
 
         Map<PlanNodeId, Map<String, BasicOperatorStats>> basicOperatorStats = new HashMap<>();
         Map<PlanNodeId, WindowOperatorStats> windowNodeStats = new HashMap<>();
+        // The Bloom filters the partitioned outputs of each plan node apply, and the operator types they are reported under:
+        // the node's operator type in the output's pipeline, or its first one in the task when that pipeline has none,
+        // such as the pipeline of a local exchange or of the unmatched rows of a right join.
+        Map<PlanNodeId, Metrics> bloomFilterMetrics = new HashMap<>();
+        Map<PlanNodeId, String> bloomFilterOperatorTypes = new HashMap<>();
+        Map<PlanNodeId, String> firstOperatorTypes = new HashMap<>();
 
         for (PipelineStats pipelineStats : taskStats.pipelines()) {
             // Due to eventual consistently collected stats, these could be empty
@@ -99,6 +107,8 @@ public final class PlanNodeStatsSummarizer
             }
 
             Set<PlanNodeId> processedNodes = new HashSet<>();
+            // the operator type whose statistics stand for each plan node of the pipeline
+            Map<PlanNodeId, String> nodeOperatorTypes = new HashMap<>();
             PlanNodeId inputPlanNode = pipelineStats.getOperatorSummaries().iterator().next().getPlanNodeId();
             PlanNodeId outputPlanNode = getLast(pipelineStats.getOperatorSummaries()).getPlanNodeId();
 
@@ -118,7 +128,20 @@ public final class PlanNodeStatsSummarizer
                 planNodePhysicalInputDataSize.merge(planNodeId, operatorStats.getPhysicalInputDataSize().toBytes(), Long::sum);
                 planNodePhysicalInputReadNanos.merge(planNodeId, operatorStats.getPhysicalInputReadTime().getValue(NANOSECONDS), Double::sum);
                 // A plan node like LocalExchange consists of LocalExchangeSource which links to another pipeline containing LocalExchangeSink
-                if (operatorStats.getPlanNodeId().equals(inputPlanNode) && !pipelineStats.isInputPipeline()) {
+                boolean linkedInput = operatorStats.getPlanNodeId().equals(inputPlanNode) && !pipelineStats.isInputPipeline();
+                if ((linkedInput || processedNodes.contains(planNodeId)) && operatorStats.getOperatorType().equals(PartitionedOutputOperator.class.getSimpleName())) {
+                    // A partitioned output carries the plan node id of its fragment's root, so its statistics are not the
+                    // node's own, but the Bloom filter it applies to the rows it shuffles is reported with the node
+                    Metrics outputBloomFilterMetrics = PartitionedOutputOperator.bloomFilterMetrics(operatorStats.getMetrics());
+                    if (!outputBloomFilterMetrics.getMetrics().isEmpty()) {
+                        bloomFilterMetrics.merge(planNodeId, outputBloomFilterMetrics, Metrics::mergeWith);
+                        if (nodeOperatorTypes.containsKey(planNodeId)) {
+                            bloomFilterOperatorTypes.putIfAbsent(planNodeId, nodeOperatorTypes.get(planNodeId));
+                        }
+                    }
+                    continue;
+                }
+                if (linkedInput) {
                     continue;
                 }
                 // Skip DynamicFilterSourceOperator as input operator as for join build side HashBuilderOperator metrics
@@ -130,6 +153,8 @@ public final class PlanNodeStatsSummarizer
                     continue;
                 }
 
+                nodeOperatorTypes.put(planNodeId, operatorStats.getOperatorType());
+                firstOperatorTypes.putIfAbsent(planNodeId, operatorStats.getOperatorType());
                 basicOperatorStats.merge(
                         planNodeId,
                         ImmutableMap.of(
@@ -174,6 +199,16 @@ public final class PlanNodeStatsSummarizer
                 }
             }
         }
+
+        bloomFilterMetrics.forEach((planNodeId, metrics) -> {
+            String operatorType = bloomFilterOperatorTypes.getOrDefault(planNodeId, firstOperatorTypes.get(planNodeId));
+            if (operatorType != null) {
+                basicOperatorStats.merge(
+                        planNodeId,
+                        ImmutableMap.of(operatorType, new BasicOperatorStats(0, 0, 0, metrics, Metrics.EMPTY)),
+                        (map1, map2) -> mergeMaps(map1, map2, BasicOperatorStats::merge));
+            }
+        });
 
         List<PlanNodeStats> stats = new ArrayList<>();
         for (PlanNodeId planNodeId : planNodeIds) {

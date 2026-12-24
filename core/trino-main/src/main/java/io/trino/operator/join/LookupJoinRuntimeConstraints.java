@@ -36,18 +36,19 @@ public final class LookupJoinRuntimeConstraints
     private LookupJoinRuntimeConstraints() {}
 
     /// The constraints the join originates for its probe input: equality with each join key and the comparisons of the
-    /// join filter.
+    /// join filter, and with `bloomFilter` the Bloom filter of the build keys for the probe side's partitioner.
     public static List<RuntimeConstraintRequest> probeRequests(
             JoinType joinType,
             PlanNodeId planNodeId,
             List<Type> probeTypes,
             List<Integer> probeJoinChannels,
-            List<RuntimeConstraintComparison> comparisons)
+            List<RuntimeConstraintComparison> comparisons,
+            boolean bloomFilter)
     {
         if (joinType == PROBE_OUTER || joinType == FULL_OUTER) {
             return ImmutableList.of();
         }
-        return Stream.concat(
+        List<RuntimeConstraintRequest> requests = Stream.concat(
                         IntStream.range(0, probeJoinChannels.size())
                                 .mapToObj(index -> new RuntimeConstraintRequest(
                                         RuntimeConstraintRequest.joinConstraintId(planNodeId, index),
@@ -66,6 +67,13 @@ public final class LookupJoinRuntimeConstraints
                                             comparison.probeType());
                                 }))
                 .collect(toImmutableList());
+        if (!bloomFilter || probeJoinChannels.isEmpty()) {
+            return requests;
+        }
+        return ImmutableList.<RuntimeConstraintRequest>builder()
+                .addAll(requests)
+                .add(RuntimeConstraintRequest.bloomFilter(planNodeId, probeJoinChannels))
+                .build();
     }
 
     /// Routes a constraint on the join output to the probe input, and for an inner join also to the build.

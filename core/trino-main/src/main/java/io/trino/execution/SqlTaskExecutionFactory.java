@@ -84,6 +84,7 @@ public class SqlTaskExecutionFactory
                 localExecutionPlan = planner.plan(
                         taskContext,
                         fragment.getRoot(),
+                        fragment.getPartitionCount(),
                         fragment.getOutputPartitioningScheme(),
                         fragment.getOutputSkewedBucketCount(),
                         fragment.getPartitionedSources(),

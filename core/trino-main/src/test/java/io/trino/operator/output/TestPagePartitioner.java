@@ -20,7 +20,10 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
+import io.trino.Session;
+import io.trino.execution.StageId;
 import io.trino.execution.StateMachine;
+import io.trino.execution.TaskId;
 import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.BufferState;
 import io.trino.execution.buffer.OutputBuffer;
@@ -35,22 +38,40 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.operator.BucketPartitionFunction;
 import io.trino.operator.DriverContext;
+import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.OutputFactory;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.RuntimeConstraintRequest;
+import io.trino.operator.RuntimeConstraintWiringContext;
+import io.trino.operator.RuntimeConstraintWiringContext.StoppedRequest;
+import io.trino.operator.TaskRuntimeConstraintManager;
+import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputOperatorFactory;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.metrics.Metric;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import io.trino.testing.TestingTaskContext;
 import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterAll;
@@ -61,20 +82,27 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.function.Function;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT;
+import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.LEGACY_DYNAMIC_FILTERING;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongDictionaryBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
@@ -85,6 +113,16 @@ import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
+import static io.trino.operator.output.AppliedBloomFilter.PUBLISH_ROWS;
+import static io.trino.operator.output.BloomFilterStats.BYTES_DROPPED;
+import static io.trino.operator.output.BloomFilterStats.PARTITIONS_SHORT_CIRCUITED;
+import static io.trino.operator.output.BloomFilterStats.REHASHED_ROWS;
+import static io.trino.operator.output.BloomFilterStats.ROWS_DROPPED;
+import static io.trino.operator.output.BloomFilterStats.ROWS_TESTED;
+import static io.trino.operator.output.BloomFilterStats.STATE_PREFIX;
+import static io.trino.operator.output.BloomFilterStats.WAITING_DRIVERS;
+import static io.trino.operator.output.BloomFilterStats.WAIT_TIMEOUTS;
 import static io.trino.operator.output.TestPagePartitioner.PagePartitionerBuilder.POSITIONS_APPENDER_FACTORY;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -99,7 +137,10 @@ import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
+import static io.trino.sql.planner.SystemPartitioningHandle.SystemPartitionFunction.HASH;
 import static io.trino.sql.planner.SystemPartitioningHandle.SystemPartitionFunction.ROUND_ROBIN;
+import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.type.IpAddressType.IPADDRESS;
 import static java.lang.Math.max;
@@ -109,6 +150,7 @@ import static java.util.Collections.unmodifiableList;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -123,6 +165,8 @@ public class TestPagePartitioner
 
     private static final int POSITIONS_PER_PAGE = 8;
     private static final int PARTITION_COUNT = 2;
+    private static final NullSafeHashCompiler HASH_COMPILER = new NullSafeHashCompiler(new TypeOperators());
+    private static final RuntimeConstraintRequest BLOOM_REQUEST = RuntimeConstraintRequest.bloomFilter(new PlanNodeId("join"), ImmutableList.of(0));
 
     private static final PagesSerdeFactory PAGES_SERDE_FACTORY = createTestingPagesSerdeFactory();
     private static final PageDeserializer PAGE_DESERIALIZER = PAGES_SERDE_FACTORY.createDeserializer(Optional.empty());
@@ -1175,6 +1219,388 @@ public class TestPagePartitioner
         pagePartitioner.close();
     }
 
+    @Test
+    public void testBloomFilterDropsMissesAndPassesNullKeys()
+    {
+        PartitionFunction hashPartitioning = hashPartitionFunction();
+        // the same partitions, from a function the output cannot tell is the system hash, so it hashes the keys again
+        PartitionFunction opaquePartitioning = new PartitionFunction()
+        {
+            @Override
+            public int partitionCount()
+            {
+                return hashPartitioning.partitionCount();
+            }
+
+            @Override
+            public int getPartition(Page page, int position)
+            {
+                return hashPartitioning.getPartition(page, position);
+            }
+        };
+        PartitionedBloomPayload filter = bloomFilter(hashPartitioning, new Page(createLongSequenceBlock(0, 100)));
+        List<Long> keys = new ArrayList<>();
+        for (long key = 0; key < 1_000; key++) {
+            keys.add(key % 10 == 0 ? null : key);
+        }
+        Page page = new Page(createLongsBlock(keys));
+        List<Object> survivors = bloomSurvivors(filter, hashPartitioning, page);
+        // every build key and every null key passes, and most other keys do not
+        assertThat(survivors).contains((Object) null).containsAll(LongStream.range(1, 100).filter(key -> key % 10 != 0).boxed().toList());
+        assertThat(survivors.size()).isLessThan(page.getPositionCount() / 2);
+
+        for (PartitionFunction partitioning : ImmutableList.of(hashPartitioning, opaquePartitioning)) {
+            TestOutputBuffer outputBuffer = new TestOutputBuffer();
+            BloomOutput output = bloomOutput(pagePartitioner(outputBuffer, BIGINT).withPartitionFunction(partitioning), "1h");
+            output.publish(RuntimeConstraintSnapshot.finalSnapshot(BLOOM_REQUEST.constraintId(), 0, 1, filter));
+
+            output.operator().addInput(page);
+            output.operator().finish();
+
+            assertEqualsIgnoreOrder(readLongs(outputBuffer.getEnqueuedDeserialized(), 0), survivors);
+            assertThat(output.longMetric(ROWS_DROPPED)).isEqualTo(page.getPositionCount() - survivors.size());
+            // the dropped rows' share of the page's bytes
+            assertThat(output.longMetric(BYTES_DROPPED)).isEqualTo(page.getSizeInBytes() * (page.getPositionCount() - survivors.size()) / page.getPositionCount());
+            assertThat(output.longMetric(REHASHED_ROWS)).isEqualTo(partitioning == hashPartitioning ? 0 : page.getPositionCount());
+            assertThat(output.longMetric(STATE_PREFIX + "applied")).isEqualTo(1);
+        }
+
+        // a dictionary page of which fewer rows pass than are worth partitioning by column appends them one by one
+        List<Long> misses = LongStream.range(100, 1_000).filter(key -> key % 10 != 0 && !survivors.contains(key)).limit(20).boxed().toList();
+        int[] ids = new int[30];
+        for (int position = 0; position < ids.length; position++) {
+            ids[position] = 2 + position % misses.size();
+        }
+        ids[5] = 0;
+        ids[11] = 1;
+        ids[17] = 0;
+        Page dictionaryPage = new Page(DictionaryBlock.create(ids.length, createLongsBlock(ImmutableList.<Long>builder().add(3L, 7L).addAll(misses).build()), ids));
+        TestOutputBuffer dictionaryBuffer = new TestOutputBuffer();
+        BloomOutput dictionaryOutput = bloomOutput(pagePartitioner(dictionaryBuffer, BIGINT).withPartitionFunction(hashPartitioning), "1h");
+        dictionaryOutput.publish(RuntimeConstraintSnapshot.finalSnapshot(BLOOM_REQUEST.constraintId(), 0, 1, filter));
+        dictionaryOutput.operator().addInput(dictionaryPage);
+        dictionaryOutput.operator().finish();
+        assertThat(readLongs(dictionaryBuffer.getEnqueuedDeserialized(), 0)).containsExactlyInAnyOrder(3L, 7L, 3L);
+        assertThat(dictionaryOutput.longMetric(ROWS_DROPPED)).isEqualTo(ids.length - 3);
+    }
+
+    @Test
+    public void testBloomFilterNeverBindsReplicatedRows()
+    {
+        List<PagePartitionerBuilder> replicatingOutputs = ImmutableList.of(
+                pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitionFunction()).replicate(),
+                pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitionFunction()).withNullChannel(0));
+        for (PagePartitionerBuilder replicatingOutput : replicatingOutputs) {
+            BloomOutput output = bloomOutput(replicatingOutput, "1h");
+
+            assertThat(output.context().getStoppedRequests()).extracting(StoppedRequest::request).containsExactly(BLOOM_REQUEST);
+            assertThat(output.context().getReport().subscriptionInputs()).isEmpty();
+            output.operator().addInput(new Page(createLongsBlock(0L, 1L, null)));
+            assertThat(output.operator().isBlocked().isDone()).isTrue();
+            output.operator().finish();
+            assertThat(output.bloomMetrics()).containsOnlyKeys(STATE_PREFIX + "unbound");
+        }
+    }
+
+    @Test
+    public void testBloomFilterShortCircuit()
+    {
+        PartitionFunction hashPartitioning = hashPartitionFunction();
+        BloomOutput output = openBloomOutput(pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitioning), "1h");
+        PartitionedBloomPayload filter = bloomFilter(hashPartitioning, new Page(createLongSequenceBlock(0, 100)));
+        output.publish(RuntimeConstraintSnapshot.finalSnapshot(BLOOM_REQUEST.constraintId(), 0, 1, filter));
+        assertThat(output.bloomFilter().isActive()).isTrue();
+        // every key is a build key, so each partition's filter passes every row it tests
+        BlockBuilder keys = BIGINT.createFixedSizeBlockBuilder(10_000);
+        for (int position = 0; position < 10_000; position++) {
+            BIGINT.writeLong(keys, position % 100);
+        }
+        Page page = new Page(keys.build());
+
+        // Two concurrent drivers of the task each use a partitioner of their own, and each tests fewer rows of a partition
+        // than the cutoff needs. The task counts the rows of both, so both partitions stop testing.
+        PartitionedOutputOperator second = output.createOperator();
+        for (int i = 0; i < 8; i++) {
+            output.operator().addInput(page);
+            second.addInput(page);
+        }
+        output.operator().finish();
+        second.finish();
+        assertThat(output.longMetric(PARTITIONS_SHORT_CIRCUITED) + bloomMetric(second, PARTITIONS_SHORT_CIRCUITED)).isEqualTo(PARTITION_COUNT);
+        assertThat(output.longMetric(ROWS_DROPPED) + bloomMetric(second, ROWS_DROPPED)).isZero();
+        assertThat(output.bloomFilter().isActive()).isFalse();
+
+        // so the task's later drivers test no rows
+        PartitionedOutputOperator next = output.createOperator();
+        next.addInput(page);
+        next.finish();
+        assertThat(bloomMetric(next, ROWS_TESTED)).isZero();
+        assertThat(bloomMetric(next, STATE_PREFIX + "applied")).isEqualTo(1);
+        output.factory().noMoreOperators();
+
+        // A task that keeps no idle partitioner, and whose splits each test fewer rows of a partition than a partitioner
+        // adds to the task's counts at once, stops testing too, as each operator adds its split's rows when it finishes.
+        BloomOutput small = openBloomOutput(pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitioning).withPagePartitionerPoolSize(0), "1h");
+        small.publish(RuntimeConstraintSnapshot.finalSnapshot(BLOOM_REQUEST.constraintId(), 0, 1, filter));
+        Page split = page.getRegion(0, PUBLISH_ROWS - 1);
+        long shortCircuited = 0;
+        for (int i = 0; i < 200; i++) {
+            PartitionedOutputOperator operator = i == 0 ? small.operator() : small.createOperator();
+            operator.addInput(split);
+            operator.finish();
+            shortCircuited += bloomMetric(operator, PARTITIONS_SHORT_CIRCUITED);
+        }
+        assertThat(shortCircuited).isEqualTo(PARTITION_COUNT);
+        assertThat(small.bloomFilter().isActive()).isFalse();
+        small.factory().noMoreOperators();
+    }
+
+    @Test
+    public void testBloomFilterWait()
+            throws Exception
+    {
+        PartitionFunction hashPartitioning = hashPartitionFunction();
+        Page page = new Page(createLongSequenceBlock(0, 10));
+        RuntimeConstraintId constraintId = BLOOM_REQUEST.constraintId();
+
+        PartitionedBloomPayload filter = bloomFilter(hashPartitioning, page.getRegion(0, 5));
+
+        // the operator holds the page that starts its window, and the filter that wakes it applies to that page too
+        TestOutputBuffer filteredBuffer = new TestOutputBuffer();
+        BloomOutput filtered = bloomOutput(pagePartitioner(filteredBuffer, BIGINT).withPartitionFunction(hashPartitioning), "1h");
+        filtered.operator().addInput(page);
+        ListenableFuture<Void> blocked = filtered.operator().isBlocked();
+        assertThat(blocked.isDone()).isFalse();
+        assertThat(filtered.operator().needsInput()).isFalse();
+        filtered.publish(RuntimeConstraintSnapshot.finalSnapshot(constraintId, 0, 1, filter));
+        blocked.get(10, SECONDS);
+        assertThat(filtered.operator().needsInput()).isTrue();
+        filtered.operator().finish();
+        assertThat(filtered.longMetric(ROWS_TESTED)).isEqualTo(page.getPositionCount());
+        assertEqualsIgnoreOrder(readLongs(filteredBuffer.getEnqueuedDeserialized(), 0), bloomSurvivors(filter, hashPartitioning, page));
+        assertThat(filtered.longMetric(WAIT_TIMEOUTS)).isZero();
+
+        // a disabled filter wakes the operator too, which then partitions as an output without a filter does, building no
+        // Bloom metrics for each page, and reports the filter's state once it finishes
+        BloomOutput disabled = bloomOutput(pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitioning), "1h");
+        disabled.operator().addInput(page);
+        blocked = disabled.operator().isBlocked();
+        assertThat(blocked.isDone()).isFalse();
+        disabled.publish(RuntimeConstraintSnapshot.terminal(constraintId, 0, 1, DISABLED));
+        blocked.get(10, SECONDS);
+        assertThat(disabled.bloomFilter().isActive()).isFalse();
+        assertThat(disabled.operator().needsInput()).isTrue();
+        disabled.operator().addInput(page);
+        assertThat(disabled.bloomMetrics()).isEmpty();
+        disabled.operator().finish();
+        assertThat(disabled.longMetric(ROWS_TESTED)).isZero();
+        assertThat(disabled.longMetric(STATE_PREFIX + "disabled")).isEqualTo(1);
+
+        // so does a filter for other key types or another partition count, which does not fit the output
+        for (PartitionedBloomPayload mismatched : ImmutableList.of(
+                new SplitBlockBloomFilterBuilder(1024).build(0, PARTITION_COUNT, ImmutableList.of(INTEGER)),
+                new SplitBlockBloomFilterBuilder(1024).build(0, PARTITION_COUNT + 1, ImmutableList.of(BIGINT)))) {
+            BloomOutput output = bloomOutput(pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitioning), "1h");
+            output.operator().addInput(page);
+            blocked = output.operator().isBlocked();
+            assertThat(blocked.isDone()).isFalse();
+            output.publish(RuntimeConstraintSnapshot.finalSnapshot(constraintId, 0, 1, mismatched));
+            blocked.get(10, SECONDS);
+            assertThat(output.bloomFilter().isActive()).isFalse();
+            assertThat(output.operator().needsInput()).isTrue();
+            output.operator().addInput(page);
+            output.operator().finish();
+            assertThat(output.longMetric(ROWS_TESTED)).isZero();
+            assertThat(output.longMetric(STATE_PREFIX + "mismatched")).isEqualTo(1);
+        }
+
+        ScheduledThreadPoolExecutor timerExecutor = new ScheduledThreadPoolExecutor(1, daemonThreadsNamed(getClass().getSimpleName() + "-timer-%s"));
+        try {
+            timerExecutor.setRemoveOnCancelPolicy(true);
+            // Without a filter, the task's operators stop waiting at the deadline, and pass rows until the filter arrives.
+            // The task counts one timeout for its window however many of its operators waited in it.
+            BloomOutput late = openBloomOutput(new PagePartitionerBuilder(executor, timerExecutor, new TestOutputBuffer()).withTypes(BIGINT).withPartitionFunction(hashPartitioning), "1h");
+            PartitionedOutputOperator sibling = late.createOperator();
+            late.operator().addInput(page);
+            sibling.addInput(page);
+            assertThat(sibling.isBlocked().isDone()).isFalse();
+            Runnable deadline = getOnlyElement(timerExecutor.getQueue());
+            assertThat(timerExecutor.remove(deadline)).isTrue();
+            deadline.run();
+            late.operator().isBlocked().get(10, SECONDS);
+            sibling.isBlocked().get(10, SECONDS);
+            assertThat(late.bloomFilter().isActive()).isFalse();
+            late.operator().addInput(page);
+            assertThat(late.operator().needsInput()).isTrue();
+            late.operator().finish();
+            sibling.finish();
+            assertThat(late.longMetric(WAIT_TIMEOUTS) + bloomMetric(sibling, WAIT_TIMEOUTS)).isEqualTo(1);
+            assertThat(late.longMetric(WAITING_DRIVERS) + bloomMetric(sibling, WAITING_DRIVERS)).isEqualTo(2);
+            assertThat(late.longMetric(ROWS_TESTED) + bloomMetric(sibling, ROWS_TESTED)).isZero();
+            // the task waits once, so the operator of its next split, which reuses a pooled partitioner, does not wait again
+            PartitionedOutputOperator next = late.createOperator();
+            next.addInput(page);
+            assertThat(next.isBlocked().isDone()).isTrue();
+            // and the filter that arrives after the deadline applies to later pages
+            late.publish(RuntimeConstraintSnapshot.finalSnapshot(constraintId, 0, 1, filter));
+            assertThat(late.bloomFilter().isActive()).isTrue();
+            next.addInput(page);
+            next.finish();
+            assertThat(bloomMetric(next, ROWS_TESTED)).isEqualTo(page.getPositionCount());
+            assertThat(bloomMetric(next, ROWS_DROPPED)).isEqualTo(page.getPositionCount() - bloomSurvivors(filter, hashPartitioning, page).size());
+            assertThat(bloomMetric(next, WAITING_DRIVERS)).isZero();
+            late.factory().noMoreOperators();
+
+            // an operator whose input ends while it waits, as a one-page split's does, keeps waiting, so the filter that
+            // arrives in the window applies to the page it holds
+            TestOutputBuffer finishedBuffer = new TestOutputBuffer();
+            BloomOutput finished = bloomOutput(new PagePartitionerBuilder(executor, timerExecutor, finishedBuffer).withTypes(BIGINT).withPartitionFunction(hashPartitioning), "1h");
+            finished.operator().addInput(page);
+            assertThat(timerExecutor.getQueue()).hasSize(1);
+            finished.operator().finish();
+            assertThat(finished.operator().isFinished()).isFalse();
+            blocked = finished.operator().isBlocked();
+            assertThat(blocked.isDone()).isFalse();
+            finished.publish(RuntimeConstraintSnapshot.finalSnapshot(constraintId, 0, 1, filter));
+            blocked.get(10, SECONDS);
+            assertThat(timerExecutor.getQueue()).isEmpty();
+            finished.operator().finish();
+            assertThat(finished.operator().isFinished()).isTrue();
+            assertEqualsIgnoreOrder(readLongs(finishedBuffer.getEnqueuedDeserialized(), 0), bloomSurvivors(filter, hashPartitioning, page));
+
+            // closing an operator that still waits cancels its timer
+            BloomOutput closed = bloomOutput(new PagePartitionerBuilder(executor, timerExecutor, new TestOutputBuffer()).withTypes(BIGINT).withPartitionFunction(hashPartitioning), "1h");
+            closed.operator().addInput(page);
+            assertThat(closed.operator().isBlocked().isDone()).isFalse();
+            assertThat(timerExecutor.getQueue()).hasSize(1);
+            closed.operator().close();
+            assertThat(timerExecutor.getQueue()).isEmpty();
+        }
+        finally {
+            timerExecutor.shutdownNow();
+        }
+    }
+
+    private BloomOutput bloomOutput(PagePartitionerBuilder outputBuilder, String waitTimeout)
+    {
+        BloomOutput output = openBloomOutput(outputBuilder, waitTimeout);
+        output.factory().noMoreOperators();
+        return output;
+    }
+
+    /// An output whose factory takes more operators, as a task's does while it runs splits.
+    private BloomOutput openBloomOutput(PagePartitionerBuilder outputBuilder, String waitTimeout)
+    {
+        OperatorFactory factory = outputBuilder.buildPartitionedOutputOperatorFactory();
+        TaskRuntimeConstraintManager manager = new TaskRuntimeConstraintManager(
+                new TaskId(new StageId(new QueryId("query"), 0), 0, 0),
+                0,
+                newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"),
+                () -> {});
+        Session session = Session.builder(TEST_SESSION)
+                .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
+                .setSystemProperty(LEGACY_DYNAMIC_FILTERING, "false")
+                .setSystemProperty(BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT, waitTimeout)
+                .build();
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(
+                manager,
+                true,
+                PLANNER_CONTEXT.getMetadata(),
+                PLANNER_CONTEXT.getFunctionManager(),
+                PLANNER_CONTEXT.getTypeManager(),
+                session);
+        factory.propagateRuntimeConstraint(BLOOM_REQUEST, _ -> {}, context);
+        PartitionedOutputOperator operator = (PartitionedOutputOperator) factory.createOperator(outputBuilder.buildDriverContext());
+        return new BloomOutput(factory, outputBuilder, operator, manager, context);
+    }
+
+    private record BloomOutput(
+            OperatorFactory factory,
+            PagePartitionerBuilder outputBuilder,
+            PartitionedOutputOperator operator,
+            TaskRuntimeConstraintManager manager,
+            RuntimeConstraintWiringContext context)
+    {
+        PartitionedOutputOperator createOperator()
+        {
+            return (PartitionedOutputOperator) factory.createOperator(outputBuilder.buildDriverContext());
+        }
+
+        PartitionedOutputBloomFilter bloomFilter()
+        {
+            return ((PartitionedOutputOperatorFactory) factory).getBloomFilter();
+        }
+
+        void publish(RuntimeConstraintSnapshot snapshot)
+        {
+            assertThat(manager.applyUpdates(new RuntimeConstraintUpdateBatch(RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION, 1, 0, ImmutableList.of(snapshot)))).isTrue();
+        }
+
+        Map<String, Metric<?>> bloomMetrics()
+        {
+            return PartitionedOutputOperator.bloomFilterMetrics(operator.getOperatorContext().getOperatorStats().getMetrics()).getMetrics();
+        }
+
+        long longMetric(String name)
+        {
+            return bloomMetric(operator, name);
+        }
+    }
+
+    private static long bloomMetric(PartitionedOutputOperator operator, String name)
+    {
+        return ((LongCount) PartitionedOutputOperator.bloomFilterMetrics(operator.getOperatorContext().getOperatorStats().getMetrics()).getMetrics().get(name)).getTotal();
+    }
+
+    private static PartitionFunction hashPartitionFunction()
+    {
+        return new BucketPartitionFunction(
+                HASH.createBucketFunction(ImmutableList.of(BIGINT), PARTITION_COUNT, HASH_COMPILER),
+                IntStream.range(0, PARTITION_COUNT).toArray());
+    }
+
+    /// The Bloom filter of the build keys of each partition, as the join's build tasks contribute them.
+    private static PartitionedBloomPayload bloomFilter(PartitionFunction partitionFunction, Page buildKeys)
+    {
+        long[] hashes = rawHashes(buildKeys);
+        RuntimeConstraintPayload filter = null;
+        for (int partition = 0; partition < partitionFunction.partitionCount(); partition++) {
+            SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(1024);
+            for (int position = 0; position < buildKeys.getPositionCount(); position++) {
+                if (partitionFunction.getPartition(buildKeys, position) == partition) {
+                    builder.insert(hashes[position]);
+                }
+            }
+            PartitionedBloomPayload contribution = builder.build(partition, partitionFunction.partitionCount(), ImmutableList.of(BIGINT));
+            filter = filter == null ? contribution : filter.union(contribution);
+        }
+        return (PartitionedBloomPayload) filter;
+    }
+
+    /// The keys of the rows that pass the filter of their partition: the null keys and the keys the filter may hold.
+    private static List<Object> bloomSurvivors(PartitionedBloomPayload filter, PartitionFunction partitionFunction, Page page)
+    {
+        long[] hashes = rawHashes(page);
+        List<Object> survivors = new ArrayList<>();
+        Block keys = page.getBlock(0);
+        for (int position = 0; position < page.getPositionCount(); position++) {
+            if (keys.isNull(position)) {
+                survivors.add(null);
+            }
+            else if (filter.mightContain(partitionFunction.getPartition(page, position), hashes[position])) {
+                survivors.add(BIGINT.getLong(keys, position));
+            }
+        }
+        return survivors;
+    }
+
+    private static long[] rawHashes(Page keys)
+    {
+        long[] hashes = new long[keys.getPositionCount()];
+        createPagePrefixHashGenerator(ImmutableList.of(BIGINT), HASH_COMPILER).hash(keys, 0, keys.getPositionCount(), hashes);
+        return hashes;
+    }
+
     private static List<Object> readLongs(Stream<Page> pages, int channel)
     {
         return readChannel(pages, channel, BIGINT);
@@ -1247,6 +1673,7 @@ public class TestPagePartitioner
         private List<Type> types;
         private DataSize maxMemory = PARTITION_MAX_MEMORY;
         private AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        private int pagePartitionerPoolSize = 1;
 
         PagePartitionerBuilder(ExecutorService executor, ScheduledExecutorService scheduledExecutor, OutputBuffer outputBuffer)
         {
@@ -1327,10 +1754,27 @@ public class TestPagePartitioner
             return this;
         }
 
+        public PagePartitionerBuilder withPagePartitionerPoolSize(int pagePartitionerPoolSize)
+        {
+            this.pagePartitionerPoolSize = pagePartitionerPoolSize;
+            return this;
+        }
+
         public PartitionedOutputOperator buildPartitionedOutputOperator()
         {
-            DriverContext driverContext = driverContextBuilder.buildDriverContext();
+            OperatorFactory factory = buildPartitionedOutputOperatorFactory();
+            PartitionedOutputOperator operator = (PartitionedOutputOperator) factory.createOperator(buildDriverContext());
+            factory.noMoreOperators();
+            return operator;
+        }
 
+        public DriverContext buildDriverContext()
+        {
+            return driverContextBuilder.buildDriverContext();
+        }
+
+        public OperatorFactory buildPartitionedOutputOperatorFactory()
+        {
             OutputFactory operatorFactory = new PartitionedOutputOperator.PartitionedOutputFactory(
                     partitionFunction,
                     partitionChannels,
@@ -1342,13 +1786,10 @@ public class TestPagePartitioner
                     POSITIONS_APPENDER_FACTORY,
                     Optional.empty(),
                     memoryContext,
-                    1,
-                    Optional.empty());
-            OperatorFactory factory = operatorFactory.createOutputOperator(0, new PlanNodeId("plan-node-0"), types, Function.identity(), PAGES_SERDE_FACTORY);
-            PartitionedOutputOperator operator = (PartitionedOutputOperator) factory
-                    .createOperator(driverContext);
-            factory.noMoreOperators();
-            return operator;
+                    pagePartitionerPoolSize,
+                    Optional.empty(),
+                    HASH_COMPILER);
+            return operatorFactory.createOutputOperator(0, new PlanNodeId("plan-node-0"), types, Function.identity(), PAGES_SERDE_FACTORY);
         }
 
         public PagePartitioner build()
@@ -1520,7 +1961,7 @@ public class TestPagePartitioner
         @Override
         public ListenableFuture<Void> isFull()
         {
-            return null;
+            return immediateVoidFuture();
         }
 
         @Override

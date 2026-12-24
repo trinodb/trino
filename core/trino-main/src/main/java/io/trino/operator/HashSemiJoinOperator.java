@@ -52,7 +52,20 @@ public class HashSemiJoinOperator
             List<? extends Type> probeTypes,
             int probeJoinChannel)
     {
-        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, setSupplier, probeTypes, probeJoinChannel));
+        return createOperatorFactory(operatorId, planNodeId, setSupplier, probeTypes, probeJoinChannel, false);
+    }
+
+    /// With `bloomFilter` a semi join that requests its runtime constraint also requests the Bloom filter of its build
+    /// keys for the partitioner of its probe side.
+    public static OperatorFactory createOperatorFactory(
+            int operatorId,
+            PlanNodeId planNodeId,
+            SetSupplier setSupplier,
+            List<? extends Type> probeTypes,
+            int probeJoinChannel,
+            boolean bloomFilter)
+    {
+        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, setSupplier, probeTypes, probeJoinChannel, bloomFilter));
     }
 
     private static class Factory
@@ -63,9 +76,10 @@ public class HashSemiJoinOperator
         private final SetSupplier setSupplier;
         private final List<Type> probeTypes;
         private final int probeJoinChannel;
+        private final boolean bloomFilter;
         private boolean closed;
 
-        private Factory(int operatorId, PlanNodeId planNodeId, SetSupplier setSupplier, List<? extends Type> probeTypes, int probeJoinChannel)
+        private Factory(int operatorId, PlanNodeId planNodeId, SetSupplier setSupplier, List<? extends Type> probeTypes, int probeJoinChannel, boolean bloomFilter)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -73,6 +87,7 @@ public class HashSemiJoinOperator
             this.probeTypes = ImmutableList.copyOf(probeTypes);
             checkArgument(probeJoinChannel >= 0, "probeJoinChannel is negative");
             this.probeJoinChannel = probeJoinChannel;
+            this.bloomFilter = bloomFilter;
         }
 
         @Override
@@ -93,6 +108,9 @@ public class HashSemiJoinOperator
                 input.accept(new RuntimeConstraintRequest(
                         RuntimeConstraintRequest.semiJoinConstraintId(planNodeId),
                         probeJoinChannel));
+                if (bloomFilter && setSupplier.collectsBloomFilter()) {
+                    input.accept(RuntimeConstraintRequest.bloomFilter(planNodeId, ImmutableList.of(probeJoinChannel)));
+                }
                 return;
             }
             if (request.channelsMatch(channel -> channel < probeTypes.size())) {
@@ -129,7 +147,7 @@ public class HashSemiJoinOperator
         @Override
         public Factory duplicate()
         {
-            return new Factory(operatorId, planNodeId, setSupplier, probeTypes, probeJoinChannel);
+            return new Factory(operatorId, planNodeId, setSupplier, probeTypes, probeJoinChannel, bloomFilter);
         }
     }
 

@@ -145,6 +145,8 @@ public final class SystemSessionProperties
     public static final String PREDICATE_PUSHDOWN_USE_TABLE_PROPERTIES = "predicate_pushdown_use_table_properties";
     public static final String ENABLE_DYNAMIC_FILTERING = "enable_dynamic_filtering";
     public static final String LEGACY_DYNAMIC_FILTERING = "legacy_dynamic_filtering";
+    public static final String ENABLE_BLOOM_DYNAMIC_FILTERING = "enable_bloom_dynamic_filtering";
+    public static final String BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT = "bloom_dynamic_filtering_wait_timeout";
     public static final String ENABLE_DYNAMIC_ROW_FILTERING = "enable_dynamic_row_filtering";
     public static final String DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD = "dynamic_row_filtering_selectivity_threshold";
     public static final String QUERY_MAX_MEMORY_PER_NODE = "query_max_memory_per_node";
@@ -709,6 +711,16 @@ public final class SystemSessionProperties
                         ENABLE_DYNAMIC_FILTERING,
                         "Enable dynamic filtering",
                         dynamicFilterConfig.isEnableDynamicFiltering(),
+                        false),
+                booleanProperty(
+                        ENABLE_BLOOM_DYNAMIC_FILTERING,
+                        "Filter the probe side of partitioned joins before it is shuffled, with a Bloom filter of each join task's build keys",
+                        dynamicFilterConfig.isBloomFilterEnabled(),
+                        false),
+                durationProperty(
+                        BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT,
+                        "Maximum time the probe side of a join waits for its Bloom filter before it sends rows unfiltered",
+                        dynamicFilterConfig.getBloomFilterWaitTimeout(),
                         false),
                 booleanProperty(
                         ENABLE_DYNAMIC_ROW_FILTERING,
@@ -1709,6 +1721,18 @@ public final class SystemSessionProperties
     public static boolean isRuntimeConstraintPropagationEnabled(Session session)
     {
         return isEnableDynamicFiltering(session) && !isLegacyDynamicFiltering(session);
+    }
+
+    /// Whether partitioned joins filter their probe side with Bloom filters. They do so only with runtime constraint
+    /// propagation, see [#isRuntimeConstraintPropagationEnabled].
+    public static boolean isEnableBloomDynamicFiltering(Session session)
+    {
+        return session.getSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, Boolean.class);
+    }
+
+    public static Duration getBloomDynamicFilteringWaitTimeout(Session session)
+    {
+        return session.getSystemProperty(BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT, Duration.class);
     }
 
     public static boolean isEnableDynamicRowFiltering(Session session)

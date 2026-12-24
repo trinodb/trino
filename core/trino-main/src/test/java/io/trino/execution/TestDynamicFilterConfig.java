@@ -15,6 +15,7 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -24,6 +25,7 @@ import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDe
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TestDynamicFilterConfig
 {
@@ -43,7 +45,11 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(200, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(30_000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(5, MEGABYTE))
-                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE)));
+                .setMaxSizePerFilter(DataSize.of(10, MEGABYTE))
+                .setBloomFilterEnabled(false)
+                .setBloomFilterMaxSize(DataSize.of(16, MEGABYTE))
+                .setBloomFilterWaitTimeout(new Duration(1, SECONDS))
+                .setBloomFilterMaxTotalSizePerQuery(DataSize.of(64, MEGABYTE)));
     }
 
     @Test
@@ -63,6 +69,10 @@ public class TestDynamicFilterConfig
                 .put("dynamic-filtering.partitioned.range-row-limit-per-driver", "200000")
                 .put("dynamic-filtering.partitioned.max-size-per-operator", "643kB")
                 .put("dynamic-filtering.max-size-per-filter", "3411kB")
+                .put("dynamic-filtering.bloom-filter.enabled", "true")
+                .put("dynamic-filtering.bloom-filter.max-size", "8MB")
+                .put("dynamic-filtering.bloom-filter.wait-timeout", "3s")
+                .put("dynamic-filtering.bloom-filter.max-total-size-per-query", "32MB")
                 .buildOrThrow();
 
         DynamicFilterConfig expected = new DynamicFilterConfig()
@@ -78,7 +88,11 @@ public class TestDynamicFilterConfig
                 .setPartitionedMaxSizePerDriver(DataSize.of(64, KILOBYTE))
                 .setPartitionedRangeRowLimitPerDriver(200000)
                 .setPartitionedMaxSizePerOperator(DataSize.of(643, KILOBYTE))
-                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE));
+                .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE))
+                .setBloomFilterEnabled(true)
+                .setBloomFilterMaxSize(DataSize.of(8, MEGABYTE))
+                .setBloomFilterWaitTimeout(new Duration(3, SECONDS))
+                .setBloomFilterMaxTotalSizePerQuery(DataSize.of(32, MEGABYTE));
 
         assertFullMapping(properties, expected);
     }

@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.operator.BloomFilterBuildSource;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
@@ -490,6 +491,44 @@ class TestRuntimeConstraintHub
     }
 
     @Test
+    void testBudgetedSourcesShareQueryLimit()
+    {
+        SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(1024);
+        builder.insert(11);
+        PartitionedBloomPayload filter = builder.build(0, 1, ImmutableList.of(BIGINT));
+        long limit = filter.getRetainedSizeInBytes() * 3 / 2;
+        PlanNodeId firstJoin = new PlanNodeId("first");
+        PlanNodeId secondJoin = new PlanNodeId("second");
+
+        // room for one filter, but not two
+        RuntimeConstraintHub hub = new RuntimeConstraintHub(0, Long.MAX_VALUE, limit, false, false);
+        hub.registerSource(task(0, 0), bloomSource(firstJoin));
+        hub.registerSource(task(0, 0), bloomSource(secondJoin));
+        hub.acceptContributions(task(0, 0), new RuntimeConstraintContributionBatch(
+                RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                2,
+                0,
+                ImmutableList.of(bloomContribution(firstJoin, filter), bloomContribution(secondJoin, filter))));
+        hub.sealProducerStage(new PlanFragmentId("1"), ImmutableSet.of(0));
+
+        assertThat(hub.get(RuntimeConstraintRequest.bloomFilterConstraintId(firstJoin)).payload()).contains(filter);
+        assertThat(hub.get(RuntimeConstraintRequest.bloomFilterConstraintId(secondJoin)).state()).isEqualTo(DISABLED);
+
+        // a group disabled after it took its share releases it, so a later group still fits
+        hub = new RuntimeConstraintHub(0, Long.MAX_VALUE, limit, false, false);
+        TaskId secondTask = new TaskId(new StageId(QUERY_ID, 2), 0, 0);
+        hub.registerSource(task(0, 0), bloomSource(firstJoin));
+        hub.registerSource(secondTask, bloomSource(secondJoin));
+        hub.acceptContributions(task(0, 0), new RuntimeConstraintContributionBatch(RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION, 1, 0, ImmutableList.of(bloomContribution(firstJoin, filter))));
+        hub.contributionsUndeliverable(task(0, 0));
+        hub.acceptContributions(secondTask, new RuntimeConstraintContributionBatch(RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION, 1, 0, ImmutableList.of(bloomContribution(secondJoin, filter))));
+        hub.sealProducerStage(new PlanFragmentId("2"), ImmutableSet.of(0));
+
+        assertThat(hub.get(RuntimeConstraintRequest.bloomFilterConstraintId(firstJoin)).state()).isEqualTo(DISABLED);
+        assertThat(hub.get(RuntimeConstraintRequest.bloomFilterConstraintId(secondJoin)).payload()).contains(filter);
+    }
+
+    @Test
     void testPendingUnregisteredContributionsAreMemoryLimited()
     {
         RuntimeConstraintHub hub = new RuntimeConstraintHub(0, 1024, true);
@@ -637,6 +676,25 @@ class TestRuntimeConstraintHub
         long[] hashes = LongStream.range(0, slabCapacity / 2).map(value -> value * 0x9E3779B97F4A7C15L).toArray();
         builder.insert(hashes, hashes.length);
         return builder.build(partition, partitionCount, ImmutableList.of(BIGINT));
+    }
+
+    private static RuntimeConstraintWiringReport.Source bloomSource(PlanNodeId join)
+    {
+        return new RuntimeConstraintWiringReport.Source(
+                join,
+                ImmutableList.of(new CollectedConstraint(RuntimeConstraintRequest.bloomFilterConstraintId(join), 0)),
+                ImmutableList.of(BIGINT),
+                UNION_ALL_PARTITIONS,
+                false,
+                false,
+                Optional.of(BloomFilterBuildSource.DISCRIMINATOR),
+                OptionalLong.of(Long.MAX_VALUE));
+    }
+
+    private static RuntimeConstraintContribution bloomContribution(PlanNodeId join, PartitionedBloomPayload filter)
+    {
+        Optional<String> discriminator = Optional.of(BloomFilterBuildSource.DISCRIMINATOR);
+        return new RuntimeConstraintContribution(RuntimeConstraintHub.dynamicGroupId(join, discriminator), RuntimeConstraintHub.dynamicBindingId(join, discriminator), 0, 0, 1, filter);
     }
 
     private static TaskId task(int partition, int attempt)
