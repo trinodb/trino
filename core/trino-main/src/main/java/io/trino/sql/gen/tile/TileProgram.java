@@ -14,6 +14,7 @@
 package io.trino.sql.gen.tile;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.operator.project.SelectedPositions;
 import jakarta.annotation.Nullable;
 
 import java.util.List;
@@ -30,6 +31,9 @@ import static java.util.Objects.requireNonNull;
 /// the first one is null, or a branch of `CASE` where its condition is true. A guard is that part of the rows, and is named by
 /// a number. A step is skipped in a tile where no row is in its guard. Otherwise it evaluates the whole tile, and its results
 /// are arbitrary outside of the guard.
+///
+/// A program is conditional if its expression contains `CASE`, `COALESCE`, `AND` or `OR`. It has a minimum number of rows if tiles
+/// are slower than the row-wise code for smaller pages, and 0 otherwise.
 public record TileProgram(
         int registerCount,
         int guardCount,
@@ -38,7 +42,9 @@ public record TileProgram(
         List<Scratch> scratch,
         List<Step> steps,
         int output,
-        TileStorage outputStorage)
+        TileStorage outputStorage,
+        boolean conditional,
+        int minRows)
 {
     /// The number of rows evaluated at a time, so intermediate results stay in the cache. It is a multiple of the 64 rows
     /// in a validity word, so every tile starts at a new word.
@@ -56,6 +62,15 @@ public record TileProgram(
         requireNonNull(outputStorage, "outputStorage is null");
         checkArgument(!loads.isEmpty(), "loads is empty");
         checkArgument(!steps.isEmpty(), "steps is empty");
+    }
+
+    /// Returns true if the generated code is likely to evaluate these rows faster than tiles.
+    ///
+    /// The generated code skips the operands of a conditional program that a row does not need, so tiles save less for it than for
+    /// other programs. Gathering the rows of a list costs more than that.
+    public boolean prefersGeneratedCode(SelectedPositions selectedPositions)
+    {
+        return (conditional && selectedPositions.isList()) || selectedPositions.size() < minRows;
     }
 
     /// Makes the rows of an input channel available in a register, which has offset 0 if a kernel needs that.

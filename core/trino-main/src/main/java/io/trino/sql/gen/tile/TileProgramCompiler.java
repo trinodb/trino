@@ -95,6 +95,13 @@ public final class TileProgramCompiler
     /// clause that is true.
     private static final int MAX_WHEN_CLAUSES = 1;
 
+    /// The smallest number of rows for which `CASE`, `AND` and `OR` are evaluated in tiles, which is a full tile.
+    ///
+    /// Tiles have a fixed cost for each page, for example for scratch space. These expressions save so little for each row that a
+    /// smaller page does not make up for it. `COALESCE` has no minimum, because it saves enough with a few rows.
+    @VisibleForTesting
+    public static final int MIN_CONDITION_ROWS = TILE_SIZE;
+
     private final Map<Symbol, Integer> layout;
     private final List<Load> loads = new ArrayList<>();
     private final List<TileProgram.Constant> constants = new ArrayList<>();
@@ -103,6 +110,8 @@ public final class TileProgramCompiler
     private final List<Step> steps = new ArrayList<>();
     /// The channels that the row-wise code reads for every row. It loads the others when a row needs them.
     private final Set<Integer> eagerChannels;
+    private boolean conditional;
+    private int minRows;
     private int registerCount;
     private int guardCount = ALL_ROWS + 1;
 
@@ -173,7 +182,7 @@ public final class TileProgramCompiler
             output = registerCount++;
         }
         addStep(result, output);
-        return Optional.of(new TileProgram(registerCount, guardCount, loads, constants, scratch, steps, output, outputStorage.orElseThrow()));
+        return Optional.of(new TileProgram(registerCount, guardCount, loads, constants, scratch, steps, output, outputStorage.orElseThrow(), conditional, minRows));
     }
 
     /// Returns the register with the value of the expression for the rows of the guard.
@@ -255,6 +264,7 @@ public final class TileProgramCompiler
     /// Three operands are evaluated as `COALESCE(COALESCE(a, b), c)`, and so on.
     private Optional<Operation> compileCoalesce(Coalesce coalesce, int guard)
     {
+        conditional = true;
         Optional<TileKernel> kernel = coalesceKernel(coalesce.type());
         if (kernel.isEmpty()) {
             return Optional.empty();
@@ -270,6 +280,8 @@ public final class TileProgramCompiler
     /// Three terms are evaluated as `(a AND b) AND c`, and so on.
     private Optional<Operation> compileLogical(Logical logical, int guard)
     {
+        conditional = true;
+        minRows = MIN_CONDITION_ROWS;
         List<Expression> terms = logical.terms();
         Expression left = terms.getFirst();
         if (terms.size() > 2) {
@@ -284,6 +296,8 @@ public final class TileProgramCompiler
 
     private Optional<Operation> compileCase(Case expression, int guard)
     {
+        conditional = true;
+        minRows = MIN_CONDITION_ROWS;
         Optional<TileSelectKernel> kernel = selectKernel(expression.type());
         if (kernel.isEmpty()) {
             return Optional.empty();

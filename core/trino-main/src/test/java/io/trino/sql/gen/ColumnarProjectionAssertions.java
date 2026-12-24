@@ -158,7 +158,7 @@ public final class ColumnarProjectionAssertions
     {
         List<Input> inputList = ImmutableList.copyOf(inputs);
         Page page = page(inputList, Encoding.FLAT);
-        PageProjection projection = compile(expression, inputList, true);
+        PageProjection projection = compileColumnar(expression, inputList);
         assertTrinoExceptionThrownBy(() -> process(projection, expression.type(), page, Optional.empty(), page.getPositionCount()))
                 .hasErrorCode(errorCode);
 
@@ -284,10 +284,10 @@ public final class ColumnarProjectionAssertions
         PageProjection projection = compile(expression, inputs, true);
         if (vectorizedExpressionsEnabled) {
             assertThat(projection).isInstanceOf(TilePageProjection.class);
+            // Otherwise, some filters and batch sizes would compare the generated code with itself
+            return ((TilePageProjection) projection).withAlwaysTryTiles();
         }
-        else {
-            assertThat(projection).isNotInstanceOf(GeneratedPageProjection.class);
-        }
+        assertThat(projection).isNotInstanceOf(GeneratedPageProjection.class);
         return projection;
     }
 

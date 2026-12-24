@@ -38,6 +38,7 @@ import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.gen.tile.TileProgram;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
@@ -78,6 +79,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.tile.TileProgramCompiler.MAX_EXPRESSION_SIZE;
+import static io.trino.sql.gen.tile.TileProgramCompiler.MIN_CONDITION_ROWS;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
@@ -660,6 +662,49 @@ final class TestTilePageProjection
     }
 
     @Test
+    void testPagesForGeneratedCode()
+    {
+        SelectedPositions list = SelectedPositions.positionsList(IntStream.range(0, POSITIONS).toArray(), 0, POSITIONS);
+        SelectedPositions oneRow = SelectedPositions.positionsRange(0, 1);
+
+        Expression aIsSmaller = TILES.operator(LESS_THAN, A, B);
+        Expression bIsSmaller = TILES.operator(LESS_THAN, B, X);
+        for (Expression expression : ImmutableList.of(
+                TILES.cast(caseWhen(aIsSmaller, A, X), BIGINT),
+                caseWhen(aIsSmaller, new Coalesce(A, B), X),
+                not(new Logical(AND, ImmutableList.of(aIsSmaller, bIsSmaller))),
+                not(new Logical(OR, ImmutableList.of(aIsSmaller, bIsSmaller))))) {
+            TileProgram program = compileProgram(expression);
+            assertThat(program.prefersGeneratedCode(list)).isTrue();
+            assertThat(program.prefersGeneratedCode(SelectedPositions.positionsRange(0, MIN_CONDITION_ROWS - 1))).isTrue();
+            assertThat(program.prefersGeneratedCode(SelectedPositions.positionsRange(0, MIN_CONDITION_ROWS))).isFalse();
+        }
+
+        TileProgram coalesce = compileProgram(TILES.operator(ADD, X, new Coalesce(A, B)));
+        assertThat(coalesce.prefersGeneratedCode(list)).isTrue();
+        assertThat(coalesce.prefersGeneratedCode(oneRow)).isFalse();
+
+        for (Expression expression : ImmutableList.of(TILES.operator(ADD, A, B), aIsSmaller)) {
+            TileProgram program = compileProgram(expression);
+            assertThat(program.prefersGeneratedCode(list)).isFalse();
+            assertThat(program.prefersGeneratedCode(oneRow)).isFalse();
+        }
+    }
+
+    /// The generated projection is not a replay for these pages, so any number of them does not turn tiles off.
+    @Test
+    void testPagesForGeneratedCodeAreNotReplays()
+    {
+        PageProjection projection = tileProjection(caseWhen(TILES.operator(LESS_THAN, A, B), A, X), () -> new ConstantPageProjection(-1L, INTEGER));
+        Block values = block(INTEGER, POSITIONS, NO_NULLS, position -> position);
+        SourcePage page = SourcePage.create(new Page(values, values, values));
+        for (int i = 0; i < 4; i++) {
+            assertBlockEquals(INTEGER, projection.project(SESSION, page, SelectedPositions.positionsRange(0, 1)), RunLengthEncodedBlock.create(INTEGER, -1L, 1));
+        }
+        assertBlockEquals(INTEGER, projection.project(SESSION, page, SelectedPositions.positionsRange(0, POSITIONS)), values);
+    }
+
+    @Test
     void testGeneratedProjection()
     {
         Input a = input(A, NO_NULLS, position -> position);
@@ -714,7 +759,7 @@ final class TestTilePageProjection
                 .build());
     }
 
-    /// Generating the class is the cost that a tile projection avoids, so it must wait until a row fails.
+    /// Generating the class is the cost that a tile projection avoids, so it must wait until a page needs it.
     @Test
     void testClassIsNotGeneratedWithoutFailure()
     {
@@ -826,6 +871,11 @@ final class TestTilePageProjection
 
     private static PageProjection tileProjection(Expression expression, Supplier<PageProjection> generatedProjection)
     {
+        return new TilePageProjection(expression, compileProgram(expression), new InputChannels(0, 1, 2), generatedProjection);
+    }
+
+    private static TileProgram compileProgram(Expression expression)
+    {
         Map<Symbol, Integer> layout = ImmutableMap.of(
                 Symbol.from(A), 0,
                 Symbol.from(B), 1,
@@ -836,7 +886,7 @@ final class TestTilePageProjection
                 Symbol.from(RIGHT), 1,
                 Symbol.from(WIDE), 0,
                 Symbol.from(SMALL), 1);
-        return new TilePageProjection(expression, compileTileProgram(expression, layout).orElseThrow(), new InputChannels(0, 1, 2), generatedProjection);
+        return compileTileProgram(expression, layout).orElseThrow();
     }
 
     private static Expression not(Expression operand)
