@@ -189,7 +189,7 @@ public class HashSemiJoinOperator
         }
     }
 
-    private static Block probe(Block keys, ChannelSet channelSet)
+    public static Block probe(Block keys, ChannelSet channelSet)
     {
         // create the block builder for the new boolean column
         // we know the exact size required for the block
