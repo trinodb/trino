@@ -1,0 +1,649 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.execution;
+
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import com.google.inject.Inject;
+import io.airlift.log.Logger;
+import io.trino.execution.v2.memory.DynamicQueryBudget;
+import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
+import io.trino.execution.v2.memory.ReclaimPriority;
+import io.trino.memory.LocalMemoryManager;
+import io.trino.memory.MemoryPool;
+import io.trino.memory.MemoryPoolListener;
+import io.trino.memory.NodeMemoryConfig;
+import io.trino.memory.NodeMemoryConfig.V2PressureAction;
+import io.trino.memory.QueryContext;
+import io.trino.spi.QueryId;
+import io.trino.spi.TrinoException;
+import jakarta.annotation.Nullable;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.units.DataSize.succinctBytes;
+import static io.trino.spi.StandardErrorCode.CLUSTER_OUT_OF_MEMORY;
+import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+
+/**
+ * Worker-level memory policy controller for V2 queries. Drives each query's
+ * {@link DynamicQueryBudget} directly under worker memory pool pressure and
+ * restores controller-shrunk budgets once pressure clears.
+ * <p>
+ * Attaches no pool listener or timer when V2 execution is disabled on the node
+ * until a session-enabled V2 task actually binds. {@link MemoryPoolListener}
+ * callbacks are rate-limited, skip work when no V2 query is active, and only
+ * enqueue a coalesced asynchronous pass without calling
+ * {@link DynamicQueryBudget#setBudget} inline.
+ */
+public class NodeResourceController
+{
+    private static final Logger log = Logger.get(NodeResourceController.class);
+
+    static final double DEFAULT_HIGH_WATERMARK = 0.85;
+    static final double DEFAULT_LOW_WATERMARK = 0.65;
+    private static final long RECONCILE_INTERVAL_MILLIS = 200;
+    private static final long MIN_LISTENER_INTERVAL_NANOS = MILLISECONDS.toNanos(25);
+
+    private final MemoryPool memoryPool;
+    private final Supplier<? extends Collection<ManagedQuery>> queriesSupplier;
+    private final Consumer<Runnable> v2TaskBoundRegistrar;
+    private final ScheduledExecutorService executor;
+    private final V2PressureAction pressureAction;
+    private final boolean startImmediately;
+    private final double highWatermark;
+    private final double lowWatermark;
+
+    private final MemoryPoolListener memoryPoolListener = MemoryPoolListener.onMemoryReserved(this::onMemoryReserved);
+    private final AtomicBoolean checkPending = new AtomicBoolean();
+    private final AtomicLong bindGeneration = new AtomicLong();
+    private final AtomicLong lastListenerCheckNanos = new AtomicLong(System.nanoTime() - MIN_LISTENER_INTERVAL_NANOS);
+    private volatile boolean activated;
+    private volatile boolean stopped;
+    private volatile boolean hasActiveV2Queries = true;
+
+    @GuardedBy("this")
+    @Nullable
+    private ScheduledFuture<?> scheduledFuture;
+    @GuardedBy("this")
+    private final Map<QueryId, ManagedBudget> managedBudgets = new LinkedHashMap<>();
+    @GuardedBy("this")
+    @Nullable
+    private QueryId lastKillTarget;
+
+    @Inject
+    public NodeResourceController(
+            LocalMemoryManager localMemoryManager,
+            SqlTaskManager sqlTaskManager,
+            TaskManagementExecutor taskManagementExecutor,
+            TaskManagerConfig taskManagerConfig,
+            NodeMemoryConfig nodeMemoryConfig)
+    {
+        this(localMemoryManager.getMemoryPool(),
+                () -> activeV2Queries(sqlTaskManager.getAllTasks()),
+                // Tasks cannot run on V2 yet, so no task binds to wake the controller
+                _ -> {},
+                taskManagementExecutor.getExecutor(),
+                nodeMemoryConfig.getV2PressureAction(),
+                taskManagerConfig.isV2ExecutionEnabled(),
+                DEFAULT_HIGH_WATERMARK,
+                DEFAULT_LOW_WATERMARK);
+    }
+
+    @VisibleForTesting
+    NodeResourceController(
+            MemoryPool memoryPool,
+            Supplier<? extends Collection<ManagedQuery>> queriesSupplier,
+            Consumer<Runnable> v2TaskBoundRegistrar,
+            ScheduledExecutorService executor,
+            V2PressureAction pressureAction,
+            boolean startImmediately,
+            double highWatermark,
+            double lowWatermark)
+    {
+        this.memoryPool = requireNonNull(memoryPool, "memoryPool is null");
+        this.queriesSupplier = requireNonNull(queriesSupplier, "queriesSupplier is null");
+        this.v2TaskBoundRegistrar = requireNonNull(v2TaskBoundRegistrar, "v2TaskBoundRegistrar is null");
+        this.executor = requireNonNull(executor, "executor is null");
+        this.pressureAction = requireNonNull(pressureAction, "pressureAction is null");
+        this.startImmediately = startImmediately;
+        checkArgument(lowWatermark > 0 && lowWatermark <= 1.0, "lowWatermark must be in (0, 1], got %s", lowWatermark);
+        checkArgument(highWatermark >= lowWatermark && highWatermark <= 1.0, "highWatermark must be in [%s, 1], got %s", lowWatermark, highWatermark);
+        this.highWatermark = highWatermark;
+        this.lowWatermark = lowWatermark;
+    }
+
+    @PostConstruct
+    public void start()
+    {
+        v2TaskBoundRegistrar.accept(this::onV2TaskBound);
+        if (startImmediately) {
+            activate();
+        }
+    }
+
+    @PreDestroy
+    public void stop()
+    {
+        v2TaskBoundRegistrar.accept(() -> {});
+        ScheduledFuture<?> future;
+        boolean removeListener;
+        synchronized (this) {
+            stopped = true;
+            future = scheduledFuture;
+            scheduledFuture = null;
+            removeListener = activated;
+            managedBudgets.clear();
+            lastKillTarget = null;
+        }
+        if (future != null) {
+            future.cancel(true);
+        }
+        if (removeListener) {
+            memoryPool.removeListener(memoryPoolListener);
+        }
+    }
+
+    @VisibleForTesting
+    boolean isActivated()
+    {
+        return activated;
+    }
+
+    private void onV2TaskBound()
+    {
+        bindGeneration.incrementAndGet();
+        hasActiveV2Queries = true;
+        activate();
+    }
+
+    @VisibleForTesting
+    void activate()
+    {
+        if (activated || stopped) {
+            return;
+        }
+        synchronized (this) {
+            if (activated || stopped) {
+                return;
+            }
+            activated = true;
+            memoryPool.addListener(memoryPoolListener);
+            scheduledFuture = executor.scheduleWithFixedDelay(this::runTimerReconcile, RECONCILE_INTERVAL_MILLIS, RECONCILE_INTERVAL_MILLIS, MILLISECONDS);
+        }
+    }
+
+    private void onMemoryReserved(MemoryPool pool)
+    {
+        try {
+            if (stopped || !hasActiveV2Queries || checkPending.get()) {
+                return;
+            }
+            long now = System.nanoTime();
+            long lastCheck = lastListenerCheckNanos.get();
+            if (now - lastCheck < MIN_LISTENER_INTERVAL_NANOS || !lastListenerCheckNanos.compareAndSet(lastCheck, now)) {
+                return;
+            }
+            if (!isUnderPressure(pool)) {
+                return;
+            }
+            if (checkPending.compareAndSet(false, true)) {
+                executor.execute(this::runListenerReconcile);
+            }
+        }
+        catch (Throwable e) {
+            log.error(e, "Error handling memory pool reservation in V2 node resource controller");
+        }
+    }
+
+    private boolean isUnderPressure(MemoryPool pool)
+    {
+        long maxBytes = pool.getMaxBytes();
+        if (maxBytes <= 0) {
+            return false;
+        }
+        long freeBytes = pool.getFreeBytes();
+        if (freeBytes <= 0) {
+            return true;
+        }
+        if (pressureAction == V2PressureAction.KILL) {
+            return false;
+        }
+        return (maxBytes - freeBytes) >= (long) (maxBytes * highWatermark);
+    }
+
+    private void runListenerReconcile()
+    {
+        try {
+            if (!stopped) {
+                reconcileNow();
+            }
+        }
+        catch (Throwable e) {
+            log.error(e, "Error running V2 node resource controller pass");
+        }
+        finally {
+            checkPending.set(false);
+        }
+    }
+
+    private void runTimerReconcile()
+    {
+        try {
+            if (stopped || !hasActiveV2Queries) {
+                return;
+            }
+            reconcileNow();
+        }
+        catch (Throwable e) {
+            log.error(e, "Error running V2 node resource controller pass");
+        }
+    }
+
+    @VisibleForTesting
+    synchronized void reconcileNow()
+    {
+        if (stopped) {
+            return;
+        }
+        long observedGeneration = bindGeneration.get();
+        try {
+            Collection<ManagedQuery> queries = requireNonNull(queriesSupplier.get(), "queries is null");
+            Map<QueryId, ManagedQuery> activeById = new LinkedHashMap<>();
+            for (ManagedQuery query : queries) {
+                activeById.put(query.queryId(), query);
+            }
+
+            // Drop finished queries and entries whose budgets were modified externally.
+            managedBudgets.entrySet().removeIf(entry -> {
+                ManagedQuery active = activeById.get(entry.getKey());
+                return active == null || active.budget().budgetBytes() != entry.getValue().appliedBudget();
+            });
+
+            if (activeById.isEmpty() && managedBudgets.isEmpty()) {
+                // Write false before re-checking bindGeneration so a concurrent bind's
+                // increment-then-write-true can never be clobbered.
+                hasActiveV2Queries = false;
+                if (bindGeneration.get() != observedGeneration) {
+                    hasActiveV2Queries = true;
+                }
+                lastKillTarget = null;
+                return;
+            }
+            hasActiveV2Queries = true;
+
+            long maxBytes = memoryPool.getMaxBytes();
+            if (maxBytes <= 0) {
+                return;
+            }
+            long freeBytes = memoryPool.getFreeBytes();
+            long usedBytes = maxBytes - freeBytes;
+            long highBytes = (long) (maxBytes * highWatermark);
+            long targetBytes = (long) (maxBytes * lowWatermark);
+
+            if (pressureAction == V2PressureAction.KILL) {
+                if (freeBytes <= 0) {
+                    killLargestVictim(activeById, usedBytes, maxBytes);
+                }
+                return;
+            }
+
+            resolveStuckManagedPauses(activeById);
+
+            if (freeBytes <= 0 || usedBytes >= highBytes) {
+                evacuateVictims(activeById, usedBytes, targetBytes);
+            }
+            else if (!managedBudgets.isEmpty()) {
+                restoreBudgets(activeById, usedBytes, targetBytes);
+            }
+        }
+        finally {
+            lastListenerCheckNanos.set(System.nanoTime());
+        }
+    }
+
+    // Never leave a controller-made budget-0 pause stuck once its reclaim round
+    // ends with unreclaimable bytes remaining. External pauses are untouched,
+    // and this path never kills.
+    @GuardedBy("this")
+    private void resolveStuckManagedPauses(Map<QueryId, ManagedQuery> activeById)
+    {
+        List<QueryId> managedIds = ImmutableList.copyOf(managedBudgets.keySet());
+        for (QueryId queryId : managedIds) {
+            ManagedBudget managed = managedBudgets.get(queryId);
+            ManagedQuery query = activeById.get(queryId);
+            if (managed == null || query == null || managed.appliedBudget() != 0) {
+                continue;
+            }
+            DynamicQueryBudget budget = query.budget();
+            if (budget.hasOutstandingReclaim() || budget.budgetBytes() != 0 || budget.usedBytes() <= 0) {
+                continue;
+            }
+            if (budget.reclaimableBytes() > 0) {
+                // An owner unpinned after the prior round ended; start a new round without escalating priority.
+                long requested = Math.min(budget.usedBytes(), budget.reclaimableBytes());
+                if (budget.setBudgetIf(0, 0, ReclaimPriority.ROUTINE)) {
+                    managedBudgets.put(queryId, new ManagedBudget(managed.baseBudget(), 0, requested));
+                }
+                else {
+                    managedBudgets.remove(queryId);
+                }
+                continue;
+            }
+
+            long lifted = budget.liftPause();
+            if (lifted > 0) {
+                if (lifted < managed.baseBudget()) {
+                    managedBudgets.put(queryId, new ManagedBudget(managed.baseBudget(), lifted, 0));
+                }
+                else {
+                    managedBudgets.remove(queryId);
+                }
+            }
+            else if (budget.budgetBytes() != 0) {
+                managedBudgets.remove(queryId);
+            }
+        }
+    }
+
+    @GuardedBy("this")
+    private void killLargestVictim(Map<QueryId, ManagedQuery> activeById, long poolUsedBytes, long poolMaxBytes)
+    {
+        if (lastKillTarget != null) {
+            if (activeById.containsKey(lastKillTarget)) {
+                return;
+            }
+            lastKillTarget = null;
+        }
+
+        long maxNodeBytes = 0;
+        for (long reserved : memoryPool.getQueryMemoryReservations().values()) {
+            if (reserved > maxNodeBytes) {
+                maxNodeBytes = reserved;
+            }
+        }
+        if (maxNodeBytes <= 0) {
+            return;
+        }
+
+        ManagedQuery victim = null;
+        long victimPoolUsed = 0;
+        for (ManagedQuery query : activeById.values()) {
+            long queryPoolUsed = query.budget().poolUsedBytes();
+            if (queryPoolUsed <= 0) {
+                continue;
+            }
+            if (victim == null
+                    || queryPoolUsed > victimPoolUsed
+                    || (queryPoolUsed == victimPoolUsed && query.createdTime().isBefore(victim.createdTime()))) {
+                victim = query;
+                victimPoolUsed = queryPoolUsed;
+            }
+        }
+        // Leave stock-caused exhaustion to the coordinator's low-memory killer.
+        if (victim == null || victimPoolUsed < maxNodeBytes) {
+            return;
+        }
+
+        lastKillTarget = victim.queryId();
+        TrinoException cause = new TrinoException(
+                CLUSTER_OUT_OF_MEMORY,
+                "Query %s killed by V2 node resource controller under worker memory pressure (pool used %s / %s, query used %s)".formatted(
+                        victim.queryId(),
+                        succinctBytes(poolUsedBytes),
+                        succinctBytes(poolMaxBytes),
+                        succinctBytes(victimPoolUsed)));
+        victim.failQuery().accept(cause);
+    }
+
+    @GuardedBy("this")
+    private void evacuateVictims(Map<QueryId, ManagedQuery> activeById, long poolUsedBytes, long targetBytes)
+    {
+        long bytesToFree = Math.max(1L, poolUsedBytes - targetBytes);
+        Map<QueryId, Long> creditedByQuery = new HashMap<>();
+
+        // Credit already-shrunk victims up to the reduction the controller requested
+        // before shrinking more peers, so unspillable post-lift growth or self-started
+        // rounds cannot starve peers.
+        for (Map.Entry<QueryId, ManagedBudget> entry : managedBudgets.entrySet()) {
+            ManagedQuery query = activeById.get(entry.getKey());
+            if (query == null) {
+                continue;
+            }
+            ManagedBudget managed = entry.getValue();
+            if (managed.requestedReduction() <= 0) {
+                continue;
+            }
+            DynamicQueryBudget budget = query.budget();
+            long overApplied = Math.max(0L, budget.usedBytes() - managed.appliedBudget());
+            long inFlight;
+            if (budget.hasOutstandingReclaim()) {
+                inFlight = Math.min(overApplied, managed.requestedReduction());
+            }
+            else {
+                inFlight = Math.min(overApplied, Math.min(managed.requestedReduction(), budget.reclaimableBytes()));
+            }
+            if (inFlight > 0) {
+                creditedByQuery.put(entry.getKey(), inFlight);
+                bytesToFree -= inFlight;
+                if (bytesToFree <= 0) {
+                    return;
+                }
+            }
+        }
+
+        List<VictimCandidate> victims = new ArrayList<>();
+        for (ManagedQuery query : activeById.values()) {
+            DynamicQueryBudget budget = query.budget();
+            ManagedBudget existing = managedBudgets.get(query.queryId());
+            long expectedBudget = existing != null ? existing.appliedBudget() : budget.budgetBytes();
+            if (budget.mode() != BudgetMode.SPILL_AT_BUDGET || expectedBudget <= 0) {
+                continue;
+            }
+            long remainingReclaimable = Math.max(0L, budget.reclaimableBytes() - creditedByQuery.getOrDefault(query.queryId(), 0L));
+            if (remainingReclaimable > 0) {
+                victims.add(new VictimCandidate(query, remainingReclaimable, expectedBudget));
+            }
+        }
+        if (victims.isEmpty()) {
+            return;
+        }
+
+        victims.sort(Comparator
+                .comparingLong(VictimCandidate::remainingReclaimable).reversed()
+                .thenComparing(Comparator.comparingLong((VictimCandidate candidate) -> candidate.query().budget().usedBytes()).reversed())
+                .thenComparing(candidate -> candidate.query().createdTime()));
+
+        for (VictimCandidate candidate : victims) {
+            if (bytesToFree <= 0) {
+                break;
+            }
+            ManagedQuery victim = candidate.query();
+            DynamicQueryBudget budget = victim.budget();
+            ManagedBudget existing = managedBudgets.get(victim.queryId());
+            long expectedBudget = candidate.expectedBudget();
+            long victimUsed = budget.usedBytes();
+            long currentEffective = Math.min(expectedBudget, victimUsed);
+            if (currentEffective <= 0) {
+                continue;
+            }
+
+            long baseBudget = existing != null ? existing.baseBudget() : expectedBudget;
+            long remainingReclaimable = candidate.remainingReclaimable();
+            long reduction = Math.min(bytesToFree, Math.min(currentEffective, remainingReclaimable));
+            long newBudget = Math.max(0L, currentEffective - reduction);
+            if (newBudget < expectedBudget) {
+                if (budget.setBudgetIf(expectedBudget, newBudget, ReclaimPriority.EVACUATION)) {
+                    long appliedReduction = Math.min(currentEffective - newBudget, remainingReclaimable);
+                    long totalRequested = creditedByQuery.getOrDefault(victim.queryId(), 0L) + appliedReduction;
+                    managedBudgets.put(victim.queryId(), new ManagedBudget(baseBudget, newBudget, totalRequested));
+                    bytesToFree -= appliedReduction;
+                }
+                else {
+                    managedBudgets.remove(victim.queryId());
+                }
+            }
+        }
+    }
+
+    @GuardedBy("this")
+    private void restoreBudgets(Map<QueryId, ManagedQuery> activeById, long poolUsedBytes, long targetBytes)
+    {
+        long managedUsed = 0;
+        for (QueryId queryId : managedBudgets.keySet()) {
+            ManagedQuery query = activeById.get(queryId);
+            if (query != null) {
+                managedUsed += query.budget().poolUsedBytes();
+            }
+        }
+        long peerUsed = Math.max(0L, poolUsedBytes - managedUsed);
+        if (peerUsed > 0 && poolUsedBytes >= targetBytes) {
+            return;
+        }
+        long availableRoom = Math.max(0L, targetBytes - poolUsedBytes);
+
+        List<QueryId> managedIds = ImmutableList.copyOf(managedBudgets.keySet());
+        for (QueryId queryId : managedIds) {
+            ManagedQuery query = activeById.get(queryId);
+            ManagedBudget managed = managedBudgets.get(queryId);
+            if (query == null || managed == null) {
+                continue;
+            }
+
+            long currentBudget = managed.appliedBudget();
+            long baseBudget = Math.min(managed.baseBudget(), query.budget().hardCapBytes());
+            if (currentBudget >= baseBudget) {
+                managedBudgets.remove(queryId);
+                continue;
+            }
+
+            long newBudget;
+            long grant = 0;
+            if (peerUsed == 0) {
+                newBudget = baseBudget;
+            }
+            else {
+                if (availableRoom <= 0) {
+                    break;
+                }
+                long desiredIncrease = baseBudget - currentBudget;
+                grant = Math.min(desiredIncrease, availableRoom);
+                newBudget = currentBudget + grant;
+            }
+
+            if (query.budget().setBudgetIf(currentBudget, newBudget, ReclaimPriority.ROUTINE)) {
+                availableRoom -= grant;
+                if (newBudget >= baseBudget) {
+                    managedBudgets.remove(queryId);
+                }
+                else {
+                    managedBudgets.put(queryId, new ManagedBudget(baseBudget, newBudget, 0));
+                }
+            }
+            else {
+                managedBudgets.remove(queryId);
+            }
+        }
+    }
+
+    @VisibleForTesting
+    static Collection<ManagedQuery> activeV2Queries(Collection<SqlTask> allTasks)
+    {
+        Map<QueryId, ActiveQueryAccumulator> byQuery = new LinkedHashMap<>();
+        for (SqlTask task : allTasks) {
+            if (task.getTaskState().isDone()) {
+                continue;
+            }
+            QueryContext queryContext = task.getQueryContext();
+            Optional<DynamicQueryBudget> budget = queryContext.getDynamicQueryBudget();
+            if (budget.isEmpty()) {
+                continue;
+            }
+            QueryId queryId = task.getTaskId().queryId();
+            ActiveQueryAccumulator accumulator = byQuery.computeIfAbsent(
+                    queryId,
+                    _ -> new ActiveQueryAccumulator(queryId, budget.orElseThrow(), task.getTaskCreatedTime()));
+            accumulator.addTask(task);
+        }
+        List<ManagedQuery> result = new ArrayList<>(byQuery.size());
+        for (ActiveQueryAccumulator accumulator : byQuery.values()) {
+            result.add(accumulator.toManagedQuery());
+        }
+        return result;
+    }
+
+    private static final class ActiveQueryAccumulator
+    {
+        private final QueryId queryId;
+        private final DynamicQueryBudget budget;
+        private final List<SqlTask> tasks = new ArrayList<>();
+        private Instant earliestCreatedTime;
+
+        private ActiveQueryAccumulator(QueryId queryId, DynamicQueryBudget budget, Instant createdTime)
+        {
+            this.queryId = queryId;
+            this.budget = budget;
+            this.earliestCreatedTime = createdTime;
+        }
+
+        private void addTask(SqlTask task)
+        {
+            tasks.add(task);
+            Instant created = task.getTaskCreatedTime();
+            if (created.isBefore(earliestCreatedTime)) {
+                earliestCreatedTime = created;
+            }
+        }
+
+        private ManagedQuery toManagedQuery()
+        {
+            List<SqlTask> taskSnapshot = ImmutableList.copyOf(tasks);
+            return new ManagedQuery(queryId, budget, earliestCreatedTime, cause -> {
+                for (SqlTask task : taskSnapshot) {
+                    task.failed(cause);
+                }
+            });
+        }
+    }
+
+    private record ManagedBudget(long baseBudget, long appliedBudget, long requestedReduction) {}
+
+    private record VictimCandidate(ManagedQuery query, long remainingReclaimable, long expectedBudget) {}
+
+    @VisibleForTesting
+    record ManagedQuery(
+            QueryId queryId,
+            DynamicQueryBudget budget,
+            Instant createdTime,
+            Consumer<Throwable> failQuery) {}
+}

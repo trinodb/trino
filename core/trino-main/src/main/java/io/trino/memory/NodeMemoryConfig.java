@@ -22,6 +22,8 @@ import jakarta.validation.constraints.NotNull;
 
 import java.util.Optional;
 
+import static java.util.Objects.requireNonNull;
+
 // This is separate from MemoryManagerConfig because it's difficult to test the default value of maxQueryMemoryPerNode
 @DefunctConfig({
         "deprecated.legacy-system-pool-enabled",
@@ -32,9 +34,16 @@ import java.util.Optional;
 })
 public class NodeMemoryConfig
 {
+    public enum V2PressureAction
+    {
+        EVACUATE,
+        KILL,
+    }
+
     private DataSize maxQueryMemoryPerNode = HeapSizeParser.DEFAULT.parse("30%");
     private DataSize heapHeadroom = HeapSizeParser.DEFAULT.parse("30%");
     private Optional<DataSize> maintenanceHeadroom = Optional.empty();
+    private V2PressureAction v2PressureAction = V2PressureAction.EVACUATE;
 
     @NotNull
     public DataSize getMaxQueryMemoryPerNode()
@@ -74,6 +83,20 @@ public class NodeMemoryConfig
     public NodeMemoryConfig setMaintenanceHeadroom(DataSize maintenanceHeadroom)
     {
         this.maintenanceHeadroom = Optional.ofNullable(maintenanceHeadroom);
+        return this;
+    }
+
+    @NotNull
+    public V2PressureAction getV2PressureAction()
+    {
+        return v2PressureAction;
+    }
+
+    @Config("experimental.v2-pressure-action")
+    @ConfigDescription("Action taken on V2 queries under worker memory pool pressure: EVACUATE shrinks victim budgets to spill; KILL fails the largest victim when the pool is exhausted")
+    public NodeMemoryConfig setV2PressureAction(V2PressureAction v2PressureAction)
+    {
+        this.v2PressureAction = requireNonNull(v2PressureAction, "v2PressureAction is null");
         return this;
     }
 }
