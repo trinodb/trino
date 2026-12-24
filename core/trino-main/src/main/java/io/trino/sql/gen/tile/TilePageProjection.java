@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen.tile;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageProjection;
@@ -41,6 +42,7 @@ import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.sql.gen.tile.TileFailures.rerunNeededRows;
 import static io.trino.sql.gen.tile.TileKernel.NullRule.ANY_NULL;
+import static io.trino.sql.gen.tile.TileProgram.MAX_SMALL_PAGES;
 import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
 import static java.util.Objects.requireNonNull;
 
@@ -51,6 +53,10 @@ import static java.util.Objects.requireNonNull;
 /// correct block, because it did not evaluate the failure: a call stops at a null argument, while tiles only skip a later
 /// argument if it reads a column that may not have to be loaded. The second case can repeat for every page. After
 /// [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated projection.
+///
+/// The generated projection also evaluates the pages that [TileProgram#prefersGeneratedCode] selects. For a small page, see
+/// [TileProgram#isSmallPage], it is only used if this instance already has it, or after [TileProgram#MAX_SMALL_PAGES] small
+/// pages in tiles, because a driver starts with small pages, which are not worth generating a class. None of these are replays.
 ///
 /// Scratch space is not kept between calls, as a query can have many projections in every driver.
 @NotThreadSafe
@@ -63,19 +69,40 @@ public final class TilePageProjection
     private final TileProgram program;
     private final InputChannels inputChannels;
     private final Supplier<PageProjection> generatedProjectionSupplier;
+    private final boolean alwaysTryTiles;
 
     @Nullable
     private PageProjection generatedProjection;
     private int successfulReplays;
+    /// The small pages that were evaluated in tiles.
+    private int smallPages;
 
-    /// @param generatedProjectionSupplier creates the projection for replays, which reads the page that contains only the columns
-    ///         of `inputChannels`, as channels `0..n-1`
+    /// @param generatedProjectionSupplier called when a page first needs it, for a projection that reads the page that contains
+    ///         only the columns of `inputChannels`, as channels `0..n-1`
     public TilePageProjection(Expression projection, TileProgram program, InputChannels inputChannels, Supplier<PageProjection> generatedProjectionSupplier)
+    {
+        this(projection, program, inputChannels, generatedProjectionSupplier, false);
+    }
+
+    private TilePageProjection(
+            Expression projection,
+            TileProgram program,
+            InputChannels inputChannels,
+            Supplier<PageProjection> generatedProjectionSupplier,
+            boolean alwaysTryTiles)
     {
         this.projection = requireNonNull(projection, "projection is null");
         this.program = requireNonNull(program, "program is null");
         this.inputChannels = requireNonNull(inputChannels, "inputChannels is null");
         this.generatedProjectionSupplier = requireNonNull(generatedProjectionSupplier, "generatedProjectionSupplier is null");
+        this.alwaysTryTiles = alwaysTryTiles;
+    }
+
+    /// Returns a projection that also tries tiles for the pages that the generated code is likely to evaluate faster.
+    @VisibleForTesting
+    public TilePageProjection withAlwaysTryTiles()
+    {
+        return new TilePageProjection(projection, program, inputChannels, generatedProjectionSupplier, true);
     }
 
     @Override
@@ -97,6 +124,18 @@ public final class TilePageProjection
             return projection.type().createBlockBuilder(null, 0).build();
         }
 
+        if (!alwaysTryTiles) {
+            if (program.prefersGeneratedCode(selectedPositions)) {
+                return generatedProjection().project(session, page, selectedPositions);
+            }
+            if (program.isSmallPage(selectedPositions)) {
+                if (generatedProjection != null || smallPages >= MAX_SMALL_PAGES) {
+                    return generatedProjection().project(session, page, selectedPositions);
+                }
+                smallPages++;
+            }
+        }
+
         if (successfulReplays < MAX_SUCCESSFUL_REPLAYS) {
             Optional<Block> result = evaluate(page, selectedPositions);
             if (result.isPresent()) {
@@ -104,15 +143,21 @@ public final class TilePageProjection
             }
         }
 
-        if (generatedProjection == null) {
-            generatedProjection = generatedProjectionSupplier.get();
-        }
-        Block result = generatedProjection.project(session, page, selectedPositions);
+        Block result = generatedProjection().project(session, page, selectedPositions);
         if (successfulReplays < MAX_SUCCESSFUL_REPLAYS) {
-            // TODO: record replays, and the switch to the generated projection, in PageProcessorMetrics before enabling tiles by default
+            // TODO: record replays, the switch to the generated projection, and the pages that it evaluates because it is likely
+            // to be faster, in PageProcessorMetrics before enabling tiles by default
             successfulReplays++;
         }
         return result;
+    }
+
+    private PageProjection generatedProjection()
+    {
+        if (generatedProjection == null) {
+            generatedProjection = generatedProjectionSupplier.get();
+        }
+        return generatedProjection;
     }
 
     /// Returns empty if a row may have failed.

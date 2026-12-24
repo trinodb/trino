@@ -14,6 +14,7 @@
 package io.trino.sql.gen.tile;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.operator.project.SelectedPositions;
 import jakarta.annotation.Nullable;
 
 import java.util.List;
@@ -30,6 +31,9 @@ import static java.util.Objects.requireNonNull;
 /// the first one is null, or a branch of `CASE` where its condition is true. A guard is that part of the rows, and is named by
 /// a number. A step is skipped in a tile where no row is in its guard. Otherwise it evaluates the whole tile, and its results
 /// are arbitrary outside of the guard.
+///
+/// A program is conditional if its expression contains `CASE`, `COALESCE`, `AND` or `OR`. Tiles are likely to be slower than the
+/// row-wise code for a page with fewer than the minimum number of rows, which is 0 if there are no such pages.
 public record TileProgram(
         int registerCount,
         int guardCount,
@@ -38,7 +42,9 @@ public record TileProgram(
         List<Scratch> scratch,
         List<Step> steps,
         int output,
-        TileStorage outputStorage)
+        TileStorage outputStorage,
+        boolean conditional,
+        int minRows)
 {
     /// The number of rows evaluated at a time, so intermediate results stay in the cache. It is a multiple of the 64 rows
     /// in a validity word, so every tile starts at a new word.
@@ -46,6 +52,13 @@ public record TileProgram(
 
     /// The guard of the steps that every row needs.
     static final int ALL_ROWS = 0;
+
+    /// The number of small pages, see [#isSmallPage], that a projection of a driver evaluates in tiles before it asks for the
+    /// generated code.
+    ///
+    /// Tiles lose about 0.5 microseconds on a small page, so this bounds the loss to about 50 microseconds for each driver and
+    /// projection, which is far below the cost of generating a class. It is a chosen bound, not a measured break-even.
+    static final int MAX_SMALL_PAGES = 100;
 
     public TileProgram
     {
@@ -56,6 +69,22 @@ public record TileProgram(
         requireNonNull(outputStorage, "outputStorage is null");
         checkArgument(!loads.isEmpty(), "loads is empty");
         checkArgument(!steps.isEmpty(), "steps is empty");
+    }
+
+    /// Returns true if the generated code is likely to evaluate these rows enough faster than tiles to be worth generating.
+    ///
+    /// The generated code skips the operands of a conditional program that a row does not need, so tiles save less for it than for
+    /// other programs. Gathering the rows of a list costs more than that.
+    public boolean prefersGeneratedCode(SelectedPositions selectedPositions)
+    {
+        return conditional && selectedPositions.isList();
+    }
+
+    /// Returns true if there are so few rows that the generated code is likely to be faster than tiles, but by less than the cost
+    /// of generating it. Only many small pages are worth that, see [#MAX_SMALL_PAGES].
+    public boolean isSmallPage(SelectedPositions selectedPositions)
+    {
+        return selectedPositions.size() < minRows;
     }
 
     /// Makes the rows of an input channel available in a register, which has offset 0 if a kernel needs that.
