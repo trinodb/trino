@@ -29,6 +29,8 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.execution.buffer.CompressionCodec.LZ4;
+import static io.trino.execution.buffer.CompressionCodec.ZSTD;
 import static java.util.Objects.requireNonNull;
 
 public class PagesSerdeFactory
@@ -44,7 +46,13 @@ public class PagesSerdeFactory
     // created via PagesSerdes.create*
     PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec)
     {
-        this(blockEncodingSerde, compressionCodec, false, SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
+        this(blockEncodingSerde, compressionCodec, false);
+    }
+
+    // created via PagesSerdes.create*
+    PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec, boolean packedBlockEncodings)
+    {
+        this(blockEncodingSerde, compressionCodec, packedBlockEncodings, SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
     }
 
     @VisibleForTesting
@@ -65,18 +73,26 @@ public class PagesSerdeFactory
         this.blockSizeInBytes = blockSizeInBytes;
     }
 
-    /// Creates a serializer, which writes the packed block encodings in place of the default ones when they are enabled.
+    /// Creates a serializer. With packed block encodings, compression moves into the encodings for `NONE` and `LZ4`:
+    /// they compress only the values a sample shows to be compressible. `LZ4` also compresses the page, block by block,
+    /// but only the blocks that hold enough of what the encodings leave to it, such as the values of default encodings
+    /// and values too short to sample. Pages keep the LZ4 block frame, so nodes with packed block encodings off read
+    /// them. `ZSTD` still compresses the page, over values the encodings only pack.
     public PageSerializer createSerializer(Optional<SecretKey> encryptionKey)
     {
-        BlockEncodingSerde writeBlockEncodingSerde = blockEncodingSerde;
-        if (packedBlockEncodings) {
-            writeBlockEncodingSerde = ((InternalBlockEncodingSerde) blockEncodingSerde).createPackedWriteSerde();
+        if (!packedBlockEncodings) {
+            return new CompressingEncryptingPageSerializer(
+                    blockEncodingSerde,
+                    createCompressor(compressionCodec),
+                    encryptionKey,
+                    blockSizeInBytes);
         }
-        return new CompressingEncryptingPageSerializer(
-                writeBlockEncodingSerde,
-                createCompressor(compressionCodec),
-                encryptionKey,
-                blockSizeInBytes);
+        InternalBlockEncodingSerde internalBlockEncodingSerde = (InternalBlockEncodingSerde) blockEncodingSerde;
+        return switch (compressionCodec) {
+            case NONE -> new CompressingEncryptingPageSerializer(internalBlockEncodingSerde.createPackedWriteSerde(true), Optional.empty(), encryptionKey, blockSizeInBytes);
+            case LZ4 -> new CompressingEncryptingPageSerializer(internalBlockEncodingSerde.createPackedWriteSerde(true), createCompressor(LZ4), encryptionKey, blockSizeInBytes);
+            case ZSTD -> new CompressingEncryptingPageSerializer(internalBlockEncodingSerde.createPackedWriteSerde(false), createCompressor(ZSTD), encryptionKey, blockSizeInBytes);
+        };
     }
 
     public PageDeserializer createDeserializer(Optional<SecretKey> encryptionKey)

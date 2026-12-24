@@ -96,8 +96,13 @@ public class CompressingEncryptingPageSerializer
     public Slice serialize(Page page)
     {
         output.startPage(page.getPositionCount(), estimateSerializedSizeInBytes(page));
+        packedBlockEncodingSerde.ifPresent(PackedBlockEncodingSerde::resetSavedBytes);
         writeRawPage(page, output, blockEncodingSerde);
-        SerializedPage serializedPage = output.closePage();
+        long savedBytes = 0;
+        if (packedBlockEncodingSerde.isPresent()) {
+            savedBytes = packedBlockEncodingSerde.get().savedBytes();
+        }
+        SerializedPage serializedPage = output.closePage(savedBytes);
         inputBytes += serializedPage.uncompressedSize();
         outputBytes += serializedPage.compressedSize();
         return serializedPage.slice();
@@ -115,12 +120,19 @@ public class CompressingEncryptingPageSerializer
         Metrics finalMetrics = getMetrics();
         inputBytes = 0;
         outputBytes = 0;
+        packedBlockEncodingSerde.ifPresent(PackedBlockEncodingSerde::resetPackedBlockCount);
         return finalMetrics;
     }
 
     @Override
     public Metrics getMetrics()
     {
+        if (packedBlockEncodingSerde.isPresent()) {
+            return new Metrics(ImmutableMap.of(
+                    "exchangeSerializerInputBytes", new LongCount(inputBytes),
+                    "exchangeSerializerOutputBytes", new LongCount(outputBytes),
+                    "exchangeSerializerPackedBlocks", new LongCount(packedBlockEncodingSerde.get().packedBlockCount())));
+        }
         return new Metrics(ImmutableMap.of(
                 "exchangeSerializerInputBytes", new LongCount(inputBytes),
                 "exchangeSerializerOutputBytes", new LongCount(outputBytes)));
@@ -128,6 +140,7 @@ public class CompressingEncryptingPageSerializer
 
     private static class SerializedPageOutput
             extends SliceOutput
+            implements PackedValueWriter.HandledBytesOutput
     {
         private static final int INSTANCE_SIZE = instanceSize(SerializedPageOutput.class);
         private static final int ENCRYPTION_KEY_RETAINED_SIZE = toIntExact(instanceSize(SecretKeySpec.class) + sizeOfByteArray(256 / 8));
@@ -152,6 +165,10 @@ public class CompressingEncryptingPageSerializer
         private int chunkIndex;
         // the nonce is the random prefix followed by this counter, which advances with every encrypted chunk
         private long nonceCounter;
+        // bytes of the compression block buffer that packed block encodings handled, in closed ranges, and the start
+        // of the open range, or -1; only meaningful, and only read, when the page has a compressor
+        private int handledBytes;
+        private int handledStart = -1;
 
         private SerializedPageOutput(
                 Optional<Compressor> compressor,
@@ -200,6 +217,8 @@ public class CompressingEncryptingPageSerializer
             this.positionCount = positionCount;
             uncompressedSize = 0;
             chunkIndex = 0;
+            handledBytes = 0;
+            handledStart = -1;
 
             int initialSizeInBytes = (int) min(estimatedSizeInBytes, MAX_INITIAL_BUFFER_SIZE);
             WriteBuffer pageBuffer = buffers[buffers.length - 1];
@@ -213,6 +232,19 @@ public class CompressingEncryptingPageSerializer
             if (hasBlockBuffer) {
                 buffers[0].growTo(min(blockSizeInBytes, initialSizeInBytes), blockSizeInBytes);
             }
+        }
+
+        @Override
+        public void beginHandledBytes()
+        {
+            handledStart = buffers[0].getPosition();
+        }
+
+        @Override
+        public void endHandledBytes()
+        {
+            handledBytes += buffers[0].getPosition() - handledStart;
+            handledStart = -1;
         }
 
         @Override
@@ -382,17 +414,21 @@ public class CompressingEncryptingPageSerializer
             uncompressedSize += length * Double.BYTES;
         }
 
-        public SerializedPage closePage()
+        /// Finishes the page, which reports its uncompressed size with the `savedBytes` that packed block encodings did
+        /// not write, so consumers that size work by it, such as fault tolerant execution, see the size of the values at
+        /// native width as with the default encodings. The reader only needs it to be at least the bytes written.
+        public SerializedPage closePage(long savedBytes)
         {
+            int reportedUncompressedSize = toIntExact(min(uncompressedSize + savedBytes, Integer.MAX_VALUE));
             compress();
-            // the last block is the last chunk
-            encrypt(true);
+            // the last block is the last chunk, which authenticates the size the page reports
+            encrypt(true, reportedUncompressedSize);
 
             WriteBuffer pageBuffer = buffers[buffers.length - 1];
             int serializedPageSize = pageBuffer.getPosition();
             int compressedSize = serializedPageSize - SERIALIZED_PAGE_HEADER_SIZE;
             Slice slice = pageBuffer.getSlice();
-            slice.setInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET, uncompressedSize);
+            slice.setInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET, reportedUncompressedSize);
             slice.setInt(SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET, compressedSize);
 
             // keep the buffer for the next page and copy the page out, so the page holds no unused buffer space;
@@ -408,7 +444,7 @@ public class CompressingEncryptingPageSerializer
             if (!keepBuffer) {
                 buffers[buffers.length - 1] = new WriteBuffer();
             }
-            return new SerializedPage(uncompressedSize, compressedSize, page);
+            return new SerializedPage(reportedUncompressedSize, compressedSize, page);
         }
 
         private void ensureCapacityFor(int bytes)
@@ -428,7 +464,7 @@ public class CompressingEncryptingPageSerializer
             }
             // flush the full block into the page output buffer
             compress();
-            encrypt(false);
+            encrypt(false, 0);
         }
 
         private void compress()
@@ -451,15 +487,28 @@ public class CompressingEncryptingPageSerializer
             }
 
             int uncompressedSize = sourceBuffer.getPosition();
-            int compressedSize = compressor.compress(
-                    sourceBuffer.getSlice().byteArray(),
-                    sourceBuffer.getSlice().byteArrayOffset(),
-                    uncompressedSize,
-                    sinkBuffer.getSlice().byteArray(),
-                    sinkBuffer.getSlice().byteArrayOffset() + sinkBuffer.getPosition() + Integer.BYTES,
-                    maxCompressedLength);
+            int blockHandledBytes = handledBytes;
+            handledBytes = 0;
+            if (handledStart >= 0) {
+                // the open range continues in the next block
+                blockHandledBytes += uncompressedSize - handledStart;
+                handledStart = 0;
+            }
 
-            boolean compressed = uncompressedSize * MINIMUM_COMPRESSION_RATIO > compressedSize;
+            // packed block encodings already compressed the bytes they handled, or chose not to; a block with too few
+            // other bytes to reach the ratio even if they compressed away is stored without trying
+            boolean compressed = false;
+            int compressedSize = 0;
+            if (uncompressedSize - blockHandledBytes >= uncompressedSize * (1 - MINIMUM_COMPRESSION_RATIO)) {
+                compressedSize = compressor.compress(
+                        sourceBuffer.getSlice().byteArray(),
+                        sourceBuffer.getSlice().byteArrayOffset(),
+                        uncompressedSize,
+                        sinkBuffer.getSlice().byteArray(),
+                        sinkBuffer.getSlice().byteArrayOffset() + sinkBuffer.getPosition() + Integer.BYTES,
+                        maxCompressedLength);
+                compressed = uncompressedSize * MINIMUM_COMPRESSION_RATIO > compressedSize;
+            }
             int blockSize;
             if (!compressed) {
                 sourceBuffer.getSlice().getBytes(0, sinkBuffer.getSlice(), sinkBuffer.getPosition() + Integer.BYTES, uncompressedSize);
@@ -483,7 +532,7 @@ public class CompressingEncryptingPageSerializer
             return size;
         }
 
-        private void encrypt(boolean lastChunk)
+        private void encrypt(boolean lastChunk, int pageUncompressedSize)
         {
             if (encryptionKey.isEmpty()) {
                 return;
@@ -504,7 +553,7 @@ public class CompressingEncryptingPageSerializer
                     sinkBuffer.getSlice().byteArrayOffset() + noncePosition,
                     SERIALIZED_PAGE_CIPHER_NONCE_SIZE);
             Cipher cipher = initCipher(encryptionKey.get(), parameterSpec);
-            updateEncryptedChunkAssociatedData(cipher, associatedData, positionCount, chunkIndex, lastChunk, uncompressedSize);
+            updateEncryptedChunkAssociatedData(cipher, associatedData, positionCount, chunkIndex, lastChunk, pageUncompressedSize);
             chunkIndex++;
 
             int encryptedSize;

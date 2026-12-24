@@ -80,10 +80,10 @@ public final class InternalBlockEncodingSerde
     }
 
     /// Returns a serde for one exchange page serializer that writes the packed block encodings in place of the default
-    /// ones.
-    public PackedBlockEncodingSerde createPackedWriteSerde()
+    /// ones. With `compress`, the encodings compress the values that a sample shows to be compressible.
+    public PackedBlockEncodingSerde createPackedWriteSerde(boolean compress)
     {
-        return new PackedBlockEncodingSerde(this, blockToPackedEncoding);
+        return new PackedBlockEncodingSerde(this, blockToPackedEncoding, compress);
     }
 
     @Override
