@@ -389,6 +389,29 @@ public class TestWindow
     }
 
     @Test
+    public void testDoubleSumAndAverageInSlidingFrame()
+    {
+        // Two rows leave the frame of the last row. Without the first of them the sum is out of range,
+        // although it is in range for every frame.
+        assertThat(assertions.query(
+                """
+                SELECT a, sum(b) OVER w, avg(b) OVER w
+                FROM (VALUES (0, -1e308), (1, 1e308), (2, 1e308), (3, 0e0), (4, 0e0), (6, 0e0)) AS t(a, b)
+                WINDOW w AS (ORDER BY a RANGE BETWEEN 4 PRECEDING AND CURRENT ROW)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (0, -1e308, -1e308),
+                            (1, 0e0, 0e0),
+                            (2, 1e308, 1e308 / 3),
+                            (3, 1e308, 1e308 / 4),
+                            (4, 1e308, 1e308 / 5),
+                            (6, 1e308, 1e308 / 4)
+                        """);
+    }
+
+    @Test
     public void testBigintSumInSlidingFrame()
     {
         // Frames at least three rows wide are advanced by removing values from the accumulator,
