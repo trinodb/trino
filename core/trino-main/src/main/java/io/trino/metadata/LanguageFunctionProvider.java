@@ -20,6 +20,7 @@ import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.sql.routine.ir.IrRoutine;
 import io.trino.type.CharVarcharCoercion;
 
+import java.lang.invoke.MethodHandle;
 import java.util.Map;
 import java.util.Optional;
 
@@ -53,6 +54,20 @@ public interface LanguageFunctionProvider
     void registerTask(TaskId taskId, Map<FunctionId, LanguageFunctionData> languageFunctions);
 
     void unregisterTask(TaskId taskId);
+
+    /**
+     * Returns an instance of a function for an interpreted call. Creating an instance can be expensive, for example
+     * starting a language runtime, so a provider can keep instances of a query for reuse by its later calls.
+     * Pass the instance to {@link #returnInstance} after the call succeeds. After a failed call the instance
+     * must be dropped, because its state is unknown.
+     */
+    default Object borrowInstance(String queryId, FunctionId functionId, MethodHandle instanceFactory)
+            throws Throwable
+    {
+        return instanceFactory.invoke();
+    }
+
+    default void returnInstance(String queryId, FunctionId functionId, Object instance) {}
 
     record LanguageFunctionData(Optional<IrRoutine> irRoutine, Optional<LanguageFunctionDefinition> definition, CharVarcharCoercion charVarcharCoercion)
     {
