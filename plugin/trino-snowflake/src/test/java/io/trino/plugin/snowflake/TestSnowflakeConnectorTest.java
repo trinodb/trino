@@ -15,6 +15,12 @@ package io.trino.plugin.snowflake;
 
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.SqlExecutor;
+import io.trino.testing.sql.TestTable;
+import org.junit.jupiter.api.Test;
+
+import static io.trino.plugin.snowflake.TestingSnowflakeServer.TEST_SCHEMA;
+import static io.trino.testing.TestingNames.randomNameSuffix;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestSnowflakeConnectorTest
         extends BaseSnowflakeConnectorTest
@@ -32,5 +38,41 @@ public class TestSnowflakeConnectorTest
     protected SqlExecutor onRemoteDatabase()
     {
         return TestingSnowflakeServer::execute;
+    }
+
+    @Test
+    void testRowCountStatistics()
+    {
+        // the second table shares the prefix of the first one, and both names contain a LIKE wildcard
+        String prefix = "test_row_count_" + randomNameSuffix();
+        try (TestTable nation = new TestTable(getQueryRunner()::execute, prefix, "AS SELECT * FROM tpch.tiny.nation");
+                TestTable region = new TestTable(getQueryRunner()::execute, nation.getName() + "_longer", "AS SELECT * FROM tpch.tiny.region")) {
+            assertThat(computeActual("SHOW STATS FOR " + nation.getName()).getMaterializedRows())
+                    .filteredOn(row -> row.getField(0) == null)
+                    .extracting(row -> row.getField(4))
+                    .containsExactly(25.0);
+            assertThat(computeActual("SHOW STATS FOR " + region.getName()).getMaterializedRows())
+                    .filteredOn(row -> row.getField(0) == null)
+                    .extracting(row -> row.getField(4))
+                    .containsExactly(5.0);
+            // the row count of the table is not the row count of a relation built from it
+            assertThat(query("SELECT count(*) FROM " + nation.getName() + " WHERE regionkey = 1")).matches("VALUES BIGINT '5'");
+        }
+    }
+
+    @Test
+    void testRowCountStatisticsOfView()
+    {
+        String viewName = "test_row_count_view_" + randomNameSuffix();
+        onRemoteDatabase().execute("CREATE VIEW " + TEST_SCHEMA + "." + viewName + " AS SELECT * FROM " + TEST_SCHEMA + ".nation");
+        try {
+            assertThat(computeActual("SHOW STATS FOR " + viewName).getMaterializedRows())
+                    .filteredOn(row -> row.getField(0) == null)
+                    .extracting(row -> row.getField(4))
+                    .containsOnlyNulls();
+        }
+        finally {
+            onRemoteDatabase().execute("DROP VIEW " + TEST_SCHEMA + "." + viewName);
+        }
     }
 }
