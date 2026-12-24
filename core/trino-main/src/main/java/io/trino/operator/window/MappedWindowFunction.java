@@ -22,7 +22,7 @@ import java.util.List;
 import static java.util.Objects.requireNonNull;
 
 public final class MappedWindowFunction
-        implements WindowFunction
+        implements SharedFrameWindowFunction
 {
     private final WindowFunction function;
     private final MappedWindowIndex mappedWindowIndex;
@@ -44,5 +44,17 @@ public final class MappedWindowFunction
     public void processRow(BlockBuilder output, int peerGroupStart, int peerGroupEnd, int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
     {
         function.processRow(output, peerGroupStart, peerGroupEnd, frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+    }
+
+    @Override
+    public void processRows(BlockBuilder output, int rowCount, int peerGroupStart, int peerGroupEnd, int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
+    {
+        if (function instanceof SharedFrameWindowFunction sharedFrameFunction) {
+            sharedFrameFunction.processRows(output, rowCount, peerGroupStart, peerGroupEnd, frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+            return;
+        }
+        for (int i = 0; i < rowCount; i++) {
+            function.processRow(output, peerGroupStart, peerGroupEnd, frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+        }
     }
 }

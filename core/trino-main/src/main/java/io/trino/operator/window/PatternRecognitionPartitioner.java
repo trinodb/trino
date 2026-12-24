@@ -24,7 +24,6 @@ import io.trino.operator.window.pattern.LabelEvaluator.Evaluation;
 import io.trino.operator.window.pattern.LogicalIndexNavigation;
 import io.trino.operator.window.pattern.MatchAggregation;
 import io.trino.operator.window.pattern.MeasureComputation;
-import io.trino.spi.function.WindowFunction;
 import io.trino.sql.planner.plan.RowsPerMatch;
 import io.trino.sql.planner.plan.SkipToPosition;
 
@@ -96,7 +95,7 @@ public class PatternRecognitionPartitioner
             int partitionStart,
             int partitionEnd,
             int[] outputChannels,
-            List<WindowFunction> windowFunctions,
+            List<MappedWindowFunction> windowFunctions,
             List<FrameInfo> frames,
             PagesHashStrategy peerGroupHashStrategy,
             Map<FrameBoundKey, PagesIndexComparator> frameBoundComparators,

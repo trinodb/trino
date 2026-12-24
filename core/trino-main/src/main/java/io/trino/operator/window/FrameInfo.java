@@ -21,6 +21,11 @@ import java.util.Objects;
 import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
+import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static java.util.Objects.requireNonNull;
 
 public class FrameInfo
@@ -35,6 +40,7 @@ public class FrameInfo
     private final int sortKeyChannel;
     private final Optional<Ordering> ordering;
     private final FrameExclusion exclusion;
+    private final boolean sharedByPeerGroup;
 
     public FrameInfo(
             WindowFrameType type,
@@ -58,6 +64,12 @@ public class FrameInfo
         this.sortKeyChannel = sortKeyChannel.orElse(-1);
         this.ordering = requireNonNull(ordering, "ordering is null");
         this.exclusion = requireNonNull(exclusion, "exclusion is null");
+
+        boolean wholePartition = startType == UNBOUNDED_PRECEDING && endType == UNBOUNDED_FOLLOWING;
+        boolean boundedByPeerGroup = type != ROWS &&
+                (startType == UNBOUNDED_PRECEDING || startType == CURRENT_ROW) &&
+                (endType == UNBOUNDED_FOLLOWING || endType == CURRENT_ROW);
+        sharedByPeerGroup = exclusion == NO_OTHERS && (wholePartition || boundedByPeerGroup);
     }
 
     public WindowFrameType getType()
@@ -108,6 +120,14 @@ public class FrameInfo
     public FrameExclusion getExclusion()
     {
         return exclusion;
+    }
+
+    /**
+     * Returns true if the frame has no exclusion, and all rows of a peer group have the same frame.
+     */
+    public boolean isSharedByPeerGroup()
+    {
+        return sharedByPeerGroup;
     }
 
     @Override

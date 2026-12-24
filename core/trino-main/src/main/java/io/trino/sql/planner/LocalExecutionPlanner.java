@@ -1358,7 +1358,8 @@ public class LocalExecutionPlanner
                     boolean hasRemoveInput = aggregationImplementation.getWindowAccumulator().isPresent();
                     return new AggregateWindowFunction(
                             () -> accumulatorSupplier.apply(lambdaProviders),
-                            hasRemoveInput);
+                            hasRemoveInput,
+                            resolvedFunction.signature().getReturnType());
                 }
 
                 @Override
