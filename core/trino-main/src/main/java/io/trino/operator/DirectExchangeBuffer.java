@@ -51,6 +51,11 @@ public interface DirectExchangeBuffer
 
     boolean isFailed();
 
+    /**
+     * Throw the stored poll failure without consuming a page or registering a waiter.
+     */
+    void throwIfFailed();
+
     long getRemainingCapacityInBytes();
 
     long getRetainedSizeInBytes();

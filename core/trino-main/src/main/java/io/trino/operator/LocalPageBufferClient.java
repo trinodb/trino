@@ -135,6 +135,12 @@ final class LocalPageBufferClient
         return averageRequestSizeInBytes;
     }
 
+    @Override
+    public synchronized boolean isCompleted()
+    {
+        return completed;
+    }
+
     @VisibleForTesting
     int getCompletedFetches()
     {

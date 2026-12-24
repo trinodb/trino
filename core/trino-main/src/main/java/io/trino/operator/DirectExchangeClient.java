@@ -57,6 +57,15 @@ import static java.util.Objects.requireNonNull;
 public class DirectExchangeClient
         implements Closeable
 {
+    public interface FetchGate
+    {
+        /// Lock-free check; called under the exchange client's monitor.
+        boolean isOpen();
+
+        /// Completes when fetches may resume. Never fails.
+        ListenableFuture<Void> whenOpen();
+    }
+
     private static final Logger log = Logger.get(DirectExchangeClient.class);
 
     private final String selfAddress;
@@ -91,6 +100,11 @@ public class DirectExchangeClient
     @GuardedBy("this")
     private boolean closed;
     @GuardedBy("this")
+    @Nullable
+    private FetchGate fetchGate;
+    @GuardedBy("this")
+    private boolean gateListenerRegistered;
+    @GuardedBy("this")
     private final TDigest requestDuration = new TDigest();
 
     @GuardedBy("memoryContextLock")
@@ -103,7 +117,7 @@ public class DirectExchangeClient
     // DirectExchangeClientStatus.mergeWith assumes all clients have the same bufferCapacity.
     // Please change that method accordingly when this assumption becomes not true.
     @VisibleForTesting
-    DirectExchangeClient(
+    public DirectExchangeClient(
             String selfAddress,
             DataIntegrityVerification dataIntegrityVerification,
             DirectExchangeBuffer buffer,
@@ -317,6 +331,11 @@ public class DirectExchangeClient
         return buffer.isFinished() && completedClients.size() == allClients.size();
     }
 
+    public void throwIfFailed()
+    {
+        buffer.throwIfFailed();
+    }
+
     @Override
     public synchronized void close()
     {
@@ -347,6 +366,15 @@ public class DirectExchangeClient
         }
     }
 
+    public void setFetchGate(@Nullable FetchGate fetchGate)
+    {
+        synchronized (this) {
+            this.fetchGate = fetchGate;
+            gateListenerRegistered = false;
+        }
+        scheduleRequestIfNecessary();
+    }
+
     @VisibleForTesting
     synchronized int scheduleRequestIfNecessary()
     {
@@ -356,6 +384,13 @@ public class DirectExchangeClient
 
         if ((buffer.isFinished() || buffer.isFailed()) && completedClients.size() == allClients.size()) {
             return 0;
+        }
+
+        if (fetchGate != null && !fetchGate.isOpen()) {
+            if (closed) {
+                return 0;
+            }
+            return scheduleCompletedClientsAndArmGateLocked();
         }
 
         long neededBytes = buffer.getRemainingCapacityInBytes();
@@ -387,6 +422,46 @@ public class DirectExchangeClient
         }
 
         return clientCount;
+    }
+
+    @GuardedBy("this")
+    private int scheduleCompletedClientsAndArmGateLocked()
+    {
+        int clientCount = 0;
+        boolean hasGatedClients = false;
+        Iterator<PageBufferClient> clientIterator = queuedClients.iterator();
+        while (clientIterator.hasNext()) {
+            PageBufferClient client = clientIterator.next();
+            // Completed clients only send DELETE to release upstream buffers and fetch no data.
+            if (client.isCompleted()) {
+                // Move the client to running before scheduling so callbacks see it as running
+                clientIterator.remove();
+                runningClients.add(client);
+                client.scheduleRequest();
+                clientCount++;
+            }
+            else {
+                hasGatedClients = true;
+            }
+        }
+        if (hasGatedClients && !gateListenerRegistered) {
+            gateListenerRegistered = true;
+            FetchGate gate = fetchGate;
+            gate.whenOpen().addListener(() -> onFetchGateOpen(gate), pageBufferClientCallbackExecutor);
+        }
+        return clientCount;
+    }
+
+    private synchronized void onFetchGateOpen(FetchGate gate)
+    {
+        if (fetchGate != gate) {
+            return;
+        }
+        gateListenerRegistered = false;
+        if (closed) {
+            return;
+        }
+        scheduleRequestIfNecessary();
     }
 
     /**

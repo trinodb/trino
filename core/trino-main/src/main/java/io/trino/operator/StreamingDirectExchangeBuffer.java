@@ -250,7 +250,8 @@ public class StreamingDirectExchangeBuffer
         checkState(blocked.isEmpty(), "blocked callbacks is not empty");
     }
 
-    private synchronized void throwIfFailed()
+    @Override
+    public synchronized void throwIfFailed()
     {
         if (failure != null) {
             throwIfUnchecked(failure);
