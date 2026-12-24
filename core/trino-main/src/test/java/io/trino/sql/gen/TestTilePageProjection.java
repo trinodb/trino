@@ -91,6 +91,7 @@ import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
@@ -99,7 +100,10 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKeyForOffset;
 import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion;
@@ -357,18 +361,38 @@ final class TestTilePageProjection
     @Test
     void testComparisons()
     {
-        assertComparisons(INTEGER, Integer.MIN_VALUE, Integer.MAX_VALUE);
-        assertComparisons(DATE, Integer.MIN_VALUE, Integer.MAX_VALUE);
-        assertComparisons(BIGINT, Long.MIN_VALUE, Long.MAX_VALUE);
-        assertComparisons(createDecimalType(18, 2), 1 - longTenToNth(18), longTenToNth(18) - 1);
+        assertComparisons(INTEGER, integers(Integer.MIN_VALUE, Integer.MAX_VALUE));
+        assertComparisons(DATE, integers(Integer.MIN_VALUE, Integer.MAX_VALUE));
+        assertComparisons(BIGINT, integers(Long.MIN_VALUE, Long.MAX_VALUE));
+        assertComparisons(createDecimalType(18, 2), integers(1 - longTenToNth(18), longTenToNth(18) - 1));
+
+        // The bits of these types do not compare like their values
+        double[] doubles = {Double.NaN, 0.0, -0.0, -1.5, -2.5, 1.5, Double.NEGATIVE_INFINITY};
+        assertComparisons(DOUBLE, Arrays.stream(doubles).mapToLong(Double::doubleToRawLongBits).toArray());
+        assertComparisons(REAL, Arrays.stream(doubles).mapToLong(value -> floatToRawIntBits((float) value)).toArray());
+        // The same instants in two zones, before and after the epoch
+        assertComparisons(createTimestampWithTimeZoneType(3), new long[] {
+                packDateTimeWithZone(-1, UTC_KEY),
+                packDateTimeWithZone(-1, getTimeZoneKeyForOffset(60)),
+                packDateTimeWithZone(0, getTimeZoneKeyForOffset(-60)),
+                packDateTimeWithZone(0, UTC_KEY),
+                packDateTimeWithZone(1, UTC_KEY),
+                packDateTimeWithZone(1, getTimeZoneKeyForOffset(60)),
+                packDateTimeWithZone(1000, UTC_KEY),
+        });
     }
 
-    private static void assertComparisons(Type type, long min, long max)
+    /// Values whose differences often overflow.
+    private static long[] integers(long min, long max)
+    {
+        return new long[] {min, min + 1, -1, 0, 1, max - 1, max};
+    }
+
+    /// Compares every pair of the seven values.
+    private static void assertComparisons(Type type, long[] values)
     {
         Reference left = new Reference(type, "left");
         Reference right = new Reference(type, "right");
-        // Every pair of these values, whose difference often overflows
-        long[] values = {min, min + 1, -1, 0, 1, max - 1, max};
         Input leftInput = input(left, position -> position % 11 == 5, position -> values[position % 7]);
         Input rightInput = input(right, position -> position % 13 == 7, position -> values[position / 7 % 7]);
         for (OperatorType operator : ImmutableList.of(EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL)) {
@@ -427,6 +451,8 @@ final class TestTilePageProjection
             TILES.assertEquivalent(not(new Coalesce(P, Q)), p, q);
             TILES.assertEquivalent(not(caseWhen(P, new Constant(BOOLEAN, true), Q)), p, q);
             TILES.assertEquivalent(caseWhen(new Coalesce(Q, new Constant(BOOLEAN, true)), integer(10), integer(4)), q);
+            // Functions with boolean arguments
+            TILES.assertEquivalent(caseWhen(TILES.operator(EQUAL, P, Q), TILES.cast(Q, INTEGER), integer(4)), p, q);
         }
 
         // An exchange leaves arbitrary values under nulls, and a condition must not take them for true
@@ -1497,7 +1523,6 @@ final class TestTilePageProjection
         Input a = input(A, NO_NULLS, position -> position);
         Input b = input(B, NO_NULLS, position -> position);
         TEST_FUNCTION_TILES.assertGenerated(TILES.operator(ADD, A, TEST_FUNCTION_TILES.function("nullable_result", B)), a, b);
-        TILES.assertGenerated(TILES.operator(EQUAL, P, Q), booleanInput(P, position -> position % 3), booleanInput(Q, position -> position % 2));
         GENERATED.assertGenerated(TILES.operator(ADD, A, B), a, b);
 
         // Unlike a sum, the result of another function can have a smaller scale than its arguments

@@ -53,6 +53,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.BytecodeExpressions.inlineIf;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.Parameter.arg;
@@ -63,9 +64,11 @@ import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.function.OperatorType.EQUAL;
+import static io.trino.spi.function.OperatorType.LESS_THAN;
+import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
@@ -90,6 +93,10 @@ import static java.util.Objects.requireNonNull;
 public final class FunctionKernelCompiler
 {
     private static final Set<Type> INTEGER_TYPES = ImmutableSet.of(TINYINT, SMALLINT, INTEGER, BIGINT);
+    private static final Set<CatalogSchemaFunctionName> COMPARISONS = ImmutableSet.of(
+            builtinFunctionName(EQUAL),
+            builtinFunctionName(LESS_THAN),
+            builtinFunctionName(LESS_THAN_OR_EQUAL));
 
     private final FunctionManager functionManager;
     @Nullable
@@ -127,7 +134,7 @@ public final class FunctionKernelCompiler
     boolean isSupported(ResolvedFunction function, List<Expression> arguments)
     {
         FunctionNullability nullability = function.functionNullability();
-        if (!function.deterministic() || nullability.isReturnNullable() || nullability.getArgumentNullable().contains(true)) {
+        if (!function.deterministic() || (nullability.isReturnNullable() && !isComparison(function)) || nullability.getArgumentNullable().contains(true)) {
             return false;
         }
 
@@ -176,6 +183,12 @@ public final class FunctionKernelCompiler
                 arguments.getLast() instanceof Constant;
     }
 
+    /// Comparisons are declared to return null, but only do so for null arguments, and for structural types, which are not operands.
+    private static boolean isComparison(ResolvedFunction function)
+    {
+        return COMPARISONS.contains(function.name());
+    }
+
     /// Decimals are left to kernels of their own.
     private static boolean isDecimal(Type type)
     {
@@ -184,7 +197,7 @@ public final class FunctionKernelCompiler
 
     private static boolean isOperandType(Type type)
     {
-        return !isDecimal(type) && !type.equals(BOOLEAN) && storageOf(type).isPresent();
+        return !isDecimal(type) && storageOf(type).isPresent();
     }
 
     /// Creates the kernel for a supported function. The first operand is on the left, and the second one is on the right.
@@ -361,9 +374,9 @@ public final class FunctionKernelCompiler
         return switch (storage) {
             case BYTE -> byte[].class;
             case SHORT -> short[].class;
-            case INT -> int[].class;
+            case INT, BOOLEAN -> int[].class;
             case LONG -> long[].class;
-            case INT128, BOOLEAN -> throw new UnsupportedOperationException();
+            case INT128 -> throw new UnsupportedOperationException();
         };
     }
 
@@ -372,7 +385,8 @@ public final class FunctionKernelCompiler
         return switch (storage) {
             case BYTE, SHORT, INT -> element.cast(long.class);
             case LONG -> type == double.class ? invokeStatic(Double.class, "longBitsToDouble", double.class, element) : element;
-            case INT128, BOOLEAN -> throw new UnsupportedOperationException();
+            case INT128 -> throw new UnsupportedOperationException();
+            case BOOLEAN -> element.notEqual(constantInt(0));
         };
     }
 
@@ -385,7 +399,8 @@ public final class FunctionKernelCompiler
             case INT -> invokeStatic(Math.class, "toIntExact", int.class, value);
             // Every NaN has the same bits in a block
             case LONG -> type == double.class ? invokeStatic(Double.class, "doubleToLongBits", long.class, value) : value;
-            case INT128, BOOLEAN -> throw new UnsupportedOperationException();
+            case INT128 -> throw new UnsupportedOperationException();
+            case BOOLEAN -> inlineIf(value, constantInt(-1), constantInt(0));
         };
     }
 
