@@ -19,5 +19,10 @@ public interface WindowPartition
 {
     boolean hasNext();
 
-    void processNextRow(PageBuilder pageBuilder);
+    /**
+     * Processes at least one and at most {@code maxRows} rows, and stops after the row that fills the page
+     * with variable width input values. A partition that cannot limit its output like this processes a
+     * single row.
+     */
+    void processNextRows(PageBuilder pageBuilder, int maxRows);
 }
