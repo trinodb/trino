@@ -41,6 +41,7 @@ import io.trino.sql.planner.plan.SkipToPosition;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.sql.planner.plan.RowsPerMatch.WINDOW;
 import static java.lang.Math.max;
@@ -158,9 +159,10 @@ public final class PatternRecognitionPartition
     }
 
     @Override
-    public void processNextRow(PageBuilder pageBuilder)
+    public void processNextRows(PageBuilder pageBuilder, int maxRows)
     {
         checkState(hasNext(), "No more rows in partition");
+        checkArgument(maxRows > 0, "maxRows must be positive");
 
         // check for new peer group
         if (currentPosition == peerGroupEnd) {
