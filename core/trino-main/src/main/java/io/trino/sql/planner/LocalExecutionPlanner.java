@@ -181,7 +181,6 @@ import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
-import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionKind;
 import io.trino.spi.function.Signature;
@@ -209,11 +208,7 @@ import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.columnar.DynamicPageFilter;
-import io.trino.sql.ir.Call;
-import io.trino.sql.ir.ComparisonOperator;
-import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
@@ -285,6 +280,7 @@ import io.trino.sql.planner.rowpattern.ScalarValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import io.trino.type.BlockTypeOperators;
 import io.trino.type.BlockTypeOperators.ValueBlockPositionComparison;
+import io.trino.util.SpatialJoinUtils.SpatialRelationship;
 
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
@@ -347,7 +343,6 @@ import static io.trino.SystemSessionProperties.isVectorizedExpressionsEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
-import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.HashArraySizeSupplier.incrementalLoadFactorHashArraySizeSupplier;
 import static io.trino.operator.OperatorFactories.join;
 import static io.trino.operator.OperatorFactories.spillingJoin;
@@ -378,12 +373,8 @@ import static io.trino.spiller.PartitioningSpillerFactory.unsupportedPartitionin
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.compileLambdaProvider;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
-import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
-import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.ExpressionExtractor.extractExpressions;
-import static io.trino.sql.planner.ExpressionNodeInliner.replaceExpression;
 import static io.trino.sql.planner.SortExpressionExtractor.extractSortExpression;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
@@ -407,12 +398,7 @@ import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.MoreLists.mappedCopy;
 import static io.trino.util.MoreMath.previousPowerOfTwo;
-import static io.trino.util.SpatialJoinUtils.ST_CONTAINS;
-import static io.trino.util.SpatialJoinUtils.ST_DISTANCE;
-import static io.trino.util.SpatialJoinUtils.ST_INTERSECTS;
-import static io.trino.util.SpatialJoinUtils.ST_WITHIN;
-import static io.trino.util.SpatialJoinUtils.extractSupportedSpatialComparisons;
-import static io.trino.util.SpatialJoinUtils.extractSupportedSpatialFunctions;
+import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
 import static java.lang.Math.ceil;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -2618,138 +2604,19 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitSpatialJoin(SpatialJoinNode node, LocalExecutionPlanContext context)
         {
-            Expression filterExpression = node.getFilter();
-            List<Call> spatialFunctions = extractSupportedSpatialFunctions(filterExpression);
-            for (Call spatialFunction : spatialFunctions) {
-                Optional<PhysicalOperation> operation = tryCreateSpatialJoin(context, node, removeExpressionFromFilter(filterExpression, spatialFunction), spatialFunction, Optional.empty(), Optional.empty());
-                if (operation.isPresent()) {
-                    return operation.get();
-                }
-            }
-
-            List<Call> spatialComparisons = extractSupportedSpatialComparisons(filterExpression);
-            for (Call spatialComparison : spatialComparisons) {
-                Comparison comparison = matchComparison(spatialComparison);
-                // ExtractSpatialJoins canonicalizes these into ST_Distance(a, b) <= r, with the ST_Distance call on the left
-                if ((comparison instanceof Comparison.LessThan || comparison instanceof Comparison.LessThanOrEqual)
-                        && comparison.left() instanceof Call spatialFunction) {
-                    Expression radius = comparison.right();
-                    if ((radius instanceof Reference && getSymbolReferences(node.getRight().getOutputSymbols()).contains(radius)) || radius instanceof Constant) {
-                        Optional<PhysicalOperation> operation = tryCreateSpatialJoin(context, node, removeExpressionFromFilter(filterExpression, spatialComparison), spatialFunction, Optional.of(radius), Optional.of(comparison.operator()));
-                        if (operation.isPresent()) {
-                            return operation.get();
-                        }
-                    }
-                }
-            }
-
-            throw new VerifyException("No valid spatial relationship found for spatial join");
-        }
-
-        private Optional<PhysicalOperation> tryCreateSpatialJoin(
-                LocalExecutionPlanContext context,
-                SpatialJoinNode node,
-                Optional<Expression> filterExpression,
-                Call spatialFunction,
-                Optional<Expression> radius,
-                Optional<ComparisonOperator> comparisonOperator)
-        {
-            List<Expression> arguments = spatialFunction.arguments();
-            verify(arguments.size() == 2);
-
-            if (!(arguments.get(0) instanceof Reference firstSymbol) || !(arguments.get(1) instanceof Reference secondSymbol)) {
-                return Optional.empty();
-            }
-
-            PlanNode probeNode = node.getLeft();
-            Set<Reference> probeSymbols = getSymbolReferences(probeNode.getOutputSymbols());
-
-            PlanNode buildNode = node.getRight();
-            Set<Reference> buildSymbols = getSymbolReferences(buildNode.getOutputSymbols());
-
-            Optional<Symbol> radiusSymbol = Optional.empty();
-            OptionalDouble constantRadius = OptionalDouble.empty();
-            if (radius.isPresent()) {
-                Expression expression = radius.get();
-                if (expression instanceof Reference reference) {
-                    radiusSymbol = Optional.of(Symbol.from(reference));
-                }
-                else if (expression instanceof Constant constant) {
-                    constantRadius = OptionalDouble.of((Double) constant.value());
-                }
-                else {
-                    throw new IllegalArgumentException("Unexpected expression for radius: " + expression);
-                }
-            }
-
-            if (probeSymbols.contains(firstSymbol) && buildSymbols.contains(secondSymbol)) {
-                return Optional.of(createSpatialLookupJoin(
-                        node,
-                        probeNode,
-                        Symbol.from(firstSymbol),
-                        buildNode,
-                        Symbol.from(secondSymbol),
-                        radiusSymbol,
-                        constantRadius,
-                        spatialTest(spatialFunction, true, comparisonOperator),
-                        filterExpression,
-                        context));
-            }
-            if (probeSymbols.contains(secondSymbol) && buildSymbols.contains(firstSymbol)) {
-                return Optional.of(createSpatialLookupJoin(
-                        node,
-                        probeNode,
-                        Symbol.from(secondSymbol),
-                        buildNode,
-                        Symbol.from(firstSymbol),
-                        radiusSymbol,
-                        constantRadius,
-                        spatialTest(spatialFunction, false, comparisonOperator),
-                        filterExpression,
-                        context));
-            }
-            return Optional.empty();
-        }
-
-        private Optional<Expression> removeExpressionFromFilter(Expression filter, Expression expression)
-        {
-            Expression updatedJoinFilter = replaceExpression(filter, ImmutableMap.of(expression, TRUE));
-            return updatedJoinFilter.equals(TRUE) ? Optional.empty() : Optional.of(updatedJoinFilter);
-        }
-
-        private SpatialPredicate spatialTest(Call call, boolean probeFirst, Optional<ComparisonOperator> comparisonOperator)
-        {
-            CatalogSchemaFunctionName functionName = call.function().name();
-            if (functionName.equals(builtinFunctionName(ST_CONTAINS))) {
-                return probeFirst ? SpatialPredicate.BUILD_WITHIN_PROBE : SpatialPredicate.BUILD_CONTAINS_PROBE;
-            }
-            if (functionName.equals(builtinFunctionName(ST_WITHIN))) {
-                return probeFirst ? SpatialPredicate.BUILD_CONTAINS_PROBE : SpatialPredicate.BUILD_WITHIN_PROBE;
-            }
-            if (functionName.equals(builtinFunctionName(ST_INTERSECTS))) {
-                return SpatialPredicate.INTERSECTS;
-            }
-            if (functionName.equals(builtinFunctionName(ST_DISTANCE))) {
-                if (comparisonOperator.orElseThrow() == LESS_THAN) {
-                    if (probeFirst) {
-                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN;
-                    }
-                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN;
-                }
-                if (comparisonOperator.get() == LESS_THAN_OR_EQUAL) {
-                    if (probeFirst) {
-                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL;
-                    }
-                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
-                }
-                throw new UnsupportedOperationException("Unsupported comparison operator: " + comparisonOperator.get());
-            }
-            throw new UnsupportedOperationException("Unsupported spatial function: " + functionName);
-        }
-
-        private Set<Reference> getSymbolReferences(Collection<Symbol> symbols)
-        {
-            return symbols.stream().map(Symbol::toSymbolReference).collect(toImmutableSet());
+            SpatialRelationship relationship = findSpatialRelationship(node)
+                    .orElseThrow(() -> new VerifyException("No valid spatial relationship found for spatial join"));
+            return createSpatialLookupJoin(
+                    node,
+                    node.getLeft(),
+                    relationship.probeSymbol(),
+                    node.getRight(),
+                    relationship.buildSymbol(),
+                    relationship.radiusSymbol(),
+                    relationship.constantRadius(),
+                    relationship.predicate(),
+                    relationship.filter(),
+                    context);
         }
 
         private PhysicalOperation createNestedLoopJoin(JoinNode node, Set<DynamicFilterId> localDynamicFilters, LocalExecutionPlanContext context)
