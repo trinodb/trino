@@ -13,6 +13,8 @@
  */
 package io.trino.sql.gen.tile;
 
+import com.google.common.collect.ImmutableList;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
@@ -31,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.Function;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.function.OperatorType.ADD;
@@ -49,6 +52,8 @@ import static java.util.Objects.requireNonNull;
 public final class TileProgramCompiler
 {
     private final Map<Symbol, Integer> layout;
+    private final FunctionKernelCompiler functionKernelCompiler;
+    private final Function<Cast, ResolvedFunction> coercionResolver;
     private final List<Load> loads = new ArrayList<>();
     private final List<TileProgram.Constant> constants = new ArrayList<>();
     private final List<Scratch> scratch = new ArrayList<>();
@@ -56,15 +61,23 @@ public final class TileProgramCompiler
     private final List<Step> steps = new ArrayList<>();
     private int registerCount;
 
-    private TileProgramCompiler(Map<Symbol, Integer> layout)
+    private TileProgramCompiler(Map<Symbol, Integer> layout, FunctionKernelCompiler functionKernelCompiler, Function<Cast, ResolvedFunction> coercionResolver)
     {
         this.layout = requireNonNull(layout, "layout is null");
+        this.functionKernelCompiler = requireNonNull(functionKernelCompiler, "functionKernelCompiler is null");
+        this.coercionResolver = requireNonNull(coercionResolver, "coercionResolver is null");
     }
 
     /// Returns empty if any part of the expression is not supported, because a program evaluates the whole expression.
-    public static Optional<TileProgram> compileTileProgram(Expression expression, Map<Symbol, Integer> layout)
+    ///
+    /// @param coercionResolver returns the function that evaluates a cast
+    public static Optional<TileProgram> compileTileProgram(
+            Expression expression,
+            Map<Symbol, Integer> layout,
+            FunctionKernelCompiler functionKernelCompiler,
+            Function<Cast, ResolvedFunction> coercionResolver)
     {
-        return new TileProgramCompiler(layout).compile(expression);
+        return new TileProgramCompiler(layout, functionKernelCompiler, coercionResolver).compile(expression);
     }
 
     private Optional<TileProgram> compile(Expression expression)
@@ -123,9 +136,30 @@ public final class TileProgramCompiler
     {
         return switch (expression) {
             case Call call when call.arguments().size() == 2 -> compileCall(call);
+            case Call call -> compileFunction(call.function(), call.arguments());
             case Cast cast when cast.kind() == Cast.Kind.CONVERT -> compileCast(cast);
             default -> Optional.empty();
         };
+    }
+
+    /// Compiles a function without a kernel of its own to a generated loop that calls it.
+    private Optional<Operation> compileFunction(ResolvedFunction function, List<Expression> arguments)
+    {
+        if (!functionKernelCompiler.isSupported(function, arguments)) {
+            return Optional.empty();
+        }
+        List<Integer> operands = new ArrayList<>();
+        for (Expression argument : arguments) {
+            if (argument instanceof Constant) {
+                continue;
+            }
+            OptionalInt operand = compileOperand(argument);
+            if (operand.isEmpty()) {
+                return Optional.empty();
+            }
+            operands.add(operand.orElseThrow());
+        }
+        return Optional.of(new Operation(functionKernelCompiler.createKernel(function, arguments), operands.getFirst(), operands.getLast()));
     }
 
     private Optional<Operation> compileCall(Call call)
@@ -143,7 +177,7 @@ public final class TileProgramCompiler
 
         Optional<TileKernel> kernel = arithmeticKernel(name, left.type(), right.type(), call.type());
         if (kernel.isEmpty()) {
-            return Optional.empty();
+            return compileFunction(call.function(), call.arguments());
         }
         OptionalInt leftRegister = compileOperand(left);
         if (leftRegister.isEmpty()) {
@@ -160,7 +194,7 @@ public final class TileProgramCompiler
     {
         Optional<TileKernel> kernel = castKernel(cast.expression().type(), cast.type());
         if (kernel.isEmpty()) {
-            return Optional.empty();
+            return compileFunction(coercionResolver.apply(cast), ImmutableList.of(cast.expression()));
         }
         OptionalInt operand = compileOperand(cast.expression());
         if (operand.isEmpty()) {

@@ -67,6 +67,7 @@ public class BenchmarkTiledProjectionColdStart
 
     /// Whether the JVM has compiled and evaluated other expressions, as a worker that has run queries. Otherwise, one variant
     /// pays for loading the class generator, and the other for the compilation of the tile kernels.
+    /// Class caches are off, so a warm worker still generates the class of a function.
     @Param({"true", "false"})
     boolean warmWorker;
 
@@ -132,12 +133,11 @@ public class BenchmarkTiledProjectionColdStart
         pageCount = 1;
         for (BenchmarkExpression expression : BenchmarkExpression.values()) {
             this.expression = expression;
-            for (boolean warmWorker : new boolean[] {false, true}) {
-                this.warmWorker = warmWorker;
-                setup();
-                projectFirstPages(blackhole);
-                verify();
-            }
+            // The warm-up takes seconds, and evaluates every expression
+            warmWorker = expression.ordinal() == 0;
+            setup();
+            projectFirstPages(blackhole);
+            verify();
         }
     }
 

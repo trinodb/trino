@@ -28,6 +28,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Type;
+import io.trino.sql.gen.tile.FunctionKernelCompiler;
 import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
@@ -49,6 +50,7 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.RunnerException;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -58,16 +60,22 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.testing.TestingConnectorSession.SESSION;
@@ -134,6 +142,68 @@ public class BenchmarkTiledProjection
             {
                 return operator(MULTIPLY, new Cast(input(0), createDecimalType(11, 0)), input(1));
             }
+        },
+        /// A cheap function without a kernel of its own, so the cost of the calls would show
+        BIGINT_MULTIPLY(BIGINT, BIGINT) {
+            @Override
+            Expression create()
+            {
+                return operator(MULTIPLY, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, input(1), input(0));
+            }
+        },
+        /// The generated class contains the constant, so the JIT compiler can replace the division. A tile kernel has it in a field.
+        BIGINT_MODULO_CONSTANT(BIGINT) {
+            @Override
+            Expression create()
+            {
+                return operator(MODULO, input(0), new Constant(BIGINT, 10L));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MODULO, input(0), new Constant(BIGINT, 7L));
+            }
+        },
+        YEAR_OF_DATE(DATE) {
+            @Override
+            Expression create()
+            {
+                return function("year", input(0));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, function("year", input(0)), new Constant(BIGINT, 1L));
+            }
+        },
+        /// An expensive function, from ClickBench query 42
+        TIMESTAMP_TRUNCATE(createTimestampType(6)) {
+            @Override
+            Expression create()
+            {
+                return function("date_trunc", new Constant(createVarcharType(6), utf8Slice("minute")), input(0));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return function("date_trunc", new Constant(createVarcharType(4), utf8Slice("hour")), input(0));
+            }
+
+            /// The values are microseconds, and the usual bound would put all of them in one minute
+            @Override
+            int valueBound(int channel)
+            {
+                return Integer.MAX_VALUE;
+            }
         };
 
         private final List<Type> inputTypes;
@@ -167,7 +237,11 @@ public class BenchmarkTiledProjection
             Map<Symbol, Integer> layout = createLayout();
             new TilePageProjection(
                     expression,
-                    compileTileProgram(expression, layout).orElseThrow(),
+                    compileTileProgram(
+                            expression,
+                            layout,
+                            new FunctionKernelCompiler(FUNCTIONS.getPlannerContext().getFunctionManager(), 0),
+                            cast -> FUNCTIONS.getMetadata().getCoercion(SQL_STANDARD, cast.expression().type(), cast.type())).orElseThrow(),
                     new InputChannels(ImmutableList.copyOf(layout.values())),
                     () -> {
                         throw new AssertionError("Tiles replay the page: " + expression);
@@ -330,6 +404,13 @@ public class BenchmarkTiledProjection
     private static Expression addToBigint(int value)
     {
         return new Cast(operator(ADD, new Reference(INTEGER, "a"), new Constant(INTEGER, (long) value)), BIGINT);
+    }
+
+    private static Expression function(String name, Expression... arguments)
+    {
+        return call(
+                FUNCTIONS.resolveFunction(name, fromTypes(Arrays.stream(arguments).map(Expression::type).toArray(Type[]::new))),
+                arguments);
     }
 
     private static Expression operator(OperatorType operator, Expression left, Expression right)

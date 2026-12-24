@@ -58,6 +58,7 @@ import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
+import io.trino.sql.gen.tile.FunctionKernelCompiler;
 import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.gen.tile.TileProgram;
 import io.trino.sql.ir.Call;
@@ -141,6 +142,8 @@ public class PageFunctionCompiler
     private final ClassTemplateCache<PageProjectionWork> projectionTemplates;
     private final ClassTemplateCache<PageFilter> filterTemplates;
 
+    private final FunctionKernelCompiler functionKernelCompiler;
+
     private final CacheStatsMBean projectionCacheStats;
     private final CacheStatsMBean filterCacheStats;
 
@@ -158,6 +161,7 @@ public class PageFunctionCompiler
 
         projectionTemplates = new ClassTemplateCache<>(PageProjectionWork.class, expressionCacheSize);
         filterTemplates = new ClassTemplateCache<>(PageFilter.class, expressionCacheSize);
+        functionKernelCompiler = new FunctionKernelCompiler(functionManager, expressionCacheSize);
 
         if (expressionCacheSize > 0) {
             projectionCache = buildNonEvictableCache(
@@ -214,6 +218,14 @@ public class PageFunctionCompiler
     public CacheStatsMBean getFilterTemplateCache()
     {
         return filterTemplates.getStats();
+    }
+
+    @Nullable
+    @Managed
+    @Nested
+    public CacheStatsMBean getFunctionKernelCache()
+    {
+        return functionKernelCompiler.getStats();
     }
 
     public Supplier<PageProjection> compileProjection(Expression projection, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix)
@@ -355,7 +367,11 @@ public class PageFunctionCompiler
             Optional<String> classNameSuffix)
     {
         PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
-        Optional<TileProgram> program = compileTileProgram(projection, result.compactLayout());
+        Optional<TileProgram> program = compileTileProgram(
+                projection,
+                result.compactLayout(),
+                functionKernelCompiler,
+                cast -> metadata.getCoercion(charVarcharCoercion, cast.expression().type(), cast.type()));
         if (program.isEmpty()) {
             return Optional.empty();
         }

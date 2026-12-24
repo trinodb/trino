@@ -27,6 +27,11 @@ final class TileRegister
     private long[] validity;
     private int validityOffset;
 
+    public Object values()
+    {
+        return values;
+    }
+
     public int[] ints()
     {
         return (int[]) values;
