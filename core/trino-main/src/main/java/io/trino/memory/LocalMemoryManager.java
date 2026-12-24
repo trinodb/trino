@@ -19,17 +19,26 @@ import com.google.common.base.Suppliers;
 import com.google.inject.Inject;
 import com.sun.management.UnixOperatingSystemMXBean;
 import io.airlift.units.DataSize;
+import io.trino.FeaturesConfig;
+import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.v2.memory.MaintenanceHeadroom;
 
 import java.lang.management.ManagementFactory;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static com.google.common.base.Verify.verify;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static java.lang.Math.clamp;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNull;
 
 public final class LocalMemoryManager
 {
+    private static final long DEFAULT_MAX_MAINTENANCE_HEADROOM_BYTES = DataSize.of(256, MEGABYTE).toBytes();
+
     private final MemoryPool memoryPool;
+    private final MaintenanceHeadroom maintenanceHeadroom;
 
     private static final Supplier<Integer> AVAILABLE_PROCESSORS = Suppliers
             .memoizeWithExpiration(Runtime.getRuntime()::availableProcessors, 30, TimeUnit.SECONDS);
@@ -39,18 +48,80 @@ public final class LocalMemoryManager
             .memoizeWithExpiration(() -> clamp(((UnixOperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean()).getCpuLoad(), 0.0, 1.0), 5, TimeUnit.SECONDS);
 
     @Inject
+    public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, FeaturesConfig featuresConfig)
+    {
+        this(config, taskManagerConfig, featuresConfig, Runtime.getRuntime().maxMemory());
+    }
+
+    @VisibleForTesting
     public LocalMemoryManager(NodeMemoryConfig config)
     {
-        this(config, Runtime.getRuntime().maxMemory());
+        this(config, new TaskManagerConfig(), new FeaturesConfig(), Runtime.getRuntime().maxMemory());
     }
 
     @VisibleForTesting
     public LocalMemoryManager(NodeMemoryConfig config, long availableMemory)
     {
+        this(config, new TaskManagerConfig(), new FeaturesConfig(), availableMemory);
+    }
+
+    @VisibleForTesting
+    public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, long availableMemory)
+    {
+        this(config, taskManagerConfig, new FeaturesConfig(), availableMemory);
+    }
+
+    @VisibleForTesting
+    public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, FeaturesConfig featuresConfig, long availableMemory)
+    {
+        requireNonNull(config, "config is null");
+        requireNonNull(taskManagerConfig, "taskManagerConfig is null");
+        requireNonNull(featuresConfig, "featuresConfig is null");
         validateHeapHeadroom(config, availableMemory);
-        DataSize memoryPoolSize = DataSize.ofBytes(availableMemory - config.getHeapHeadroom().toBytes());
-        verify(memoryPoolSize.toBytes() > 0, "memory pool size is 0");
-        memoryPool = new MemoryPool(memoryPoolSize);
+        long totalPoolBytes = availableMemory - config.getHeapHeadroom().toBytes();
+        verify(totalPoolBytes > 0, "memory pool size is 0");
+        long maxCarveBytes = totalPoolBytes - config.getMaxQueryMemoryPerNode().toBytes();
+
+        Optional<DataSize> configuredHeadroom = config.getMaintenanceHeadroom();
+        if (!taskManagerConfig.isV2ExecutionEnabled()) {
+            // Only V2 spills draw on the headroom, so without V2 the pool stays whole even when headroom is configured
+            memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes));
+            maintenanceHeadroom = MaintenanceHeadroom.NONE;
+        }
+        else if (configuredHeadroom.isPresent()) {
+            long headroomBytes = configuredHeadroom.get().toBytes();
+            if (headroomBytes >= totalPoolBytes) {
+                throw new IllegalArgumentException(format(
+                        "Invalid memory configuration. Maintenance headroom (%s) must be smaller than the memory pool size (%s)",
+                        headroomBytes,
+                        totalPoolBytes));
+            }
+            if (headroomBytes > maxCarveBytes) {
+                throw new IllegalArgumentException(format(
+                        "Invalid memory configuration. The sum of max query memory per node (%s), heap headroom (%s) and maintenance headroom (%s) cannot be larger than the available heap memory (%s)",
+                        config.getMaxQueryMemoryPerNode().toBytes(),
+                        config.getHeapHeadroom().toBytes(),
+                        headroomBytes,
+                        availableMemory));
+            }
+            memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes - headroomBytes));
+            maintenanceHeadroom = headroomBytes == 0 ? MaintenanceHeadroom.NONE : new MaintenanceHeadroom(headroomBytes);
+        }
+        else if (!featuresConfig.getSpillerSpillPaths().isEmpty()) {
+            long headroomBytes = defaultMaintenanceHeadroomBytes(totalPoolBytes, maxCarveBytes);
+            memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes - headroomBytes));
+            maintenanceHeadroom = headroomBytes == 0 ? MaintenanceHeadroom.NONE : new MaintenanceHeadroom(headroomBytes);
+        }
+        else {
+            // Without spill paths no V2 operator spills, so nothing would draw on the headroom
+            memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes));
+            maintenanceHeadroom = MaintenanceHeadroom.NONE;
+        }
+    }
+
+    private static long defaultMaintenanceHeadroomBytes(long totalPoolBytes, long maxCarveBytes)
+    {
+        return Math.min(Math.min(DEFAULT_MAX_MAINTENANCE_HEADROOM_BYTES, totalPoolBytes / 10), maxCarveBytes);
     }
 
     private void validateHeapHeadroom(NodeMemoryConfig config, long availableMemory)
@@ -76,5 +147,10 @@ public final class LocalMemoryManager
     public MemoryPool getMemoryPool()
     {
         return memoryPool;
+    }
+
+    public MaintenanceHeadroom getMaintenanceHeadroom()
+    {
+        return maintenanceHeadroom;
     }
 }

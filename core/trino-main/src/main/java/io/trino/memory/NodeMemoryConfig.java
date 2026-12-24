@@ -20,6 +20,8 @@ import io.airlift.units.DataSize;
 import io.trino.plugin.base.configuration.HeapSizeParser;
 import jakarta.validation.constraints.NotNull;
 
+import java.util.Optional;
+
 // This is separate from MemoryManagerConfig because it's difficult to test the default value of maxQueryMemoryPerNode
 @DefunctConfig({
         "deprecated.legacy-system-pool-enabled",
@@ -32,6 +34,7 @@ public class NodeMemoryConfig
 {
     private DataSize maxQueryMemoryPerNode = HeapSizeParser.DEFAULT.parse("30%");
     private DataSize heapHeadroom = HeapSizeParser.DEFAULT.parse("30%");
+    private Optional<DataSize> maintenanceHeadroom = Optional.empty();
 
     @NotNull
     public DataSize getMaxQueryMemoryPerNode()
@@ -57,6 +60,20 @@ public class NodeMemoryConfig
     public NodeMemoryConfig setHeapHeadroom(String heapHeadroom)
     {
         this.heapHeadroom = HeapSizeParser.DEFAULT.parse(heapHeadroom);
+        return this;
+    }
+
+    @NotNull
+    public Optional<DataSize> getMaintenanceHeadroom()
+    {
+        return maintenanceHeadroom;
+    }
+
+    @Config("experimental.v2-maintenance-headroom")
+    @ConfigDescription("Memory carved out of the node memory pool for V2 spill writes, compaction and run merges. Ignored when experimental.v2-execution-enabled is false. When unset and spill paths are configured, the smallest of 256MB, 10% of the pool and the pool minus query.max-memory-per-node is carved instead")
+    public NodeMemoryConfig setMaintenanceHeadroom(DataSize maintenanceHeadroom)
+    {
+        this.maintenanceHeadroom = Optional.ofNullable(maintenanceHeadroom);
         return this;
     }
 }

@@ -56,6 +56,7 @@ public class TaskManagerConfig
     public static final int MAX_WRITER_COUNT = 64;
 
     private boolean threadPerDriverSchedulerEnabled = true;
+    private boolean v2ExecutionEnabled;
     private boolean perOperatorCpuTimerEnabled = true;
     private boolean taskCpuTimerEnabled = true;
     private DataSize maxPartialAggregationMemoryUsage = DataSize.of(16, Unit.MEGABYTE);
@@ -170,6 +171,19 @@ public class TaskManagerConfig
     public TaskManagerConfig setTaskTerminationTimeout(Duration taskTerminationTimeout)
     {
         this.taskTerminationTimeout = taskTerminationTimeout;
+        return this;
+    }
+
+    public boolean isV2ExecutionEnabled()
+    {
+        return v2ExecutionEnabled;
+    }
+
+    @Config("experimental.v2-execution-enabled")
+    @ConfigDescription("Enable the experimental V2 execution engine and use it by default for supported tasks")
+    public TaskManagerConfig setV2ExecutionEnabled(boolean v2ExecutionEnabled)
+    {
+        this.v2ExecutionEnabled = v2ExecutionEnabled;
         return this;
     }
 

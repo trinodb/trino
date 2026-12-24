@@ -13,10 +13,18 @@
  */
 package io.trino.memory;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
+import io.trino.FeaturesConfig;
+import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestLocalMemoryManager
@@ -33,5 +41,123 @@ public class TestLocalMemoryManager
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageMatching("Invalid memory configuration\\. The sum of max query memory per node .* and heap headroom .*" +
                         "cannot be larger than the available heap memory .*");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "false, false, false",
+            "false, true,  false",
+            "true,  false, false",
+            "true,  true,  true",
+    })
+    public void testStartupHeadroomCarveOutPolicy(boolean v2Enabled, boolean spillPathsConfigured, boolean expectEagerCarve)
+    {
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig().setV2ExecutionEnabled(v2Enabled);
+        FeaturesConfig featuresConfig = spillPathsConfigured ? spillPathsConfig() : new FeaturesConfig();
+
+        // Below 2.56 GiB pool: 10% rule applies when carved eagerly
+        NodeMemoryConfig smallConfig = new NodeMemoryConfig()
+                .setHeapHeadroom("200MB")
+                .setMaxQueryMemoryPerNode("400MB");
+        long smallAvailable = DataSize.of(1, GIGABYTE).toBytes();
+        long smallTotalPool = smallAvailable - DataSize.of(200, MEGABYTE).toBytes();
+        long smallExpected = expectEagerCarve ? smallTotalPool / 10 : 0;
+        LocalMemoryManager smallManager = new LocalMemoryManager(smallConfig, taskManagerConfig, featuresConfig, smallAvailable);
+        assertThat(smallManager.getMaintenanceHeadroom().maxBytes()).isEqualTo(smallExpected);
+        assertThat(smallManager.getMemoryPool().getMaxBytes()).isEqualTo(smallTotalPool - smallExpected);
+        assertThat(smallManager.getMemoryPool().getFreeBytes()).isEqualTo(smallManager.getMemoryPool().getMaxBytes());
+        if (!expectEagerCarve) {
+            assertThat(smallManager.getMaintenanceHeadroom()).isSameAs(MaintenanceHeadroom.NONE);
+            assertThat(smallManager.getMaintenanceHeadroom().maxTicketBytes()).isZero();
+        }
+
+        // Above 2.56 GiB pool: 256 MiB cap applies when carved eagerly
+        NodeMemoryConfig largeConfig = new NodeMemoryConfig()
+                .setHeapHeadroom("1GB")
+                .setMaxQueryMemoryPerNode("2GB");
+        long largeAvailable = DataSize.of(10, GIGABYTE).toBytes();
+        long largeTotalPool = largeAvailable - DataSize.of(1, GIGABYTE).toBytes();
+        long largeExpected = expectEagerCarve ? DataSize.of(256, MEGABYTE).toBytes() : 0;
+        LocalMemoryManager largeManager = new LocalMemoryManager(largeConfig, taskManagerConfig, featuresConfig, largeAvailable);
+        assertThat(largeManager.getMaintenanceHeadroom().maxBytes()).isEqualTo(largeExpected);
+        assertThat(largeManager.getMemoryPool().getMaxBytes()).isEqualTo(largeTotalPool - largeExpected);
+    }
+
+    @Test
+    public void testExplicitMaintenanceHeadroomConfig()
+    {
+        long available = DataSize.of(1, GIGABYTE).toBytes();
+        long totalPool = available - DataSize.of(200, MEGABYTE).toBytes();
+
+        // Explicit nonzero carves eagerly with V2 on, even without spill paths
+        NodeMemoryConfig explicitConfig = new NodeMemoryConfig()
+                .setHeapHeadroom("200MB")
+                .setMaxQueryMemoryPerNode("400MB")
+                .setMaintenanceHeadroom(DataSize.of(64, MEGABYTE));
+        LocalMemoryManager manager = new LocalMemoryManager(explicitConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), available);
+        assertThat(manager.getMaintenanceHeadroom().maxBytes()).isEqualTo(DataSize.of(64, MEGABYTE).toBytes());
+        assertThat(manager.getMemoryPool().getMaxBytes()).isEqualTo(totalPool - DataSize.of(64, MEGABYTE).toBytes());
+
+        // With V2 off, the pool stays uncarved even with headroom set
+        LocalMemoryManager stock = new LocalMemoryManager(explicitConfig, new TaskManagerConfig(), available);
+        assertThat(stock.getMaintenanceHeadroom()).isSameAs(MaintenanceHeadroom.NONE);
+        assertThat(stock.getMemoryPool().getMaxBytes()).isEqualTo(totalPool);
+
+        // Explicit 0B stays disabled even with V2 and spill paths enabled
+        NodeMemoryConfig disabledConfig = new NodeMemoryConfig()
+                .setHeapHeadroom("200MB")
+                .setMaxQueryMemoryPerNode("400MB")
+                .setMaintenanceHeadroom(DataSize.ofBytes(0));
+        LocalMemoryManager disabled = new LocalMemoryManager(disabledConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), available);
+        assertThat(disabled.getMaintenanceHeadroom().maxBytes()).isEqualTo(0);
+        assertThat(disabled.getMemoryPool().getMaxBytes()).isEqualTo(totalPool);
+
+        // Headroom >= pool size rejected
+        NodeMemoryConfig tooLarge = new NodeMemoryConfig()
+                .setHeapHeadroom("200MB")
+                .setMaxQueryMemoryPerNode("400MB")
+                .setMaintenanceHeadroom(DataSize.ofBytes(totalPool));
+        assertThatThrownBy(() -> new LocalMemoryManager(tooLarge, new TaskManagerConfig().setV2ExecutionEnabled(true), available))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Maintenance headroom");
+
+        // Explicit headroom leaving pool < query.max-memory-per-node rejected
+        NodeMemoryConfig crowdsMaxQuery = new NodeMemoryConfig()
+                .setHeapHeadroom("300MB")
+                .setMaxQueryMemoryPerNode("650MB")
+                .setMaintenanceHeadroom(DataSize.of(100, MEGABYTE));
+        assertThatThrownBy(() -> new LocalMemoryManager(crowdsMaxQuery, new TaskManagerConfig().setV2ExecutionEnabled(true), DataSize.of(1, GIGABYTE).toBytes()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("maintenance headroom");
+    }
+
+    @Test
+    public void testDefaultCarveClampedToPoolMinusMaxQueryMemory()
+    {
+        long available = DataSize.of(1, GIGABYTE).toBytes();
+        long heapHeadroom = DataSize.of(300, MEGABYTE).toBytes();
+        long totalPool = available - heapHeadroom;
+
+        // pool == maxQueryMemoryPerNode -> clamped to 0, pool unchanged even with V2 + spill paths
+        NodeMemoryConfig tightConfig = new NodeMemoryConfig()
+                .setHeapHeadroom("300MB")
+                .setMaxQueryMemoryPerNode(DataSize.ofBytes(totalPool).toString());
+        LocalMemoryManager eagerTight = new LocalMemoryManager(tightConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), available);
+        assertThat(eagerTight.getMaintenanceHeadroom().maxBytes()).isEqualTo(0);
+        assertThat(eagerTight.getMemoryPool().getMaxBytes()).isEqualTo(totalPool);
+
+        // pool - maxQueryMemoryPerNode (20 MiB) < 10% of pool -> clamped to 20 MiB
+        long slack = DataSize.of(20, MEGABYTE).toBytes();
+        NodeMemoryConfig narrowConfig = new NodeMemoryConfig()
+                .setHeapHeadroom("300MB")
+                .setMaxQueryMemoryPerNode(DataSize.ofBytes(totalPool - slack).toString());
+        LocalMemoryManager narrow = new LocalMemoryManager(narrowConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), available);
+        assertThat(narrow.getMaintenanceHeadroom().maxBytes()).isEqualTo(slack);
+        assertThat(narrow.getMemoryPool().getMaxBytes()).isEqualTo(totalPool - slack);
+    }
+
+    private static FeaturesConfig spillPathsConfig()
+    {
+        return new FeaturesConfig().setSpillerSpillPaths(ImmutableList.of("/tmp/spill"));
     }
 }
