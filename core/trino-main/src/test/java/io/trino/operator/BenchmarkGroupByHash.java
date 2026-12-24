@@ -20,6 +20,7 @@ import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -42,11 +43,14 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.jmh.Benchmarks.benchmark;
+import static io.trino.operator.InterpretedHashGenerator.createChannelsHashGenerator;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -70,7 +74,7 @@ public class BenchmarkGroupByHash
     @OperationsPerInvocation(POSITIONS)
     public Object addPages(MultiChannelBenchmarkData data)
     {
-        GroupByHash groupByHash = new FlatGroupByHash(data.getTypes(), data.getCacheHashValue(), EXPECTED_SIZE, false, new FlatHashStrategyCompiler(TYPE_OPERATORS, new NullSafeHashCompiler(TYPE_OPERATORS)), NOOP);
+        GroupByHash groupByHash = new FlatGroupByHash(data.getTypes(), data.getCacheHashValue(), data.getCarryHashes(), EXPECTED_SIZE, false, new FlatHashStrategyCompiler(TYPE_OPERATORS, new NullSafeHashCompiler(TYPE_OPERATORS)), NOOP);
         addInputPagesToHash(groupByHash, data.getPages());
         return groupByHash;
     }
@@ -191,6 +195,10 @@ public class BenchmarkGroupByHash
         @Param({"VARCHAR", "BIGINT"})
         private String dataType = "VARCHAR";
 
+        // the pages carry the hashes the local exchange computed to partition them
+        @Param({"false", "true"})
+        private boolean carryHashes;
+
         private List<Page> pages;
         private List<Type> types;
 
@@ -207,6 +215,16 @@ public class BenchmarkGroupByHash
                     pages = createBigintPages(POSITIONS, groupCount, channelCount, false);
                 }
                 default -> throw new UnsupportedOperationException("Unsupported dataType");
+            }
+            if (carryHashes) {
+                HashGenerator hashGenerator = createChannelsHashGenerator(types, IntStream.range(0, channelCount).toArray(), new NullSafeHashCompiler(TYPE_OPERATORS));
+                pages = pages.stream()
+                        .map(page -> {
+                            long[] hashes = new long[page.getPositionCount()];
+                            hashGenerator.hash(page, 0, page.getPositionCount(), hashes);
+                            return page.appendColumn(new LongArrayBlock(page.getPositionCount(), Optional.empty(), hashes));
+                        })
+                        .collect(toImmutableList());
             }
         }
 
@@ -229,6 +247,11 @@ public class BenchmarkGroupByHash
         {
             return cacheHashValue;
         }
+
+        public boolean getCarryHashes()
+        {
+            return carryHashes;
+        }
     }
 
     @SuppressWarnings("FieldMayBeFinal")
@@ -242,7 +265,7 @@ public class BenchmarkGroupByHash
         @Setup
         public void setup(MultiChannelBenchmarkData data)
         {
-            prefilledHash = new FlatGroupByHash(data.getTypes(), data.getCacheHashValue(), EXPECTED_SIZE, false, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), NOOP);
+            prefilledHash = new FlatGroupByHash(data.getTypes(), data.getCacheHashValue(), data.getCarryHashes(), EXPECTED_SIZE, false, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), NOOP);
             addInputPagesToHash(prefilledHash, data.getPages());
 
             groupIdsByPhysicalOrder = new int[prefilledHash.getGroupCount()];

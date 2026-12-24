@@ -24,15 +24,13 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
-import io.trino.operator.PartitionFunction;
 import io.trino.operator.TaskContext;
 import io.trino.operator.exchange.LocalPartitionGenerator;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.nonspilling.HashBuilderOperator.HashBuilderOperatorFactory;
 import io.trino.spi.Page;
-import io.trino.spi.PageBuilder;
-import io.trino.spi.block.Block;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -51,7 +49,6 @@ import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.RunnerException;
 
-import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -111,9 +108,17 @@ public class BenchmarkHashBuildAndJoinOperators
         @Param({"10", "100", "10000", "100000", "1000000", "8000000"})
         protected int buildRowsNumber = 8_000_000;
 
+        @Param({"1", "16"})
+        protected int partitionCount = 1;
+
+        // the build pages carry the hashes the local exchange computed to partition them
+        @Param({"false", "true"})
+        protected boolean carryHashes;
+
         protected ExecutorService executor;
         protected ScheduledExecutorService scheduledExecutor;
         protected List<Page> buildPages;
+        protected List<Page[]> partitionedBuildPages;
         protected List<Type> types;
         protected List<Integer> hashChannels;
 
@@ -130,6 +135,7 @@ public class BenchmarkHashBuildAndJoinOperators
             scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
 
             initializeBuildPages();
+            initializePartitionedBuildPages();
         }
 
         public Session getSession()
@@ -152,9 +158,19 @@ public class BenchmarkHashBuildAndJoinOperators
             return types;
         }
 
-        public List<Page> getBuildPages()
+        public int getPartitionCount()
         {
-            return buildPages;
+            return partitionCount;
+        }
+
+        public List<Page[]> getPartitionedBuildPages()
+        {
+            return partitionedBuildPages;
+        }
+
+        public OptionalInt getCarriedHashChannel()
+        {
+            return carryHashes ? OptionalInt.of(types.size()) : OptionalInt.empty();
         }
 
         protected void initializeBuildPages()
@@ -173,6 +189,22 @@ public class BenchmarkHashBuildAndJoinOperators
             types = buildPagesBuilder.getTypes();
             buildPages = buildPagesBuilder.build();
         }
+
+        // partition the build pages up front, as the local exchange does, so the benchmark times only the build
+        protected void initializePartitionedBuildPages()
+        {
+            LocalPartitionGenerator partitionGenerator = new LocalPartitionGenerator(
+                    createChannelsHashGenerator(
+                            hashChannels.stream()
+                                    .map(types::get)
+                                    .collect(toImmutableList()),
+                            Ints.toArray(hashChannels),
+                            HASH_COMPILER),
+                    partitionCount);
+            partitionedBuildPages = buildPages.stream()
+                    .map(page -> partitionPage(page, partitionCount, partitionGenerator, carryHashes))
+                    .collect(toImmutableList());
+        }
     }
 
     @State(Scope.Benchmark)
@@ -186,9 +218,6 @@ public class BenchmarkHashBuildAndJoinOperators
 
         @Param({"bigint", "all"})
         protected String outputColumns = "bigint";
-
-        @Param({"1", "16"})
-        protected int partitionCount = 1;
 
         protected List<Page> probePages;
         protected List<Integer> outputChannels;
@@ -208,7 +237,7 @@ public class BenchmarkHashBuildAndJoinOperators
                 default -> throw new UnsupportedOperationException(format("Unknown outputColumns value [%s]", hashColumns));
             }
 
-            JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = getLookupSourceFactoryManager(this, outputChannels, partitionCount);
+            JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = getLookupSourceFactoryManager(this, outputChannels);
             joinOperatorFactory = join(
                     innerJoin(false, false),
                     true,
@@ -220,7 +249,7 @@ public class BenchmarkHashBuildAndJoinOperators
                     hashChannels,
                     Optional.of(outputChannels),
                     HASH_COMPILER);
-            buildHash(this, lookupSourceFactory, outputChannels, partitionCount);
+            buildHash(this, lookupSourceFactory, outputChannels);
             initializeProbePages();
         }
 
@@ -286,13 +315,13 @@ public class BenchmarkHashBuildAndJoinOperators
     public JoinBridgeManager<PartitionedLookupSourceFactory> benchmarkBuildHash(BuildContext buildContext)
     {
         List<Integer> outputChannels = ImmutableList.of(0, 1, 2);
-        JoinBridgeManager<PartitionedLookupSourceFactory> joinBridgeManager = getLookupSourceFactoryManager(buildContext, outputChannels, 1);
+        JoinBridgeManager<PartitionedLookupSourceFactory> joinBridgeManager = getLookupSourceFactoryManager(buildContext, outputChannels);
         joinBridgeManager.incrementProbeFactoryCount();
-        buildHash(buildContext, joinBridgeManager, outputChannels, 1);
+        buildHash(buildContext, joinBridgeManager, outputChannels);
         return joinBridgeManager;
     }
 
-    private static JoinBridgeManager<PartitionedLookupSourceFactory> getLookupSourceFactoryManager(BuildContext buildContext, List<Integer> outputChannels, int partitionCount)
+    private static JoinBridgeManager<PartitionedLookupSourceFactory> getLookupSourceFactoryManager(BuildContext buildContext, List<Integer> outputChannels)
     {
         PartitionedLookupSourceFactory factory = new PartitionedLookupSourceFactory(
                 buildContext.getTypes(),
@@ -302,7 +331,7 @@ public class BenchmarkHashBuildAndJoinOperators
                 buildContext.getHashChannels().stream()
                         .map(buildContext.getTypes()::get)
                         .collect(toImmutableList()),
-                partitionCount,
+                buildContext.getPartitionCount(),
                 false,
                 HASH_COMPILER);
         return new JoinBridgeManager<>(
@@ -312,15 +341,16 @@ public class BenchmarkHashBuildAndJoinOperators
                 factory.getOutputTypes());
     }
 
-    private static void buildHash(BuildContext buildContext, JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager, List<Integer> outputChannels, int partitionCount)
+    private static void buildHash(BuildContext buildContext, JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager, List<Integer> outputChannels)
     {
+        int partitionCount = buildContext.getPartitionCount();
         HashBuilderOperatorFactory hashBuilderOperatorFactory = new HashBuilderOperatorFactory(
                 HASH_BUILD_OPERATOR_ID,
                 TEST_PLAN_NODE_ID,
                 lookupSourceFactoryManager,
                 outputChannels,
                 buildContext.getHashChannels(),
-                OptionalInt.empty(),
+                buildContext.getCarriedHashChannel(),
                 Optional.empty(),
                 OptionalInt.empty(),
                 ImmutableList.of(),
@@ -335,27 +365,9 @@ public class BenchmarkHashBuildAndJoinOperators
                 .map(hashBuilderOperatorFactory::createOperator)
                 .toArray(Operator[]::new);
 
-        if (partitionCount == 1) {
-            for (Page page : buildContext.getBuildPages()) {
-                operators[0].addInput(page);
-            }
-        }
-        else {
-            PartitionFunction partitionGenerator = new LocalPartitionGenerator(
-                    createChannelsHashGenerator(
-                            buildContext.getHashChannels().stream()
-                                    .map(channel -> buildContext.getTypes().get(channel))
-                                    .collect(toImmutableList()),
-                            Ints.toArray(buildContext.getHashChannels()),
-                            HASH_COMPILER),
-                    partitionCount);
-
-            for (Page page : buildContext.getBuildPages()) {
-                Page[] partitionedPages = partitionPages(page, buildContext.getTypes(), partitionCount, partitionGenerator);
-
-                for (int i = 0; i < partitionCount; i++) {
-                    operators[i].addInput(partitionedPages[i]);
-                }
+        for (Page[] partitionedPages : buildContext.getPartitionedBuildPages()) {
+            for (int i = 0; i < partitionCount; i++) {
+                operators[i].addInput(partitionedPages[i]);
             }
         }
 
@@ -370,32 +382,34 @@ public class BenchmarkHashBuildAndJoinOperators
         getFutureValue(lookupSource).close();
     }
 
-    private static Page[] partitionPages(Page page, List<Type> types, int partitionCount, PartitionFunction partitionGenerator)
+    private static Page[] partitionPage(Page page, int partitionCount, LocalPartitionGenerator partitionGenerator, boolean carryHashes)
     {
-        PageBuilder[] builders = new PageBuilder[partitionCount];
+        int positionCount = page.getPositionCount();
+        int[] partitions = new int[positionCount];
+        long[] rawHashes = new long[positionCount];
+        partitionGenerator.getPartitions(page, 0, positionCount, partitions, rawHashes);
 
-        for (int i = 0; i < partitionCount; i++) {
-            builders[i] = new PageBuilder(types);
+        Page[] partitionedPages = new Page[partitionCount];
+        for (int partition = 0; partition < partitionCount; partition++) {
+            int[] positions = new int[positionCount];
+            int size = 0;
+            for (int position = 0; position < positionCount; position++) {
+                if (partitions[position] == partition) {
+                    positions[size] = position;
+                    size++;
+                }
+            }
+            Page partitionedPage = size == positionCount ? page : page.copyPositions(positions, 0, size);
+            if (carryHashes) {
+                long[] hashes = new long[size];
+                for (int i = 0; i < size; i++) {
+                    hashes[i] = rawHashes[positions[i]];
+                }
+                partitionedPage = partitionedPage.appendColumn(new LongArrayBlock(size, Optional.empty(), hashes));
+            }
+            partitionedPages[partition] = partitionedPage;
         }
-
-        for (int i = 0; i < page.getPositionCount(); i++) {
-            int partition = partitionGenerator.getPartition(page, i);
-            appendRow(builders[partition], types, page, i);
-        }
-
-        return Arrays.stream(builders)
-                .map(PageBuilder::build)
-                .toArray(Page[]::new);
-    }
-
-    private static void appendRow(PageBuilder pageBuilder, List<Type> types, Page page, int position)
-    {
-        pageBuilder.declarePosition();
-
-        for (int channel = 0; channel < types.size(); channel++) {
-            Block block = page.getBlock(channel);
-            pageBuilder.getBlockBuilder(channel).append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
-        }
+        return partitionedPages;
     }
 
     @Benchmark

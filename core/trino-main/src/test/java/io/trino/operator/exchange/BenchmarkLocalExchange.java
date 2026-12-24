@@ -20,6 +20,7 @@ import io.trino.Session;
 import io.trino.jmh.Benchmarks;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.TaskContext;
+import io.trino.operator.exchange.LocalExchange.HashCarry;
 import io.trino.operator.exchange.LocalExchange.LocalExchangeSinkFactory;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
@@ -144,6 +145,10 @@ public class BenchmarkLocalExchange
         @Param("4")
         private int concurrency = 4;
 
+        // only a hash partitioned exchange carries the partition hashes
+        @Param({"NONE", "JOIN_BUILD"})
+        private HashCarry hashCarry = HashCarry.NONE;
+
         private final PartitionFunctionProvider partitionFunctionProvider = new PartitionFunctionProvider(HASH_COMPILER, _ -> {
             throw new UnsupportedOperationException();
         });
@@ -177,9 +182,11 @@ public class BenchmarkLocalExchange
             PartitioningHandle partitioningHandle = partitioningHandle();
             List<Integer> partitionChannels = ImmutableList.of();
             List<Type> partitionChannelTypes = ImmutableList.of();
+            HashCarry partitionHashCarry = HashCarry.NONE;
             if (partitioningHandle.equals(FIXED_HASH_DISTRIBUTION)) {
                 partitionChannels = ImmutableList.of(0);
                 partitionChannelTypes = TYPES;
+                partitionHashCarry = hashCarry;
             }
             return new LocalExchange(
                     partitionFunctionProvider,
@@ -189,6 +196,7 @@ public class BenchmarkLocalExchange
                     OptionalInt.empty(),
                     partitionChannels,
                     partitionChannelTypes,
+                    partitionHashCarry,
                     MAX_BUFFERED_BYTES,
                     taskContext.aggregateUserMemoryContext(),
                     HASH_COMPILER,
