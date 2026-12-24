@@ -458,7 +458,8 @@ public class OrcPageSourceFactory
                     originalFileRowId,
                     memoryUsage,
                     stats,
-                    reader.getCompressionKind());
+                    reader.getCompressionKind(),
+                    memoryContext);
             ConnectorPageSource source = transforms.build(pageSource);
             if (recordReader.getStartRowPosition().isPresent()) {
                 return source;

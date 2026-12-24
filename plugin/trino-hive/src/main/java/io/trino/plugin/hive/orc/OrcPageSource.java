@@ -26,6 +26,7 @@ import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
@@ -44,7 +45,7 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public class OrcPageSource
-        implements ConnectorPageSource
+        implements ConnectorPageSource.WithPageMemory
 {
     private static final String ORC_CODEC_METRIC_PREFIX = "OrcReaderCompressionFormat_";
 
@@ -56,6 +57,7 @@ public class OrcPageSource
 
     private final AggregatedMemoryContext memoryContext;
     private final LocalMemoryContext localMemoryContext;
+    private final MemoryContext splitMemory;
 
     private final FileFormatDataSourceStats stats;
 
@@ -76,6 +78,20 @@ public class OrcPageSource
             FileFormatDataSourceStats stats,
             CompressionKind compressionKind)
     {
+        this(recordReader, orcDataSource, deletedRows, originalFileRowId, memoryContext, stats, compressionKind, MemoryContext.NO_LIMIT);
+    }
+
+    OrcPageSource(
+            OrcRecordReader recordReader,
+            OrcDataSource orcDataSource,
+            Optional<OrcDeletedRows> deletedRows,
+            Optional<Long> originalFileRowId,
+            AggregatedMemoryContext memoryContext,
+            FileFormatDataSourceStats stats,
+            CompressionKind compressionKind,
+            MemoryContext splitMemory)
+    {
+        this.splitMemory = requireNonNull(splitMemory, "splitMemory is null");
         this.recordReader = requireNonNull(recordReader, "recordReader is null");
         this.orcDataSource = requireNonNull(orcDataSource, "orcDataSource is null");
         this.deletedRows = requireNonNull(deletedRows, "deletedRows is null");
@@ -84,6 +100,16 @@ public class OrcPageSource
         this.localMemoryContext = memoryContext.newLocalMemoryContext(OrcPageSource.class.getSimpleName());
         this.originalFileRowId = requireNonNull(originalFileRowId, "originalFileRowId is null");
         this.compressionKind = requireNonNull(compressionKind, "compressionKind is null");
+    }
+
+    // Whole pages only. A Hive transform needs coverage per column, so over ORC it reports none.
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        if (closed || splitMemory == MemoryContext.NO_LIMIT || splitMemory != memoryContext) {
+            return 0;
+        }
+        return recordReader.coveredBytes(page);
     }
 
     @Override

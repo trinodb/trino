@@ -38,6 +38,7 @@ import io.trino.orc.metadata.StripeInformation;
 import io.trino.orc.metadata.statistics.ColumnStatistics;
 import io.trino.orc.metadata.statistics.StripeStatistics;
 import io.trino.orc.reader.ColumnReader;
+import io.trino.orc.reader.SliceColumnReader;
 import io.trino.orc.stream.InputStreamSources;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -122,6 +123,9 @@ public class OrcRecordReader
     private long nextRowInGroup;
 
     private int currentPageId;
+    // Start tracking only on the first request. Subsequent loads and
+    // selections update this total alongside the current page's sizes.
+    private long coveredPageBytes = -1;
 
     private final Map<String, Slice> userMetadata;
 
@@ -474,10 +478,30 @@ public class OrcRecordReader
 
         // create a lazy page
         currentPageId++;
+        if (coveredPageBytes >= 0) {
+            coveredPageBytes = 0;
+        }
         Arrays.fill(currentBytesPerCell, 0);
         SourcePage page = new OrcSourcePage(currentBatchSize);
         validateWritePageChecksum(page);
         return page;
+    }
+
+    /// Only for the current page of an open reader. The caller must verify
+    /// that the reader's memory is reserved in the requested split context.
+    public long coveredBytes(SourcePage page)
+    {
+        if (!(page instanceof OrcSourcePage source) || !source.isCurrent(this)) {
+            return 0;
+        }
+        // The first request can come after the page has already been materialized.
+        if (coveredPageBytes < 0) {
+            coveredPageBytes = 0;
+            for (int channel = 0; channel < columnReaders.length; channel++) {
+                source.addCoveredBytes(channel);
+            }
+        }
+        return coveredPageBytes;
     }
 
     private class OrcSourcePage
@@ -515,6 +539,11 @@ public class OrcRecordReader
         public long getRetainedSizeInBytes()
         {
             return retainedSizeInBytes;
+        }
+
+        private boolean isCurrent(OrcRecordReader reader)
+        {
+            return reader == OrcRecordReader.this && expectedPageId == currentPageId;
         }
 
         private long shallowRetainedSizeInBytes()
@@ -565,11 +594,28 @@ public class OrcRecordReader
                     blockLoaded(channel, block);
                     block = selectedPositions.apply(block);
                 }
-                blocks[channel] = block;
-                sizeInBytes += block.getSizeInBytes();
-                retainedSizeInBytes += block.getRetainedSizeInBytes();
+                setBlock(channel, block, coveredPageBytes >= 0);
             }
             return block;
+        }
+
+        private void setBlock(int channel, Block block, boolean trackCoverage)
+        {
+            blocks[channel] = block;
+            sizeInBytes += block.getSizeInBytes();
+            retainedSizeInBytes += block.getRetainedSizeInBytes();
+            if (trackCoverage) {
+                addCoveredBytes(channel);
+            }
+        }
+
+        private void addCoveredBytes(int channel)
+        {
+            // Each top-level slice reader owns a distinct dictionary. The
+            // materialized Page uses the same blocks as this view.
+            if (blocks[channel] != null && channel != rowNumberColumnIndex && columnReaders[channel] instanceof SliceColumnReader reader) {
+                coveredPageBytes += reader.coveredBytes(blocks[channel]);
+            }
         }
 
         @Override
@@ -586,6 +632,11 @@ public class OrcRecordReader
         public void selectPositions(int[] positions, int offset, int size)
         {
             selectedPositions = selectedPositions.selectPositions(positions, offset, size);
+            // Remasking an older page must not change the current page's total.
+            boolean trackCoverage = coveredPageBytes >= 0 && expectedPageId == currentPageId;
+            if (trackCoverage) {
+                coveredPageBytes = 0;
+            }
             sizeInBytes = 0;
             retainedSizeInBytes = shallowRetainedSizeInBytes();
             for (int i = 0; i < blocks.length; i++) {
@@ -593,10 +644,7 @@ public class OrcRecordReader
                 if (block != null) {
                     // loaded blocks already reflect the previous selection, so the incoming
                     // positions apply to them directly
-                    block = block.getPositions(positions, offset, size);
-                    sizeInBytes += block.getSizeInBytes();
-                    retainedSizeInBytes += block.getRetainedSizeInBytes();
-                    blocks[i] = block;
+                    setBlock(i, block.getPositions(positions, offset, size), trackCoverage);
                 }
             }
         }

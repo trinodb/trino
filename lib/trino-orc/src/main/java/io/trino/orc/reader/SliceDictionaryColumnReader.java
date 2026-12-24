@@ -365,6 +365,23 @@ public class SliceDictionaryColumnReader
         memoryContext.close();
     }
 
+    // The first page can be a single-value region with a different block
+    // identity. Only these arrays also occur in the reader's reservation.
+    long coveredBytes(Block block)
+    {
+        if (!dictionaryOpen || dictionaryData == EMPTY_DICTIONARY_DATA || !(block.getUnderlyingValueBlock() instanceof VariableWidthBlock values)) {
+            return 0;
+        }
+        long bytes = 0;
+        if (values.getRawSlice().byteArray() == dictionaryData) {
+            bytes += sizeOf(dictionaryData);
+        }
+        if (values.getRawOffsets() == dictionaryOffsetVector) {
+            bytes += sizeOf(dictionaryOffsetVector);
+        }
+        return bytes;
+    }
+
     @Override
     public long getRetainedSizeInBytes()
     {

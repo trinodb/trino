@@ -21,12 +21,14 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metrics;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -44,10 +46,14 @@ import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
 import static java.util.Objects.requireNonNull;
 
 public final class TransformConnectorPageSource
-        implements ConnectorPageSource
+        implements ChannelPageMemory
 {
     private final ConnectorPageSource connectorPageSource;
     private final Function<SourcePage, SourcePage> transform;
+
+    // The last page read from the source, and the view of it returned to the caller
+    private SourcePage currentSourcePage;
+    private SourcePage currentPage;
 
     @CheckReturnValue
     public static TransformConnectorPageSource create(ConnectorPageSource connectorPageSource, Function<SourcePage, SourcePage> transform)
@@ -86,8 +92,45 @@ public final class TransformConnectorPageSource
     }
 
     @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        if (page == null || page != currentPage || !(connectorPageSource instanceof ChannelPageMemory source)) {
+            return 0;
+        }
+        if (page == currentSourcePage) {
+            return source.coveredBytes(memoryContext, page);
+        }
+        long coveredBytes = 0;
+        for (int channel = 0; channel < page.getChannelCount(); channel++) {
+            coveredBytes += coveredBytes(memoryContext, page, channel);
+        }
+        return coveredBytes;
+    }
+
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page, int channel)
+    {
+        if (page == null || page != currentPage || !(connectorPageSource instanceof ChannelPageMemory source)) {
+            return 0;
+        }
+        if (page == currentSourcePage) {
+            return source.coveredBytes(memoryContext, page, channel);
+        }
+        // Only a channel that passes a source block through still holds the storage the source covers
+        if (page instanceof ChannelView view && view.sourcePage() == currentSourcePage) {
+            int sourceChannel = view.sourceChannel(channel);
+            if (sourceChannel >= 0) {
+                return source.coveredBytes(memoryContext, currentSourcePage, sourceChannel);
+            }
+        }
+        return 0;
+    }
+
+    @Override
     public SourcePage getNextSourcePage()
     {
+        currentSourcePage = null;
+        currentPage = null;
         try {
             SourcePage page = connectorPageSource.getNextSourcePage();
             if (page == null) {
@@ -98,7 +141,10 @@ public final class TransformConnectorPageSource
                 // Only a discarded page is safe to invalidate here. A returned
                 // page can still load lazy blocks even if it has no positions.
                 finishDiscardedOrcPage();
+                return null;
             }
+            currentSourcePage = page;
+            currentPage = result;
             return result;
         }
         catch (Throwable e) {
@@ -129,6 +175,8 @@ public final class TransformConnectorPageSource
     public void close()
             throws IOException
     {
+        currentSourcePage = null;
+        currentPage = null;
         connectorPageSource.close();
     }
 
@@ -295,40 +343,69 @@ public final class TransformConnectorPageSource
         }
     }
 
-    private record TransformPages(List<Function<SourcePage, Block>> functions)
+    private record TransformPages(List<Function<SourcePage, Block>> functions, int[] sourceChannels)
             implements Function<SourcePage, SourcePage>
     {
+        private TransformPages(List<Function<SourcePage, Block>> functions)
+        {
+            this(functions, sourceChannels(functions));
+        }
+
         private TransformPages
         {
             functions = List.copyOf(requireNonNull(functions, "functions is null"));
+            requireNonNull(sourceChannels, "sourceChannels is null");
+            checkArgument(functions.size() == sourceChannels.length, "functions and sourceChannels size mismatch");
+        }
+
+        // The first input column of each source channel passes it through. Every other channel builds its own block.
+        private static int[] sourceChannels(List<Function<SourcePage, Block>> functions)
+        {
+            int[] sourceChannels = new int[functions.size()];
+            BitSet passed = new BitSet();
+            for (int channel = 0; channel < sourceChannels.length; channel++) {
+                sourceChannels[channel] = -1;
+                if (functions.get(channel) instanceof InputColumn(int inputField) && !passed.get(inputField)) {
+                    passed.set(inputField);
+                    sourceChannels[channel] = inputField;
+                }
+            }
+            return sourceChannels;
         }
 
         @Override
         public SourcePage apply(SourcePage page)
         {
-            return new TransformSourcePage(page, functions);
+            return new TransformSourcePage(page, this);
         }
     }
 
     private record TransformSourcePage(
             SourcePage sourcePage,
-            List<Function<SourcePage, Block>> transforms, // not considered "retained" since the same list is shared between instances
+            TransformPages layout, // not considered "retained" since the same layout is shared between instances
             Block[] blocks)
-            implements SourcePage
+            implements ChannelView
     {
         private static final long INSTANCE_SIZE = instanceSize(TransformSourcePage.class);
 
-        private TransformSourcePage(SourcePage sourcePage, List<Function<SourcePage, Block>> transforms)
+        private TransformSourcePage(SourcePage sourcePage, TransformPages layout)
         {
-            this(sourcePage, transforms, new Block[transforms.size()]);
+            this(sourcePage, layout, new Block[layout.functions().size()]);
         }
 
         private TransformSourcePage
         {
             requireNonNull(sourcePage, "sourcePage is null");
-            transforms = List.copyOf(requireNonNull(transforms, "transforms is null"));
+            requireNonNull(layout, "layout is null");
             requireNonNull(blocks, "blocks is null");
-            checkArgument(transforms.size() == blocks.length, "transforms and blocks size mismatch");
+            checkArgument(layout.functions().size() == blocks.length, "transforms and blocks size mismatch");
+        }
+
+        @Override
+        public int sourceChannel(int channel)
+        {
+            // A loaded input column stays the source block or a selection of it
+            return layout.sourceChannels()[channel];
         }
 
         @Override
@@ -377,7 +454,7 @@ public final class TransformConnectorPageSource
         {
             Block block = blocks[channel];
             if (block == null) {
-                block = transforms.get(channel).apply(sourcePage);
+                block = layout.functions().get(channel).apply(sourcePage);
                 blocks[channel] = block;
             }
             return block;

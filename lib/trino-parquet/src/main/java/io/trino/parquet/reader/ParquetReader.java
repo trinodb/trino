@@ -45,6 +45,7 @@ import io.trino.parquet.metadata.IndexReference;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.FilteredOffsetIndex.OffsetRange;
+import io.trino.parquet.reader.flat.FlatColumnReader;
 import io.trino.parquet.spark.Variant;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
@@ -382,6 +383,28 @@ public class ParquetReader
         return page;
     }
 
+    /// Returns the bytes of dictionary storage held in this reader's memory context that the loaded blocks of the
+    /// page reference. Answers only for the current page. The caller must verify that the reader is open and that
+    /// its memory context reports to the requested split context.
+    public long coveredBytes(SourcePage page)
+    {
+        if (!(page instanceof ParquetSourcePage source) || !source.isCurrent(this)) {
+            return 0;
+        }
+        return source.coveredBytes();
+    }
+
+    /// Returns the part of [#coveredBytes(SourcePage)] that one channel's loaded block references. Channels never
+    /// share covered storage, so a sum over distinct channels counts each allocation at most once. The caller must
+    /// make the same checks as for [#coveredBytes(SourcePage)].
+    public long coveredBytes(SourcePage page, int channel)
+    {
+        if (!(page instanceof ParquetSourcePage source) || !source.isCurrent(this)) {
+            return 0;
+        }
+        return source.coveredBytes(channel);
+    }
+
     private class ParquetSourcePage
             implements SourcePage
     {
@@ -400,6 +423,8 @@ public class ParquetReader
 
         private long sizeInBytes;
         private long retainedSizeInBytes;
+        // Negative until coverage is first requested, then kept current as columns load
+        private long coveredBytes = -1;
 
         public ParquetSourcePage(int positionCount)
         {
@@ -488,8 +513,51 @@ public class ParquetReader
                 blocks[channel] = block;
                 sizeInBytes += block.getSizeInBytes();
                 retainedSizeInBytes += block.getRetainedSizeInBytes();
+                if (coveredBytes >= 0) {
+                    coveredBytes += channelCoveredBytes(channel, block);
+                }
             }
             return block;
+        }
+
+        private boolean isCurrent(ParquetReader reader)
+        {
+            // Reaching the end of the data releases the last row group without advancing the page
+            return reader == ParquetReader.this && expectedPageId == currentPageId && currentRowGroup < rowGroups.size();
+        }
+
+        private long coveredBytes()
+        {
+            if (coveredBytes < 0) {
+                coveredBytes = 0;
+                for (int channel = 0; channel < blocks.length; channel++) {
+                    if (blocks[channel] != null) {
+                        coveredBytes += channelCoveredBytes(channel, blocks[channel]);
+                    }
+                }
+            }
+            return coveredBytes;
+        }
+
+        private long coveredBytes(int channel)
+        {
+            checkIndex(channel, blocks.length);
+            // The cached page total skips the column lookups when nothing is covered
+            if (blocks[channel] == null || coveredBytes() == 0) {
+                return 0;
+            }
+            return channelCoveredBytes(channel, blocks[channel]);
+        }
+
+        private long channelCoveredBytes(int channel, Block block)
+        {
+            // Each channel reads a distinct column, since a column reader can read each batch only once
+            if (channel < columnFields.size() && columnFields.get(channel).field() instanceof PrimitiveField field) {
+                if (columnReaders.get(field.getId()) instanceof FlatColumnReader<?> columnReader) {
+                    return columnReader.coveredBytes(block);
+                }
+            }
+            return 0;
         }
 
         private RuntimeException transformException(Exception exception)
@@ -593,6 +661,7 @@ public class ParquetReader
         private void selectPositions(SelectedPositions newSelectedPositions, int[] positions, int offset, int size)
         {
             selectedPositions = newSelectedPositions;
+            coveredBytes = -1;
             sizeInBytes = 0;
             retainedSizeInBytes = shallowRetainedSizeInBytes();
             for (int i = 0; i < blocks.length; i++) {

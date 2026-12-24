@@ -331,7 +331,7 @@ public class ParquetPageSourceFactory
                     parquetPredicates,
                     parquetWriteValidation,
                     parquetMetadata.getDecryptionContext());
-            ConnectorPageSource source = createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
+            ConnectorPageSource source = createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider, externalMemoryContext);
             if (!finishPrunedSplit || !rowGroups.isEmpty()) {
                 return source;
             }
@@ -526,6 +526,18 @@ public class ParquetPageSourceFactory
             ParquetReaderProvider parquetReaderProvider)
             throws IOException
     {
+        return createParquetPageSource(columnHandles, fileSchema, messageColumn, useColumnNames, parquetReaderProvider, MemoryContext.NO_LIMIT);
+    }
+
+    private static ConnectorPageSource createParquetPageSource(
+            List<HiveColumnHandle> columnHandles,
+            MessageType fileSchema,
+            MessageColumnIO messageColumn,
+            boolean useColumnNames,
+            ParquetReaderProvider parquetReaderProvider,
+            MemoryContext splitMemory)
+            throws IOException
+    {
         List<Column> parquetColumnFieldsBuilder = new ArrayList<>(columnHandles.size());
         Map<String, Integer> baseColumnIdToOrdinal = new HashMap<>();
         TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
@@ -579,7 +591,7 @@ public class ParquetPageSourceFactory
             }
         }
         ParquetReader parquetReader = parquetReaderProvider.createParquetReader(ImmutableList.copyOf(parquetColumnFieldsBuilder), appendRowNumberColumn);
-        ConnectorPageSource pageSource = new ParquetPageSource(parquetReader);
+        ConnectorPageSource pageSource = new ParquetPageSource(parquetReader, splitMemory);
         return transforms.build(pageSource);
     }
 

@@ -44,6 +44,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.MapBlock;
 import io.trino.spi.block.RowBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Count;
 import io.trino.spi.metrics.Metric;
@@ -94,6 +95,7 @@ import java.util.stream.LongStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -734,6 +736,177 @@ public class TestParquetReader
             assertThat(VARCHAR.getSlice(first, 0).toStringUtf8()).isEqualTo("%04d".formatted(firstPosition % dictionarySize) + "x".repeat(60));
             assertThat(VARCHAR.getSlice(second, 0).toStringUtf8()).isEqualTo("%04d".formatted((firstPosition + first.getPositionCount()) % dictionarySize) + "x".repeat(60));
         }
+    }
+
+    @Test
+    public void testCoveredBytesFollowReservedDictionary()
+            throws IOException
+    {
+        int rowGroupRowCount = 8_192;
+        int dictionarySize = 1_024;
+        int valueLength = 64;
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        List<String> columnNames = ImmutableList.of("value", "id");
+        BlockBuilder values = VARCHAR.createBlockBuilder(null, 2 * rowGroupRowCount);
+        BlockBuilder ids = BIGINT.createFixedSizeBlockBuilder(2 * rowGroupRowCount);
+        for (int position = 0; position < 2 * rowGroupRowCount; position++) {
+            VARCHAR.writeSlice(values, utf8Slice(dictionaryValue(position % dictionarySize, valueLength)));
+            BIGINT.writeLong(ids, position % dictionarySize);
+        }
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder()
+                                .setMaxRowGroupRowCount(rowGroupRowCount)
+                                .setMaxPageValueCount(rowGroupRowCount)
+                                .build(),
+                        types,
+                        columnNames,
+                        ImmutableList.of(new Page(values.build(), ids.build()))),
+                ParquetReaderOptions.defaultOptions());
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        assertThat(parquetMetadata.getBlocks()).hasSize(2);
+        parquetMetadata.getBlocks().forEach(block -> block.columns()
+                .forEach(column -> assertThat(column.getEncodingStats().hasNonDictionaryEncodedPages()).isFalse()));
+
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        ParquetReader reader = createParquetReader(dataSource, parquetMetadata, memoryContext, types, columnNames);
+        SourcePage page = reader.nextPage();
+        long rowsRead = page.getPositionCount();
+        while (page.getPositionCount() < 128) {
+            page = reader.nextPage();
+            rowsRead += page.getPositionCount();
+        }
+
+        // The BIGINT dictionary is reserved, but its values are decoded into separate arrays
+        assertThat(reader.coveredBytes(page)).isZero();
+        page.getBlock(1);
+        assertThat(reader.coveredBytes(page)).isZero();
+
+        Block loaded = page.getBlock(0);
+        VariableWidthBlock dictionary = (VariableWidthBlock) loaded.getUnderlyingValueBlock();
+        assertThat(dictionary.getRawSlice().byteArray()).hasSize(dictionarySize * valueLength);
+        long dictionaryBytes = sharedBytes(loaded, dictionary);
+        assertThat(dictionaryBytes).isEqualTo(sizeOf(dictionary.getRawSlice().byteArray()) + sizeOf(dictionary.getRawOffsets()));
+        assertThat(reader.coveredBytes(page)).isEqualTo(dictionaryBytes);
+        assertThat(memoryContext.getBytes()).isGreaterThanOrEqualTo(dictionaryBytes);
+        assertThat(page.getPage().getBlock(0)).isSameAs(loaded);
+        assertThat(reader.coveredBytes(page)).isEqualTo(dictionaryBytes);
+
+        int[] positions = {0, 1, 2};
+        page.selectPositions(positions, 0, positions.length);
+        assertThat(sharedBytes(page.getBlock(0), dictionary)).isEqualTo(dictionaryBytes);
+        assertThat(reader.coveredBytes(page)).isEqualTo(dictionaryBytes);
+
+        // A small selection read after advancing is compacted into arrays the reader does not hold
+        SourcePage selected = reader.nextPage();
+        rowsRead += selected.getPositionCount();
+        assertThat(reader.coveredBytes(page)).isZero();
+        selected.selectPositions(positions, 0, positions.length);
+        Block compacted = selected.getBlock(0);
+        assertThat(reader.coveredBytes(selected)).isEqualTo(sharedBytes(compacted, dictionary)).isZero();
+
+        // An optional selection the reader accepts copies a loaded column, so the answer given before it is not reused
+        SourcePage wide = reader.nextPage();
+        rowsRead += wide.getPositionCount();
+        while (wide.getPositionCount() < 1_024) {
+            wide = reader.nextPage();
+            rowsRead += wide.getPositionCount();
+        }
+        int wideRows = wide.getPositionCount();
+        int firstRow = toIntExact(rowsRead - wideRows);
+        Block wideLoaded = wide.getBlock(0);
+        assertThat(sharedBytes(wideLoaded, dictionary)).isEqualTo(dictionaryBytes);
+        assertThat(reader.coveredBytes(wide)).isEqualTo(dictionaryBytes);
+        long reserved = memoryContext.getBytes();
+        int pushdowns = reader.getSelectedPositionsPushdownCount();
+        int fallbacks = reader.getSelectedPositionsFallbackCount();
+
+        // A single run at the page edge is refused, and the page and its answer stay as they were
+        assertThat(wide.trySelectPositions(positions, 0, positions.length)).isFalse();
+        assertThat(wide.getPositionCount()).isEqualTo(wideRows);
+        assertThat(wide.getBlock(0)).isSameAs(wideLoaded);
+        assertThat(reader.coveredBytes(wide)).isEqualTo(dictionaryBytes);
+        assertThat(reader.getSelectedPositionsPushdownCount()).isEqualTo(pushdowns);
+        assertThat(reader.getSelectedPositionsFallbackCount()).isEqualTo(fallbacks);
+
+        // A short interior run is read by row from the lazy column, and the loaded values are copied out of the dictionary
+        int[] interior = {400, 401, 402};
+        assertThat(wide.trySelectPositions(interior, 0, interior.length)).isTrue();
+        Block copied = wide.getBlock(0);
+        VariableWidthBlock copiedValues = (VariableWidthBlock) copied.getUnderlyingValueBlock();
+        assertThat(copiedValues.getRawSlice().byteArray()).isNotSameAs(dictionary.getRawSlice().byteArray());
+        assertThat(copiedValues.getRawOffsets()).isNotSameAs(dictionary.getRawOffsets());
+        assertThat(reader.coveredBytes(wide)).isEqualTo(sharedBytes(copied, dictionary)).isZero();
+        assertThat(memoryContext.getBytes()).isEqualTo(reserved);
+        Block selectedIds = wide.getBlock(1);
+        assertThat(reader.coveredBytes(wide)).isZero();
+        assertThat(reader.getSelectedPositionsPushdownCount()).isEqualTo(pushdowns + 1);
+        assertThat(reader.getSelectedPositionsFallbackCount()).isEqualTo(fallbacks);
+        assertThat(wide.getPositionCount()).isEqualTo(interior.length);
+        for (int position = 0; position < interior.length; position++) {
+            int row = firstRow + interior[position];
+            assertThat(VARCHAR.getSlice(copied, position).toStringUtf8()).isEqualTo(dictionaryValue(row % dictionarySize, valueLength));
+            assertThat(BIGINT.getLong(selectedIds, position)).isEqualTo(row % dictionarySize);
+        }
+        assertThat(memoryContext.getBytes()).isGreaterThanOrEqualTo(dictionaryBytes);
+
+        // The dictionary stays reserved, so the following page earns its credit again
+        SourcePage subsequent = reader.nextPage();
+        rowsRead += subsequent.getPositionCount();
+        Block subsequentLoaded = subsequent.getBlock(0);
+        assertThat(reader.coveredBytes(subsequent)).isEqualTo(sharedBytes(subsequentLoaded, dictionary)).isEqualTo(dictionaryBytes);
+
+        SourcePage last = subsequent;
+        while (rowsRead < rowGroupRowCount) {
+            last = reader.nextPage();
+            rowsRead += last.getPositionCount();
+        }
+        assertThat(rowsRead).isEqualTo(rowGroupRowCount);
+        Block retained = last.getBlock(0);
+        assertThat(reader.coveredBytes(last)).isEqualTo(sharedBytes(retained, dictionary)).isEqualTo(dictionaryBytes);
+
+        // The next row group decodes an equal dictionary into new arrays, while the old block stays readable
+        SourcePage next = reader.nextPage();
+        assertThat(reader.coveredBytes(last)).isZero();
+        assertThat(VARCHAR.getSlice(retained, 0).toStringUtf8())
+                .isEqualTo(dictionaryValue((rowGroupRowCount - last.getPositionCount()) % dictionarySize, valueLength));
+        Block nextLoaded = next.getBlock(0);
+        VariableWidthBlock nextDictionary = (VariableWidthBlock) nextLoaded.getUnderlyingValueBlock();
+        assertThat(nextDictionary.getRawSlice().byteArray()).isNotSameAs(dictionary.getRawSlice().byteArray()).hasSize(dictionarySize * valueLength);
+        assertThat(sharedBytes(nextLoaded, dictionary)).isZero();
+        assertThat(reader.coveredBytes(next)).isEqualTo(sharedBytes(nextLoaded, nextDictionary)).isEqualTo(dictionaryBytes);
+
+        // The end of the data releases the last row group, though its last page stays current
+        SourcePage end = next;
+        for (SourcePage following = reader.nextPage(); following != null; following = reader.nextPage()) {
+            end = following;
+            end.getBlock(0);
+            assertThat(reader.coveredBytes(end)).isEqualTo(dictionaryBytes);
+        }
+        assertThat(reader.coveredBytes(end)).isZero();
+
+        reader.close();
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    private static String dictionaryValue(int index, int length)
+    {
+        return "%04d".formatted(index) + "x".repeat(length - 4);
+    }
+
+    private static long sharedBytes(Block block, VariableWidthBlock dictionary)
+    {
+        if (!(block.getUnderlyingValueBlock() instanceof VariableWidthBlock values)) {
+            return 0;
+        }
+        long sharedBytes = 0;
+        if (values.getRawSlice().byteArray() == dictionary.getRawSlice().byteArray()) {
+            sharedBytes += sizeOf(dictionary.getRawSlice().byteArray());
+        }
+        if (values.getRawOffsets() == dictionary.getRawOffsets()) {
+            sharedBytes += sizeOf(dictionary.getRawOffsets());
+        }
+        return sharedBytes;
     }
 
     @Test

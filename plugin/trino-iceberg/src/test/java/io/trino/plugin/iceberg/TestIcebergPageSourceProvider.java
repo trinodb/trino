@@ -15,6 +15,7 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -35,6 +36,7 @@ import io.trino.parquet.reader.ChunkedInputStream;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.hive.HiveTransactionHandle;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
@@ -43,9 +45,11 @@ import io.trino.plugin.iceberg.delete.DeleteFile;
 import io.trino.plugin.iceberg.encryption.IcebergEncryptionConfig;
 import io.trino.spi.BlocksHashFactory;
 import io.trino.spi.Page;
+import io.trino.spi.SplitWeight;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.ConnectorPageSource.WithPageMemory;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
@@ -57,16 +61,25 @@ import io.trino.testing.TestingConnectorSession;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.avro.Avro;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.avro.DataWriter;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.types.Types.LongType;
+import org.apache.iceberg.types.Types.StringType;
+import org.apache.iceberg.types.Types.StructType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -76,9 +89,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
@@ -90,11 +106,16 @@ import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergTestUtils.ENCRYPTION_MANAGER_FACTORY;
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
+import static io.trino.plugin.iceberg.IcebergUtil.getColumnHandle;
+import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
+import static org.apache.iceberg.Files.localOutput;
+import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -102,6 +123,36 @@ class TestIcebergPageSourceProvider
 {
     private static final OrcReaderConfig ORC_READER_CONFIG = new OrcReaderConfig();
     private static final ParquetReaderConfig PARQUET_READER_CONFIG = new ParquetReaderConfig();
+    private static final int ROWS = 4096;
+    private static final long PARTITION = 7;
+    private static final Schema SCHEMA = new Schema(
+            optional(1, "name", StringType.get()),
+            optional(2, "label", StringType.get()),
+            optional(3, "nested", StructType.of(optional(4, "value", StringType.get()))),
+            optional(5, "part", LongType.get()));
+    private static final PartitionSpec SPEC = PartitionSpec.builderFor(SCHEMA).identity("part").build();
+    private static final IcebergColumnHandle NAME = column(1);
+    private static final IcebergColumnHandle LABEL = column(2);
+    private static final IcebergColumnHandle NESTED_VALUE = column(4);
+    private static final IcebergColumnHandle PART = column(5);
+
+    private enum Projection
+    {
+        PLAIN(false, NAME),
+        // Partition values, metadata and the dereferenced struct are built by the wrapper or cover nothing
+        CONSTANTS_AND_DEREFERENCE(false, PART, IcebergColumnHandle.pathColumnHandle(), NAME, getColumnHandle(ROW_POSITION, TESTING_TYPE_MANAGER), NESTED_VALUE),
+        // The delete filter loads the label dictionary, but the page hides the label behind the partition value transform
+        UNPROJECTED_DELETE_COLUMN(true, PART, NAME);
+
+        private final boolean deleteByLabel;
+        private final List<IcebergColumnHandle> columns;
+
+        Projection(boolean deleteByLabel, IcebergColumnHandle... columns)
+        {
+            this.deleteByLabel = deleteByLabel;
+            this.columns = ImmutableList.copyOf(columns);
+        }
+    }
 
     @Test
     void testMemoryTrackingWithEqualityDeletes(@TempDir Path tempDir)
@@ -286,6 +337,20 @@ class TestIcebergPageSourceProvider
         assertThat(memoryContext.getBytes()).isZero();
     }
 
+    // A V2 scan subtracts the coverage a page source reports from the page it charges, so Iceberg's wrappers
+    // must report the dictionaries of exactly the file columns they pass through
+    @ParameterizedTest
+    @EnumSource
+    void testCoverageOfPassedFileColumns(Projection projection, @TempDir Path directory)
+            throws IOException
+    {
+        Split split = writeSplit(directory);
+        long name = coveredBytes(split, ImmutableList.of(NAME), false);
+        // The label has a dictionary of its own
+        assertThat(name).isPositive().isLessThan(coveredBytes(split, ImmutableList.of(NAME, LABEL), false));
+        assertThat(coveredBytes(split, projection.columns, projection.deleteByLabel)).isEqualTo(name);
+    }
+
     @Test
     void testParquetFooterCacheMissAndHit()
             throws IOException
@@ -347,6 +412,137 @@ class TestIcebergPageSourceProvider
 
         assertThat(cache.get(oversizedKey)).isEmpty();
         assertThat(cache.get(maxSizeKey)).isPresent();
+    }
+
+    private static long coveredBytes(Split split, List<IcebergColumnHandle> columns, boolean deleteByLabel)
+            throws IOException
+    {
+        AtomicLong splitBytes = new AtomicLong();
+        MemoryContext splitMemory = splitBytes::set;
+        try (ConnectorPageSource source = openSplit(split, columns, deleteByLabel, TupleDomain.all(), splitMemory)) {
+            SourcePage page = null;
+            while (page == null) {
+                page = source.getNextSourcePage();
+            }
+            assertThat(page.getPage().getChannelCount()).isEqualTo(columns.size());
+            if (!(source instanceof WithPageMemory memory)) {
+                return 0;
+            }
+            assertThat(memory.coveredBytes(MemoryContext.NO_LIMIT, page)).isZero();
+            long covered = memory.coveredBytes(splitMemory, page);
+            // The checks the V2 scan makes
+            assertThat(covered)
+                    .isLessThanOrEqualTo(page.getRetainedSizeInBytes())
+                    .isLessThanOrEqualTo(splitBytes.get());
+            return covered;
+        }
+    }
+
+    private record Split(String data, long dataSize, String delete, long deleteSize) {}
+
+    private static Split writeSplit(Path directory)
+            throws IOException
+    {
+        Path data = directory.resolve("data.parquet");
+        write(data, SCHEMA, row -> GenericRecord.create(SCHEMA).copy(ImmutableMap.of(
+                "name", "name-%02d-%s".formatted(row % 16, "x".repeat(64)),
+                "label", "label-" + row % 8,
+                "nested", GenericRecord.create(SCHEMA.findType("nested").asStructType()).copy("value", "value-" + row % 4),
+                "part", PARTITION)), ROWS);
+        Schema deleteSchema = SCHEMA.select("label");
+        Path delete = directory.resolve("delete.parquet");
+        write(delete, deleteSchema, _ -> GenericRecord.create(deleteSchema).copy("label", "label-3"), 1);
+        return new Split(location(data), data.toFile().length(), location(delete), delete.toFile().length());
+    }
+
+    private static void write(Path path, Schema schema, Function<Integer, Record> rows, int count)
+            throws IOException
+    {
+        try (FileAppender<Record> writer = Parquet.write(localOutput(path.toFile()))
+                .schema(schema)
+                .createWriterFunc(GenericParquetWriter::create)
+                .build()) {
+            for (int row = 0; row < count; row++) {
+                writer.add(rows.apply(row));
+            }
+        }
+    }
+
+    private static String location(Path path)
+    {
+        return new LocalInputFile(path.toFile()).location().toString();
+    }
+
+    private static ConnectorPageSource openSplit(Split split, List<IcebergColumnHandle> columns, boolean deleteByLabel, TupleDomain<IcebergColumnHandle> predicate, MemoryContext splitMemory)
+    {
+        List<DeleteFile> deletes = ImmutableList.of();
+        if (deleteByLabel) {
+            deletes = ImmutableList.of(new DeleteFile(
+                    FileContent.EQUALITY_DELETES,
+                    split.delete(),
+                    FileFormat.PARQUET,
+                    1,
+                    split.deleteSize(),
+                    ImmutableList.of(LABEL.getId()),
+                    OptionalLong.empty(),
+                    OptionalLong.empty(),
+                    1,
+                    OptionalLong.empty(),
+                    Optional.empty(),
+                    Optional.empty()));
+        }
+        IcebergSplit icebergSplit = new IcebergSplit(
+                split.data(),
+                0,
+                split.dataSize(),
+                split.dataSize(),
+                ROWS,
+                PARQUET,
+                SPEC.specId(),
+                ImmutableList.of(writeNativeValue(BIGINT, PARTITION)),
+                deletes,
+                SplitWeight.standard(),
+                TupleDomain.all(),
+                Optional.empty(),
+                OptionalLong.of(0),
+                OptionalLong.empty(),
+                Optional.empty());
+        IcebergTableHandle table = new IcebergTableHandle(
+                "test",
+                "test",
+                TableType.DATA,
+                OptionalLong.empty(),
+                SchemaParser.toJson(SCHEMA),
+                OptionalInt.of(SPEC.specId()),
+                ImmutableMap.of(SPEC.specId(), PartitionSpecParser.toJson(SPEC)),
+                Optional.empty(),
+                2,
+                predicate,
+                TupleDomain.all(),
+                OptionalLong.empty(),
+                ImmutableSet.copyOf(columns),
+                Optional.empty(),
+                split.data(),
+                ImmutableMap.of(),
+                Optional.empty(),
+                false,
+                Optional.empty(),
+                ImmutableSet.of(),
+                Optional.of(false));
+        return createPageSourceProvider(MemoryContext.NO_LIMIT).createPageSource(
+                new HiveTransactionHandle(false),
+                createSession(),
+                icebergSplit,
+                table,
+                Optional.of(new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of())),
+                ImmutableList.copyOf(columns),
+                DynamicFilter.EMPTY,
+                splitMemory);
+    }
+
+    private static IcebergColumnHandle column(int fieldId)
+    {
+        return getOnlyElement(getProjectedColumns(SCHEMA, TESTING_TYPE_MANAGER, ImmutableSet.of(fieldId)));
     }
 
     private static void writeParquetFileToDisk(Path path, List<Type> types, List<String> columnNames, Page page)

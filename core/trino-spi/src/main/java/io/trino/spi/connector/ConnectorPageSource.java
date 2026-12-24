@@ -23,6 +23,26 @@ import java.util.concurrent.CompletableFuture;
 public interface ConnectorPageSource
         extends Closeable
 {
+    /// Optional accounting for storage shared with a borrowed page. A caller
+    /// using this guarantee must ask again after each load, materialization
+    /// or selection attempt, including a refused selection.
+    interface WithPageMemory
+            extends ConnectorPageSource
+    {
+        /// Return the bytes of identical storage currently reserved in the
+        /// supplied split context and included in the retained size of the
+        /// current loaded view. After getPage(), the storage must also be
+        /// included in the returned Page. Count each allocation at most once.
+        /// Do not load data or change reservations. Return zero for stale or
+        /// unknown pages, contexts or ownership.
+        ///
+        /// Keep reported storage reserved through waits, loads and selections
+        /// until the next getNextSourcePage() or close(). A consumer keeping
+        /// data beyond the borrow must reserve it independently before then.
+        /// Wrappers must establish coverage for their own view to opt in.
+        long coveredBytes(MemoryContext memoryContext, SourcePage page);
+    }
+
     CompletableFuture<?> NOT_BLOCKED = CompletableFuture.completedFuture(null);
 
     /**

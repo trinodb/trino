@@ -133,6 +133,21 @@ public class FlatColumnReader<BufferType>
         return pageReader == null ? 0 : pageReader.getDataPageReadCount();
     }
 
+    /// Returns the bytes of storage this reader holds in its memory context that the block also references.
+    /// Returns zero when sharing is not confirmed.
+    public long coveredBytes(Block block)
+    {
+        if (dictionaryDecoder == null) {
+            return 0;
+        }
+        long sharedBytes = dictionaryDecoder.getSharedSizeInBytes(block);
+        // The dictionary is charged from when it is decoded until the row group's memory context closes
+        if (sharedBytes == 0 || memoryContext.getBytes() < dictionaryDecoder.getRetainedSizeInBytes()) {
+            return 0;
+        }
+        return sharedBytes;
+    }
+
     @Override
     public long preparePageFilteredRead(int[] positions, int offset, int positionCount, long maxBufferedBytes)
     {
