@@ -63,7 +63,7 @@ public final class TestingV2LocalExecutionPlanner
         return createTestingV2Planner(provider, orderingCompiler, new TaskManagerConfig(), Optional.empty());
     }
 
-    private static V2LocalExecutionPlanner createTestingV2Planner(
+    static V2LocalExecutionPlanner createTestingV2Planner(
             ConnectorPageSourceProviderFactory provider,
             OrderingCompiler orderingCompiler,
             TaskManagerConfig taskManagerConfig,

@@ -32,6 +32,7 @@ import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
+import io.trino.FeaturesConfig;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import io.trino.block.BlockAssertions;
 import io.trino.connector.CatalogHandle;
@@ -1017,6 +1018,7 @@ public class TestLocalDirectExchangeClient
                 new EmbedVersion("testversion"),
                 new NoConnectorServicesProvider(),
                 createTestingPlanner(),
+                Optional.empty(),
                 LanguageFunctionProvider.DISABLED,
                 new MockLocationFactory(),
                 taskExecutor,
@@ -1027,6 +1029,7 @@ public class TestLocalDirectExchangeClient
                 nodeMemoryConfig,
                 new LocalSpillManager(new NodeSpillConfig()),
                 new NodeSpillConfig(),
+                new FeaturesConfig(),
                 new TestingGcMonitor(),
                 noopTracer(),
                 exchangeManagerRegistry);

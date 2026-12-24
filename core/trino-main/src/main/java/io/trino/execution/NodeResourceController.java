@@ -107,8 +107,7 @@ public class NodeResourceController
     {
         this(localMemoryManager.getMemoryPool(),
                 () -> activeV2Queries(sqlTaskManager.getAllTasks()),
-                // Tasks cannot run on V2 yet, so no task binds to wake the controller
-                _ -> {},
+                sqlTaskManager::setV2TaskBoundListener,
                 taskManagementExecutor.getExecutor(),
                 nodeMemoryConfig.getV2PressureAction(),
                 RECONCILE_INTERVAL_MILLIS,
