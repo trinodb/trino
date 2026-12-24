@@ -30,6 +30,7 @@ import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStateMachine;
+import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.memory.QueryContext;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -111,6 +112,8 @@ public class TaskContext
     private long lastTaskStatCallNanos;
 
     private final MemoryTrackingContext taskMemoryContext;
+    @Nullable
+    private volatile V2TaskMemory v2TaskMemory;
     private final DynamicFiltersCollector dynamicFiltersCollector;
     private final Runnable notifyStatusChanged;
     private final Set<PlanNodeId> abandonedRemoteSources = ConcurrentHashMap.newKeySet();
@@ -280,17 +283,38 @@ public class TaskContext
 
     public DataSize getMemoryReservation()
     {
-        return DataSize.ofBytes(taskMemoryContext.getUserMemory());
+        return DataSize.ofBytes(getUserMemoryBytes());
     }
 
     public DataSize getPeakMemoryReservation()
     {
-        long userMemory = taskMemoryContext.getUserMemory();
+        long userMemory = getUserMemoryBytes();
+        V2TaskMemory v2Memory = v2TaskMemory;
+        if (v2Memory != null) {
+            userMemory = max(userMemory, v2Memory.peakReservedBytes());
+        }
         long currentPeakUserMemoryReservation = this.currentPeakUserMemoryReservation.get();
         if (userMemory > currentPeakUserMemoryReservation) {
             currentPeakUserMemoryReservation = this.currentPeakUserMemoryReservation.accumulateAndGet(userMemory, Math::max);
         }
         return DataSize.ofBytes(currentPeakUserMemoryReservation);
+    }
+
+    private long getUserMemoryBytes()
+    {
+        V2TaskMemory v2Memory = v2TaskMemory;
+        return (v2Memory != null ? v2Memory.reservedBytes() : 0) + taskMemoryContext.getUserMemory();
+    }
+
+    public void attachV2TaskMemory(V2TaskMemory v2TaskMemory)
+    {
+        this.v2TaskMemory = requireNonNull(v2TaskMemory, "v2TaskMemory is null");
+    }
+
+    @Nullable
+    public V2TaskMemory getV2TaskMemory()
+    {
+        return v2TaskMemory;
     }
 
     public DataSize getRevocableMemoryReservation()
@@ -317,7 +341,8 @@ public class TaskContext
 
     public AggregatedMemoryContext aggregateUserMemoryContext()
     {
-        return taskMemoryContext.aggregateUserMemoryContext();
+        V2TaskMemory v2Memory = v2TaskMemory;
+        return v2Memory != null ? v2Memory.sharedAggregatedAdapter() : taskMemoryContext.aggregateUserMemoryContext();
     }
 
     public AggregatedMemoryContext newAggregateMemoryContext()
@@ -578,7 +603,7 @@ public class TaskContext
         int fullGcCount = getFullGcCount();
         Duration fullGcTime = getFullGcTime();
 
-        long userMemory = taskMemoryContext.getUserMemory();
+        long userMemory = getUserMemoryBytes();
 
         synchronized (cumulativeMemoryLock) {
             long currentTimeNanos = System.nanoTime();

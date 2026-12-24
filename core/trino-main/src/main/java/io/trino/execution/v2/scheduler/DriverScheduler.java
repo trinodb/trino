@@ -369,8 +369,9 @@ public final class DriverScheduler
     }
 
     @Override
-    public void await(ListenableFuture<?> future, BlockedReason reason, @Nullable WaitGuard guard)
+    public void await(ListenableFuture<?> future, BlockedReason reason, @Nullable WaitGuard inputGuard)
     {
+        WaitGuard guard = activeGuard(inputGuard);
         // A hook runs inside another frame's wait. It must not wait itself.
         checkState(!relievingPressure, "A memory pressure hook must not wait");
         checkState(!runningIdleHook, "An idle hook must not wait");
@@ -417,8 +418,9 @@ public final class DriverScheduler
     }
 
     @Override
-    public void awaitMaintenance(ListenableFuture<?> future, @Nullable WaitGuard guard)
+    public void awaitMaintenance(ListenableFuture<?> future, @Nullable WaitGuard inputGuard)
     {
+        WaitGuard guard = activeGuard(inputGuard);
         checkState(!relievingPressure, "A memory pressure hook must not wait");
         checkState(!runningIdleHook, "An idle hook must not wait");
         checkWait(future, guard);
@@ -434,6 +436,14 @@ public final class DriverScheduler
         if (guard != null) {
             checkWait(null, guard);
         }
+    }
+
+    /// A reclaim runs inside another frame's wait and can spill rows other drivers still need,
+    /// so input pruned meanwhile does not unwind it. The outer wait checks its guard next.
+    @Nullable
+    private WaitGuard activeGuard(@Nullable WaitGuard inputGuard)
+    {
+        return reclaiming ? null : inputGuard;
     }
 
     /// Return whether the park lasted the idle hook's period

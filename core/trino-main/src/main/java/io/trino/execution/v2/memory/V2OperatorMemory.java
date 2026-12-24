@@ -52,6 +52,8 @@ public final class V2OperatorMemory
     private final CopyOnWriteArrayList<SharedMemoryAccount> sharedAccounts = new CopyOnWriteArrayList<>();
     @Nullable
     private volatile Slot primarySlot;
+    @Nullable
+    private volatile Slot emitSlot;
     private long usedBytes;
     private long peakBytes;
     private volatile long closedSharedPeakBytes;
@@ -84,6 +86,20 @@ public final class V2OperatorMemory
     public long primarySlotBytesOpaque()
     {
         Slot slot = primarySlot;
+        return slot == null ? 0 : slot.bytesOpaque();
+    }
+
+    public Slot emitSlot(String tag)
+    {
+        if (emitSlot == null) {
+            emitSlot = allocateSlot(requireNonNull(tag, "tag is null"));
+        }
+        return emitSlot;
+    }
+
+    public long emitSlotBytesOpaque()
+    {
+        Slot slot = emitSlot;
         return slot == null ? 0 : slot.bytesOpaque();
     }
 
