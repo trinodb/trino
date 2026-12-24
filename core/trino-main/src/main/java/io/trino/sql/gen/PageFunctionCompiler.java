@@ -63,6 +63,7 @@ import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
+import io.trino.sql.ir.IrUtils.FieldPath;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
@@ -76,7 +77,6 @@ import org.weakref.jmx.Nested;
 
 import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -101,6 +101,7 @@ import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
+import static io.trino.sql.ir.IrUtils.collectFieldPath;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
@@ -456,13 +457,8 @@ public class PageFunctionCompiler
 
     private static Optional<Supplier<PageProjection>> compileRowFieldProjection(FieldReference fieldReference, Map<Symbol, Integer> layout)
     {
-        List<Integer> fields = new ArrayList<>();
-        Expression base = fieldReference;
-        while (base instanceof FieldReference field) {
-            fields.add(field.field());
-            base = field.base();
-        }
-        if (!(base instanceof Reference reference)) {
+        FieldPath path = collectFieldPath(fieldReference);
+        if (!(path.base() instanceof Reference reference)) {
             return Optional.empty();
         }
 
@@ -470,8 +466,7 @@ public class PageFunctionCompiler
         if (inputChannel == null) {
             return Optional.empty();
         }
-        Collections.reverse(fields);
-        return Optional.of(() -> new RowFieldPageProjection(fieldReference, inputChannel, fields));
+        return Optional.of(() -> new RowFieldPageProjection(fieldReference, inputChannel, path.fields()));
     }
 
     private CompiledProjection compileProjectionClass(Expression projection, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix)
