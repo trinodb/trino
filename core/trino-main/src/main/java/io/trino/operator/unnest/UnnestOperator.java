@@ -21,7 +21,6 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
-import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
@@ -30,15 +29,12 @@ import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.spi.block.Bitmap.set;
-import static io.trino.spi.block.Bitmap.wordsForBits;
 import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 
@@ -254,52 +250,15 @@ public class UnnestOperator
 
         if (withOrdinality) {
             if (outer) {
-                outputBlocks[channel] = buildOrdinalityBlockWithNulls(outputEntriesPerPosition, ordinalityNull, currentPosition, batch.inputCount(), batch.outputCount());
+                outputBlocks[channel] = batch.buildOrdinalityBlockWithNulls(outputEntriesPerPosition, ordinalityNull, currentPosition);
             }
             else {
-                outputBlocks[channel] = buildOrdinalityBlock(outputEntriesPerPosition, currentPosition, batch.inputCount(), batch.outputCount());
+                outputBlocks[channel] = batch.buildOrdinalityBlock(outputEntriesPerPosition, currentPosition);
             }
         }
 
         currentPosition += batch.inputCount();
         return outputBlocks;
-    }
-
-    private static Block buildOrdinalityBlock(int[] outputEntriesPerPosition, int offset, int inputEntryCount, int outputEntryCount)
-    {
-        long[] values = new long[outputEntryCount];
-        int outputPosition = 0;
-        for (int i = 0; i < inputEntryCount; i++) {
-            int currentOutputEntries = outputEntriesPerPosition[offset + i];
-            for (int j = 1; j <= currentOutputEntries; j++) {
-                values[outputPosition++] = j;
-            }
-        }
-
-        return new LongArrayBlock(outputEntryCount, Optional.empty(), values);
-    }
-
-    private static Block buildOrdinalityBlockWithNulls(int[] outputEntriesPerPosition, boolean[] ordinalityNull, int offset, int inputEntryCount, int outputEntryCount)
-    {
-        long[] values = new long[outputEntryCount];
-        long[] validity = new long[wordsForBits(outputEntryCount)];
-
-        int outputPosition = 0;
-        for (int i = 0; i < inputEntryCount; i++) {
-            if (ordinalityNull[offset + i]) {
-                outputPosition++;
-            }
-            else {
-                int currentOutputEntries = outputEntriesPerPosition[offset + i];
-                for (int j = 1; j <= currentOutputEntries; j++) {
-                    values[outputPosition] = j;
-                    set(validity, 0, outputPosition);
-                    outputPosition++;
-                }
-            }
-        }
-
-        return new LongArrayBlock(outputEntryCount, Optional.of(validity), values);
     }
 
     private static Unnester createUnnester(Type nestedType)

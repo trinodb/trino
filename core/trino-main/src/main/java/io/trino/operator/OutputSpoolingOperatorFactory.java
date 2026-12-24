@@ -209,7 +209,7 @@ public class OutputSpoolingOperatorFactory
         }
     }
 
-    static final class OutputSpooler
+    public static final class OutputSpooler
             implements AutoCloseable
     {
         // The logger and the memory context tag keep the operator's name on purpose
@@ -247,7 +247,7 @@ public class OutputSpoolingOperatorFactory
 
         private Page outputPage;
 
-        OutputSpooler(
+        public OutputSpooler(
                 PipelineContext pipelineContext,
                 AggregatedMemoryContext aggregatedMemoryContext,
                 QueryDataEncoder queryDataEncoder,
@@ -274,7 +274,7 @@ public class OutputSpoolingOperatorFactory
             this.infoSupplier = new OutputSpoolingInfoSupplier(spoolingTiming, controller, inlinedEncodedBytes, spooledEncodedBytes, inlinedSegmentsCount, spooledSegmentsCount);
         }
 
-        Supplier<OutputSpoolingInfo> infoSupplier()
+        public Supplier<OutputSpoolingInfo> infoSupplier()
         {
             return infoSupplier;
         }
@@ -284,7 +284,7 @@ public class OutputSpoolingOperatorFactory
             return state == NEEDS_INPUT;
         }
 
-        void addInput(Page page)
+        public void addInput(Page page)
         {
             checkState(needsInput(), "Operator is already finishing");
             requireNonNull(page, "page is null");
@@ -308,7 +308,7 @@ public class OutputSpoolingOperatorFactory
             updateMemoryReservation();
         }
 
-        Page getOutput()
+        public Page getOutput()
         {
             if (state != HAS_OUTPUT && state != HAS_LAST_OUTPUT) {
                 return null;
@@ -321,7 +321,7 @@ public class OutputSpoolingOperatorFactory
             return toReturn;
         }
 
-        void finish()
+        public void finish()
         {
             if (state == NEEDS_INPUT) {
                 outputPage = spoolOrInline(true);
