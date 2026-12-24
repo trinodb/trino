@@ -28,6 +28,8 @@ import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.TaskId;
 import io.trino.execution.executor.scheduler.Schedulable;
 import io.trino.execution.executor.scheduler.SchedulerContext;
+import io.trino.execution.v2.scheduler.DriverScheduler;
+import io.trino.execution.v2.scheduler.SynchronousSplitRunner;
 import io.trino.tracing.TrinoAttributes;
 
 import java.util.concurrent.TimeUnit;
@@ -83,6 +85,13 @@ class SplitProcessor
         long previousCpuNanos = 0;
         long previousScheduledNanos = 0;
         try (SetThreadName _ = new SetThreadName("SplitRunner-" + taskId + "-" + splitId)) {
+            if (split instanceof SynchronousSplitRunner synchronous) {
+                try (var scope = processSpan.makeCurrent()) {
+                    synchronous.run(driver -> new DriverScheduler(driver, context, splitBlocked, quantumProcessed));
+                }
+                return;
+            }
+
             while (!split.isFinished()) {
                 try (var ignored2 = processSpan.makeCurrent()) {
                     long quantumStartNanos = System.nanoTime();
@@ -128,6 +137,10 @@ class SplitProcessor
             }
         }
         catch (Exception e) {
+            if (split instanceof SynchronousSplitRunner) {
+                // A synchronous runner records its own failures; one it cannot record fails the split.
+                throw e;
+            }
             LOG.debug(e, e.getMessage());
         }
         finally {

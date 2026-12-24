@@ -28,7 +28,7 @@ import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 
 @NotThreadSafe
-class OperationTimer
+public class OperationTimer
 {
     private static final ThreadMXBean THREAD_MX_BEAN = ManagementFactory.getThreadMXBean();
 
@@ -43,12 +43,12 @@ class OperationTimer
 
     private boolean finished;
 
-    OperationTimer(boolean trackOverallCpuTime)
+    public OperationTimer(boolean trackOverallCpuTime)
     {
         this(trackOverallCpuTime, false);
     }
 
-    OperationTimer(boolean trackOverallCpuTime, boolean trackOperationCpuTime)
+    public OperationTimer(boolean trackOverallCpuTime, boolean trackOperationCpuTime)
     {
         this.trackOverallCpuTime = trackOverallCpuTime;
         this.trackOperationCpuTime = trackOperationCpuTime;
