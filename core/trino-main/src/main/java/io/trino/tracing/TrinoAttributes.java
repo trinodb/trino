@@ -15,8 +15,11 @@ package io.trino.tracing;
 
 import io.opentelemetry.api.common.AttributeKey;
 
+import java.util.List;
+
 import static io.opentelemetry.api.common.AttributeKey.booleanKey;
 import static io.opentelemetry.api.common.AttributeKey.longKey;
+import static io.opentelemetry.api.common.AttributeKey.stringArrayKey;
 import static io.opentelemetry.api.common.AttributeKey.stringKey;
 
 public final class TrinoAttributes
@@ -28,6 +31,8 @@ public final class TrinoAttributes
     public static final AttributeKey<String> TASK_ID = stringKey("trino.task_id");
     public static final AttributeKey<String> PIPELINE_ID = stringKey("trino.pipeline_id");
     public static final AttributeKey<String> SPLIT_ID = stringKey("trino.split_id");
+
+    public static final AttributeKey<List<String>> EXECUTION_NATIVE_OPERATORS = stringArrayKey("trino.execution_native_operators");
 
     public static final AttributeKey<String> QUERY_TYPE = stringKey("trino.query_type");
 

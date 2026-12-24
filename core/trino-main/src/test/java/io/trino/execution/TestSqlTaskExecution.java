@@ -32,7 +32,14 @@ import io.trino.execution.buffer.PartitionedOutputBuffer;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.execution.executor.TaskExecutor;
+import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
+import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
+import io.trino.execution.v2.EndpointFactory;
+import io.trino.execution.v2.PipelinePlan;
+import io.trino.execution.v2.RemoteSplitReceiver;
+import io.trino.execution.v2.Sink;
+import io.trino.execution.v2.Source;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
@@ -53,10 +60,15 @@ import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayDeque;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Queue;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
@@ -68,6 +80,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -76,8 +89,10 @@ import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
 import static io.trino.execution.TaskState.CANCELED;
 import static io.trino.execution.TaskState.CANCELING;
+import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.TaskState.FLUSHING;
 import static io.trino.execution.TaskState.RUNNING;
@@ -85,10 +100,15 @@ import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
+import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
+import static io.trino.testing.assertions.Assert.assertEventually;
+import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
+import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -133,7 +153,8 @@ public class TestSqlTaskExecution
                     taskContext,
                     Span.getInvalid(),
                     outputBuffer,
-                    localExecutionPlan,
+                    localExecutionPlan.getDriverFactories(),
+                    localExecutionPlan.getPartitionedSourceOrder(),
                     taskExecutor,
                     noopTracer(),
                     taskNotificationExecutor);
@@ -192,6 +213,210 @@ public class TestSqlTaskExecution
             taskExecutor.stop();
             taskNotificationExecutor.shutdownNow();
             driverTimeoutExecutor.shutdown();
+        }
+    }
+
+    @Test
+    public void testCancelBeforeFirstSplitWithFactoryFailure()
+            throws Exception
+    {
+        var taskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, Integer.MAX_VALUE, 1);
+        taskExecutor.start();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var state = new TaskStateMachine(TASK_ID, executor);
+            var task = newTestingV2TaskContext(executor, executor, state);
+            var buffer = newTestingOutputBuffer(executor);
+            var memory = task.aggregateUserMemoryContext().newLocalMemoryContext("second");
+            try {
+                memory.setBytes(1024);
+                var first = waitingForSplit(0, () -> {
+                    throw new IllegalStateException("factory close failed");
+                });
+                var second = waitingForSplit(1, memory::close);
+                var execution = new SqlTaskExecution(
+                        state,
+                        task,
+                        Span.getInvalid(),
+                        buffer,
+                        ImmutableList.of(first, second),
+                        ImmutableList.of(first.getSourceId().orElseThrow(), second.getSourceId().orElseThrow()),
+                        taskExecutor,
+                        noopTracer(),
+                        executor);
+                execution.start();
+
+                // No driver will trigger another termination check. Observe the state
+                // after the cancellation listener has run on the sole notification thread.
+                state.cancel();
+                TaskState afterCancellation = executor.submit(state::getState).get(10, SECONDS);
+                assertThat(first.isNoMoreDrivers()).isTrue();
+                long reserved = task.getQueryContext().getMemoryPool().getReservedBytes();
+                assertThat(afterCancellation)
+                        .describedAs("Second factory closed: %s, pool bytes: %s", second.isNoMoreDrivers(), reserved)
+                        .isEqualTo(TaskState.CANCELED);
+                assertThat(second.isNoMoreDrivers()).isTrue();
+                assertThat(reserved).isZero();
+            }
+            finally {
+                memory.close();
+                buffer.destroy();
+            }
+        }
+        finally {
+            taskExecutor.stop();
+        }
+    }
+
+    private static PipelinePlan waitingForSplit(int pipelineId, Runnable onClose)
+    {
+        var id = new PlanNodeId("scan" + pipelineId);
+        var source = new EndpointFactory<Source>(0, id, "Scan", _ -> _ -> {}, onClose);
+        var sink = new EndpointFactory<Sink>(1, id, "Output", _ -> _ -> true);
+        return new PipelinePlan.Builder().build(pipelineId, true, true, Optional.of(id), source, sink, OptionalInt.empty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDriverFailureIsTheOnlyFailureCause(boolean error)
+            throws Exception
+    {
+        var taskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, Integer.MAX_VALUE, 1);
+        taskExecutor.start();
+        try (var executor = newScheduledThreadPool(2)) {
+            var state = new TaskStateMachine(TASK_ID, executor);
+            var task = newTestingV2TaskContext(executor, executor, state);
+            var buffer = newTestingOutputBuffer(executor);
+            try {
+                // One driver waits for input that never arrives; the failure must cancel it, not add its cancellation
+                var waiting = SettableFuture.<Void>create();
+                var waitingSource = new EndpointFactory<Source>(0, new PlanNodeId("waiting"), "Scan", context -> _ -> {
+                    waiting.set(null);
+                    context.await(SettableFuture.create(), SOURCE);
+                    throw new AssertionError("Unexpected page");
+                });
+                // An Error propagates from the split instead of being recorded by the driver; either way the task holds it once
+                Throwable failure = error ? new Error("scan failed") : new IllegalStateException("scan failed");
+                var failingSource = new EndpointFactory<Source>(0, new PlanNodeId("failing"), "Scan", context -> _ -> {
+                    context.await(waiting, SOURCE);
+                    throwIfUnchecked(failure);
+                });
+                var execution = new SqlTaskExecution(
+                        state,
+                        task,
+                        Span.getInvalid(),
+                        buffer,
+                        ImmutableList.of(taskPipeline(0, waitingSource), taskPipeline(1, failingSource)),
+                        ImmutableList.of(),
+                        taskExecutor,
+                        noopTracer(),
+                        executor);
+                execution.start();
+
+                assertEventually(() -> assertThat(state.getState()).isEqualTo(FAILED));
+                assertThat(state.getFailureCauses()).containsExactly(failure);
+            }
+            finally {
+                buffer.destroy();
+            }
+        }
+        finally {
+            taskExecutor.stop();
+        }
+    }
+
+    private static PipelinePlan taskPipeline(int pipelineId, EndpointFactory<Source> source)
+    {
+        var sink = new EndpointFactory<Sink>(1, source.planNodeId(), "Output", _ -> _ -> {
+            throw new AssertionError("Unexpected output");
+        });
+        return new PipelinePlan.Builder().build(pipelineId, true, true, Optional.empty(), source, sink, OptionalInt.empty());
+    }
+
+    @Test
+    public void testRemoteSplitDelivery()
+            throws Exception
+    {
+        var taskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, Integer.MAX_VALUE, 1);
+        taskExecutor.start();
+        try (var executor = newScheduledThreadPool(2);
+                var callers = newVirtualThreadPerTaskExecutor()) {
+            var state = new TaskStateMachine(TASK_ID, executor);
+            var task = newTestingV2TaskContext(executor, executor, state);
+            var buffer = newTestingOutputBuffer(executor);
+            var sourceId = new PlanNodeId("remote");
+            var first = newScheduledSplit(0, sourceId, 1, 1);
+            var second = newScheduledSplit(1, sourceId, 2, 1);
+            var last = newScheduledSplit(2, sourceId, 3, 1);
+            var started = new CountDownLatch(1);
+            var pauser = new Pauser();
+            pauser.pause();
+            var received = new CopyOnWriteArrayList<Integer>();
+            var builder = new PipelinePlan.Builder();
+            builder.remoteSplitReceiver(new RemoteSplitReceiver()
+            {
+                @Override
+                public void addSplit(Split split)
+                {
+                    if (split == second.split()) {
+                        started.countDown();
+                        pauser.await();
+                    }
+                    received.add(((TestingSplit) split.getConnectorSplit()).begin());
+                }
+
+                @Override
+                public void noMoreSplits()
+                {
+                    received.add(-1);
+                }
+            });
+            var input = SettableFuture.<Void>create();
+            var source = new EndpointFactory<Source>(0, sourceId, "Reader", context -> _ -> {
+                context.await(input, SOURCE);
+                throw new AssertionError("Unexpected page");
+            });
+            var sink = new EndpointFactory<Sink>(1, sourceId, "Output", _ -> _ -> {
+                throw new AssertionError("Unexpected output");
+            });
+            var pipeline = builder.build(0, true, true, Optional.of(sourceId), source, sink, OptionalInt.of(2));
+            var callbacks = new CountDownLatch(2);
+            var execution = new SqlTaskExecution(state, task, Span.getInvalid(), buffer, ImmutableList.of(pipeline), ImmutableList.of(), taskExecutor, noopTracer(), callback -> executor.execute(() -> {
+                callback.run();
+                callbacks.countDown();
+            }));
+            try {
+                // Locations may arrive before binding or after all readers have been created.
+                execution.addSplitAssignments(ImmutableList.of(new SplitAssignment(sourceId, ImmutableSet.of(first), false)));
+                assertThat(received).containsExactly(1);
+                execution.start();
+                assertEventually(() -> assertThat(pipeline.isNoMoreDrivers()).isTrue());
+
+                var delivery = callers.submit(() -> execution.addSplitAssignments(ImmutableList.of(new SplitAssignment(sourceId, ImmutableSet.of(first, second), false))));
+                assertThat(started.await(10, SECONDS)).isTrue();
+                var terminal = new SplitAssignment(sourceId, ImmutableSet.of(second, last), true);
+                var finish = callers.submit(() -> execution.addSplitAssignments(ImmutableList.of(terminal)));
+                // The task can accept the final update, but the receiver must not see it yet.
+                assertEventually(() -> assertThat(execution.getNoMoreSplits()).containsExactly(sourceId));
+                assertThat(received).containsExactly(1);
+                pauser.resume();
+                delivery.get(10, SECONDS);
+                finish.get(10, SECONDS);
+                execution.addSplitAssignments(ImmutableList.of(terminal));
+                assertThat(received).containsExactly(1, 2, 3, -1);
+            }
+            finally {
+                pauser.resume();
+                state.cancel();
+                buffer.destroy();
+                assertEventually(() -> assertThat(state.getState()).isEqualTo(TaskState.CANCELED));
+                // Driver destruction can complete termination just before the split futures complete.
+                assertThat(callbacks.await(10, SECONDS)).isTrue();
+                assertThat(input.isDone()).isFalse();
+                assertThat(task.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
+            }
+        }
+        finally {
+            taskExecutor.stop();
         }
     }
 
@@ -309,7 +534,8 @@ public class TestSqlTaskExecution
                     taskContext,
                     Span.getInvalid(),
                     outputBuffer,
-                    localExecutionPlan,
+                    localExecutionPlan.getDriverFactories(),
+                    localExecutionPlan.getPartitionedSourceOrder(),
                     taskExecutor,
                     noopTracer(),
                     directExecutor());
@@ -370,7 +596,8 @@ public class TestSqlTaskExecution
                 taskContext,
                 Span.getInvalid(),
                 outputBuffer,
-                localExecutionPlan,
+                localExecutionPlan.getDriverFactories(),
+                localExecutionPlan.getPartitionedSourceOrder(),
                 taskExecutor,
                 noopTracer(),
                 directExecutor());
@@ -379,7 +606,19 @@ public class TestSqlTaskExecution
 
     private TaskContext newTestingTaskContext(Executor taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)
     {
-        QueryContext queryContext = new QueryContext(
+        return newTestingQueryContext(taskNotificationExecutor, driverTimeoutExecutor)
+                .addTaskContext(taskStateMachine, ImmutableMap.of(), TEST_SESSION, () -> {}, false, false);
+    }
+
+    private TaskContext newTestingV2TaskContext(Executor taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)
+    {
+        return newTestingQueryContext(taskNotificationExecutor, driverTimeoutExecutor)
+                .addV2TaskContext(taskStateMachine, ImmutableMap.of(), TEST_SESSION, () -> {}, false, false, FAIL_AT_BUDGET);
+    }
+
+    private QueryContext newTestingQueryContext(Executor taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor)
+    {
+        return new QueryContext(
                 new QueryId("queryid"),
                 DataSize.of(1, MEGABYTE),
                 new MemoryPool(DataSize.of(1, GIGABYTE)),
@@ -389,7 +628,6 @@ public class TestSqlTaskExecution
                 driverTimeoutExecutor,
                 DataSize.of(1, MEGABYTE),
                 new SpillSpaceTracker(DataSize.of(1, GIGABYTE)));
-        return queryContext.addTaskContext(taskStateMachine, ImmutableMap.of(), TEST_SESSION, () -> {}, false, false);
     }
 
     private PartitionedOutputBuffer newTestingOutputBuffer(Executor taskNotificationExecutor)
