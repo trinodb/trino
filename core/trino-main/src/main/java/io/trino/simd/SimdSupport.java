@@ -40,6 +40,10 @@ whether Vector<T>#compress(VectorMask<T>) is supported natively in hardware or e
 support is so much slower than the simple scalar code that exists, but since we don't have the ability to detect that
 directly from the JDK vector API we have to assume that native support exists whenever the CPU advertises it.
 
+On AVX2 with BMI2, the JVM also compiles compress and expand of int and long vectors to native code, which permutes the
+vector through a lookup table. This has not been measured against the scalar code, so x86 machines without AVX-512 are
+treated as not supporting compress and expand.
+
 On ARM, the situation is similar but the threshold for useful performance is different: NEON does not provide a native
 equivalent for the vector compress operation and JVM emulation tends to be significantly slower than our scalar fallback.
 SVE, on the other hand, offers predicate-driven operations that can lower Vector<T>#compress to efficient native

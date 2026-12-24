@@ -27,6 +27,7 @@ import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageFieldsToInputParametersRewriter;
+import io.trino.simd.SimdSupport;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
@@ -62,6 +63,7 @@ import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
+import static io.trino.simd.SimdCapability.COMPRESS_INT;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -70,6 +72,7 @@ import static io.trino.sql.gen.columnar.FilterEvaluator.isBooleanReferenceOrFals
 import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
 import static io.trino.sql.gen.columnar.IsNotNullColumnarFilter.createIsNotNullColumnarFilter;
 import static io.trino.sql.gen.columnar.IsNullColumnarFilter.createIsNullColumnarFilter;
+import static io.trino.sql.gen.columnar.VectorizedColumnarFilter.createVectorizedFilter;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.Reflection.constructorMethodHandle;
@@ -89,6 +92,7 @@ public class ColumnarFilterCompiler
     private final NonEvictableCache<InSetDynamicFilterKey, Class<? extends ColumnarFilter>> inSetDynamicFilterCache;
     // Structurally identical filters with different literals share one compiled template
     private final ClassTemplateCache<ColumnarFilter> filterTemplates;
+    private final boolean vectorizedFilters;
 
     @Inject
     public ColumnarFilterCompiler(PlannerContext plannerContext, CompilerConfig config)
@@ -114,6 +118,27 @@ public class ColumnarFilterCompiler
             filterCacheStats = null;
         }
         inSetDynamicFilterCache = buildNonEvictableCache(CacheBuilder.newBuilder().maximumSize(64));
+        vectorizedFilters = false;
+    }
+
+    private ColumnarFilterCompiler(ColumnarFilterCompiler compiler, boolean vectorizedFilters)
+    {
+        this.plannerContext = compiler.plannerContext;
+        this.functionManager = compiler.functionManager;
+        this.metadata = compiler.metadata;
+        this.filterCache = compiler.filterCache;
+        this.filterCacheStats = compiler.filterCacheStats;
+        this.inSetDynamicFilterCache = compiler.inSetDynamicFilterCache;
+        this.filterTemplates = compiler.filterTemplates;
+        this.vectorizedFilters = vectorizedFilters;
+    }
+
+    /**
+     * Returns a compiler that shares the caches of this one and uses vectorized loops for the filters that have them, if the hardware supports it.
+     */
+    public ColumnarFilterCompiler withVectorizedFilters(SimdSupport simdSupport)
+    {
+        return new ColumnarFilterCompiler(this, simdSupport.supports(COMPRESS_INT));
     }
 
     @Nullable
@@ -181,14 +206,18 @@ public class ColumnarFilterCompiler
         // resolved once: the supplier runs per split, and getConstructor scans the members
         // and copies the Constructor on every call
         MethodHandle constructor = filterConstructor(filterClass.get(), InputChannels.class);
-        return Optional.of(() -> {
+        Supplier<ColumnarFilter> columnarFilter = () -> {
             try {
                 return (ColumnarFilter) constructor.invoke(inputChannels);
             }
             catch (Throwable throwable) {
                 throw new TrinoException(COMPILER_ERROR, throwable);
             }
-        });
+        };
+        if (vectorizedFilters) {
+            return createVectorizedFilter(filter, columnarFilter).or(() -> Optional.of(columnarFilter));
+        }
+        return Optional.of(columnarFilter);
     }
 
     // The dynamic filter IN generated for the distinct non-null values of a discrete set, without an IN expression

@@ -166,6 +166,7 @@ public class BenchmarkInCodeGenerator
                             columnarEvaluationEnabled,
                             true,
                             true,
+                            false,
                             Optional.of(filter),
                             Optional.empty(),
                             ImmutableList.of(project),

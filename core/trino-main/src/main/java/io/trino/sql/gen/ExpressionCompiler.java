@@ -19,6 +19,7 @@ import io.trino.Session;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
+import io.trino.simd.SimdSupport;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.gen.columnar.DynamicPageFilter;
@@ -44,39 +45,20 @@ public class ExpressionCompiler
 {
     private final PageFunctionCompiler pageFunctionCompiler;
     private final ColumnarFilterCompiler columnarFilterCompiler;
+    private final SimdSupport simdSupport;
 
     @Inject
     public ExpressionCompiler(PageFunctionCompiler pageFunctionCompiler, ColumnarFilterCompiler columnarFilterCompiler)
     {
-        this.pageFunctionCompiler = requireNonNull(pageFunctionCompiler, "pageFunctionCompiler is null");
-        this.columnarFilterCompiler = requireNonNull(columnarFilterCompiler, "columnarFilterCompiler is null");
+        this(pageFunctionCompiler, columnarFilterCompiler, SimdSupport.AUTO_DETECTED);
     }
 
     @VisibleForTesting
-    public Function<DynamicFilter, PageProcessor> compilePageProcessor(
-            CharVarcharCoercion charVarcharCoercion,
-            boolean columnarFilterEvaluationEnabled,
-            boolean filterReorderingEnabled,
-            boolean columnarProjectionEnabled,
-            Optional<Expression> filter,
-            Optional<DynamicPageFilter> dynamicPageFilter,
-            List<? extends Expression> projections,
-            Map<Symbol, Integer> layout,
-            Optional<String> classNameSuffix,
-            OptionalInt initialBatchSize)
+    public ExpressionCompiler(PageFunctionCompiler pageFunctionCompiler, ColumnarFilterCompiler columnarFilterCompiler, SimdSupport simdSupport)
     {
-        return compilePageProcessor(
-                charVarcharCoercion,
-                columnarFilterEvaluationEnabled,
-                filterReorderingEnabled,
-                columnarProjectionEnabled,
-                false,
-                filter,
-                dynamicPageFilter,
-                projections,
-                layout,
-                classNameSuffix,
-                initialBatchSize);
+        this.pageFunctionCompiler = requireNonNull(pageFunctionCompiler, "pageFunctionCompiler is null");
+        this.columnarFilterCompiler = requireNonNull(columnarFilterCompiler, "columnarFilterCompiler is null");
+        this.simdSupport = requireNonNull(simdSupport, "simdSupport is null");
     }
 
     public Function<DynamicFilter, PageProcessor> compilePageProcessor(
@@ -99,7 +81,7 @@ public class ExpressionCompiler
                 columnarFilterEvaluationEnabled,
                 filter,
                 layout,
-                columnarFilterCompiler,
+                vectorizedExpressionsEnabled ? columnarFilterCompiler.withVectorizedFilters(simdSupport) : columnarFilterCompiler,
                 pageFilterCompiler,
                 filterReorderingEnabled);
         if (columnarFilterEvaluatorSupplier.isEmpty()) {
@@ -121,6 +103,7 @@ public class ExpressionCompiler
             List<PageProjection> pageProjections = pageProjectionSuppliers.stream()
                     .map(Supplier::get)
                     .collect(toImmutableList());
+            // Dynamic filters mostly become ranges or sets of values, which have no vectorized loop yet
             Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier = dynamicPageFilter
                     .map(pageFilter -> () -> pageFilter.createDynamicPageFilterEvaluator(columnarFilterCompiler, dynamicFilter).get());
             return new PageProcessor(filterEvaluator, dynamicFilterSupplier, pageProjections, initialBatchSize);
@@ -130,7 +113,7 @@ public class ExpressionCompiler
     @VisibleForTesting
     public Supplier<PageProcessor> compilePageProcessor(Session session, Optional<Expression> filter, List<? extends Expression> projections, Map<Symbol, Integer> layout)
     {
-        return () -> compilePageProcessor(getCharVarcharCoercion(session), true, true, true, filter, Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty())
+        return () -> compilePageProcessor(getCharVarcharCoercion(session), true, true, true, false, filter, Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty())
                 .apply(DynamicFilter.EMPTY);
     }
 }

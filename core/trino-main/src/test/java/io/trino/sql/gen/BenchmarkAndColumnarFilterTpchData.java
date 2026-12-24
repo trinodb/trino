@@ -110,6 +110,7 @@ public class BenchmarkAndColumnarFilterTpchData
                         columnarEvaluationEnabled,
                         true,
                         true,
+                        false,
                         Optional.of(filterExpression),
                         Optional.empty(),
                         projections,

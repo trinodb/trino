@@ -131,6 +131,7 @@ public class FeaturesConfig
 
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean columnarProjectionEnabled = true;
+    // TODO measure the vectorized filter loops on Graviton3 and AMD AVX-512 before enabling them by default
     private boolean vectorizedExpressionsEnabled;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
@@ -576,7 +577,7 @@ public class FeaturesConfig
     }
 
     @Config("experimental.vectorized-expressions.enabled")
-    @ConfigDescription("Evaluates supported projections one operation at a time over batches of rows; requires columnar projections")
+    @ConfigDescription("Evaluates supported filters and projections many rows at a time, with vector instructions where the hardware supports them; requires columnar evaluation")
     public FeaturesConfig setVectorizedExpressionsEnabled(boolean vectorizedExpressionsEnabled)
     {
         this.vectorizedExpressionsEnabled = vectorizedExpressionsEnabled;

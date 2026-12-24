@@ -1168,7 +1168,7 @@ public final class SystemSessionProperties
                         false),
                 booleanProperty(
                         VECTORIZED_EXPRESSIONS_ENABLED,
-                        "Evaluates supported projections one operation at a time over batches of rows; requires columnar projections",
+                        "Evaluates supported filters and projections many rows at a time, with vector instructions where the hardware supports them; requires columnar evaluation",
                         featuresConfig.isVectorizedExpressionsEnabled(),
                         false),
                 booleanProperty(
