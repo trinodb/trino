@@ -58,7 +58,7 @@ export const DEFAULT_PREFERENCES = {
     rowLimit: 10_000,
     maxResultMegabytes: 64,
     timeoutSeconds: 0,
-    metadataTtlMinutes: 5,
+    metadataTtlMinutes: 0,
     pageSize: 500,
     fontSize: 13,
     wordWrap: false,
@@ -250,7 +250,15 @@ export const useWorkbenchStore = create<WorkbenchState>()(
         }),
         {
             name: 'trino-workbench',
-            version: 1,
+            version: 2,
+            // 5 minutes was the default before metadata was kept until refreshed
+            migrate: (persisted, version) => {
+                const state = persisted as Partial<WorkbenchState>
+                if (version < 2 && state.preferences?.metadataTtlMinutes === 5) {
+                    state.preferences = { ...state.preferences, metadataTtlMinutes: 0 }
+                }
+                return state as never
+            },
             partialize: (state) => ({
                 tabs: state.tabs.map((tab) => ({
                     ...tab,

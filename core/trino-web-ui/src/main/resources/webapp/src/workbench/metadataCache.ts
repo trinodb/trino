@@ -27,8 +27,18 @@ export interface TableInfo {
 
 interface Entry {
     promise: Promise<unknown>
-    expires: number
+    loadedAt: number
+    // set once the lookup has an answer, which is what is saved
+    value?: unknown
 }
+
+type Store = Pick<Storage, 'getItem' | 'setItem'>
+
+const STORAGE_KEY = 'trino-workbench-metadata'
+const SAVE_DELAY_MILLIS = 250
+// A refusal can have a passing cause, such as a suspended warehouse or an expired token,
+// so it is not saved, and is checked again after this long whatever the cache lifetime is
+const REFUSAL_TTL_MILLIS = 5 * 60_000
 
 const PROBE_CONCURRENCY = 4
 const PROBE_TIMEOUT_MILLIS = 30_000
@@ -37,7 +47,8 @@ const DEFINITIVE_ERROR_TYPES = ['USER_ERROR', 'EXTERNAL']
 
 /**
  * Bounded cache of metadata lookups with expiration. Promises are cached, so
- * concurrent lookups of the same key share a single request.
+ * concurrent lookups of the same key share a single request. Answers are saved in the
+ * given storage, so that a reloaded page does not ask the data source again.
  */
 export class MetadataCache {
     private readonly entries = new Map<string, Entry>()
@@ -46,26 +57,78 @@ export class MetadataCache {
         private readonly query: (sql: string, signal?: AbortSignal) => Promise<unknown[][]> = (sql, signal) =>
             queryAll(sql, {}, { signal }),
         private readonly maxEntries = 2000,
-        private readonly now: () => number = Date.now
-    ) {}
+        private readonly now: () => number = Date.now,
+        private readonly storage?: Store
+    ) {
+        try {
+            const saved = JSON.parse(storage?.getItem(STORAGE_KEY) ?? '{}') as Record<string, [unknown, number]>
+            for (const [key, [value, loadedAt]] of Object.entries(saved)) {
+                this.entries.set(key, { promise: Promise.resolve(value), loadedAt, value })
+            }
+        } catch {
+            // nothing usable was saved: the lookups are made again
+        }
+    }
 
-    ttlMillis = 5 * 60_000
+    // 0 keeps an answer until it is invalidated. Applied when an entry is read, so a change takes effect at once.
+    ttlMillis = 0
+
+    private saveTimer?: ReturnType<typeof setTimeout>
+
+    // Expanding a schema answers one lookup per table, so the answers of a burst are written together
+    private save(): void {
+        if (!this.storage) return
+        this.saveTimer ??= setTimeout(() => this.flush(), SAVE_DELAY_MILLIS)
+    }
+
+    /** Writes pending answers now. Called when the page is hidden, as a timer may not run after that. */
+    flush(): void {
+        if (this.saveTimer === undefined) return
+        clearTimeout(this.saveTimer)
+        this.saveTimer = undefined
+        const saved: Record<string, [unknown, number]> = {}
+        for (const [key, entry] of this.entries) {
+            if ('value' in entry && entry.value !== false) saved[key] = [entry.value, entry.loadedAt]
+        }
+        try {
+            this.storage?.setItem(STORAGE_KEY, JSON.stringify(saved))
+        } catch {
+            // the storage is full or unavailable: the cache still works for this page
+        }
+    }
+
+    private isFresh(entry: Entry): boolean {
+        const age = this.now() - entry.loadedAt
+        if (entry.value === false) return age < REFUSAL_TTL_MILLIS
+        return this.ttlMillis <= 0 || age < this.ttlMillis
+    }
 
     private load<T>(key: string, loader: () => Promise<T>): Promise<T> {
         const cached = this.entries.get(key)
-        if (cached && cached.expires > this.now()) {
+        if (cached && this.isFresh(cached)) {
+            // moved to the end, so that the entries least recently used are the first to be dropped
+            this.entries.delete(key)
+            this.entries.set(key, cached)
             return cached.promise as Promise<T>
         }
         const promise = loader()
+        const entry: Entry = { promise, loadedAt: this.now() }
         this.entries.delete(key)
-        this.entries.set(key, { promise, expires: this.now() + this.ttlMillis })
-        // a Map iterates in insertion order, so the first key is the oldest entry
+        this.entries.set(key, entry)
+        // a Map iterates in insertion order, so the first key is the entry least recently used
         while (this.entries.size > this.maxEntries) {
             this.entries.delete(this.entries.keys().next().value as string)
         }
-        promise.catch(() => {
-            if (this.entries.get(key)?.promise === promise) this.entries.delete(key)
-        })
+        promise.then(
+            (value) => {
+                if (this.entries.get(key) !== entry) return
+                entry.value = value
+                this.save()
+            },
+            () => {
+                if (this.entries.get(key) === entry) this.entries.delete(key)
+            }
+        )
         return promise
     }
 
@@ -179,6 +242,7 @@ export class MetadataCache {
         for (const key of [...this.entries.keys()]) {
             if (key.startsWith(prefix)) this.entries.delete(key)
         }
+        this.save()
     }
 
     get size(): number {
@@ -186,4 +250,4 @@ export class MetadataCache {
     }
 }
 
-export const metadataCache = new MetadataCache()
+export const metadataCache = new MetadataCache(undefined, undefined, undefined, globalThis.localStorage)

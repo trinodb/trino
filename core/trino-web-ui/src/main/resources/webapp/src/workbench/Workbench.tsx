@@ -96,7 +96,7 @@ const NUMBER_SETTINGS: [keyof Preferences, string, string, number][] = [
     ['rowLimit', 'Result row limit', 'Fetching stops and the query is canceled at this many rows', 1],
     ['maxResultMegabytes', 'Result memory limit (MB)', 'Fetching stops when results exceed this size', 1],
     ['timeoutSeconds', 'Execution time limit (seconds)', '0 disables the limit', 0],
-    ['metadataTtlMinutes', 'Metadata cache lifetime (minutes)', 'Data explorer and autocomplete metadata', 1],
+    ['metadataTtlMinutes', 'Metadata cache lifetime (minutes)', '0 keeps metadata until it is refreshed', 0],
     ['pageSize', 'Rows per page', 'Rows shown per results page', 10],
     ['fontSize', 'Editor font size', '', 8],
 ]
@@ -227,10 +227,14 @@ export const Workbench = () => {
     useEffect(() => {
         document.title = 'Trino SQL Workbench'
         // leaving the page cancels the queries it started, releasing their resources on the cluster
-        window.addEventListener('pagehide', cancelAllRuns)
-        return () => {
-            window.removeEventListener('pagehide', cancelAllRuns)
+        const leave = () => {
             cancelAllRuns()
+            metadataCache.flush()
+        }
+        window.addEventListener('pagehide', leave)
+        return () => {
+            window.removeEventListener('pagehide', leave)
+            leave()
         }
     }, [])
 
