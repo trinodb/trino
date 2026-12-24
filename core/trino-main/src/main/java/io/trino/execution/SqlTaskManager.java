@@ -29,6 +29,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.FeaturesConfig;
 import io.trino.Session;
 import io.trino.cache.NonEvictableLoadingCache;
 import io.trino.connector.CatalogHandle;
@@ -43,6 +44,7 @@ import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.timesharing.PrioritizedSplitRunner;
+import io.trino.execution.v2.V2LocalExecutionPlanner;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
@@ -142,12 +144,56 @@ public class SqlTaskManager
     private final CounterStat createdTasks = new CounterStat();
     private final CounterStat failedTasks = new CounterStat();
     private final Optional<StuckSplitTasksInterrupter> stuckSplitTasksInterrupter;
+    private volatile Runnable v2TaskBoundListener = () -> {};
 
     @Inject
     public SqlTaskManager(
             VersionEmbedder versionEmbedder,
             ConnectorServicesProvider connectorServicesProvider,
             LocalExecutionPlanner planner,
+            Optional<V2LocalExecutionPlanner> v2Planner,
+            LanguageFunctionProvider languageFunctionProvider,
+            LocationFactory locationFactory,
+            TaskExecutor taskExecutor,
+            NodeInfo nodeInfo,
+            LocalMemoryManager localMemoryManager,
+            TaskManagementExecutor taskManagementExecutor,
+            TaskManagerConfig config,
+            NodeMemoryConfig nodeMemoryConfig,
+            LocalSpillManager localSpillManager,
+            NodeSpillConfig nodeSpillConfig,
+            FeaturesConfig featuresConfig,
+            GcMonitor gcMonitor,
+            Tracer tracer,
+            ExchangeManagerRegistry exchangeManagerRegistry)
+    {
+        this(versionEmbedder,
+                connectorServicesProvider,
+                planner,
+                v2Planner,
+                languageFunctionProvider,
+                locationFactory,
+                taskExecutor,
+                nodeInfo,
+                localMemoryManager,
+                taskManagementExecutor,
+                config,
+                nodeMemoryConfig,
+                localSpillManager,
+                nodeSpillConfig,
+                !featuresConfig.getSpillerSpillPaths().isEmpty(),
+                gcMonitor,
+                tracer,
+                exchangeManagerRegistry,
+                STUCK_SPLIT_STACK_TRACE_PREDICATE);
+    }
+
+    @VisibleForTesting
+    public SqlTaskManager(
+            VersionEmbedder versionEmbedder,
+            ConnectorServicesProvider connectorServicesProvider,
+            LocalExecutionPlanner planner,
+            Optional<V2LocalExecutionPlanner> v2Planner,
             LanguageFunctionProvider languageFunctionProvider,
             LocationFactory locationFactory,
             TaskExecutor taskExecutor,
@@ -165,6 +211,7 @@ public class SqlTaskManager
         this(versionEmbedder,
                 connectorServicesProvider,
                 planner,
+                v2Planner,
                 languageFunctionProvider,
                 locationFactory,
                 taskExecutor,
@@ -175,6 +222,7 @@ public class SqlTaskManager
                 nodeMemoryConfig,
                 localSpillManager,
                 nodeSpillConfig,
+                false,
                 gcMonitor,
                 tracer,
                 exchangeManagerRegistry,
@@ -186,6 +234,7 @@ public class SqlTaskManager
             VersionEmbedder versionEmbedder,
             ConnectorServicesProvider connectorServicesProvider,
             LocalExecutionPlanner planner,
+            Optional<V2LocalExecutionPlanner> v2Planner,
             LanguageFunctionProvider languageFunctionProvider,
             LocationFactory locationFactory,
             TaskExecutor taskExecutor,
@@ -196,6 +245,48 @@ public class SqlTaskManager
             NodeMemoryConfig nodeMemoryConfig,
             LocalSpillManager localSpillManager,
             NodeSpillConfig nodeSpillConfig,
+            GcMonitor gcMonitor,
+            Tracer tracer,
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
+    {
+        this(versionEmbedder,
+                connectorServicesProvider,
+                planner,
+                v2Planner,
+                languageFunctionProvider,
+                locationFactory,
+                taskExecutor,
+                nodeInfo,
+                localMemoryManager,
+                taskManagementExecutor,
+                config,
+                nodeMemoryConfig,
+                localSpillManager,
+                nodeSpillConfig,
+                false,
+                gcMonitor,
+                tracer,
+                exchangeManagerRegistry,
+                stuckSplitStackTracePredicate);
+    }
+
+    private SqlTaskManager(
+            VersionEmbedder versionEmbedder,
+            ConnectorServicesProvider connectorServicesProvider,
+            LocalExecutionPlanner planner,
+            Optional<V2LocalExecutionPlanner> v2Planner,
+            LanguageFunctionProvider languageFunctionProvider,
+            LocationFactory locationFactory,
+            TaskExecutor taskExecutor,
+            NodeInfo nodeInfo,
+            LocalMemoryManager localMemoryManager,
+            TaskManagementExecutor taskManagementExecutor,
+            TaskManagerConfig config,
+            NodeMemoryConfig nodeMemoryConfig,
+            LocalSpillManager localSpillManager,
+            NodeSpillConfig nodeSpillConfig,
+            boolean spillPathsConfigured,
             GcMonitor gcMonitor,
             Tracer tracer,
             ExchangeManagerRegistry exchangeManagerRegistry,
@@ -219,7 +310,16 @@ public class SqlTaskManager
         this.driverYieldScanner = new DriverYieldScanner();
         this.driverTimeoutExecutor = newScheduledThreadPool(config.getDriverTimeoutThreads(), threadsNamed("task-driver-timeout-%s"));
 
-        SqlTaskExecutionFactory sqlTaskExecutionFactory = new SqlTaskExecutionFactory(taskNotificationExecutor, taskExecutor, planner, tracer, config);
+        SqlTaskExecutionFactory sqlTaskExecutionFactory = new SqlTaskExecutionFactory(
+                taskNotificationExecutor,
+                taskExecutor,
+                planner,
+                v2Planner,
+                tracer,
+                config,
+                spillPathsConfigured,
+                nodeMemoryConfig.getV2BudgetMode(),
+                () -> v2TaskBoundListener.run());
 
         DataSize maxQueryMemoryPerNode = nodeMemoryConfig.getMaxQueryMemoryPerNode();
         DataSize maxQuerySpillPerNode = nodeSpillConfig.getQueryMaxSpillPerNode();
@@ -391,6 +491,11 @@ public class SqlTaskManager
     public List<SqlTask> getAllTasks()
     {
         return ImmutableList.copyOf(tasks.asMap().values());
+    }
+
+    void setV2TaskBoundListener(Runnable listener)
+    {
+        this.v2TaskBoundListener = requireNonNull(listener, "listener is null");
     }
 
     /**

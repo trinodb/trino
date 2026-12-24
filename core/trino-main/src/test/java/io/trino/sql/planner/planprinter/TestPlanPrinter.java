@@ -39,6 +39,7 @@ import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.Test;
 
@@ -48,10 +49,13 @@ import java.util.Optional;
 
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.execution.TestingV2Tasks.spans;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.testing.assertions.Assert.assertEventually;
+import static io.trino.tracing.TrinoAttributes.EXECUTION_ENGINE;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -111,6 +115,35 @@ final class TestPlanPrinter
                 return null;
             });
         }
+    }
+
+    @Test
+    void testExplainAnalyzeVerboseScanFilterProject()
+    {
+        String sql = "EXPLAIN ANALYZE VERBOSE SELECT nationkey + 1 FROM nation WHERE nationkey < 10";
+        for (boolean v2 : new boolean[] {false, true}) {
+            try (StandaloneQueryRunner runner = new StandaloneQueryRunner(TEST_SESSION, builder -> builder.addProperty("experimental.v2-execution-enabled", Boolean.toString(v2)))) {
+                runner.installPlugin(new TpchPlugin());
+                runner.createCatalog(TEST_SESSION.getCatalog().orElseThrow(), "tpch", ImmutableMap.of("tpch.splits-per-node", "1"));
+                MaterializedResultWithPlan query = runner.executeWithPlan(runner.getDefaultSession(), sql);
+                assertThat((String) query.result().getOnlyValue()).contains(
+                        "ScanFilterProject[",
+                        "Output: 10 rows",
+                        "Input: 25 rows",
+                        "Filtered: 60.00%",
+                        "'Input rows distribution' = {count=1,",
+                        "min=25.00, max=25.00}");
+                assertEngine(runner, query, v2);
+            }
+        }
+    }
+
+    private static void assertEngine(StandaloneQueryRunner runner, MaterializedResultWithPlan query, boolean v2)
+    {
+        String engine = v2 ? "v2" : "stock";
+        assertEventually(() -> assertThat(spans(runner, query, "task"))
+                .isNotEmpty()
+                .allSatisfy(task -> assertThat(task.getAttributes().get(EXECUTION_ENGINE)).isEqualTo(engine)));
     }
 
     private static String render(StandaloneQueryRunner runner, Session session, PlanNode root, Map<PlanNodeId, PlanNodeStats> stats)

@@ -34,6 +34,12 @@ import static java.util.Objects.requireNonNull;
 })
 public class NodeMemoryConfig
 {
+    public enum V2BudgetMode
+    {
+        FIXED,
+        ELASTIC,
+    }
+
     public enum V2PressureAction
     {
         EVACUATE,
@@ -43,6 +49,7 @@ public class NodeMemoryConfig
     private DataSize maxQueryMemoryPerNode = HeapSizeParser.DEFAULT.parse("30%");
     private DataSize heapHeadroom = HeapSizeParser.DEFAULT.parse("30%");
     private Optional<DataSize> maintenanceHeadroom = Optional.empty();
+    private V2BudgetMode v2BudgetMode = V2BudgetMode.FIXED;
     private V2PressureAction v2PressureAction = V2PressureAction.EVACUATE;
 
     @NotNull
@@ -83,6 +90,20 @@ public class NodeMemoryConfig
     public NodeMemoryConfig setMaintenanceHeadroom(DataSize maintenanceHeadroom)
     {
         this.maintenanceHeadroom = Optional.ofNullable(maintenanceHeadroom);
+        return this;
+    }
+
+    @NotNull
+    public V2BudgetMode getV2BudgetMode()
+    {
+        return v2BudgetMode;
+    }
+
+    @Config("experimental.v2-budget-mode")
+    @ConfigDescription("Initial per-query budget policy for V2 execution: FIXED uses query.max-memory-per-node; ELASTIC starts spillable V2 queries at the worker pool size and ignores session query_max_memory_per_node")
+    public NodeMemoryConfig setV2BudgetMode(V2BudgetMode v2BudgetMode)
+    {
+        this.v2BudgetMode = requireNonNull(v2BudgetMode, "v2BudgetMode is null");
         return this;
     }
 

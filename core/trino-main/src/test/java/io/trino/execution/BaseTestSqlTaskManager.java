@@ -382,6 +382,7 @@ public abstract class BaseTestSqlTaskManager
                 new EmbedVersion("testversion"),
                 new NoConnectorServicesProvider(),
                 createTestingPlanner(),
+                Optional.empty(),
                 languageFunctionProvider,
                 new MockLocationFactory(),
                 taskExecutor,

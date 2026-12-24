@@ -37,8 +37,12 @@ import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.execution.executor.TaskExecutor;
+import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
+import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
+import io.trino.execution.v2.memory.SharedMemoryAccount;
 import io.trino.memory.MemoryPool;
+import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
@@ -55,8 +59,10 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -84,11 +90,15 @@ import static io.trino.execution.TaskTestUtils.SPLIT;
 import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.execution.TaskTestUtils.updateTask;
+import static io.trino.execution.TestingV2Tasks.v2SessionPropertyManager;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
+import static io.trino.execution.v2.TestingV2LocalExecutionPlanner.createTestingV2Planner;
+import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -104,9 +114,11 @@ public class TestSqlTask
     public static final OutputBufferId OUT = new OutputBufferId(0);
 
     private TaskExecutor taskExecutor;
+    private TaskExecutor v2TaskExecutor;
     private ScheduledExecutorService taskNotificationExecutor;
     private ScheduledExecutorService driverTimeoutExecutor;
     private SqlTaskExecutionFactory sqlTaskExecutionFactory;
+    private SqlTaskExecutionFactory v2SqlTaskExecutionFactory;
 
     private final AtomicInteger nextTaskId = new AtomicInteger();
 
@@ -115,6 +127,8 @@ public class TestSqlTask
     {
         taskExecutor = new TimeSharingTaskExecutor(8, 16, 3, 4, Ticker.systemTicker());
         taskExecutor.start();
+        v2TaskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(4), 1, Integer.MAX_VALUE, 4);
+        v2TaskExecutor.start();
 
         taskNotificationExecutor = newScheduledThreadPool(10, threadsNamed("task-notification-%s"));
         driverTimeoutExecutor = newScheduledThreadPool(2, threadsNamed("driver-timeout-%s"));
@@ -124,8 +138,22 @@ public class TestSqlTask
                 taskNotificationExecutor,
                 taskExecutor,
                 planner,
+                Optional.empty(),
                 noopTracer(),
-                new TaskManagerConfig());
+                new TaskManagerConfig(),
+                false,
+                V2BudgetMode.FIXED,
+                () -> {});
+        v2SqlTaskExecutionFactory = new SqlTaskExecutionFactory(
+                taskNotificationExecutor,
+                v2TaskExecutor,
+                planner,
+                Optional.of(createTestingV2Planner()),
+                noopTracer(),
+                new TaskManagerConfig(),
+                false,
+                V2BudgetMode.FIXED,
+                () -> {});
     }
 
     @AfterAll
@@ -133,9 +161,12 @@ public class TestSqlTask
     {
         taskExecutor.stop();
         taskExecutor = null;
+        v2TaskExecutor.stop();
+        v2TaskExecutor = null;
         taskNotificationExecutor.shutdownNow();
         driverTimeoutExecutor.shutdown();
         sqlTaskExecutionFactory = null;
+        v2SqlTaskExecutionFactory = null;
     }
 
     @Test
@@ -529,6 +560,8 @@ public class TestSqlTask
         CANCEL_BEFORE_EXECUTION(TaskState.CANCELING, TaskState.CANCELED, BufferState.FINISHED),
         // the execution completes termination while the terminating notification's cleanup is gated, so the done notification must wait for that cleanup
         CANCEL_DURING_CREATION(TaskState.CANCELED, TaskState.CANCELED, BufferState.FINISHED),
+        // the same with a V2 execution, whose task memory the done notification closes after that cleanup
+        CANCEL_V2_DURING_CREATION(TaskState.CANCELED, TaskState.CANCELED, BufferState.FINISHED),
         FAIL_BEFORE_EXECUTION(TaskState.FAILING, TaskState.FAILED, BufferState.ABORTED),
         ABORT_BEFORE_EXECUTION(TaskState.ABORTING, TaskState.ABORTED, BufferState.ABORTED);
 
@@ -556,6 +589,7 @@ public class TestSqlTask
             SettableFuture<BufferState> bufferStateAtOnDone = SettableFuture.create();
             AtomicReference<SqlTask> taskRef = new AtomicReference<>();
             SqlTask sqlTask = createInitialTask(
+                    testCase == CleanupCase.CANCEL_V2_DURING_CREATION ? v2SqlTaskExecutionFactory : sqlTaskExecutionFactory,
                     taskNotificationExecutor,
                     _ -> {
                         // cancel during execution creation, and create the execution only once the terminating notification is gated in cleanup
@@ -575,6 +609,7 @@ public class TestSqlTask
             switch (testCase) {
                 case CANCEL_BEFORE_EXECUTION -> sqlTask.cancel();
                 case CANCEL_DURING_CREATION -> updateTask(sqlTask, EMPTY_SPLIT_ASSIGNMENTS, outputBuffers);
+                case CANCEL_V2_DURING_CREATION -> updateV2TestTask(sqlTask, ImmutableList.of());
                 case FAIL_BEFORE_EXECUTION -> sqlTask.failed(new Exception("test"));
                 case ABORT_BEFORE_EXECUTION -> sqlTask.abort();
             }
@@ -584,10 +619,17 @@ public class TestSqlTask
             // the output buffer is already terminal, but onDone must not run until its cleanup finishes; wait a bit so a done notification that skipped the wait would be seen
             assertThatThrownBy(() -> bufferStateAtOnDone.get(1, SECONDS))
                     .isInstanceOf(TimeoutException.class);
+            if (testCase == CleanupCase.CANCEL_V2_DURING_CREATION) {
+                // V2 task memory is still open, and closing it must release this reservation
+                reserveV2TaskMemory(sqlTask);
+            }
             releaseCleanup.countDown();
 
             assertThat(bufferStateAtOnDone.get(10, SECONDS)).isEqualTo(testCase.bufferState);
-            assertThat(sqlTask.getTaskInfo().taskStatus().state()).isEqualTo(testCase.terminalState);
+            TaskInfo finalInfo = sqlTask.getTaskInfo();
+            assertThat(finalInfo.taskStatus().state()).isEqualTo(testCase.terminalState);
+            assertThat(finalInfo.stats().userMemoryReservation().toBytes()).isZero();
+            assertThat(sqlTask.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
         }
         finally {
             releaseCleanup.countDown();
@@ -609,6 +651,57 @@ public class TestSqlTask
         assertThat(stateAtOnDone.get(10, SECONDS)).isEqualTo(TaskState.CANCELED);
     }
 
+    // Neither case needs the gate of CANCEL_V2_DURING_CREATION, because neither can complete while the cleanup still runs. A task whose
+    // execution already exists completes termination only after the failing notification has cleaned up the buffer, and a task finishes
+    // only after its buffer is destroyed. A pending read could not gate the failure anyway: aborting leaves it pending once output buffers are set.
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    @Timeout(30)
+    public void testV2TaskMemoryClosedBeforeCompletion(boolean fail)
+            throws Exception
+    {
+        SettableFuture<TaskInfo> infoAtOnDone = SettableFuture.create();
+        SqlTask sqlTask = createInitialTask(v2SqlTaskExecutionFactory, taskNotificationExecutor, _ -> {}, task -> infoAtOnDone.set(task.getTaskInfo()));
+
+        updateV2TestTask(sqlTask, ImmutableList.of());
+        reserveV2TaskMemory(sqlTask);
+
+        if (fail) {
+            sqlTask.failed(new Exception("test"));
+        }
+        else {
+            updateV2TestTask(sqlTask, ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)));
+            sqlTask.destroyTaskResults(OUT);
+        }
+
+        TaskInfo finalInfo = infoAtOnDone.get(10, SECONDS);
+        assertThat(finalInfo.taskStatus().state()).isEqualTo(fail ? TaskState.FAILED : TaskState.FINISHED);
+        assertThat(finalInfo.outputBuffers().state()).isEqualTo(fail ? BufferState.ABORTED : BufferState.FINISHED);
+        // closing V2 task memory releases the execution's shared memory before final task info is frozen
+        assertThat(finalInfo.stats().userMemoryReservation().toBytes()).isZero();
+        assertThat(sqlTask.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
+    }
+
+    private static void reserveV2TaskMemory(SqlTask sqlTask)
+    {
+        SharedMemoryAccount shared = sqlTask.getQueryContext().getTaskContextByTaskId(sqlTask.getTaskId()).getV2TaskMemory().newSharedAccount("SharedHolder");
+        assertThat(shared.setBytes(64 * 1024).isDone()).isTrue();
+        assertThat(sqlTask.getTaskInfo().stats().userMemoryReservation().toBytes()).isEqualTo(64 * 1024);
+    }
+
+    private static void updateV2TestTask(SqlTask sqlTask, List<SplitAssignment> splitAssignments)
+    {
+        sqlTask.updateTask(
+                testSessionBuilder(v2SessionPropertyManager()).setSystemProperty(V2_EXECUTION_ENABLED, "true").build(),
+                Span.getInvalid(),
+                Optional.of(PLAN_FRAGMENT),
+                ImmutableMap.of(),
+                splitAssignments,
+                PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                ImmutableMap.of(),
+                false);
+    }
+
     private SqlTask createInitialTask()
     {
         return createInitialTask(taskNotificationExecutor);
@@ -620,6 +713,15 @@ public class TestSqlTask
     }
 
     private SqlTask createInitialTask(
+            ExecutorService notificationExecutor,
+            Consumer<PlanFragment> onPlan,
+            Consumer<SqlTask> onDone)
+    {
+        return createInitialTask(sqlTaskExecutionFactory, notificationExecutor, onPlan, onDone);
+    }
+
+    private SqlTask createInitialTask(
+            SqlTaskExecutionFactory factory,
             ExecutorService notificationExecutor,
             Consumer<PlanFragment> onPlan,
             Consumer<SqlTask> onDone)
@@ -646,7 +748,7 @@ public class TestSqlTask
                 "fake",
                 queryContext,
                 noopTracer(),
-                sqlTaskExecutionFactory,
+                factory,
                 notificationExecutor,
                 onPlan,
                 onDone,

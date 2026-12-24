@@ -13,12 +13,29 @@
  */
 package io.trino.execution;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.configuration.secrets.SecretsResolver;
+import io.airlift.stats.CounterStat;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
+import io.opentelemetry.api.OpenTelemetry;
+import io.trino.exchange.ExchangeManagerConfig;
+import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.NodeResourceController.ManagedQuery;
+import io.trino.execution.SplitRunner.BlockedReason;
+import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
+import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.execution.v2.Batch;
+import io.trino.execution.v2.Driver;
+import io.trino.execution.v2.EndpointFactory;
+import io.trino.execution.v2.Operator;
+import io.trino.execution.v2.OperatorFactory;
+import io.trino.execution.v2.OperatorMemory;
+import io.trino.execution.v2.OperatorOutput;
+import io.trino.execution.v2.Source;
 import io.trino.execution.v2.memory.DriverMemoryLease;
 import io.trino.execution.v2.memory.DynamicQueryBudget;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
@@ -28,12 +45,16 @@ import io.trino.execution.v2.memory.ReclaimPriority;
 import io.trino.execution.v2.memory.SpillableOwner;
 import io.trino.execution.v2.memory.V2OperatorMemory.Slot;
 import io.trino.execution.v2.memory.V2TaskMemory;
+import io.trino.execution.v2.scheduler.DriverScheduler;
 import io.trino.memory.MemoryPool;
+import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.NodeMemoryConfig.V2PressureAction;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.DriverContext;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
+import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spiller.SpillSpaceTracker;
@@ -42,10 +63,12 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.net.URI;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -54,16 +77,27 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.tracing.Tracing.noopTracer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
+import static io.trino.execution.SqlTask.createSqlTask;
+import static io.trino.execution.TaskTestUtils.createTestingPlanner;
+import static io.trino.execution.v2.TestingV2LocalExecutionPlanner.createTestingV2Planner;
+import static io.trino.execution.v2.V2DriverHarness.operator;
+import static io.trino.execution.v2.V2DriverHarness.sink;
+import static io.trino.execution.v2.V2DriverHarness.source;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.MAX_ZERO_PROGRESS_ROUNDS;
 import static io.trino.execution.v2.memory.ReclaimPriority.EVACUATION;
 import static io.trino.execution.v2.memory.ReclaimPriority.ROUTINE;
 import static io.trino.spi.StandardErrorCode.CLUSTER_OUT_OF_MEMORY;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -71,6 +105,149 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Timeout(30)
 final class TestNodeResourceController
 {
+    private static final Page PAGE = new Page(createLongSequenceBlock(0, 4));
+
+    @Test
+    void testPeerInteractiveQueryEvacuatesAndResumesV2BatchQuery()
+            throws Exception
+    {
+        long batchBudgetBytes = kib(800);
+        long batchHoldBytes = kib(600);
+        long residualBufferBytes = kib(16);
+        long peerBytes = kib(600);
+
+        try (Fixture fixture = new Fixture("e2e", kib(1000), kib(256));
+                FairScheduler scheduler = FairScheduler.newInstance(1)) {
+            QueryContext batchQuery = fixture.queryContext("batch", batchBudgetBytes);
+            TaskStateMachine batchState = new TaskStateMachine(taskId("batch", 0), directExecutor());
+            TaskContext batchTask = batchQuery.addV2TaskContext(batchState, ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.SPILL_AT_BUDGET);
+            DynamicQueryBudget batchBudget = batchQuery.getDynamicQueryBudget().orElseThrow();
+            DriverContext batchDriver = batchTask.addPipelineContext(0, true, true, false).addDriverContext();
+            LocalMemoryContext outputBufferMemory = batchTask.aggregateUserMemoryContext().newLocalMemoryContext("LazyOutputBuffer");
+
+            fixture.queries.add(new ManagedQuery(new QueryId("batch"), batchBudget, Instant.ofEpochSecond(10), batchState::failed));
+            NodeResourceController controller = fixture.controller(V2PressureAction.EVACUATE, true, 0.80, 0.60);
+            controller.start();
+            try {
+                SettableFuture<Void> secondBatchGate = SettableFuture.create();
+                AtomicReference<BlockedReason> blockedReason = new AtomicReference<>();
+                AtomicInteger batchesDelivered = new AtomicInteger();
+                List<ReclaimPriority> reclaimPriorities = new CopyOnWriteArrayList<>();
+
+                EndpointFactory<Source> sourceFactory = source(context -> output -> {
+                    output.emitPage(PAGE);
+                    context.await(secondBatchGate, SOURCE);
+                    output.emitPage(PAGE);
+                });
+                OperatorFactory batchOperator = operator(1, context -> new Operator()
+                {
+                    private final OperatorMemory memory = OperatorMemory.create(context);
+                    private final OperatorMemory.Allocation state = memory.allocate("state");
+                    private volatile long reclaimable;
+
+                    {
+                        memory.registerOwner(new SpillableOwner()
+                        {
+                            @Override
+                            public long reclaimableBytes()
+                            {
+                                return reclaimable;
+                            }
+
+                            @Override
+                            public long reclaim(long targetBytes)
+                            {
+                                reclaimPriorities.add(context.control().reclaimPriority());
+                                try (MaintenanceHeadroom.Ticket _ = memory.acquireHeadroom(kib(64), kib(128))) {
+                                    long freed = reclaimable;
+                                    reclaimable = 0;
+                                    state.release();
+                                    return freed;
+                                }
+                            }
+                        });
+                    }
+
+                    @Override
+                    public boolean process(Batch input, OperatorOutput output)
+                    {
+                        assertThat(state.tryReserve(batchHoldBytes)).isTrue();
+                        reclaimable = batchHoldBytes;
+                        batchesDelivered.incrementAndGet();
+                        return output.emit(input);
+                    }
+
+                    @Override
+                    public void finish(OperatorOutput output)
+                    {
+                        reclaimable = 0;
+                        state.release();
+                        memory.verifyReleased();
+                    }
+
+                    @Override
+                    public void close()
+                    {
+                        reclaimable = 0;
+                        memory.close();
+                    }
+                });
+
+                outputBufferMemory.setBytes(residualBufferBytes);
+                ListenableFuture<Void> batchDone = scheduler.submit(scheduler.createGroup("batch"), 0, slot -> {
+                    try (var control = new DriverScheduler(batchDriver, slot, reason -> {
+                        blockedReason.set(reason);
+                        return () -> blockedReason.set(null);
+                    }, _ -> {})) {
+                        Driver.run(batchDriver, control, sourceFactory, ImmutableList.of(batchOperator), sink(2, _ -> _ -> true), Optional.empty(), () -> {});
+                    }
+                });
+
+                assertEventually(() -> {
+                    assertThat(batchesDelivered).hasValue(1);
+                    assertThat(blockedReason.get()).isEqualTo(SOURCE);
+                    assertThat(batchBudget.usedBytes()).isEqualTo(batchHoldBytes + residualBufferBytes);
+                });
+
+                // Peer interactive query pushes pool negative -> batch evacuates to residualBufferBytes -> peer unblocks.
+                // Holding the controller's executor keeps its pool listener and timer from evacuating before the peer is seen blocked.
+                TaskId peerTaskId = taskId("peer", 0);
+                SettableFuture<Void> releaseController = holdExecutor(fixture.executor);
+                ListenableFuture<Void> peerBlocked = fixture.pool.reserve(peerTaskId, "interactive", peerBytes);
+                assertThat(peerBlocked.isDone()).isFalse();
+                releaseController.set(null);
+                peerBlocked.get(10, SECONDS);
+                assertEventually(() -> {
+                    assertThat(batchBudget.budgetBytes()).isEqualTo(residualBufferBytes);
+                    assertThat(batchBudget.usedBytes()).isEqualTo(residualBufferBytes);
+                    assertThat(fixture.headroom.availableBytes()).isEqualTo(kib(256));
+                });
+                assertThat(reclaimPriorities).containsExactly(EVACUATION);
+
+                // While peer holds pool >= low watermark (616 KiB >= 600 KiB), batch stays shrunk at residualBufferBytes.
+                controller.reconcileNow();
+                assertThat(batchBudget.budgetBytes()).isEqualTo(residualBufferBytes);
+
+                // Peer frees -> controller restores batch budget -> second batch arrives and completes.
+                fixture.pool.free(peerTaskId, "interactive", peerBytes);
+                assertEventually(() -> assertThat(batchBudget.budgetBytes()).isEqualTo(batchBudgetBytes));
+
+                secondBatchGate.set(null);
+                batchDone.get(10, SECONDS);
+                outputBufferMemory.close();
+
+                assertThat(batchesDelivered).hasValue(2);
+                assertThat(batchBudget.usedBytes()).isZero();
+                assertThat(fixture.pool.getReservedBytes()).isZero();
+                assertThat(fixture.headroom.availableBytes()).isEqualTo(kib(256));
+            }
+            finally {
+                outputBufferMemory.close();
+                controller.stop();
+            }
+        }
+    }
+
     @Test
     void testInFlightSpillCreditPreventsOverEvacuationAndCapsAtRequestedReduction()
     {
@@ -631,6 +808,44 @@ final class TestNodeResourceController
     }
 
     @Test
+    void testActiveV2QueriesGroupsTasksByQueryAndFailsAllTasks()
+    {
+        ThreadPerDriverTaskExecutor taskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, Integer.MAX_VALUE, 1);
+        taskExecutor.start();
+        try (Fixture fixture = new Fixture("tasks", DataSize.of(100, MEGABYTE).toBytes(), DataSize.of(1, MEGABYTE).toBytes())) {
+            SqlTaskExecutionFactory factory = new SqlTaskExecutionFactory(fixture.executor, taskExecutor, createTestingPlanner(), Optional.of(createTestingV2Planner()), noopTracer(), new TaskManagerConfig(), false, V2BudgetMode.FIXED, () -> {});
+            ExchangeManagerRegistry exchangeManagerRegistry = new ExchangeManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig());
+
+            QueryContext mixedQuery = fixture.queryContext("mixed", DataSize.of(10, MEGABYTE).toBytes());
+            TaskId v2TaskId = taskId("mixed", 0);
+            mixedQuery.addV2TaskContext(new TaskStateMachine(v2TaskId, directExecutor()), ImmutableMap.of(), TEST_SESSION, () -> {}, true, true, BudgetMode.SPILL_AT_BUDGET);
+
+            SqlTask v2Task = newSqlTask(v2TaskId, mixedQuery, factory, fixture.executor, exchangeManagerRegistry);
+            SqlTask stockSiblingTask = newSqlTask(taskId("mixed", 1), mixedQuery, factory, fixture.executor, exchangeManagerRegistry);
+            SqlTask doneTask = newSqlTask(taskId("mixed", 2), mixedQuery, factory, fixture.executor, exchangeManagerRegistry);
+            doneTask.cancel();
+
+            QueryContext stockOnlyQuery = fixture.queryContext("stock_only", DataSize.of(10, MEGABYTE).toBytes());
+            SqlTask stockOnlyTask = newSqlTask(taskId("stock_only", 0), stockOnlyQuery, factory, fixture.executor, exchangeManagerRegistry);
+            assertEventually(() -> assertThat(doneTask.getTaskState().isDone()).isTrue());
+
+            ManagedQuery grouped = getOnlyElement(NodeResourceController.activeV2Queries(List.of(v2Task, stockSiblingTask, doneTask, stockOnlyTask)));
+            assertThat(grouped.queryId()).isEqualTo(new QueryId("mixed"));
+            assertThat(grouped.budget()).isSameAs(mixedQuery.getDynamicQueryBudget().orElseThrow());
+
+            grouped.failQuery().accept(new TrinoException(CLUSTER_OUT_OF_MEMORY, "killed"));
+            assertEventually(() -> {
+                assertThat(v2Task.getTaskState().isTerminatingOrDone()).isTrue();
+                assertThat(stockSiblingTask.getTaskState().isTerminatingOrDone()).isTrue();
+            });
+            assertThat(stockOnlyTask.getTaskState()).isEqualTo(TaskState.RUNNING);
+        }
+        finally {
+            taskExecutor.stop();
+        }
+    }
+
+    @Test
     void testEvacuationRecoversStalledOwnerViaLiftPause()
             throws Exception
     {
@@ -697,6 +912,29 @@ final class TestNodeResourceController
         });
         held.get(10, SECONDS);
         return release;
+    }
+
+    private static SqlTask newSqlTask(
+            TaskId taskId,
+            QueryContext queryContext,
+            SqlTaskExecutionFactory factory,
+            ScheduledExecutorService executor,
+            ExchangeManagerRegistry exchangeManagerRegistry)
+    {
+        return createSqlTask(
+                taskId,
+                URI.create("fake://task/" + taskId),
+                "fake",
+                queryContext,
+                noopTracer(),
+                factory,
+                executor,
+                _ -> {},
+                _ -> {},
+                DataSize.of(1, MEGABYTE),
+                DataSize.of(1, MEGABYTE),
+                exchangeManagerRegistry,
+                new CounterStat());
     }
 
     private static final class Fixture
