@@ -1,0 +1,22 @@
+[
+  {"name": "sf_limit", "catalogs": ["snowflake"], "sql": "SELECT * FROM snowflake.public.device LIMIT 100"},
+  {"name": "sf_count", "catalogs": ["snowflake"], "sql": "SELECT count(*) FROM snowflake.public.device"},
+  {"name": "sf_group", "catalogs": ["snowflake"], "sql": "SELECT manufacturer, count(*) FROM snowflake.public.device WHERE is_deleted = false GROUP BY manufacturer"},
+  {"name": "sf_topn", "catalogs": ["snowflake"], "sql": "SELECT d_id, created_date FROM snowflake.public.device ORDER BY created_date DESC, d_id LIMIT 100"},
+  {"name": "sf_scan_87k", "catalogs": ["snowflake"], "sql": "SELECT count(*), count(DISTINCT model) FROM (SELECT d_id, model FROM snowflake.public.device WHERE model LIKE '%o%')"},
+  {"name": "dbx_limit", "catalogs": ["databricks"], "sql": "SELECT * FROM databricks.telemetry.device LIMIT 100"},
+  {"name": "dbx_count", "catalogs": ["databricks"], "sql": "SELECT count(*) FROM databricks.telemetry.device"},
+  {"name": "dbx_group", "catalogs": ["databricks"], "sql": "SELECT manufacturer, count(*) FROM databricks.telemetry.device WHERE is_deleted = false GROUP BY manufacturer"},
+  {"name": "dbx_topn", "catalogs": ["databricks"], "sql": "SELECT d_id, created_date FROM databricks.telemetry.device ORDER BY created_date DESC, d_id LIMIT 100"},
+  {"name": "dbx_scan_22k", "catalogs": ["databricks"], "sql": "SELECT count(*), sum(fare_amount) FROM (SELECT fare_amount FROM databricks.default.sample_trips_oct_29_1450 WHERE cast(pickup_zip AS varchar) LIKE '1%')"},
+  {"name": "dbx_scan_87k", "catalogs": ["databricks"], "sql": "SELECT count(*), count(DISTINCT model) FROM (SELECT d_id, model FROM databricks.telemetry.device WHERE model LIKE '%o%')"},
+  {"name": "dbx_scan_207k", "catalogs": ["databricks"], "sql": "SELECT count(*), count(DISTINCT code) FROM (SELECT d_id, code FROM databricks.telemetry.issue WHERE code LIKE '%1%')"},
+  {"name": "dbx_join", "catalogs": ["databricks"], "sql": "SELECT d.manufacturer, count(*) FROM databricks.telemetry.device d JOIN databricks.telemetry.battery b ON b.d_id = d.d_id GROUP BY d.manufacturer"},
+  {"name": "cdata_count", "catalogs": ["zendesk"], "sql": "SELECT count(*) FROM zendesk.zendesk.users"},
+  {"name": "x_selective", "catalogs": ["snowflake", "databricks"], "sql": "SELECT d.manufacturer, count(*) c, count(DISTINCT i.code) codes FROM snowflake.public.device d JOIN databricks.telemetry.issue i ON i.d_id = d.d_id WHERE d.country_name = 'Germany' GROUP BY d.manufacturer"},
+  {"name": "x_selective_flipped", "catalogs": ["snowflake", "databricks"], "sql": "SELECT d.manufacturer, count(*) c, count(DISTINCT i.code) codes FROM databricks.telemetry.issue i JOIN snowflake.public.device d ON i.d_id = d.d_id WHERE d.country_name = 'Germany' GROUP BY d.manufacturer"},
+  {"name": "x_full", "catalogs": ["snowflake", "databricks"], "sql": "SELECT d.manufacturer, count(*) c FROM snowflake.public.device d JOIN databricks.telemetry.issue i ON i.d_id = d.d_id GROUP BY d.manufacturer"},
+  {"name": "x_full_preaggregated", "catalogs": ["snowflake", "databricks"], "sql": "SELECT d.manufacturer, sum(i.c) c FROM snowflake.public.device d JOIN (SELECT d_id, count(*) c FROM databricks.telemetry.issue GROUP BY d_id) i ON i.d_id = d.d_id GROUP BY d.manufacturer"},
+  {"name": "x_empty_dim", "catalogs": ["snowflake", "databricks"], "sql": "SELECT w.product, count(*) FROM snowflake.public.warranty w JOIN databricks.telemetry.device d ON d.uuid = w.device_uuid WHERE d.manufacturer = 'Apple' GROUP BY w.product"},
+  {"name": "x_small_dim", "catalogs": ["snowflake", "databricks"], "sql": "SELECT w.product, count(*) FROM snowflake.public.warranty w JOIN databricks.telemetry.device d ON d.uuid = w.device_uuid WHERE d.manufacturer = 'Lenovo' GROUP BY w.product"}
+]
