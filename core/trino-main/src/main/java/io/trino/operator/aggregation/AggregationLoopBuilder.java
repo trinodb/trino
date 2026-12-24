@@ -14,29 +14,26 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.airlift.bytecode.expression.BytecodeExpressions;
+import io.airlift.classfile.BoundMethodHandle;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Statement;
+import io.airlift.classfile.Variable;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.GroupedAccumulatorState;
-import io.trino.sql.gen.CallSiteBinder;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
-import java.lang.reflect.Method;
 import java.util.ArrayDeque;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
@@ -44,197 +41,211 @@ import java.util.function.Function;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.Iterables.cycle;
 import static com.google.common.collect.Iterables.limit;
-import static com.google.common.collect.MoreCollectors.onlyElement;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantString;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantString;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
-import static java.lang.invoke.MethodHandles.lookup;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static java.lang.invoke.MethodType.methodType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 
 final class AggregationLoopBuilder
 {
     private AggregationLoopBuilder() {}
 
     /**
-     * Build a loop over the aggregation function.  Internally, there are multiple loops generated that are specialized for
-     * RLE, Dictionary, and basic blocks, and for masked or unmasked input.  The method handle is expected to have a {@link Block} and int
-     * position argument for each parameter.  The returned method handle signature, will start with as {@link AggregationMask}
-     * and then a single {@link Block} for each parameter.
+     * Build a loop over the aggregation function. Internally, there are multiple loops generated that are specialized for
+     * RLE, Dictionary, and basic blocks, and for masked or unmasked input.
+     *
+     * <p>The input {@code function} handle is expected to take:
+     * {@code (state0..stateN, valueBlock0, position0, ..., valueBlockM, positionM, lambda0..lambdaK) -> void}.
+     *
+     * <p>The returned method handle takes:
+     * {@code (AggregationMask, [int[] groupIds if grouped], state0..stateN, block0..blockM, lambda0..lambdaK) -> void}.
      */
     public static MethodHandle buildLoop(MethodHandle function, int stateCount, int parameterCount, boolean grouped)
     {
         verifyFunctionSignature(function, stateCount, parameterCount);
-        CallSiteBinder binder = new CallSiteBinder();
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, STATIC, FINAL),
-                makeClassName("AggregationLoop"),
-                type(Object.class));
 
-        definition.declareDefaultConstructor(a(PRIVATE));
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("AggregationLoop"))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PRIVATE);
 
-        buildSpecializedLoop(binder, definition, function, stateCount, parameterCount, grouped);
+        AggregationParameters invocationParameters = AggregationParameters.create(function, stateCount, parameterCount, grouped);
+        BoundMethodHandle boundFunction = boundMethodHandle(function);
 
-        Class<?> clazz = defineHiddenClass(definition, Object.class, binder.getClassData());
-
-        // it is simpler to find the method with reflection than using lookup().findStatic because of the complex signature
-        Method invokeMethod = Arrays.stream(clazz.getMethods())
-                .filter(method -> method.getName().equals("invoke"))
-                .collect(onlyElement());
-
-        try {
-            return lookup().unreflect(invokeMethod);
+        MethodDefinition invoke = definition.method("invoke", void.class, invocationParameters.allParameters().toArray(Parameter[]::new))
+                .access(PUBLIC, STATIC);
+        if (parameterCount == 0) {
+            emitCoreLoopBody(invoke.body(), boundFunction, ImmutableList.of(), invocationParameters);
         }
-        catch (IllegalAccessException e) {
+        else {
+            Function<List<BlockType>, Statement> coreLoopInvocation = blockTypes -> invokeStatic(
+                    buildCoreLoop(definition, function, boundFunction, blockTypes, invocationParameters),
+                    invocationParameters.allParameters().toArray(BytecodeExpression[]::new));
+            invoke.body()
+                    .append(buildLoopSelection(
+                            coreLoopInvocation,
+                            new ArrayDeque<>(parameterCount),
+                            new ArrayDeque<>(invocationParameters.blocks())))
+                    .ret();
+        }
+
+        Class<?> loopClass = defineHiddenClass(definition.build(), Object.class);
+        try {
+            return MethodHandles.lookup().findStatic(
+                    loopClass,
+                    "invoke",
+                    methodType(void.class, invocationParameters.parameterTypes()));
+        }
+        catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
     }
 
-    private static void buildSpecializedLoop(CallSiteBinder binder, ClassDefinition classDefinition, MethodHandle function, int stateCount, int parameterCount, boolean grouped)
-    {
-        AggregationParameters aggregationParameters = AggregationParameters.create(function, stateCount, parameterCount, grouped);
-        MethodDefinition methodDefinition = classDefinition.declareMethod(
-                a(PUBLIC, STATIC),
-                "invoke",
-                type(void.class),
-                aggregationParameters.allParameters());
-
-        Function<List<BlockType>, BytecodeNode> coreLoopBuilder = blockTypes -> {
-            MethodDefinition method = buildCoreLoop(binder, classDefinition, function, blockTypes, aggregationParameters);
-            return invokeStatic(method, aggregationParameters.allParameters().toArray(new BytecodeExpression[0]));
-        };
-
-        BytecodeNode bytecodeNode = buildLoopSelection(coreLoopBuilder, new ArrayDeque<>(parameterCount), new ArrayDeque<>(aggregationParameters.blocks()));
-        methodDefinition.getBody()
-                .append(bytecodeNode)
-                .ret();
-    }
-
-    private static BytecodeNode buildLoopSelection(Function<List<BlockType>, BytecodeNode> coreLoopBuilder, ArrayDeque<BlockType> currentTypes, ArrayDeque<Parameter> remainingParameters)
+    private static CodeBlock buildLoopSelection(
+            Function<List<BlockType>, Statement> coreLoopBuilder,
+            ArrayDeque<BlockType> currentTypes,
+            ArrayDeque<Parameter> remainingParameters)
     {
         if (remainingParameters.isEmpty()) {
-            return coreLoopBuilder.apply(ImmutableList.copyOf(currentTypes));
+            return block(coreLoopBuilder.apply(ImmutableList.copyOf(currentTypes)));
         }
 
-        // remove the next parameter from the queue
         Parameter blockParameter = remainingParameters.removeFirst();
 
         currentTypes.addLast(BlockType.VALUE);
-        BytecodeNode valueLoop = buildLoopSelection(coreLoopBuilder, currentTypes, remainingParameters);
+        CodeBlock valueLoop = buildLoopSelection(coreLoopBuilder, currentTypes, remainingParameters);
         currentTypes.removeLast();
 
         currentTypes.addLast(BlockType.DICTIONARY);
-        BytecodeNode dictionaryLoop = buildLoopSelection(coreLoopBuilder, currentTypes, remainingParameters);
+        CodeBlock dictionaryLoop = buildLoopSelection(coreLoopBuilder, currentTypes, remainingParameters);
         currentTypes.removeLast();
 
         currentTypes.addLast(BlockType.RLE);
-        BytecodeNode rleLoop = buildLoopSelection(coreLoopBuilder, currentTypes, remainingParameters);
+        CodeBlock rleLoop = buildLoopSelection(coreLoopBuilder, currentTypes, remainingParameters);
         currentTypes.removeLast();
 
-        IfStatement blockTypeSelection = new IfStatement()
+        Statement blockTypeSelection = IfStatement.builder()
                 .condition(blockParameter.instanceOf(ValueBlock.class))
-                .ifTrue(valueLoop)
-                .ifFalse(new IfStatement()
+                .then(valueLoop)
+                .otherwise(IfStatement.builder()
                         .condition(blockParameter.instanceOf(DictionaryBlock.class))
-                        .ifTrue(dictionaryLoop)
-                        .ifFalse(new IfStatement()
+                        .then(dictionaryLoop)
+                        .otherwise(IfStatement.builder()
                                 .condition(blockParameter.instanceOf(RunLengthEncodedBlock.class))
-                                .ifTrue(rleLoop)
-                                .ifFalse(new BytecodeBlock()
-                                        .append(newInstance(UnsupportedOperationException.class, constantString("Aggregation is not decomposable")))
-                                        .throwObject())));
+                                .then(rleLoop)
+                                .otherwise(newInstance(
+                                        UnsupportedOperationException.class,
+                                        constantString("Unexpected block type")).throwObject())
+                                .build())
+                        .build())
+                .build();
 
-        // restore the parameter to the queue
         remainingParameters.addFirst(blockParameter);
-
-        return blockTypeSelection;
+        return block(blockTypeSelection);
     }
 
     private static MethodDefinition buildCoreLoop(
-            CallSiteBinder binder,
-            ClassDefinition classDefinition,
+            ClassDefinition definition,
             MethodHandle function,
+            BoundMethodHandle boundFunction,
             List<BlockType> blockTypes,
-            AggregationParameters aggregationParameters)
+            AggregationParameters invocationParameters)
     {
         StringBuilder methodName = new StringBuilder("invoke_");
         for (BlockType blockType : blockTypes) {
             methodName.append(blockType.name().charAt(0));
         }
 
-        MethodDefinition methodDefinition = classDefinition.declareMethod(
-                a(PUBLIC, STATIC),
-                methodName.toString(),
-                type(void.class),
-                aggregationParameters.allParameters());
-        Scope scope = methodDefinition.getScope();
-        BytecodeBlock body = methodDefinition.getBody();
+        AggregationParameters parameters = AggregationParameters.create(
+                function,
+                invocationParameters.states().size(),
+                invocationParameters.blocks().size(),
+                invocationParameters.groupIds().isPresent());
+        MethodDefinition method = definition.method(
+                        methodName.toString(),
+                        void.class,
+                        parameters.allParameters().toArray(Parameter[]::new))
+                .access(PRIVATE, STATIC);
+        emitCoreLoopBody(method.body(), boundFunction, blockTypes, parameters);
+        return method;
+    }
 
-        Variable position = scope.declareVariable(int.class, "position");
+    private static void emitCoreLoopBody(
+            CodeBlock.Builder body,
+            BoundMethodHandle boundFunction,
+            List<BlockType> blockTypes,
+            AggregationParameters parameters)
+    {
+        Variable position = body.declare(int.class, "position");
 
         ImmutableList.Builder<BytecodeExpression> aggregationArguments = ImmutableList.builder();
-        aggregationArguments.addAll(aggregationParameters.states());
-        addBlockPositionArguments(methodDefinition, position, blockTypes, aggregationParameters.blocks(), aggregationArguments);
-        aggregationArguments.addAll(aggregationParameters.lambdas());
+        aggregationArguments.addAll(parameters.states());
+        addBlockPositionArguments(body, position, blockTypes, parameters.blocks(), aggregationArguments);
+        aggregationArguments.addAll(parameters.lambdas());
 
-        BytecodeBlock invokeFunction = new BytecodeBlock();
-        if (aggregationParameters.groupIds().isPresent()) {
-            // set groupId on state variables
-            Variable groupId = scope.declareVariable(int.class, "groupId");
-            invokeFunction.append(groupId.set(aggregationParameters.groupIds().get().getElement(position)));
-            for (Parameter stateParameter : aggregationParameters.states()) {
-                invokeFunction.append(stateParameter.cast(GroupedAccumulatorState.class).invoke("setGroupId", void.class, groupId));
+        List<BytecodeExpression> arguments = aggregationArguments.build();
+
+        Variable positionCount = body.declare("positionCount", parameters.mask().invoke("getSelectedPositionCount", int.class));
+        Statement selectAllLoop = ForLoop.builder()
+                .initialize(position.set(constantInt(0)))
+                .condition(position.lessThan(positionCount))
+                .update(position.increment())
+                .body(buildInvokeFunction(parameters, boundFunction, position, arguments))
+                .build();
+
+        Variable index = body.declare("index", constantInt(0));
+        Variable selectedPositions = body.declare(int[].class, "selectedPositions");
+        Statement maskedLoop = ForLoop.builder()
+                .initialize(selectedPositions.set(parameters.mask().invoke("getSelectedPositions", int[].class)))
+                .condition(index.lessThan(positionCount))
+                .update(index.increment())
+                .body(blockBuilder()
+                        .append(position.set(selectedPositions.getElement(index)))
+                        .append(buildInvokeFunction(parameters, boundFunction, position, arguments))
+                        .build())
+                .build();
+
+        body.append(IfStatement.builder()
+                        .condition(parameters.mask().invoke("isSelectAll", boolean.class))
+                        .then(selectAllLoop)
+                        .otherwise(maskedLoop)
+                        .build())
+                .ret();
+    }
+
+    private static CodeBlock buildInvokeFunction(
+            AggregationParameters parameters,
+            BoundMethodHandle boundFunction,
+            Variable position,
+            List<BytecodeExpression> arguments)
+    {
+        CodeBlock.Builder body = blockBuilder();
+        if (parameters.groupIds().isPresent()) {
+            Variable groupId = body.declare("groupId", parameters.groupIds().orElseThrow().getElement(position));
+            for (Parameter stateParameter : parameters.states()) {
+                body.append(stateParameter.cast(GroupedAccumulatorState.class).invoke("setGroupId", void.class, groupId));
             }
         }
-        invokeFunction.append(invoke(binder.bind(function), "input", aggregationArguments.build()));
-
-        Variable positionCount = scope.declareVariable("positionCount", body, aggregationParameters.mask().invoke("getSelectedPositionCount", int.class));
-
-        ForLoop selectAllLoop = new ForLoop()
-                .initialize(position.set(constantInt(0)))
-                .condition(lessThan(position, positionCount))
-                .update(position.increment())
-                .body(invokeFunction);
-
-        Variable index = scope.declareVariable("index", body, constantInt(0));
-        Variable selectedPositions = scope.declareVariable(int[].class, "selectedPositions");
-        ForLoop maskedLoop = new ForLoop()
-                .initialize(selectedPositions.set(aggregationParameters.mask().invoke("getSelectedPositions", int[].class)))
-                .condition(lessThan(index, positionCount))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(position.set(selectedPositions.getElement(index)))
-                        .append(invokeFunction));
-
-        body.append(new IfStatement()
-                .condition(aggregationParameters.mask().invoke("isSelectAll", boolean.class))
-                .ifTrue(selectAllLoop)
-                .ifFalse(maskedLoop));
-        body.ret();
-        return methodDefinition;
+        return body.append(boundFunction.invoke(arguments.toArray(BytecodeExpression[]::new))).build();
     }
 
     private static void addBlockPositionArguments(
-            MethodDefinition methodDefinition,
+            CodeBlock.Builder body,
             Variable position,
             List<BlockType> blockTypes,
             List<Parameter> blockParameters,
             ImmutableList.Builder<BytecodeExpression> aggregationArguments)
     {
-        Scope scope = methodDefinition.getScope();
-        BytecodeBlock methodBody = methodDefinition.getBody();
-
         for (int i = 0; i < blockTypes.size(); i++) {
             BlockType blockType = blockTypes.get(i);
             switch (blockType) {
@@ -243,25 +254,24 @@ final class AggregationLoopBuilder
                     aggregationArguments.add(position);
                 }
                 case DICTIONARY -> {
-                    Variable valueBlock = scope.declareVariable(
+                    Variable dictionaryBlock = body.declare(
+                            "dictionaryBlock" + i,
+                            blockParameters.get(i).cast(DictionaryBlock.class));
+                    Variable valueBlock = body.declare(
                             "valueBlock" + i,
-                            methodBody,
-                            blockParameters.get(i).cast(DictionaryBlock.class).invoke("getDictionary", ValueBlock.class));
-                    Variable rawIds = scope.declareVariable(
+                            dictionaryBlock.invoke("getDictionary", ValueBlock.class));
+                    Variable rawIds = body.declare(
                             "rawIds" + i,
-                            methodBody,
-                            blockParameters.get(i).cast(DictionaryBlock.class).invoke("getRawIds", int[].class));
-                    Variable rawIdsOffset = scope.declareVariable(
+                            dictionaryBlock.invoke("getRawIds", int[].class));
+                    Variable rawIdsOffset = body.declare(
                             "rawIdsOffset" + i,
-                            methodBody,
-                            blockParameters.get(i).cast(DictionaryBlock.class).invoke("getRawIdsOffset", int.class));
+                            dictionaryBlock.invoke("getRawIdsOffset", int.class));
                     aggregationArguments.add(valueBlock);
-                    aggregationArguments.add(rawIds.getElement(BytecodeExpressions.add(rawIdsOffset, position)));
+                    aggregationArguments.add(rawIds.getElement(rawIdsOffset.add(position)));
                 }
                 case RLE -> {
-                    Variable valueBlock = scope.declareVariable(
+                    Variable valueBlock = body.declare(
                             "valueBlock" + i,
-                            methodBody,
                             blockParameters.get(i).cast(RunLengthEncodedBlock.class).invoke("getValue", ValueBlock.class));
                     aggregationArguments.add(valueBlock);
                     aggregationArguments.add(constantInt(0));
@@ -272,7 +282,16 @@ final class AggregationLoopBuilder
 
     private static void verifyFunctionSignature(MethodHandle function, int stateCount, int parameterCount)
     {
-        // verify signature
+        checkArgument(stateCount >= 0, "stateCount is negative: %s", stateCount);
+        checkArgument(parameterCount >= 0, "parameterCount is negative: %s", parameterCount);
+        long minimumParameters = stateCount + (parameterCount * 2L);
+        checkArgument(
+                function.type().parameterCount() >= minimumParameters,
+                "Expected function to have at least %s parameters, but has %s: %s",
+                minimumParameters,
+                function.type().parameterCount(),
+                function.type());
+
         List<Class<?>> expectedParameterTypes = ImmutableList.<Class<?>>builder()
                 .addAll(function.type().parameterList().subList(0, stateCount))
                 .addAll(limit(cycle(ValueBlock.class, int.class), parameterCount * 2))
@@ -282,7 +301,13 @@ final class AggregationLoopBuilder
         checkArgument(function.type().equals(expectedSignature), "Expected function signature to be %s, but is %s", expectedSignature, function.type());
     }
 
-    private record AggregationParameters(Parameter mask, Optional<Parameter> groupIds, List<Parameter> states, List<Parameter> blocks, List<Parameter> lambdas)
+    private record AggregationParameters(
+            Parameter mask,
+            Optional<Parameter> groupIds,
+            List<Parameter> states,
+            List<Parameter> blocks,
+            List<Parameter> lambdas,
+            List<Class<?>> parameterTypes)
     {
         static AggregationParameters create(MethodHandle function, int stateCount, int parameterCount, boolean grouped)
         {
@@ -298,9 +323,9 @@ final class AggregationLoopBuilder
                 states.add(arg("state" + i, function.type().parameterType(i)));
             }
 
-            ImmutableList.Builder<Parameter> parameters = ImmutableList.builder();
+            ImmutableList.Builder<Parameter> blocks = ImmutableList.builder();
             for (int i = 0; i < parameterCount; i++) {
-                parameters.add(arg("block" + i, Block.class));
+                blocks.add(arg("block" + i, Block.class));
             }
 
             ImmutableList.Builder<Parameter> lambdas = ImmutableList.builder();
@@ -309,7 +334,17 @@ final class AggregationLoopBuilder
                 lambdas.add(arg("lambda" + i, function.type().parameterType(lambdaFunctionOffset + i)));
             }
 
-            return new AggregationParameters(mask, groupIds, states.build(), parameters.build(), lambdas.build());
+            List<Parameter> stateParameters = states.build();
+            List<Parameter> blockParameters = blocks.build();
+            List<Parameter> lambdaParameters = lambdas.build();
+            List<Class<?>> parameterTypes = ImmutableList.<Class<?>>builder()
+                    .add(AggregationMask.class)
+                    .addAll(grouped ? ImmutableList.of(int[].class) : ImmutableList.of())
+                    .addAll(function.type().parameterList().subList(0, stateCount))
+                    .addAll(limit(cycle(Block.class), parameterCount))
+                    .addAll(function.type().parameterList().subList(lambdaFunctionOffset, function.type().parameterCount()))
+                    .build();
+            return new AggregationParameters(mask, groupIds, stateParameters, blockParameters, lambdaParameters, parameterTypes);
         }
 
         public List<Parameter> allParameters()
@@ -326,6 +361,6 @@ final class AggregationLoopBuilder
 
     private enum BlockType
     {
-        RLE, DICTIONARY, VALUE
+        VALUE, DICTIONARY, RLE
     }
 }
