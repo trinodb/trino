@@ -45,6 +45,8 @@ import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedExcepti
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.Split;
+import io.trino.operator.PageOrdering;
+import io.trino.operator.PagesIndexOrdering;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.TaskContext;
 import io.trino.operator.TestScanFilterAndProjectOperator.SinglePagePageSource;
@@ -69,6 +71,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
@@ -76,11 +79,13 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.IntervalField;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.split.EmptySplit;
 import io.trino.sql.DynamicFilters;
+import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
@@ -103,6 +108,7 @@ import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.DistinctLimitNode;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.EnforceSingleRowNode;
@@ -123,7 +129,10 @@ import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.RowNumberNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
+import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.TopNNode;
+import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.testing.MaterializedRow;
@@ -163,6 +172,7 @@ import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_ENAB
 import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD;
 import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLED;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_ROW_FILTERING;
+import static io.trino.SystemSessionProperties.FLAT_SORT_BUFFER_ENABLED;
 import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.SPILL_ENABLED;
@@ -200,6 +210,7 @@ import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
 import static io.trino.spi.StandardErrorCode.SUBQUERY_MULTIPLE_ROWS;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_FIRST;
+import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
@@ -212,6 +223,7 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SqlDecimal.decimal;
+import static io.trino.spi.type.TimeWithTimeZoneType.createTimeWithTimeZoneType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -248,11 +260,17 @@ import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.DENSE_RANK;
+import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
+import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
+import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
+import static io.trino.type.IpAddressType.IPADDRESS;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
 import static io.trino.util.StructuralTestUtil.sqlMapOf;
 import static java.lang.Math.toIntExact;
@@ -797,6 +815,48 @@ final class TestV2LocalExecutionPlanner
     }
 
     @Test
+    void testBatchStatefulLayouts()
+            throws Exception
+    {
+        var rows = new ValuesNode(new PlanNodeId("rows"), ImmutableList.of(FIRST, SECOND), ImmutableList.of(
+                row(1, 9L), row(2, 7L), row(3, 7L), row(4, 9L), row(5, 9L), row(6, 8L)));
+        var reorder = new ProjectNode(new PlanNodeId("reorder"), rows, Assignments.identity(SECOND, FIRST));
+        var count = new Symbol(BIGINT, "count");
+        var countFunction = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "count", ImmutableList.of());
+        var partial = new AggregationNode(
+                new PlanNodeId("partial"),
+                reorder,
+                ImmutableMap.of(count, aggregate(countFunction)),
+                singleGroupingSet(ImmutableList.of(SECOND)),
+                ImmutableList.of(),
+                Step.PARTIAL,
+                Optional.empty());
+        var ordering = new OrderingScheme(ImmutableList.of(count), ImmutableMap.of(count, DESC_NULLS_FIRST));
+        var top = new TopNNode(new PlanNodeId("top"), partial, 2, ordering, TopNNode.Step.SINGLE);
+        var number = new Symbol(BIGINT, "number");
+        var numbered = new RowNumberNode(new PlanNodeId("number"), top, ImmutableList.of(), true, number, Optional.empty());
+        var output = new OutputNode(new PlanNodeId("out"), numbered, ImmutableList.of("row", "key", "count"), ImmutableList.of(number, SECOND, count));
+        var fragment = fragment(output);
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            var pipeline = getOnlyElement(createTestingV2Planner().bind(task, prepared(task, fragment), buffer).pipelines());
+            assertThat(pipeline.getDriverInstances()).hasValue(1);
+            assertThat(pipeline.operators()).extracting(OperatorFactory::name)
+                    .containsExactly("ProjectOperator", "HashAggregationOperator", "TopNOperator", "RowNumberOperator");
+            assertThat(run(task, pipeline)).containsExactly(2);
+            assertThat(getOnlyElement(task.getTaskStats().pipelines()).getOperatorSummaries()).extracting(operator -> operator.getOutputPositions())
+                    .containsExactly(6L, 6L, 3L, 2L, 2L, 2L);
+            assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT, BIGINT), pages(buffer)).getMaterializedRows()).satisfiesExactly(
+                    row -> assertThat(row.getFields()).containsExactly(1L, 9L, 3L),
+                    row -> assertThat(row.getFields()).containsExactly(2L, 7L, 2L));
+            assertClosed(task, buffer, List.of(pipeline));
+        }
+        var spill = Session.builder(TEST_SESSION).setSystemProperty(SPILL_ENABLED, "true").build();
+        assertThat(prepare(spill, fragment)).isInstanceOf(Prepared.class);
+    }
+
+    @Test
     void testBatchPreflight()
     {
         var scan = PLAN_FRAGMENT.getRoot();
@@ -887,6 +947,62 @@ final class TestV2LocalExecutionPlanner
                     .filter(Objects::nonNull)
                     .collect(toImmutableList());
             assertThat(kept).isEqualTo(filterRows ? ImmutableList.of(new LongCount(2)) : ImmutableList.of());
+            assertClosed(task, buffer, List.of(pipeline));
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("flatSortKeys")
+    void testFlatSortKeyTypes(List<Type> sortTypes, boolean flat)
+    {
+        assertThat(V2LocalExecutionPlanner.usesFlatSort(sortTypes)).isEqualTo(flat);
+    }
+
+    private static Stream<Arguments> flatSortKeys()
+    {
+        return Stream.of(
+                // A prefix key sorts in the flat sort buffer
+                Arguments.of(ImmutableList.of(BIGINT), true),
+                // A ROW or ARRAY key, alone or after a prefix key, sorts in a pages index
+                Arguments.of(ImmutableList.of(RowType.anonymousRow(BIGINT, DATE, BIGINT)), false),
+                Arguments.of(ImmutableList.of(BIGINT, new ArrayType(BIGINT)), false),
+                // A leading IPADDRESS or long TIME WITH TIME ZONE or INTERVAL key sorts in a pages index, but stays flat after another key or in its short form
+                Arguments.of(ImmutableList.of(IPADDRESS), false),
+                Arguments.of(ImmutableList.of(BIGINT, IPADDRESS), true),
+                Arguments.of(ImmutableList.of(createTimeWithTimeZoneType(12)), false),
+                Arguments.of(ImmutableList.of(createTimeWithTimeZoneType(3)), true),
+                Arguments.of(ImmutableList.of(createIntervalDayTimeType(IntervalField.DAY, IntervalField.SECOND, 2, 12)), false),
+                Arguments.of(ImmutableList.of(INTERVAL_DAY_TIME), true));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testFlatSortBufferSession(boolean enabled)
+            throws Exception
+    {
+        // A key the flat sort buffer supports sorts in a pages index when the session disables the buffer, as on stock
+        var pagesIndexOrderings = new AtomicInteger();
+        var planner = createTestingV2Planner(new TestingPageSourceProvider(), new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators())
+        {
+            @Override
+            public PagesIndexOrdering compilePagesIndexOrdering(List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
+            {
+                pagesIndexOrderings.incrementAndGet();
+                return super.compilePagesIndexOrdering(sortTypes, sortChannels, sortOrders);
+            }
+        });
+        var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST), ImmutableList.of(
+                new Row(ImmutableList.of(new Constant(BIGINT, 2L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 1L)))));
+        var sort = new SortNode(new PlanNodeId("sort"), values, new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST)), false);
+        var session = Session.builder(TEST_SESSION).setSystemProperty(FLAT_SORT_BUFFER_ENABLED, Boolean.toString(enabled)).build();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, session);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            var pipeline = getOnlyElement(planner.bind(task, prepared(task, fragment(sort)), buffer).pipelines());
+            assertThat(pagesIndexOrderings).hasValue(enabled ? 0 : 1);
+            run(task, pipeline);
+            assertThat(toMaterializedResult(ImmutableList.of(BIGINT), pages(buffer)).getOnlyColumn()).containsExactly(1L, 2L);
             assertClosed(task, buffer, List.of(pipeline));
         }
     }
@@ -3145,6 +3261,73 @@ final class TestV2LocalExecutionPlanner
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testBatchSortWithFilterProjectAndLimit(boolean nullsFirst)
+            throws Exception
+    {
+        var adjusted = new Symbol(BIGINT, "adjusted");
+        var columns = ImmutableList.of(FIRST, SECOND, SYMBOL);
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(columns).setAssignmentsForSymbols(columns));
+        var filter = new FilterNode(new PlanNodeId("filter"), scan, comparison(EQUAL, SYMBOL.toSymbolReference(), new Constant(BIGINT, 1L)));
+        var project = new ProjectNode(new PlanNodeId("project"), filter, Assignments.builder()
+                .putIdentity(FIRST)
+                .putIdentity(SECOND)
+                .put(adjusted, new Coalesce(SECOND.toSymbolReference(), new Constant(BIGINT, -1L)))
+                .build());
+        var order = nullsFirst
+                ? new OrderingScheme(ImmutableList.of(SECOND, FIRST), ImmutableMap.of(SECOND, DESC_NULLS_FIRST, FIRST, ASC_NULLS_LAST))
+                : new OrderingScheme(ImmutableList.of(SECOND, FIRST), ImmutableMap.of(SECOND, ASC_NULLS_LAST, FIRST, DESC_NULLS_FIRST));
+        var sort = new SortNode(new PlanNodeId("sort"), project, order, true);
+        var limit = new LimitNode(new PlanNodeId("limit"), sort, 4, true);
+        var output = new OutputNode(new PlanNodeId("output"), limit, ImmutableList.of("id", "adjusted"), ImmutableList.of(FIRST, adjusted));
+        var fragment = fragment(output, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        // Best rows under either ordering sit near the end so premature limit pushdown fails.
+        var page = new TestingSourcePage(
+                7,
+                createLongsBlock(10L, 11L, 12L, 13L, 14L, 15L, 16L),
+                createLongsBlock(7L, 99L, null, 7L, 5L, null, 7L),
+                createLongsBlock(1L, 0L, 1L, 1L, 1L, 1L, 1L));
+        var opened = new AtomicInteger();
+        var planner = pageSourcePlanner((_, _, _) -> {
+            opened.incrementAndGet();
+            return new SinglePagePageSource(page);
+        });
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            var pipeline = getOnlyElement(planner.bind(task, prepared(task, fragment), buffer).pipelines());
+            var driver = task.addPipelineContext(pipeline.getPipelineId(), true, true, true).addDriverContext(1);
+            Driver.run(driver, new TestingControl(), pipeline.source(), pipeline.operators(), pipeline.sink(), Optional.of(SPLIT.split()), pipeline::noMoreDrivers);
+            driver.finished();
+            assertThat(driver.getV2Accounting().operators()).extracting(V2OperatorStats::operatorType)
+                    .containsExactly("TableScanBatchSource", "FilterOperator", "ProjectOperator", "OrderByOperator", "LimitOperator", "TaskOutputSink");
+            assertThat(driver.getV2Accounting().operators().get(3).inputPositions()).isEqualTo(6L);
+            assertThat(driver.getV2Accounting().operators()).extracting(V2OperatorStats::outputPositions).containsExactly(7L, 6L, 6L, 6L, 4L, 4L);
+            var rows = toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), pages(buffer)).getMaterializedRows();
+            if (nullsFirst) {
+                assertThat(rows).satisfiesExactly(
+                        row -> assertThat(row.getFields()).containsExactly(12L, -1L),
+                        row -> assertThat(row.getFields()).containsExactly(15L, -1L),
+                        row -> assertThat(row.getFields()).containsExactly(10L, 7L),
+                        row -> assertThat(row.getFields()).containsExactly(13L, 7L));
+            }
+            else {
+                assertThat(rows).satisfiesExactly(
+                        row -> assertThat(row.getFields()).containsExactly(14L, 5L),
+                        row -> assertThat(row.getFields()).containsExactly(16L, 7L),
+                        row -> assertThat(row.getFields()).containsExactly(13L, 7L),
+                        row -> assertThat(row.getFields()).containsExactly(10L, 7L));
+            }
+            assertClosed(task, buffer, List.of(pipeline));
+        }
+
+        var zero = new LimitNode(new PlanNodeId("zero"), sort, 0, true);
+        assertThat(runBatchScan(planner, zero, "FilterOperator", "ProjectOperator", "OrderByOperator", "LimitOperator")).isEmpty();
+        assertThat(opened).hasValue(1);
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {1, 4})
     void testIntegerBuildWidthAndDomain(int width)
     {
@@ -3849,6 +4032,79 @@ final class TestV2LocalExecutionPlanner
                     : filtered ? ImmutableList.of(matches.get(0), matches.get(2), matches.get(4)) : matches);
             assertClosed(task, buffer, plan.pipelines());
         }
+    }
+
+    @Test
+    void testLeftGroupedBuildRouting()
+    {
+        // A LEFT join over a FINAL grouped on its key builds on every exchange reader,
+        // as the decorrelated scalar subqueries of TPC-DS Q01 and Q32 and TPC-H Q2 plan it
+        for (Type type : ImmutableList.of(BIGINT, INTEGER, createCharType(2), VARCHAR)) {
+            assertThat(prepare(TEST_SESSION, fragment(leftJoin(groupedBuildJoin(type), Optional.empty())))).isInstanceOf(Prepared.class);
+        }
+        // and over a FINAL grouped on two BIGINT or three INTEGER keys, as TPC-H Q20 and TPC-DS Q78 plan it
+        for (List<Type> types : ImmutableList.<List<Type>>of(ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(INTEGER, INTEGER, INTEGER))) {
+            assertThat(prepare(TEST_SESSION, fragment(leftJoin(groupedBuildJoin(types), Optional.empty())))).isInstanceOf(Prepared.class);
+        }
+        // but not with an ARRAY key or a gathered probe, while a join filter, a key computed above
+        // another grouping, a ranking partitioned on a symbol the exchange does not hash, or an INNER
+        // join's dynamic filter over counts of VALUES leaves a build of one stream over the hashed exchange
+        var inner = groupedBuildJoin(INTEGER);
+        var items = getOnlyElement(inner.getRightOutputSymbols());
+        var counts = (AggregationNode) inner.getRight();
+        var remote = (RemoteSourceNode) getOnlyElement(counts.getSource().getSources());
+        var other = new Symbol(INTEGER, "other");
+        var otherRemote = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), ImmutableList.of(other, remote.getOutputSymbols().get(1)), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var otherCounts = AggregationNode.builderFrom(counts)
+                .setSource(partitionedExchange(counts.getSource().getId(), LOCAL, otherRemote, ImmutableList.of(other)))
+                .setGroupingSets(singleGroupingSet(ImmutableList.of(other)))
+                .build();
+        var computedKey = new ProjectNode(new PlanNodeId("computed"), otherCounts, Assignments.builder()
+                .put(getOnlyElement(inner.getCriteria()).getRight(), other.toSymbolReference())
+                .putIdentity(items)
+                .build());
+        var key = getOnlyElement(inner.getCriteria()).getRight();
+        var partial = remote.getOutputSymbols().get(1);
+        var ranking = new TopNRankingNode(
+                new PlanNodeId("ranking"),
+                counts.getSource(),
+                new DataOrganizationSpecification(ImmutableList.of(partial), Optional.of(new OrderingScheme(ImmutableList.of(key), ImmutableMap.of(key, ASC_NULLS_LAST)))),
+                ROW_NUMBER,
+                new Symbol(BIGINT, "row_number"),
+                2,
+                false);
+        var ranked = new ProjectNode(new PlanNodeId("ranked"), ranking, Assignments.builder()
+                .putIdentity(key)
+                .put(items, partial.toSymbolReference())
+                .build());
+        var probe = (RemoteSourceNode) inner.getLeft();
+        var gatheredProbe = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var partialCounts = AggregationNode.builderFrom(counts)
+                .setId(new PlanNodeId("partial"))
+                .setSource(new ValuesNode(new PlanNodeId("values"), ImmutableList.of(key), ImmutableList.of(new Row(ImmutableList.of(new Constant(INTEGER, 7L))))))
+                .setAggregations(ImmutableMap.of(partial, aggregate(counts.getAggregations().get(items).getResolvedFunction())))
+                .setStep(Step.PARTIAL)
+                .build();
+        var valuesBuild = (JoinNode) inner.replaceChildren(ImmutableList.of(probe, AggregationNode.builderFrom(counts)
+                .setSource(partitionedExchange(counts.getSource().getId(), LOCAL, partialCounts, ImmutableList.of(key)))
+                .build()));
+        for (var unsupported : ImmutableList.of(
+                leftJoin(groupedBuildJoin(new ArrayType(BIGINT)), Optional.empty()),
+                leftJoin((JoinNode) inner.replaceChildren(ImmutableList.of(gatheredProbe, counts)), Optional.empty()))) {
+            assertThat(prepare(TEST_SESSION, fragment(unsupported))).isEqualTo(new Declined("Unsupported JoinNode at " + unsupported.getId()));
+        }
+        for (var oneStream : ImmutableList.of(
+                leftJoin(inner, Optional.of(comparison(LESS_THAN, FIRST.toSymbolReference(), items.toSymbolReference()))),
+                leftJoin((JoinNode) inner.replaceChildren(ImmutableList.of(probe, computedKey)), Optional.empty()),
+                leftJoin((JoinNode) inner.replaceChildren(ImmutableList.of(probe, ranked)), Optional.empty()),
+                valuesBuild)) {
+            assertThat(prepare(TEST_SESSION, fragment(oneStream))).isEqualTo(new Declined("Single stream required above exchange " + counts.getSource().getId()));
+        }
+        // Counts of VALUES, as decorrelated scalar subqueries over VALUES plan them, are whole in the one
+        // task of a single-node fragment, but each task of a fragment of many would hold all their rows
+        assertThat(prepare(TEST_SESSION, fragment(leftJoin(valuesBuild, Optional.empty())))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment(leftJoin(valuesBuild, Optional.empty()), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Single stream required above exchange " + counts.getSource().getId()));
     }
 
     @Test
@@ -6596,6 +6852,73 @@ final class TestV2LocalExecutionPlanner
     }
 
     @Test
+    void testCrossJoinChannelsAndCleanup()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var ignored = new Symbol(BIGINT, "ignored");
+        var last = new Symbol(BIGINT, "last");
+        var probe = roundRobinExchange(new PlanNodeId("probe"), LOCAL, gatheredCounts(session, "left", FIRST, SYMBOL));
+        var build = gatheredCounts(session, "right", ignored, SECOND);
+        var first = builder.join(
+                INNER,
+                probe,
+                build,
+                ImmutableList.of(),
+                ImmutableList.of(SYMBOL, FIRST),
+                ImmutableList.of(SECOND),
+                Optional.empty(),
+                Optional.of(DistributionType.REPLICATED),
+                ImmutableMap.of());
+        var chain = builder.join(INNER, DistributionType.REPLICATED, first, gatheredCounts(session, "empty", last));
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, fragment(chain)), buffer).pipelines();
+            var readers = pipelines.getLast();
+            assertThat(readers.getDriverInstances()).hasValue(4);
+            runRemoteInput(task, pipelines.get(0), new Page(createLongsBlock(1), createLongsBlock(2)));
+            assertThat(run(task, pipelines.get(1))).containsExactly(1);
+            runRemoteInput(task, pipelines.get(2), new Page(createLongsBlock(99), createLongsBlock(3)));
+            assertThat(run(task, pipelines.get(3))).containsExactly(1);
+            // No state pages arrive. The second build must still publish one zero.
+            runRemoteInput(task, pipelines.get(4));
+            assertThat(run(task, pipelines.get(5))).containsExactly(1);
+            assertThat(task.getMemoryReservation().toBytes()).isPositive();
+            assertThat(run(task, readers)).containsExactlyInAnyOrder(1, 0, 0, 0);
+            var page = getOnlyElement(pages(buffer));
+            assertThat(page.getPositionCount()).isOne();
+            assertThat(page.getChannelCount()).isEqualTo(4);
+            assertThat(range(0, 4).mapToObj(channel -> BIGINT.getObjectValue(page.getBlock(channel), 0))).containsExactly(2L, 1L, 3L, 0L);
+            assertClosed(task, buffer, pipelines);
+
+            // Fail after both probe factories and all three exchanges have been bound.
+            var failure = new IllegalStateException("ordering failed");
+            var failing = createTestingV2Planner(new TestingPageSourceProvider(), new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators())
+            {
+                @Override
+                public PageOrdering compilePageOrdering(List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
+                {
+                    throw failure;
+                }
+            });
+            var ordering = new OrderingScheme(ImmutableList.of(last), ImmutableMap.of(last, ASC_NULLS_LAST));
+            var top = new TopNNode(new PlanNodeId("top"), chain, 1, ordering, TopNNode.Step.PARTIAL);
+            var next = v2TaskContext(executor, executor, session);
+            var nextBuffer = outputBuffer(next);
+            var accepted = prepared(next, fragment(top));
+            assertThat(next.getAbandonedRemoteSources()).isEmpty();
+            assertThatThrownBy(() -> failing.bind(next, accepted, nextBuffer)).isSameAs(failure);
+            assertThat(next.getAbandonedRemoteSources()).containsExactlyInAnyOrder(new PlanNodeId("left"), new PlanNodeId("right"), new PlanNodeId("empty"));
+            assertThat(next.getMemoryReservation().toBytes()).isZero();
+            assertThat(nextBuffer.getPeakMemoryUsage()).isZero();
+            nextBuffer.destroy();
+        }
+    }
+
+    @Test
     void testCrossJoinPreflight()
     {
         var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
@@ -8831,6 +9154,55 @@ final class TestV2LocalExecutionPlanner
     }
 
     @Test
+    void testRemoteReadersAreSeparateFromScanSplits()
+    {
+        var id = new PlanNodeId("remote");
+        var outputs = ImmutableList.of(FIRST, SECOND);
+        var child = new PlanFragmentId("child");
+        var remote = new RemoteSourceNode(id, child, outputs, Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(SECOND));
+        Session session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, session);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(hash)), buffer);
+            assertThat(plan.partitionedSourceOrder()).isEmpty();
+            PipelinePlan input = plan.pipelines().getFirst();
+            PipelinePlan output = plan.pipelines().getLast();
+            assertThat(input.source().name()).isEqualTo("RemoteExchangeSource");
+            assertThat(input.getSourceId()).contains(id);
+            assertThat(input.sink().name()).isEqualTo("LocalExchangeSink");
+            assertThat(input.getDriverInstances()).hasValue(4);
+            assertThat(input.remoteSplitReceiver()).get().isInstanceOf(RemoteExchange.class);
+            assertThat(output.getSourceId()).isEmpty();
+            assertThat(output.remoteSplitReceiver()).isEmpty();
+            assertThat(output.getDriverInstances()).hasValue(4);
+            assertThat(input.sink().planNodeId()).isEqualTo(hash.getId());
+            assertThat(output.source().planNodeId()).isEqualTo(hash.getId());
+            input.remoteSplitReceiver().orElseThrow().noMoreSplits();
+            plan.pipelines().forEach(PipelinePlan::noMoreDrivers);
+            assertThat(task.getMemoryReservation().toBytes()).isZero();
+            assertClosed(task, buffer, plan.pipelines());
+        }
+
+        var order = new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST));
+        assertThat(prepare(session, fragment(new RemoteSourceNode(id, child, outputs, Optional.of(order), REPARTITION, RetryPolicy.NONE)))).isInstanceOf(Declined.class);
+        assertThat(prepare(session, fragment(new RemoteSourceNode(id, child, outputs, Optional.empty(), REPARTITION, RetryPolicy.TASK)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new RemoteSourceNode(id, child, outputs, Optional.empty(), REPARTITION, RetryPolicy.QUERY)))).isInstanceOf(Prepared.class);
+        var limit = fragment(new LimitNode(new PlanNodeId("limit"), remote, 1, false));
+        assertThat(prepare(session, limit)).isEqualTo(new Declined("Single stream required above remote source remote"));
+        assertThat(prepare(Session.builder(session).setSystemProperty(TASK_CONCURRENCY, "1").build(), limit)).isInstanceOf(Prepared.class);
+        // With task retries, the root fragment sorts each remote stream beneath a local merge of the same order
+        var sort = new SortNode(new PlanNodeId("sort"), new RemoteSourceNode(id, child, outputs, Optional.empty(), GATHER, RetryPolicy.NONE), order, false);
+        var merge = mergingExchange(new PlanNodeId("merge"), LOCAL, sort, order);
+        assertThat(prepare(session, fragment(new OutputNode(new PlanNodeId("output"), merge, ImmutableList.of("first", "second"), outputs)))).isInstanceOf(Prepared.class);
+        var descending = new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, DESC_NULLS_FIRST));
+        for (var single : ImmutableList.of(sort, gatheringExchange(merge.getId(), LOCAL, sort), mergingExchange(merge.getId(), LOCAL, sort, descending))) {
+            assertThat(prepare(session, fragment(single))).isEqualTo(new Declined("Single stream required above remote source remote"));
+        }
+    }
+
+    @Test
     void testOrderedRemoteGather()
     {
         var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
@@ -8896,6 +9268,204 @@ final class TestV2LocalExecutionPlanner
         var unsupported = new Declined("Unsupported RowNumberNode at number");
         assertThat(prepare(TEST_SESSION, fragment(new RowNumberNode(id, rows, ImmutableList.of(SYMBOL), false, number, Optional.empty())))).isEqualTo(unsupported);
         assertThat(prepare(TEST_SESSION, fragment(new RowNumberNode(id, rows, ImmutableList.of(), false, new Symbol(VARCHAR, "bad"), Optional.empty())))).isEqualTo(unsupported);
+    }
+
+    @Test
+    void testGlobalTopNRankDeclinesAndExecution()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var id = new PlanNodeId("ranking");
+        var rank = new Symbol(BIGINT, "ranking");
+        var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST, SECOND), ImmutableList.of(
+                row(1, null),
+                row(2, 9L),
+                row(3, 9L),
+                row(4, 7L),
+                row(5, 7L),
+                row(6, 7L),
+                row(7, 5L)));
+        var order = new OrderingScheme(ImmutableList.of(SECOND), ImmutableMap.of(SECOND, DESC_NULLS_LAST));
+        var unpartitioned = new DataOrganizationSpecification(ImmutableList.of(), Optional.of(order));
+        var declined = new Declined("Unsupported TopNRankingNode at ranking");
+
+        // DENSE_RANK stays declined (unreachable in stock too); unpartitioned ROW_NUMBER is supported.
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, values, unpartitioned, DENSE_RANK, rank, 3, true)))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, values, unpartitioned, DENSE_RANK, rank, 3, false)))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, values, unpartitioned, ROW_NUMBER, rank, 3, true)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, values, unpartitioned, ROW_NUMBER, rank, 3, false)))).isInstanceOf(Prepared.class);
+
+        // Spill stays on V2 (stock does not spill TopNRankingOperator either); missing sort key declines.
+        Session spill = Session.builder(session).setSystemProperty(SPILL_ENABLED, "true").build();
+        assertThat(prepare(spill, fragment(new TopNRankingNode(id, values, unpartitioned, RANK, rank, 3, true)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(spill, fragment(new TopNRankingNode(id, values, unpartitioned, RANK, rank, 3, false)))).isInstanceOf(Prepared.class);
+        var missingOrder = new DataOrganizationSpecification(ImmutableList.of(), Optional.of(new OrderingScheme(ImmutableList.of(SYMBOL), ImmutableMap.of(SYMBOL, DESC_NULLS_LAST))));
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, values, missingOrder, RANK, rank, 3, true)))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, values, missingOrder, RANK, rank, 3, false)))).isEqualTo(declined);
+
+        // Final global RANK or ROW_NUMBER must decline in any multi-task fragment, even above a local gather.
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("child"), ImmutableList.of(FIRST, SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var localGather = gatheringExchange(new PlanNodeId("local_gather"), LOCAL, remote);
+        for (var type : ImmutableList.of(RANK, ROW_NUMBER)) {
+            var multiTaskFinal = new TopNRankingNode(id, localGather, unpartitioned, type, rank, 3, false);
+            assertThat(prepare(session, fragment(multiTaskFinal, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+            assertThat(prepare(session, fragment(multiTaskFinal, SOURCE_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+            assertThat(prepare(session, fragment(new TopNRankingNode(id, localGather, unpartitioned, type, rank, 3, true), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                    .isInstanceOf(Prepared.class);
+        }
+
+        // Final global RANK in a single-node fragment still requires a single stream below it.
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, values, ImmutableList.of(FIRST));
+        var roundRobin = roundRobinExchange(new PlanNodeId("rr"), LOCAL, values);
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, hash, unpartitioned, RANK, rank, 3, false))))
+                .isEqualTo(new Declined("Single stream required above exchange hash"));
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, roundRobin, unpartitioned, RANK, rank, 3, false))))
+                .isEqualTo(new Declined("Single stream required above exchange rr"));
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, remote, unpartitioned, RANK, rank, 3, false))))
+                .isEqualTo(new Declined("Single stream required above remote source remote"));
+        var scanOrder = new DataOrganizationSpecification(ImmutableList.of(), Optional.of(new OrderingScheme(ImmutableList.of(SYMBOL), ImmutableMap.of(SYMBOL, DESC_NULLS_LAST))));
+        assertThat(prepare(session, fragment(new TopNRankingNode(id, PLAN_FRAGMENT.getRoot(), scanOrder, RANK, rank, 3, false), SINGLE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID))))
+                .isEqualTo(new Declined("Single stream required above scan " + TABLE_SCAN_NODE_ID));
+
+        // Parallel partial global RANK -> LOCAL GATHER -> single-stream final global RANK keeps every peer tied at rank 3.
+        var partial = new TopNRankingNode(new PlanNodeId("partial"), hash, unpartitioned, RANK, rank, 3, true);
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, partial);
+        var finalRank = new TopNRankingNode(new PlanNodeId("final"), gather, unpartitioned, RANK, rank, 3, false);
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(finalRank)), buffer);
+            assertThat(plan.pipelines()).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(1, 4, 1);
+            for (var pipeline : plan.pipelines()) {
+                run(task, pipeline);
+            }
+            assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT, BIGINT), pages(buffer)).getMaterializedRows())
+                    .extracting(MaterializedRow::getFields)
+                    .containsExactlyInAnyOrder(
+                            ImmutableList.of(2L, 9L, 1L),
+                            ImmutableList.of(3L, 9L, 1L),
+                            ImmutableList.of(4L, 7L, 3L),
+                            ImmutableList.of(5L, 7L, 3L),
+                            ImmutableList.of(6L, 7L, 3L));
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    @Test
+    void testBatchTopNRankingWithScanFilterAndLimit()
+            throws Exception
+    {
+        var columns = ImmutableList.of(FIRST, SECOND, SYMBOL);
+        var rank = new Symbol(BIGINT, "ranking");
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        var scan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(columns).setAssignmentsForSymbols(columns));
+        var filter = new FilterNode(new PlanNodeId("filter"), scan, comparison(EQUAL, SYMBOL.toSymbolReference(), new Constant(BIGINT, 1L)));
+        var order = new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, DESC_NULLS_FIRST));
+        var partition = new DataOrganizationSpecification(ImmutableList.of(SECOND), Optional.of(order));
+        var partial = new TopNRankingNode(new PlanNodeId("partial"), filter, partition, RANK, rank, 2, true);
+        var project = new ProjectNode(new PlanNodeId("project"), partial, Assignments.identity(SECOND, FIRST));
+        // Best tied rows sit near the end so premature limit pushdown fails.
+        var page = new TestingSourcePage(
+                7,
+                createLongsBlock(4L, 7L, 99L, 6L, 9L, 8L, 9L),
+                createLongsBlock(2L, 1L, 1L, 2L, 1L, 2L, 1L),
+                createLongsBlock(1L, 1L, 0L, 1L, 1L, 1L, 1L));
+        var planner = pageSourcePlanner((_, _, _) -> new SinglePagePageSource(page));
+
+        var fragment = fragment(project, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            var pipeline = getOnlyElement(planner.bind(task, prepared(task, fragment), buffer).pipelines());
+            var driver = task.addPipelineContext(pipeline.getPipelineId(), true, true, true).addDriverContext(1);
+            Driver.run(driver, new TestingControl(), pipeline.source(), pipeline.operators(), pipeline.sink(), Optional.of(SPLIT.split()), pipeline::noMoreDrivers);
+            driver.finished();
+            assertThat(driver.getV2Accounting().operators()).extracting(V2OperatorStats::operatorType)
+                    .containsExactly("TableScanBatchSource", "FilterOperator", "TopNRankingOperator", "ProjectOperator", "TaskOutputSink");
+            assertThat(driver.getV2Accounting().operators().get(2).inputPositions()).isEqualTo(6L);
+            // Partition 1 keeps both rank-1 ties (9, 9) and drops rank-3 (7); partition 2 keeps (8, 6) and drops (4).
+            assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), pages(buffer)).getMaterializedRows())
+                    .extracting(MaterializedRow::getFields)
+                    .containsExactlyInAnyOrder(
+                            ImmutableList.of(1L, 9L),
+                            ImmutableList.of(1L, 9L),
+                            ImmutableList.of(2L, 8L),
+                            ImmutableList.of(2L, 6L));
+            assertClosed(task, buffer, List.of(pipeline));
+        }
+
+        // A limit above TopNRanking must still feed all 6 surviving rows into TopNRankingOperator before truncating.
+        var limited = new LimitNode(new PlanNodeId("limit"), project, 2, true);
+        var limitedFragment = fragment(limited, SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID));
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            var pipeline = getOnlyElement(planner.bind(task, prepared(task, limitedFragment), buffer).pipelines());
+            var driver = task.addPipelineContext(pipeline.getPipelineId(), true, true, true).addDriverContext(1);
+            Driver.run(driver, new TestingControl(), pipeline.source(), pipeline.operators(), pipeline.sink(), Optional.of(SPLIT.split()), pipeline::noMoreDrivers);
+            driver.finished();
+            assertThat(driver.getV2Accounting().operators()).extracting(V2OperatorStats::operatorType)
+                    .containsExactly("TableScanBatchSource", "FilterOperator", "TopNRankingOperator", "ProjectOperator", "LimitOperator", "TaskOutputSink");
+            assertThat(driver.getV2Accounting().operators().get(2).inputPositions()).isEqualTo(6L);
+            assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), pages(buffer)).getMaterializedRows()).hasSize(2);
+            assertClosed(task, buffer, List.of(pipeline));
+        }
+    }
+
+    @Test
+    void testPartialAndFinalTopN()
+            throws Exception
+    {
+        ValuesNode values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST, SECOND), ImmutableList.of(
+                row(9, 7L),
+                row(2, 7L),
+                row(8, null),
+                row(1, 5L),
+                row(4, null)));
+        OrderingScheme ordering = new OrderingScheme(ImmutableList.of(SECOND, FIRST), ImmutableMap.of(SECOND, DESC_NULLS_FIRST, FIRST, ASC_NULLS_LAST));
+        ExchangeNode hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, values, ImmutableList.of(FIRST));
+        TopNNode partial = new TopNNode(new PlanNodeId("partial"), hash, 3, ordering, TopNNode.Step.PARTIAL);
+        ExchangeNode gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, partial);
+        TopNNode topN = new TopNNode(new PlanNodeId("final"), gather, 3, ordering, TopNNode.Step.FINAL);
+        ProjectNode projection = new ProjectNode(new PlanNodeId("project"), topN, Assignments.identity(FIRST));
+        OutputNode output = new OutputNode(new PlanNodeId("output"), projection, ImmutableList.of("a"), ImmutableList.of(FIRST));
+        assertThat(prepare(TEST_SESSION, fragment(output))).isInstanceOf(Prepared.class);
+        ProjectNode computed = new ProjectNode(new PlanNodeId("computed"), topN, Assignments.of(FIRST, new Constant(BIGINT, 42L)));
+        assertThat(prepare(TEST_SESSION, fragment(output.replaceChildren(ImmutableList.of(computed))))).isInstanceOf(Prepared.class);
+        for (TopNNode.Step step : ImmutableList.of(TopNNode.Step.FINAL, TopNNode.Step.SINGLE)) {
+            TopNNode invalid = new TopNNode(new PlanNodeId("invalid"), hash, 3, ordering, step);
+            assertThat(prepare(TEST_SESSION, fragment(invalid))).isEqualTo(new Declined("Single stream required above exchange hash"));
+        }
+
+        Session session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, session);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            V2LocalExecutionPlan plan = createTestingV2Planner().bind(task, prepared(task, fragment(output)), buffer);
+            assertThat(plan.pipelines()).extracting(factory -> factory.getDriverInstances().orElseThrow()).containsExactly(1, 4, 1);
+            for (PipelinePlan pipeline : plan.pipelines()) {
+                if (!pipeline.isInputDriver()) {
+                    // The final pipeline also projects away the ordering column the output does not read
+                    var operators = pipeline == plan.pipelines().getLast() ? ImmutableList.of("TopNOperator", "ProjectOperator") : ImmutableList.of("TopNOperator");
+                    assertThat(pipeline.operators()).extracting(OperatorFactory::name).containsExactlyElementsOf(operators);
+                }
+                run(task, pipeline);
+            }
+            Page page = getOnlyElement(pages(buffer));
+            assertThat(page.getChannelCount()).isOne();
+            assertThat(page.getPositionCount()).isEqualTo(3);
+            assertThat(BIGINT.getLong(page.getBlock(0), 0)).isEqualTo(4);
+            assertThat(BIGINT.getLong(page.getBlock(0), 1)).isEqualTo(8);
+            assertThat(BIGINT.getLong(page.getBlock(0), 2)).isEqualTo(2);
+
+            assertThat(task.getOutputDataSize()).isEqualTo(page.getSizeInBytes());
+            var operators = task.getTaskStats().pipelines().getLast().getOperatorSummaries();
+            assertThat(operators).filteredOn(operator -> operator.getOperatorType().equals("TopNOperator")).singleElement()
+                    .satisfies(operator -> assertThat(operator.getOutputDataSize().toBytes()).isGreaterThan(page.getSizeInBytes()));
+            assertThat(operators).filteredOn(operator -> operator.getOperatorType().equals("TaskOutputSink")).singleElement()
+                    .satisfies(operator -> assertThat(operator.getOutputDataSize().toBytes()).isEqualTo(page.getSizeInBytes()));
+            assertClosed(task, buffer, plan.pipelines());
+        }
     }
 
     static Row row(long first, Long second)
@@ -9290,6 +9860,55 @@ final class TestV2LocalExecutionPlanner
         var build = replicatedExchange(new PlanNodeId("replicate"), LOCAL, new ValuesNode(new PlanNodeId("empty"), ImmutableList.of(FIRST)));
         var join = new SemiJoinNode(new PlanNodeId("join"), unsupported.getRoot(), build, SYMBOL, FIRST, new Symbol(BOOLEAN, "match"), Optional.empty(), Optional.empty());
         assertThat(prepare(TEST_SESSION, unsupported.withRoot(join))).isEqualTo(new Declined("Unsupported ExchangeNode at replicate"));
+    }
+
+    @Test
+    void testPreflightAndBindingFailure()
+    {
+        var created = new AtomicInteger();
+        var compiler = new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators());
+        var planner = createTestingV2Planner(memory -> {
+            created.incrementAndGet();
+            memory.setBytes(1_024);
+            return new TestingPageSourceProvider();
+        }, compiler);
+
+        // The first producer would open a scan, compile an ordering and fail evaluating the build row.
+        var ordering = new OrderingScheme(ImmutableList.of(SYMBOL), ImmutableMap.of(SYMBOL, ASC_NULLS_LAST));
+        var probe = new TopNNode(new PlanNodeId("probe"), PLAN_FRAGMENT.getRoot(), 3, ordering, TopNNode.Step.PARTIAL);
+        var build = new ValuesNode(new PlanNodeId("invalid"), ImmutableList.of(FIRST), ImmutableList.of(new Constant(BIGINT, 1L)));
+        var join = new SemiJoinNode(new PlanNodeId("join"), probe, build, SYMBOL, FIRST, new Symbol(BOOLEAN, "match"), Optional.empty(), Optional.empty());
+        var sibling = replicatedExchange(new PlanNodeId("last"), LOCAL, new ValuesNode(new PlanNodeId("empty"), join.getOutputSymbols()));
+        var exchange = partitionedExchange(new PlanNodeId("hash"), LOCAL, ImmutableList.of(join, sibling), ImmutableList.of(SYMBOL), join.getOutputSymbols());
+
+        var missingBuckets = fragment(
+                exchange,
+                new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(SYMBOL)), ImmutableList.of(SYMBOL)));
+        assertThat(prepare(TEST_SESSION, missingBuckets)).isEqualTo(new Declined("Missing output bucket mapping"));
+        assertThat(prepare(TEST_SESSION, PLAN_FRAGMENT.withRoot(exchange))).isEqualTo(new Declined("Unsupported ExchangeNode at last"));
+        var accepted = prepare(TEST_SESSION, PLAN_FRAGMENT.withRoot(join));
+        assertThat(accepted).isInstanceOf(Prepared.class);
+        assertThat(created).hasValue(0);
+        assertThat(compiler.getPageOrderingsStats().getRequestCount()).isZero();
+
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, TEST_SESSION);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            var otherSession = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "2").build();
+            var otherTask = v2TaskContext(executor, executor, otherSession);
+            assertThatThrownBy(() -> planner.bind(otherTask, (Prepared) accepted, buffer))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("session");
+            assertThat(created).hasValue(0);
+            assertThatThrownBy(() -> planner.bind(task, (Prepared) accepted, buffer))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("unexpected type of Values row");
+            assertThat(created).hasValue(1);
+            assertThat(compiler.getPageOrderingsStats().getRequestCount()).isOne();
+            assertThat(task.getMemoryReservation().toBytes()).isZero();
+            assertThat(buffer.getPeakMemoryUsage()).isZero();
+            buffer.destroy();
+        }
     }
 
     @Test

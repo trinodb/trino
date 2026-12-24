@@ -57,6 +57,7 @@ public class TaskManagerConfig
 
     private boolean threadPerDriverSchedulerEnabled = true;
     private boolean v2ExecutionEnabled;
+    private int v2SpillMaxMergeFanIn = 64;
     private boolean perOperatorCpuTimerEnabled = true;
     private boolean taskCpuTimerEnabled = true;
     private DataSize maxPartialAggregationMemoryUsage = DataSize.of(16, Unit.MEGABYTE);
@@ -184,6 +185,20 @@ public class TaskManagerConfig
     public TaskManagerConfig setV2ExecutionEnabled(boolean v2ExecutionEnabled)
     {
         this.v2ExecutionEnabled = v2ExecutionEnabled;
+        return this;
+    }
+
+    @Min(2)
+    public int getV2SpillMaxMergeFanIn()
+    {
+        return v2SpillMaxMergeFanIn;
+    }
+
+    @Config("experimental.v2-spill-max-merge-fan-in")
+    @ConfigDescription("Maximum number of spilled runs the V2 engine merges in one pass")
+    public TaskManagerConfig setV2SpillMaxMergeFanIn(int v2SpillMaxMergeFanIn)
+    {
+        this.v2SpillMaxMergeFanIn = v2SpillMaxMergeFanIn;
         return this;
     }
 

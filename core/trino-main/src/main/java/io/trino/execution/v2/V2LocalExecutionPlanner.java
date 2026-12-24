@@ -47,6 +47,7 @@ import io.trino.metadata.TableFunctionHandle;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatSortCodecCompiler;
+import io.trino.operator.FlatSortCodecCompiler.CompiledSort;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.PagesIndex;
@@ -66,6 +67,7 @@ import io.trino.spi.PageBuilder;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
@@ -76,6 +78,7 @@ import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import io.trino.split.PageSourceManager;
@@ -139,6 +142,8 @@ import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.type.BlockTypeOperators;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.IntervalDayTimeType;
+import io.trino.type.IpAddressType;
 import io.trino.util.SpatialJoinUtils.SpatialRelationship;
 
 import java.lang.reflect.Constructor;
@@ -179,6 +184,7 @@ import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled;
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
+import static io.trino.SystemSessionProperties.isFlatSortBufferEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
@@ -221,9 +227,12 @@ import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
+import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
 import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.HOURS;
 
@@ -271,6 +280,7 @@ public final class V2LocalExecutionPlanner
     private final NullSafeHashCompiler hashCompiler;
     private final PagesIndex.Factory pagesIndexFactory;
     private final DynamicFilterConfig dynamicFilterConfig;
+    private final int maxSpillMergeFanIn;
     private final Optional<SpillStorage> spillStorage;
     private final QueryDataEncoders encoders;
     private final Optional<SpoolingManager> spoolingManager;
@@ -309,6 +319,7 @@ public final class V2LocalExecutionPlanner
         this.outputs = new TaskOutputEndpoints(partitionFunctionProvider, blockTypeOperators, config);
         this.maxLocalExchangeBufferSize = config.getMaxLocalExchangeBufferSize();
         this.maxPartialMemory = config.getMaxPartialAggregationMemoryUsage();
+        this.maxSpillMergeFanIn = config.getV2SpillMaxMergeFanIn();
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
         this.specializeAggregationLoops = compilerConfig.isSpecializeAggregationLoops();
         this.columnarFilterCompiler = requireNonNull(columnarFilterCompiler, "columnarFilterCompiler is null");
@@ -464,6 +475,25 @@ public final class V2LocalExecutionPlanner
         return searchFrom(node).whereIsInstanceOfAny(AdaptivePlanNode.class).matches()
                 ? AdaptivePlanner.getCurrentPlan(node)
                 : node;
+    }
+
+    // The flat sort buffer compares a ROW or ARRAY key by rebuilding both values as blocks on every
+    // call, so a sort with one at any position uses a pages index. A leading IPADDRESS, long TIME WITH
+    // TIME ZONE or long INTERVAL DAY TO SECOND key has no sort key prefix, so the buffer quicksorts as a
+    // pages index does but reads a wrapper per side for each comparison; a pages index loses nothing.
+    @VisibleForTesting
+    static boolean usesFlatSort(List<Type> sortTypes)
+    {
+        if (sortTypes.stream().anyMatch(type -> type instanceof RowType || type instanceof ArrayType)) {
+            return false;
+        }
+        if (sortTypes.isEmpty()) {
+            return true;
+        }
+        Type firstType = sortTypes.getFirst();
+        return !(firstType instanceof IpAddressType
+                || (firstType instanceof TimeWithTimeZoneType timeWithTimeZone && !timeWithTimeZone.isShort())
+                || (firstType instanceof IntervalDayTimeType interval && !interval.isShort()));
     }
 
     @VisibleForTesting
@@ -647,6 +677,14 @@ public final class V2LocalExecutionPlanner
                         limit.getSource(),
                         limit.isPartial() ? required : StreamRequirement.SINGLE,
                         (_, input) -> input.builder.add(limit(input.nextOperatorId++, limit)));
+                case TopNNode topN -> ordered(append(
+                        topN.getSource(),
+                        topN.getStep() == TopNNode.Step.PARTIAL ? required : StreamRequirement.SINGLE,
+                        (binding, input) -> binding.topN(topN, input)));
+                case SortNode sort when sort.getOutputSymbols().containsAll(sort.getOrderingScheme().orderBy()) -> ordered(append(
+                        sort.getSource(),
+                        sort.isPartial() || feedsLocalMerge(sort) ? required : StreamRequirement.SINGLE,
+                        (binding, input) -> binding.sort(sort, input)));
                 case EnforceSingleRowNode scalar -> append(
                         scalar.getSource(),
                         StreamRequirement.SINGLE,
@@ -686,6 +724,13 @@ public final class V2LocalExecutionPlanner
                             outer));
                     input.layout = new ChannelLayout(unnest.getOutputSymbols());
                 });
+                case TopNRankingNode ranking when supports(ranking) -> {
+                    boolean single = !ranking.isPartial() && !partitionedOn(ranking.getSource(), ranking.getPartitionBy()) &&
+                            localStream(ranking.getSource(), ranking.getPartitionBy()).isEmpty();
+                    yield append(ranking.getSource(),
+                            single ? StreamRequirement.SINGLE : required,
+                            (binding, input) -> binding.rank(ranking, input));
+                }
                 case MarkDistinctNode mark when supports(mark) -> append(
                         mark.getSource(),
                         required,
@@ -941,6 +986,16 @@ public final class V2LocalExecutionPlanner
             }
             Preparation prepared = new Prepared(session, fragment, binding -> binding.exchange(exchange, readers, producers));
             return merge ? ordered(prepared) : prepared;
+        }
+
+        // With task retries, stock keeps a query's sort in one fragment and, like the partial sort
+        // of a distributed sort, runs it on each stream beneath a local merge of the same order.
+        private boolean feedsLocalMerge(SortNode sort)
+        {
+            return searchFrom(fragment.getRoot())
+                    .where(node -> node instanceof ExchangeNode merge && merge.getScope() == LOCAL &&
+                            merge.getOrderingScheme().equals(Optional.of(sort.getOrderingScheme())) && merge.getSources().contains(sort))
+                    .matches();
         }
 
         private static boolean supports(RemoteSourceNode remote)
@@ -1655,9 +1710,9 @@ public final class V2LocalExecutionPlanner
         // Each stream of a LOCAL exchange hashing some of the keys holds complete groups of them,
         // since every input of the exchange hashes its rows to the same readers. The nodes between
         // keep each stream's rows and the hashed symbols: projections that are identity on them,
-        // filters, mark distinct, final and single aggregations grouped on them, the probe of an
-        // inner or left join, grouping sets that all hold them, unnests that replicate them, and
-        // unique ids.
+        // filters, mark distinct, final and single aggregations grouped on them, final rankings,
+        // the probe of an inner or left join, grouping sets that all hold them, unnests that
+        // replicate them, and unique ids.
         private static Optional<LocalStream> localStream(PlanNode source, List<Symbol> keys)
         {
             if (keys.isEmpty()) {
@@ -1672,6 +1727,7 @@ public final class V2LocalExecutionPlanner
                     case FilterNode filter -> node = filter.getSource();
                     case MarkDistinctNode mark -> node = mark.getSource();
                     case AggregationNode grouped when grouped.getStep() == Step.FINAL || grouped.getStep() == Step.SINGLE -> node = grouped.getSource();
+                    case TopNRankingNode ranking when !ranking.isPartial() -> node = ranking.getSource();
                     case JoinNode join when join.getType() == INNER || join.getType() == LEFT -> node = join.getLeft();
                     case GroupIdNode groupId -> node = groupId.getSource();
                     case UnnestNode unnest -> node = unnest.getSource();
@@ -1700,6 +1756,8 @@ public final class V2LocalExecutionPlanner
             return switch (link) {
                 case ProjectNode project -> hashed.stream().allMatch(project.getAssignments()::isIdentity);
                 case AggregationNode grouped -> grouped.getGroupingKeys().containsAll(hashed);
+                case TopNRankingNode ranking -> ranking.getSource().getOutputSymbols().containsAll(hashed) &&
+                        !hashed.contains(ranking.getRankingSymbol());
                 case JoinNode join -> join.getLeftOutputSymbols().containsAll(hashed);
                 // Every set copies its rows to the same stream, but a set without a grouping column
                 // nulls it, so like stock only the columns common to every set stay hashed. Unlike
@@ -2310,7 +2368,7 @@ public final class V2LocalExecutionPlanner
         {
             if (node.getStep() != Step.SINGLE || !node.isStreamable() ||
                     node.getGroupingKeys().isEmpty() || node.getGroupIdSymbol().isPresent() ||
-                    !hasDistinctSymbols(node.getOutputSymbols()) || !preservesUniqueIdGroups(node, false, false)) {
+                    !hasDistinctSymbols(node.getOutputSymbols()) || !(preservesUniqueIdGroups(node, false, false) || preservesRankingPartitions(node))) {
                 return false;
             }
             for (var entry : node.getAggregations().entrySet()) {
@@ -2361,6 +2419,27 @@ public final class V2LocalExecutionPlanner
                         keys = nextKeys;
                         current = join.getLeft();
                     }
+                    default -> {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        private static boolean preservesRankingPartitions(AggregationNode node)
+        {
+            // A final TopNRanking emits only at finish, draining one partition at a time, and the
+            // planner keeps each partition in one stream. Filters and identity projections keep that
+            // order, so all rows of a key equal to the partition arrive contiguously in one driver.
+            Set<Symbol> keys = ImmutableSet.copyOf(node.getGroupingKeys());
+            PlanNode current = node.getSource();
+            while (true) {
+                switch (current) {
+                    case TopNRankingNode ranking -> {
+                        return !ranking.isPartial() && ImmutableSet.copyOf(ranking.getPartitionBy()).equals(keys);
+                    }
+                    case FilterNode filter -> current = filter.getSource();
+                    case ProjectNode project when keys.stream().allMatch(project.getAssignments()::isIdentity) -> current = project.getSource();
                     default -> {
                         return false;
                     }
@@ -2798,8 +2877,8 @@ public final class V2LocalExecutionPlanner
         }
 
         // Stock streams a key-only distinct over input grouped on its keys, holding only the
-        // current group. V2 binds it as a hash distinct, which holds every key and charges them to
-        // the operator's memory. A hash aggregation below it in the same stream must already
+        // current group. Unless a ranking groups that input, V2 binds it as a hash distinct, which
+        // holds every key and charges them to the operator's memory. A hash aggregation below it in the same stream must already
         // hold all its keys, so the distinct never holds more. Grouping sets on the path can null
         // some keys and multiply their combinations, so a path through them does not count.
         private static boolean isBoundedStreamingDistinct(AggregationNode node)
@@ -3000,7 +3079,8 @@ public final class V2LocalExecutionPlanner
             else if (aggregation.getStep() == Step.SINGLE) {
                 if (partitionedOn(aggregation.getSource(), aggregation.getGroupingKeys()) ||
                         localStream(aggregation.getSource(), aggregation.getGroupingKeys()).isPresent() ||
-                        preservesUniqueIdGroups(aggregation, !aggregation.isStreamable(), true)) {
+                        preservesUniqueIdGroups(aggregation, !aggregation.isStreamable(), true) ||
+                        (aggregation.isStreamable() && preservesRankingPartitions(aggregation))) {
                     streams = required;
                 }
                 else if (preservesSplitGroupsGeneral(aggregation)) {
@@ -3094,6 +3174,19 @@ public final class V2LocalExecutionPlanner
             return rowNumber.getRowNumberSymbol().type().equals(BIGINT) &&
                     !inputs.contains(rowNumber.getRowNumberSymbol()) &&
                     inputs.containsAll(rowNumber.getPartitionBy());
+        }
+
+        private boolean supports(TopNRankingNode ranking)
+        {
+            List<Symbol> inputs = ranking.getSource().getOutputSymbols();
+            // Stock TopNRankingOperator does not spill and rejects DENSE_RANK.
+            // Partial global ranking keeps local candidates across parallel streams and tasks;
+            // final global ranking must see every row in one task and one stream (enforced by SINGLE).
+            return (ranking.getRankingType() == ROW_NUMBER || ranking.getRankingType() == RANK) &&
+                    ranking.getRankingSymbol().type().equals(BIGINT) &&
+                    (!ranking.getPartitionBy().isEmpty() || ranking.isPartial() || fragment.getPartitioning().isSingleNode()) &&
+                    inputs.containsAll(ranking.getPartitionBy()) &&
+                    inputs.containsAll(ranking.getOrderingScheme().orderBy());
         }
 
         private static boolean partitionedOn(PlanNode source, List<Symbol> keys)
@@ -3200,6 +3293,51 @@ public final class V2LocalExecutionPlanner
                     OptionalInt.of(1));
         }
 
+        private void sort(SortNode node, Pipeline input)
+        {
+            OrderingScheme ordering = node.getOrderingScheme();
+            List<Type> sortTypes = types(ordering.orderBy());
+            List<Integer> sortChannels = input.layout.channels(ordering.orderBy());
+            List<SortOrder> sortOrders = ordering.orderingList();
+            List<Type> types = input.layout.types();
+            // A sort that never spills never compiles the comparator that merges its runs.
+            Optional<OrderByOperator.SpillPlan> spill = spillStorage.map(storage -> new OrderByOperator.SpillPlan(
+                    storage,
+                    () -> orderingCompiler.compilePageWithPositionComparator(sortTypes, sortChannels, sortOrders),
+                    maxSpillMergeFanIn));
+            int operatorId = input.nextOperatorId++;
+            // The rows sort in a flat sort buffer, or in a pages index when the session disables the buffer,
+            // a sort key would compare slowly in the buffer, or the buffer code cannot be generated.
+            Optional<CompiledSort> compiledSort = isFlatSortBufferEnabled(session) && usesFlatSort(sortTypes)
+                    ? flatSortCodecCompiler.compile(types, sortChannels, sortOrders)
+                    : Optional.empty();
+            if (compiledSort.isPresent()) {
+                input.builder.add(OrderByOperator.createOperatorFactory(operatorId, node.getId(), types, compiledSort.get(), spill));
+            }
+            else {
+                input.builder.add(OrderByOperator.createOperatorFactory(
+                        operatorId,
+                        node.getId(),
+                        types,
+                        orderingCompiler.compilePagesIndexOrdering(sortTypes, sortChannels, sortOrders),
+                        pagesIndexFactory,
+                        spill));
+            }
+        }
+
+        private void topN(TopNNode node, Pipeline input)
+        {
+            OrderingScheme ordering = node.getOrderingScheme();
+            List<Integer> sortChannels = input.layout.channels(ordering.orderBy());
+            input.builder.add(TopNOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    node.getId(),
+                    input.layout.types(),
+                    sortChannels,
+                    toIntExact(node.getCount()),
+                    orderingCompiler.compilePageOrdering(types(ordering.orderBy()), sortChannels, ordering.orderingList())));
+        }
+
         private void rowNumber(RowNumberNode node, Pipeline input)
         {
             input.builder.add(RowNumberOperator.createOperatorFactory(
@@ -3210,6 +3348,27 @@ public final class V2LocalExecutionPlanner
                     node.getMaxRowCountPerPartition(),
                     hashStrategyCompiler));
             input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        private void rank(TopNRankingNode node, Pipeline input)
+        {
+            OrderingScheme ordering = node.getOrderingScheme();
+            List<Integer> sortChannels = input.layout.channels(ordering.orderBy());
+            input.builder.add(TopNRankingOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    node.getId(),
+                    node.getRankingType(),
+                    input.layout.types(),
+                    input.layout.channels(node.getPartitionBy()),
+                    sortChannels,
+                    node.getMaxRankingPerPartition(),
+                    node.isPartial(),
+                    hashStrategyCompiler,
+                    orderingCompiler.compilePageOrdering(types(ordering.orderBy()), sortChannels, ordering.orderingList()),
+                    blockTypeOperators));
+            if (!node.isPartial()) {
+                input.layout = new ChannelLayout(node.getOutputSymbols());
+            }
         }
 
         private void assignUniqueId(AssignUniqueId node, Pipeline input)

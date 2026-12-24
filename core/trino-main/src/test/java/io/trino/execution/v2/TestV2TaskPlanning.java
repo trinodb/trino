@@ -17,6 +17,9 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.trino.FeaturesConfig;
 import io.trino.Session;
 import io.trino.execution.SqlTaskExecutionFactory;
@@ -30,38 +33,195 @@ import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
 import io.trino.memory.LocalMemoryManager;
+import io.trino.memory.MemoryPool;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
+import io.trino.operator.PageOrdering;
+import io.trino.operator.RetryPolicy;
 import io.trino.operator.output.TestPagePartitioner.TestOutputBuffer;
 import io.trino.spi.QueryId;
+import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.Type;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.gen.OrderingCompiler;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.planner.OrderingScheme;
+import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
+import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
+import io.trino.sql.planner.plan.PlanFragmentId;
+import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.RemoteSourceNode;
+import io.trino.sql.planner.plan.TopNNode;
+import io.trino.sql.planner.plan.TopNRankingNode;
+import io.trino.sql.planner.plan.ValuesNode;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SystemSessionProperties.SPILL_ENABLED;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.execution.TaskTestUtils.DYNAMIC_FILTER_SOURCE_ID;
 import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
+import static io.trino.execution.TaskTestUtils.SYMBOL;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.execution.TestingV2Tasks.v2SessionPropertyManager;
 import static io.trino.execution.v2.TestingV2LocalExecutionPlanner.createTestingV2Planner;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
+import static io.trino.sql.planner.plan.ExchangeNode.partitionedExchange;
+import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.DENSE_RANK;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.tracing.TrinoAttributes.EXECUTION_ENGINE;
+import static io.trino.tracing.TrinoAttributes.EXECUTION_FALLBACK;
 import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 final class TestV2TaskPlanning
 {
+    private static final PlanNodeId BUILD_SOURCE = new PlanNodeId("remote");
+
+    private enum Outcome
+    {
+        DISABLED,
+        LATE_DECLINE,
+        BIND_FAILURE,
+        BROADCAST_PROBE_FAILURE,
+        PROBE_LAYOUT_MISMATCH;
+
+        boolean hasRemoteBuild()
+        {
+            return this == BROADCAST_PROBE_FAILURE || this == PROBE_LAYOUT_MISMATCH;
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Outcome.class)
+    void testTaskSelection(Outcome outcome)
+            throws Exception
+    {
+        var session = testSessionBuilder(v2SessionPropertyManager())
+                .setSystemProperty(V2_EXECUTION_ENABLED, String.valueOf(outcome != Outcome.DISABLED))
+                .build();
+        var fragment = fragment(session, outcome);
+        boolean bindingFailure = outcome == Outcome.BIND_FAILURE || outcome.hasRemoteBuild();
+        var providers = new AtomicInteger();
+        var failure = new IllegalStateException("V2 binding failed");
+        var planner = createTestingV2Planner(memory -> {
+            providers.incrementAndGet();
+            memory.setBytes(1024);
+            if (outcome == Outcome.BROADCAST_PROBE_FAILURE) {
+                throw failure;
+            }
+            return new TestingPageSourceProvider();
+        }, new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators())
+        {
+            @Override
+            public PageOrdering compilePageOrdering(List<Type> sortTypes, List<Integer> sortChannels, List<SortOrder> sortOrders)
+            {
+                throw failure;
+            }
+        });
+
+        var taskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, Integer.MAX_VALUE, 1);
+        taskExecutor.start();
+        var exporter = InMemorySpanExporter.create();
+        try (var executor = newSingleThreadScheduledExecutor();
+                var tracing = SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(exporter)).build()) {
+            var state = new TaskStateMachine(new TaskId(new StageId(session.getQueryId(), 0), 0, 0), executor);
+            var limit = DataSize.of(1, MEGABYTE);
+            var pool = new MemoryPool(limit);
+            var query = new QueryContext(session.getQueryId(), limit, pool, new TestingGcMonitor(), executor, DriverYieldScanner.NOOP, executor, limit, new SpillSpaceTracker(limit));
+            var v2TaskBound = new AtomicInteger();
+            var factory = new SqlTaskExecutionFactory(executor, taskExecutor, createTestingPlanner(), Optional.of(planner), noopTracer(), new TaskManagerConfig(), false, V2BudgetMode.FIXED, v2TaskBound::incrementAndGet);
+            var span = tracing.get("test").spanBuilder("task").startSpan();
+            try {
+                if (bindingFailure) {
+                    var thrown = catchThrowableOfType(IllegalStateException.class, () -> factory.create(session, span, query, state, new TestOutputBuffer(), fragment, ImmutableMap.of(), () -> {}));
+                    if (outcome == Outcome.PROBE_LAYOUT_MISMATCH) {
+                        assertThat(thrown).hasMessage("Unexpected probe layout for join filter at %s", fragment.getRoot().getId());
+                    }
+                    else {
+                        assertThat(thrown).isSameAs(failure);
+                    }
+                    assertThat(state.getState()).isEqualTo(TaskState.FAILING);
+                    assertThat(state.getFailureCauses()).containsExactly(thrown);
+                    assertThat(providers).hasValue(1);
+                    if (outcome.hasRemoteBuild()) {
+                        var task = query.getTaskContextByTaskId(state.getTaskId());
+                        if (outcome == Outcome.BROADCAST_PROBE_FAILURE) {
+                            // The probe binds before the build, so a probe failure never binds the remote build.
+                            assertThat(task.getAbandonedRemoteSources()).isEmpty();
+                        }
+                        else {
+                            // The remote build was bound before the join rejected the probe layout.
+                            assertThat(task.getAbandonedRemoteSources()).containsExactly(BUILD_SOURCE);
+                        }
+                        assertThat(task.getLocalDynamicFiltersCollector().getRegisteredDynamicFilterIds()).containsExactly(DYNAMIC_FILTER_SOURCE_ID);
+                        assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEmpty();
+                        var memory = task.aggregateUserMemoryContext();
+                        assertThat(memory.getBytes()).isZero();
+                        // A failed binding must not close the enclosing task context.
+                        var sibling = memory.newLocalMemoryContext("sibling");
+                        sibling.setBytes(1);
+                        assertThat(pool.getReservedBytes()).isOne();
+                        sibling.close();
+                    }
+                }
+                else {
+                    factory.create(session, span, query, state, new TestOutputBuffer(), fragment, ImmutableMap.of(), () -> {});
+                    assertThat(providers).hasValue(0);
+                    state.cancel();
+                    assertThat(state.getStateChange(TaskState.CANCELING).get(10, SECONDS)).isEqualTo(TaskState.CANCELED);
+                }
+                assertThat(pool.getReservedBytes()).isZero();
+            }
+            finally {
+                span.end();
+            }
+
+            var attributes = getOnlyElement(exporter.getFinishedSpanItems()).getAttributes();
+            String engine = bindingFailure ? "v2" : "stock";
+            assertThat(attributes.get(EXECUTION_ENGINE)).isEqualTo(engine);
+            assertThat(v2TaskBound).hasValue(bindingFailure ? 1 : 0);
+            if (outcome == Outcome.LATE_DECLINE) {
+                assertThat(attributes.get(EXECUTION_FALLBACK)).isEqualTo("Unsupported TopNRankingNode at last");
+            }
+            else {
+                assertThat(attributes.get(EXECUTION_FALLBACK)).isNull();
+            }
+        }
+        finally {
+            taskExecutor.stop();
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({
             "false, false, true,  default, NONE",
@@ -135,5 +295,53 @@ final class TestV2TaskPlanning
         finally {
             taskExecutor.stop();
         }
+    }
+
+    private static PlanFragment fragment(Session session, Outcome outcome)
+    {
+        if (outcome.hasRemoteBuild()) {
+            var key = new Symbol(BIGINT, "key");
+            var remote = new RemoteSourceNode(BUILD_SOURCE, new PlanFragmentId("build"), ImmutableList.of(key), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+            var build = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(key));
+            var filter = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, SYMBOL.toSymbolReference());
+            PlanNode probe = new FilterNode(new PlanNodeId("probe"), PLAN_FRAGMENT.getRoot(), filter);
+            Optional<Expression> residual = Optional.empty();
+            if (outcome == Outcome.PROBE_LAYOUT_MISMATCH) {
+                // Simulate a binding whose probe layout omits a filter symbol claimed by getOutputSymbols().
+                // The filtered scan keeps the scan's layout.
+                var hidden = new Symbol(BIGINT, "hidden");
+                probe = new FilterNode(new PlanNodeId("probe"), PLAN_FRAGMENT.getRoot(), filter)
+                {
+                    @Override
+                    public List<Symbol> getOutputSymbols()
+                    {
+                        return ImmutableList.of(SYMBOL, hidden);
+                    }
+                };
+                residual = Optional.of(comparison(LESS_THAN, hidden.toSymbolReference(), key.toSymbolReference()));
+            }
+            var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+            return PLAN_FRAGMENT.withRoot(builder.join(
+                    INNER,
+                    probe,
+                    build,
+                    ImmutableList.of(new EquiJoinClause(SYMBOL, key)),
+                    ImmutableList.of(SYMBOL),
+                    ImmutableList.of(),
+                    residual,
+                    ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, key)));
+        }
+
+        // DISABLED and BIND_FAILURE use the same fragment, which stock can run.
+        // The first input acquires connector memory and compiles a TopN. The last input
+        // can still decline the entire fragment before either action is allowed.
+        var ordering = new OrderingScheme(ImmutableList.of(SYMBOL), ImmutableMap.of(SYMBOL, ASC_NULLS_LAST));
+        var first = new TopNNode(new PlanNodeId("first"), PLAN_FRAGMENT.getRoot(), 3, ordering, TopNNode.Step.PARTIAL);
+        var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(SYMBOL));
+        var last = outcome == Outcome.LATE_DECLINE
+                ? new TopNRankingNode(new PlanNodeId("last"), values, new DataOrganizationSpecification(ImmutableList.of(), Optional.of(ordering)), DENSE_RANK, new Symbol(BIGINT, "rank"), 3, true)
+                : values;
+        return PLAN_FRAGMENT.withRoot(partitionedExchange(
+                new PlanNodeId("exchange"), LOCAL, ImmutableList.of(first, last), ImmutableList.of(SYMBOL), ImmutableList.of(SYMBOL)));
     }
 }
