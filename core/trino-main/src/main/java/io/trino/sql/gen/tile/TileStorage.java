@@ -13,22 +13,29 @@
  */
 package io.trino.sql.gen.tile;
 
+import com.google.common.primitives.Shorts;
+import com.google.common.primitives.SignedBytes;
 import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ByteArrayBlock;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.ShortArrayBlock;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.RealType;
+import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TimeType;
 import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.IntervalYearMonthType;
@@ -42,7 +49,10 @@ import static java.lang.Math.toIntExact;
 /// The array layout of the values of a type in a tile, which is the layout of its value block for every type but boolean.
 enum TileStorage
 {
+    BYTE,
+    SHORT,
     INT,
+    /// A double is stored as its bits.
     LONG,
     /// Two elements for each value, the high and low half in that order.
     INT128,
@@ -55,8 +65,10 @@ enum TileStorage
     {
         return switch (type) {
             case BooleanType _ -> Optional.of(BOOLEAN);
+            case TinyintType _ -> Optional.of(BYTE);
+            case SmallintType _ -> Optional.of(SHORT);
             case IntegerType _, RealType _, DateType _, IntervalYearMonthType _ -> Optional.of(INT);
-            case BigintType _, TimeType _ -> Optional.of(LONG);
+            case BigintType _, DoubleType _, TimeType _ -> Optional.of(LONG);
             case TimestampType timestampType when timestampType.isShort() -> Optional.of(LONG);
             case TimestampWithTimeZoneType timestampType when timestampType.isShort() -> Optional.of(LONG);
             case TimeWithTimeZoneType timeType when timeType.isShort() -> Optional.of(LONG);
@@ -69,7 +81,7 @@ enum TileStorage
     public int elementsPerValue()
     {
         return switch (this) {
-            case INT, LONG, BOOLEAN -> 1;
+            case BYTE, SHORT, INT, LONG, BOOLEAN -> 1;
             case INT128 -> 2;
         };
     }
@@ -77,6 +89,8 @@ enum TileStorage
     public Object allocate(int rows)
     {
         return switch (this) {
+            case BYTE -> new byte[rows];
+            case SHORT -> new short[rows];
             case INT, BOOLEAN -> new int[rows];
             case LONG, INT128 -> new long[rows * elementsPerValue()];
         };
@@ -86,6 +100,16 @@ enum TileStorage
     public Object allocateFilled(int rows, Object value)
     {
         return switch (this) {
+            case BYTE -> {
+                byte[] values = new byte[rows];
+                Arrays.fill(values, SignedBytes.checkedCast((long) value));
+                yield values;
+            }
+            case SHORT -> {
+                short[] values = new short[rows];
+                Arrays.fill(values, Shorts.checkedCast((long) value));
+                yield values;
+            }
             case INT, BOOLEAN -> {
                 int[] values = new int[rows];
                 Arrays.fill(values, toIntExact((long) value));
@@ -112,7 +136,7 @@ enum TileStorage
     public Object allocateBlockValues(int positionCount)
     {
         return switch (this) {
-            case INT, LONG, INT128 -> allocate(positionCount);
+            case BYTE, SHORT, INT, LONG, INT128 -> allocate(positionCount);
             case BOOLEAN -> new long[wordsForBits(positionCount)];
         };
     }
@@ -120,6 +144,8 @@ enum TileStorage
     public Block createBlock(int positionCount, Optional<long[]> validity, Object values)
     {
         return switch (this) {
+            case BYTE -> new ByteArrayBlock(positionCount, validity, (byte[]) values);
+            case SHORT -> new ShortArrayBlock(positionCount, validity, (short[]) values);
             case INT -> new IntArrayBlock(positionCount, validity, (int[]) values);
             case LONG -> new LongArrayBlock(positionCount, validity, (long[]) values);
             case INT128 -> new Int128ArrayBlock(positionCount, validity, (long[]) values);
