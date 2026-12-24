@@ -184,39 +184,40 @@ public class HashSemiJoinOperator
                 channelSet = getFutureValue(channelSetFuture);
                 localMemoryContext.setBytes(0);
             }
-            // use an effectively-final local variable instead of the non-final instance field inside the loop
-            ChannelSet channelSet = requireNonNull(this.channelSet, "channelSet is null");
+            return ofResult(probe(inputPage, probeJoinChannel, requireNonNull(channelSet, "channelSet is null")));
+        }
+    }
 
-            // create the block builder for the new boolean column
-            // we know the exact size required for the block
-            BlockBuilder blockBuilder = BOOLEAN.createFixedSizeBlockBuilder(inputPage.getPositionCount());
+    private static Page probe(Page inputPage, int probeJoinChannel, ChannelSet channelSet)
+    {
+        // create the block builder for the new boolean column
+        // we know the exact size required for the block
+        BlockBuilder blockBuilder = BOOLEAN.createFixedSizeBlockBuilder(inputPage.getPositionCount());
 
-            Block probeBlock = inputPage.getBlock(probeJoinChannel).copyRegion(0, inputPage.getPositionCount());
-            boolean probeMayHaveNull = probeBlock.mayHaveNull();
+        Block probeBlock = inputPage.getBlock(probeJoinChannel).copyRegion(0, inputPage.getPositionCount());
+        boolean probeMayHaveNull = probeBlock.mayHaveNull();
 
-            // update hashing strategy to use probe cursor
-            for (int position = 0; position < inputPage.getPositionCount(); position++) {
-                if (probeMayHaveNull && probeBlock.isNull(position)) {
-                    if (channelSet.isEmpty()) {
-                        BOOLEAN.writeBoolean(blockBuilder, false);
-                    }
-                    else {
-                        blockBuilder.appendNull();
-                    }
+        for (int position = 0; position < inputPage.getPositionCount(); position++) {
+            if (probeMayHaveNull && probeBlock.isNull(position)) {
+                if (channelSet.isEmpty()) {
+                    BOOLEAN.writeBoolean(blockBuilder, false);
                 }
                 else {
-                    boolean contains = channelSet.contains(probeBlock, position);
-                    if (!contains && channelSet.containsNull()) {
-                        blockBuilder.appendNull();
-                    }
-                    else {
-                        BOOLEAN.writeBoolean(blockBuilder, contains);
-                    }
+                    blockBuilder.appendNull();
                 }
             }
-            // add the new boolean column to the page
-            return ofResult(inputPage.appendColumn(blockBuilder.build()));
+            else {
+                boolean contains = channelSet.contains(probeBlock, position);
+                if (!contains && channelSet.containsNull()) {
+                    blockBuilder.appendNull();
+                }
+                else {
+                    BOOLEAN.writeBoolean(blockBuilder, contains);
+                }
+            }
         }
+        // add the new boolean column to the page
+        return inputPage.appendColumn(blockBuilder.build());
     }
 
     private static <T> ListenableFuture<Void> asVoid(ListenableFuture<T> future)
