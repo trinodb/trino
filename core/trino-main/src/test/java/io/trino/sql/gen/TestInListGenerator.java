@@ -34,6 +34,8 @@ import java.util.Optional;
 
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
+import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
+import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
@@ -41,24 +43,31 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.sql.gen.InCodeGenerator.SwitchGenerationCase.DIRECT_SWITCH;
-import static io.trino.sql.gen.InCodeGenerator.SwitchGenerationCase.HASH_SWITCH;
-import static io.trino.sql.gen.InCodeGenerator.SwitchGenerationCase.SET_CONTAINS;
-import static io.trino.sql.gen.InCodeGenerator.checkSwitchGenerationCase;
+import static io.trino.sql.gen.InListGenerator.SwitchGenerationCase.DIRECT_SWITCH;
+import static io.trino.sql.gen.InListGenerator.SwitchGenerationCase.HASH_SWITCH;
+import static io.trino.sql.gen.InListGenerator.SwitchGenerationCase.SET_CONTAINS;
+import static io.trino.sql.gen.InListGenerator.checkSwitchGenerationCase;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.IrExpressions.constantNull;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static java.lang.Float.floatToRawIntBits;
 import static org.assertj.core.api.Assertions.assertThat;
 
-public class TestInCodeGenerator
+public class TestInListGenerator
 {
     private final TestingFunctionResolution functionResolution = new TestingFunctionResolution();
 
     @Test
-    void testEmptyList()
+    public void testEmptyList()
     {
+        assertThat(checkSwitchGenerationCase(BIGINT, ImmutableList.of())).isEqualTo(DIRECT_SWITCH);
+        assertThat(checkSwitchGenerationCase(INTEGER, ImmutableList.of())).isEqualTo(DIRECT_SWITCH);
+        assertThat(checkSwitchGenerationCase(REAL, ImmutableList.of())).isEqualTo(HASH_SWITCH);
+        assertThat(checkSwitchGenerationCase(DOUBLE, ImmutableList.of())).isEqualTo(HASH_SWITCH);
+        assertThat(checkSwitchGenerationCase(VARCHAR, ImmutableList.of())).isEqualTo(HASH_SWITCH);
+
         PageProjection projection = functionResolution.getPageFunctionCompiler()
                 .compileProjection(
                         new In(new Reference(BIGINT, "value"), ImmutableList.of()),
@@ -75,6 +84,21 @@ public class TestInCodeGenerator
         assertThat(BOOLEAN.getObjectValue(result, 1))
                 .describedAs("null value")
                 .isEqualTo(false);
+
+        // Empty IN list must still evaluate its value expression to preserve side effects / exceptions
+        Expression throwingValue = call(
+                functionResolution.resolveOperator(DIVIDE, ImmutableList.of(BIGINT, BIGINT)),
+                new Constant(BIGINT, 1L),
+                new Constant(BIGINT, 0L));
+        PageProjection throwingProjection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(
+                        new In(throwingValue, ImmutableList.of()),
+                        ImmutableMap.of(),
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+        assertTrinoExceptionThrownBy(() -> throwingProjection.project(SESSION, SourcePage.create(new Page(1)), positionsRange(0, 1)))
+                .hasErrorCode(DIVISION_BY_ZERO);
     }
 
     @Test
@@ -104,6 +128,12 @@ public class TestInCodeGenerator
     @Test
     public void testBigint()
     {
+        List<Expression> inRangeValues = ImmutableList.of(
+                new Constant(BIGINT, 1L),
+                new Constant(BIGINT, 2L),
+                new Constant(BIGINT, (long) Integer.MAX_VALUE));
+        assertThat(checkSwitchGenerationCase(BIGINT, inRangeValues)).isEqualTo(DIRECT_SWITCH);
+
         List<Expression> values = new ArrayList<>();
         values.add(new Constant(BIGINT, Integer.MAX_VALUE + 1L));
         values.add(new Constant(BIGINT, Integer.MIN_VALUE - 1L));
@@ -126,6 +156,23 @@ public class TestInCodeGenerator
     }
 
     @Test
+    public void testHashSwitchWithCollidingConstants()
+    {
+        // The two constants have the same hash code
+        List<Expression> values = ImmutableList.of(new Constant(BIGINT, 2147507817L), new Constant(BIGINT, 2147573781L));
+        assertThat(checkSwitchGenerationCase(BIGINT, values)).isEqualTo(HASH_SWITCH);
+
+        PageProjection projection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(new In(new Reference(BIGINT, "x"), values), ImmutableMap.of(new Symbol(BIGINT, "x"), 0), SQL_STANDARD, Optional.empty())
+                .get();
+        SourcePage page = SourcePage.create(new Page(createLongsBlock(2147507817L, 2147573781L, 2147573782L)));
+        Block result = projection.project(SESSION, projection.getInputChannels().getInputChannels(page), positionsRange(0, 3));
+        assertThat(BOOLEAN.getBoolean(result, 0)).isTrue();
+        assertThat(BOOLEAN.getBoolean(result, 1)).isTrue();
+        assertThat(BOOLEAN.getBoolean(result, 2)).isFalse();
+    }
+
+    @Test
     public void testDate()
     {
         List<Expression> values = new ArrayList<>();
@@ -134,7 +181,7 @@ public class TestInCodeGenerator
         values.add(new Constant(DATE, 3L));
         assertThat(checkSwitchGenerationCase(DATE, values)).isEqualTo(DIRECT_SWITCH);
 
-        for (long i = 4; i <= 7; ++i) {
+        for (long i = 4; i <= 7; i++) {
             values.add(new Constant(DATE, i));
         }
         assertThat(checkSwitchGenerationCase(DATE, values)).isEqualTo(DIRECT_SWITCH);
@@ -146,18 +193,18 @@ public class TestInCodeGenerator
     @Test
     public void testReal()
     {
-        // REAL is not eligible for DIRECT_SWITCH: the underlying long is the raw float bits,
-        // for which direct comparison disagrees with the EQUAL operator (e.g. for NaN)
+        // REAL is not eligible for DIRECT_SWITCH: the underlying long is raw float bits,
+        // for which direct comparison disagrees with the EQUAL operator (e.g. NaN and -0.0f)
         List<Expression> values = new ArrayList<>();
         values.add(new Constant(REAL, (long) floatToRawIntBits(1.5f)));
-        values.add(new Constant(REAL, (long) floatToRawIntBits(2.5f)));
+        values.add(new Constant(REAL, (long) floatToRawIntBits(-0.0f)));
         values.add(new Constant(REAL, (long) floatToRawIntBits(Float.NaN)));
         assertThat(checkSwitchGenerationCase(REAL, values)).isEqualTo(HASH_SWITCH);
 
         values.add(constantNull(REAL));
         assertThat(checkSwitchGenerationCase(REAL, values)).isEqualTo(HASH_SWITCH);
 
-        for (int i = 5; i <= 7; ++i) {
+        for (int i = 5; i <= 7; i++) {
             values.add(new Constant(REAL, (long) floatToRawIntBits(i + 0.5f)));
         }
         assertThat(checkSwitchGenerationCase(REAL, values)).isEqualTo(HASH_SWITCH);
@@ -178,7 +225,7 @@ public class TestInCodeGenerator
         values.add(constantNull(DOUBLE));
         assertThat(checkSwitchGenerationCase(DOUBLE, values)).isEqualTo(HASH_SWITCH);
 
-        for (int i = 5; i <= 7; ++i) {
+        for (int i = 5; i <= 7; i++) {
             values.add(new Constant(DOUBLE, i + 0.5));
         }
         assertThat(checkSwitchGenerationCase(DOUBLE, values)).isEqualTo(HASH_SWITCH);
@@ -199,7 +246,7 @@ public class TestInCodeGenerator
         values.add(constantNull(VARCHAR));
         assertThat(checkSwitchGenerationCase(VARCHAR, values)).isEqualTo(HASH_SWITCH);
 
-        for (int i = 5; i <= 7; ++i) {
+        for (int i = 5; i <= 7; i++) {
             values.add(new Constant(VARCHAR, Slices.utf8Slice(String.valueOf(i))));
         }
         assertThat(checkSwitchGenerationCase(VARCHAR, values)).isEqualTo(HASH_SWITCH);

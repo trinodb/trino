@@ -15,11 +15,14 @@ package io.trino.sql.gen.columnar;
 
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CompilationReport;
+import io.airlift.classfile.CompiledUnit;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
 import io.airlift.log.Logger;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
@@ -31,8 +34,8 @@ import io.trino.simd.SimdSupport;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
-import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.ClassTemplateCache;
+import io.trino.sql.gen.ClassTemplateCache.Bindings;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Expression;
@@ -53,14 +56,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.ParameterizedType.type;
+import static io.airlift.classfile.CompilationWarning.Category.HUGE_METHOD;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.simd.SimdCapability.COMPRESS_INT;
@@ -73,14 +72,32 @@ import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
 import static io.trino.sql.gen.columnar.IsNotNullColumnarFilter.createIsNotNullColumnarFilter;
 import static io.trino.sql.gen.columnar.IsNullColumnarFilter.createIsNullColumnarFilter;
 import static io.trino.sql.gen.columnar.VectorizedColumnarFilter.createVectorizedFilter;
-import static io.trino.util.CompilerUtils.defineHiddenClass;
+import static io.trino.util.CompilerUtils.compileHiddenClassUnit;
+import static io.trino.util.CompilerUtils.defineHiddenClassUnit;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.Reflection.constructorMethodHandle;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class ColumnarFilterCompiler
 {
     private static final Logger log = Logger.get(ColumnarFilterCompiler.class);
+    private static final Set<String> EXPECTED_FILTER_METHODS = ImmutableSet.of(
+            "<init>",
+            "getInputChannels",
+            "filterPositionsRange",
+            "filterPositionsRangeFlatNonNull",
+            "filterPositionsRangeFlatNullable",
+            "filterPositionsRangeMappedNonNull",
+            "filterPositionsRangeMappedNullable",
+            "filterPositionsList",
+            "filterPositionsListFlatNonNull",
+            "filterPositionsListFlatNullable",
+            "filterPositionsListMappedNonNull",
+            "filterPositionsListMappedNullable",
+            "toString");
 
     private final PlannerContext plannerContext;
     private final FunctionManager functionManager;
@@ -272,7 +289,7 @@ public class ColumnarFilterCompiler
             // Generators receive the whole filter as the template key, so a negated filter never shares a template with its argument
             return switch (operand) {
                 case Call call when isEmptyVarcharComparison(call) -> Optional.of(negated ? EmptyVarcharColumnarFilter.Negated.class : EmptyVarcharColumnarFilter.class);
-                case Call call when !isNotExpression(call) -> Optional.of(new CallColumnarFilterGenerator(call.function(), call.arguments(), negated, layout, functionManager).generateColumnarFilter(filterTemplates, filter));
+                case Call call when !isNotExpression(call) -> Optional.of(new CallColumnarFilterGenerator(call, negated, layout, functionManager).generateColumnarFilter(filterTemplates, filter));
                 case IsNull isNull -> Optional.of(negated ? createIsNotNullColumnarFilter(isNull) : createIsNullColumnarFilter(isNull));
                 // a lower and an upper bound on one column, paired by SameColumnRange.fuseTerms, run as one kernel
                 // The kernel has no negated form, because FilterEvaluator turns NOT over an AND into an OR of negated terms
@@ -296,33 +313,57 @@ public class ColumnarFilterCompiler
 
     static FieldDefinition generateGetInputChannels(ClassDefinition classDefinition)
     {
-        FieldDefinition inputChannelsField = classDefinition.declareField(a(PRIVATE, FINAL), "inputChannels", InputChannels.class);
+        FieldDefinition inputChannelsField = classDefinition.field("inputChannels", InputChannels.class)
+                .access(PRIVATE, FINAL)
+                .build();
 
-        MethodDefinition getInputChannelsMethod = classDefinition.declareMethod(a(PUBLIC), "getInputChannels", type(InputChannels.class));
-        getInputChannelsMethod.getBody()
-                .append(getInputChannelsMethod.getThis().getField(inputChannelsField))
-                .retObject();
+        MethodDefinition getInputChannelsMethod = classDefinition.method("getInputChannels", InputChannels.class)
+                .access(PUBLIC);
+        getInputChannelsMethod.body()
+                .ret(getInputChannelsMethod.thisVariable().getField(inputChannelsField));
 
         return inputChannelsField;
     }
 
-    static Class<? extends ColumnarFilter> createClassInstance(ClassTemplateCache<ColumnarFilter> templates, Expression filter, Function<CallSiteBinder, ClassDefinition> generator)
+    static Class<? extends ColumnarFilter> createClassInstance(
+            ClassTemplateCache<ColumnarFilter> templates,
+            Expression filter,
+            BiFunction<Expression, Bindings, ClassDefinition> generator)
     {
-        return wrapCompilation(() -> templates.defineClass(filter, ImmutableList.of(), generator));
+        return wrapCompilation(() -> templates.defineClass(filter, ImmutableList.of(), generator, ColumnarFilterCompiler::validateFilterUnit));
     }
 
     // for a filter the caller already knows can never serve as a template, like an IN list,
     // so the template key's structural traversal and expression copy are skipped entirely
-    static Class<? extends ColumnarFilter> createClassInstanceWithoutTemplate(ClassTemplateCache<ColumnarFilter> templates, Expression filter, Function<CallSiteBinder, ClassDefinition> generator)
+    static Class<? extends ColumnarFilter> createClassInstanceWithoutTemplate(
+            ClassTemplateCache<ColumnarFilter> templates,
+            Expression filter,
+            BiFunction<Expression, Bindings, ClassDefinition> generator)
     {
-        return wrapCompilation(() -> templates.defineClassWithoutTemplate(filter, ImmutableList.of(), generator));
+        return wrapCompilation(() -> templates.defineClassWithoutTemplate(filter, ImmutableList.of(), generator, ColumnarFilterCompiler::validateFilterUnit));
     }
 
     // for generated classes that are already shared across constant values, like the
     // dynamic filter IN class, which receives its value set as a constructor argument
-    static Class<? extends ColumnarFilter> createClassInstanceDirect(CallSiteBinder binder, ClassDefinition classDefinition)
+    static Class<? extends ColumnarFilter> createClassInstanceDirect(ClassDefinition classDefinition)
     {
-        return wrapCompilation(() -> defineHiddenClass(classDefinition, ColumnarFilter.class, binder.getClassData()));
+        return wrapCompilation(() -> {
+            CompiledUnit unit = compileHiddenClassUnit(classDefinition.build());
+            validateFilterUnit(unit);
+            return defineHiddenClassUnit(unit, ColumnarFilter.class);
+        });
+    }
+
+    // Fall back to row-wise evaluation when a filter method is too large to JIT compile
+    // without splitting into out-of-line helpers or sharding across auxiliary classes
+    private static void validateFilterUnit(CompiledUnit unit)
+    {
+        CompilationReport report = unit.report();
+        if (report.classes().size() > 1
+                || report.warnings().stream().anyMatch(warning -> warning.category() == HUGE_METHOD)
+                || report.classes().getFirst().methods().stream().anyMatch(method -> !EXPECTED_FILTER_METHODS.contains(method.name()))) {
+            throw new FilterMethodTooLargeException();
+        }
     }
 
     private static Class<? extends ColumnarFilter> wrapCompilation(Supplier<Class<? extends ColumnarFilter>> compilation)
@@ -343,9 +384,9 @@ public class ColumnarFilterCompiler
         if (isCompilerLimitExceeded(e)) {
             return new TrinoException(
                     QUERY_EXCEEDED_COMPILER_LIMIT,
-                    "Query exceeded maximum filters. Please reduce the number of filters referenced and re-run the query.",
+                    "The filter expression is too large or complex",
                     e);
         }
-        return new TrinoException(COMPILER_ERROR, e.getCause());
+        return new TrinoException(COMPILER_ERROR, e);
     }
 }

@@ -23,6 +23,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.type.LikePattern;
 import io.trino.type.RegulatorRegexp;
+import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandle;
 import java.util.List;
@@ -41,7 +42,7 @@ public final class RegulatorExpressionCompiler
 
     private RegulatorExpressionCompiler() {}
 
-    public static Optional<Binding> bindPattern(CallSiteBinder binder, ResolvedFunction function, List<Expression> arguments)
+    public static Optional<MethodHandle> bindPattern(@Nullable ClassTemplateCache.Bindings bindings, ResolvedFunction function, List<Expression> arguments)
     {
         if (arguments.size() != 2 ||
                 !(arguments.get(1) instanceof Constant constant) ||
@@ -62,7 +63,9 @@ public final class RegulatorExpressionCompiler
             }
             catch (TrinoException _) {
                 // A valid pattern can exceed the compilation budget. Only fail if the call is evaluated.
-                binder.markValueDependent();
+                if (bindings != null) {
+                    bindings.markValueDependent();
+                }
                 return Optional.empty();
             }
         }
@@ -71,7 +74,9 @@ public final class RegulatorExpressionCompiler
         }
 
         // A template would reuse this handle, including its bound pattern, for other literals.
-        binder.markValueDependent();
-        return Optional.of(binder.bind(handle));
+        if (bindings != null) {
+            bindings.markValueDependent();
+        }
+        return Optional.of(handle);
     }
 }

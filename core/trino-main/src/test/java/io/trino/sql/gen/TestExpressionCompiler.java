@@ -1822,7 +1822,7 @@ public class TestExpressionCompiler
                 inputRows,
                 expectedRows);
 
-        // Test null-handling in default case of InCodeGenerator
+        // Test null-handling in default case of IN list compilation
         assertThat(assertions.expression("a IN (100, 101, if(rand()>=0, 1), if(rand()<0, 1))")
                 .binding("a", "1"))
                 .hasType(BOOLEAN)

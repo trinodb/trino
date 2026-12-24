@@ -15,17 +15,16 @@ package io.trino.sql.gen;
 
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.IfStatement;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
 import io.trino.metadata.FunctionManager;
@@ -39,11 +38,11 @@ import io.trino.spi.block.Block;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
-import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.Lambda;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
@@ -53,26 +52,26 @@ import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.lang.reflect.Constructor;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.function.BiFunction;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
-import static io.trino.sql.gen.InputReferenceCompiler.generateInputReference;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class JoinFilterFunctionCompiler
@@ -118,36 +117,27 @@ public class JoinFilterFunctionCompiler
         try {
             return joinFilterFunctionFactories.get(
                     new JoinFilterCacheKey(canonicalFilter, leftBlocksSize, charVarcharCoercion),
-                    () -> internalCompileFilterFunctionFactory(filter, canonicalFilter, layout, leftBlocksSize, charVarcharCoercion));
+                    () -> internalCompileFilterFunctionFactory(canonicalFilter, layout, leftBlocksSize, charVarcharCoercion));
         }
         catch (ExecutionException e) {
             throw new UncheckedExecutionException(e);
         }
     }
 
-    private JoinFilterFunctionFactory internalCompileFilterFunctionFactory(Expression filterExpression, Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
+    private JoinFilterFunctionFactory internalCompileFilterFunctionFactory(Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
     {
-        Class<? extends InternalJoinFilterFunction> internalJoinFilterFunction = compileInternalJoinFilterFunction(filterExpression, canonicalFilter, layout, leftBlocksSize, charVarcharCoercion);
+        Class<? extends InternalJoinFilterFunction> internalJoinFilterFunction = compileInternalJoinFilterFunction(canonicalFilter, layout, leftBlocksSize, charVarcharCoercion);
         return new IsolatedJoinFilterFunctionFactory(internalJoinFilterFunction);
     }
 
-    private Class<? extends InternalJoinFilterFunction> compileInternalJoinFilterFunction(Expression filterExpression, Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
+    private Class<? extends InternalJoinFilterFunction> compileInternalJoinFilterFunction(Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
     {
+        Map<Symbol, Integer> canonicalLayout = canonicalizeLayout(layout);
         try {
-            // the canonical filter preserves the constant nodes of the original filter, so the
-            // template machinery can match the bound literal values by identity
-            return filterTemplates.defineClass(canonicalFilter, ImmutableList.of(leftBlocksSize, charVarcharCoercion), callSiteBinder -> {
-                ClassDefinition classDefinition = new ClassDefinition(
-                        a(PUBLIC, FINAL),
-                        makeClassName("JoinFilterFunction"),
-                        type(Object.class),
-                        type(InternalJoinFilterFunction.class));
-
-                new JoinFilterFunctionCompiler(functionManager, metadata, typeManager)
-                        .generateMethods(classDefinition, callSiteBinder, filterExpression, layout, leftBlocksSize, charVarcharCoercion);
-
-                return classDefinition;
-            });
+            return filterTemplates.defineClass(
+                    canonicalFilter,
+                    ImmutableList.of(leftBlocksSize, charVarcharCoercion),
+                    (expression, bindings) -> defineInternalJoinFilterFunction(expression, canonicalLayout, leftBlocksSize, charVarcharCoercion, bindings));
         }
         catch (RuntimeException e) {
             if (isCompilerLimitExceeded(e)) {
@@ -160,47 +150,71 @@ public class JoinFilterFunctionCompiler
         }
     }
 
-    private void generateMethods(ClassDefinition classDefinition, CallSiteBinder callSiteBinder, Expression filter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
-    {
-        CachedInstanceBinder cachedInstanceBinder = new CachedInstanceBinder(classDefinition, callSiteBinder);
-
-        FieldDefinition sessionField = classDefinition.declareField(a(PRIVATE, FINAL), "session", ConnectorSession.class);
-
-        Map<Lambda, CompiledLambda> compiledLambdaMap = generateMethodsForLambda(classDefinition, callSiteBinder, cachedInstanceBinder, filter, functionManager, metadata, typeManager, charVarcharCoercion);
-        generateFilterMethod(classDefinition, callSiteBinder, cachedInstanceBinder, compiledLambdaMap, filter, layout, leftBlocksSize, charVarcharCoercion, sessionField);
-
-        generateConstructor(classDefinition, sessionField, cachedInstanceBinder);
-    }
-
-    private static void generateConstructor(
-            ClassDefinition classDefinition,
-            FieldDefinition sessionField,
-            CachedInstanceBinder cachedInstanceBinder)
-    {
-        Parameter sessionParameter = arg("session", ConnectorSession.class);
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), sessionParameter);
-
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
-        body.append(thisVariable.setField(sessionField, sessionParameter));
-        cachedInstanceBinder.generateInitializations(thisVariable, body);
-        body.ret();
-    }
-
-    private void generateFilterMethod(
-            ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
-            CachedInstanceBinder cachedInstanceBinder,
-            Map<Lambda, CompiledLambda> compiledLambdaMap,
+    private ClassDefinition defineInternalJoinFilterFunction(
             Expression filter,
             Map<Symbol, Integer> layout,
             int leftBlocksSize,
             CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
+    {
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("JoinFilterFunction"))
+                .access(PUBLIC, FINAL)
+                .addInterface(InternalJoinFilterFunction.class);
+
+        generateMethods(definition, filter, layout, leftBlocksSize, charVarcharCoercion, templateBindings);
+        return definition;
+    }
+
+    private void generateMethods(
+            ClassDefinition definition,
+            Expression filter,
+            Map<Symbol, Integer> layout,
+            int leftBlocksSize,
+            CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
+    {
+        CachedInstanceBinder cachedInstances = new CachedInstanceBinder(definition);
+        FieldDefinition sessionField = definition.field("session", ConnectorSession.class).access(PRIVATE, FINAL).build();
+
+        Map<Lambda, MethodDefinition> compiledLambdas = generateMethodsForLambda(
+                definition,
+                cachedInstances,
+                filter,
+                functionManager,
+                metadata,
+                typeManager,
+                charVarcharCoercion,
+                templateBindings);
+
+        generateFilterMethod(definition, cachedInstances, compiledLambdas, filter, layout, leftBlocksSize, charVarcharCoercion, templateBindings, sessionField);
+        generateConstructor(definition, sessionField, cachedInstances);
+    }
+
+    private static void generateConstructor(
+            ClassDefinition definition,
+            FieldDefinition sessionField,
+            CachedInstanceBinder cachedInstances)
+    {
+        Parameter sessionParameter = arg("session", ConnectorSession.class);
+        MethodDefinition constructor = definition.constructor(sessionParameter).access(PUBLIC);
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
+
+        body.invokeSuperConstructor()
+                .append(thisVariable.setField(sessionField, sessionParameter));
+        cachedInstances.generateInitializations(thisVariable, body);
+        body.ret();
+    }
+
+    private void generateFilterMethod(
+            ClassDefinition definition,
+            CachedInstanceBinder cachedInstances,
+            Map<Lambda, MethodDefinition> compiledLambdas,
+            Expression filter,
+            Map<Symbol, Integer> layout,
+            int leftBlocksSize,
+            CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings,
             FieldDefinition sessionField)
     {
         // int leftPosition, Page leftPage, int rightPosition, Page rightPage
@@ -209,49 +223,40 @@ public class JoinFilterFunctionCompiler
         Parameter rightPosition = arg("rightPosition", int.class);
         Parameter rightPage = arg("rightPage", Page.class);
 
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filter",
-                type(boolean.class),
-                ImmutableList.<Parameter>builder()
-                        .add(leftPosition)
-                        .add(leftPage)
-                        .add(rightPosition)
-                        .add(rightPage)
-                        .build());
-
+        MethodDefinition method = definition.method("filter", boolean.class, leftPosition, leftPage, rightPosition, rightPage)
+                .access(PUBLIC);
         if (isClassDumpEnabled()) {
-            method.comment("filter: %s", filter.toString());
+            method.comment("Filter: " + filter);
         }
-        BytecodeBlock body = method.getBody();
 
-        Scope scope = method.getScope();
-        Variable wasNullVariable = scope.declareVariable("wasNull", body, constantFalse());
-        scope.declareVariable("session", body, method.getThis().getField(sessionField));
+        CodeBlock.Builder body = method.body();
+        Variable wasNull = body.declare("wasNull", constantFalse());
 
-        BiFunction<Reference, Scope, BytecodeNode> referenceCompiler = fieldReferenceCompiler(typeManager.getTypeOperators(), callSiteBinder, layout, leftPosition, leftPage, rightPosition, rightPage, leftBlocksSize);
+        BiFunction<Reference, Variable, BytecodeExpression> referenceCompiler = fieldReferenceCompiler(
+                typeManager.getTypeOperators(),
+                layout,
+                leftPosition,
+                leftPage,
+                rightPosition,
+                rightPage,
+                leftBlocksSize);
 
         ExpressionBytecodeCompiler compiler = new ExpressionBytecodeCompiler(
-                classDefinition,
-                callSiteBinder,
-                cachedInstanceBinder,
+                definition,
+                cachedInstances,
                 referenceCompiler,
                 functionManager,
                 metadata,
                 typeManager,
                 charVarcharCoercion,
-                compiledLambdaMap,
-                ImmutableList.of(leftPage, leftPosition, rightPage, rightPosition));
+                templateBindings,
+                compiledLambdas,
+                method.thisVariable(),
+                method.thisVariable().getField(sessionField));
 
-        BytecodeNode visitorBody = compiler.compile(filter, scope);
-
-        Variable result = scope.declareVariable(boolean.class, "result");
-        body.append(visitorBody)
-                .putVariable(result)
-                .append(new IfStatement()
-                        .condition(wasNullVariable)
-                        .ifTrue(constantFalse().ret())
-                        .ifFalse(result.ret()));
+        BytecodeExpression resultExpression = compiler.compile(filter, body, wasNull);
+        Variable result = resultExpression instanceof Variable variable ? variable : body.declare("result", resultExpression);
+        body.ret(wasNull.not().and(result));
     }
 
     public interface JoinFilterFunctionFactory
@@ -259,60 +264,92 @@ public class JoinFilterFunctionCompiler
         JoinFilterFunction create(ConnectorSession session, LongArrayList addresses, List<Page> pages);
     }
 
-    private static BiFunction<Reference, Scope, BytecodeNode> fieldReferenceCompiler(
+    private static BiFunction<Reference, Variable, BytecodeExpression> fieldReferenceCompiler(
             TypeOperators typeOperators,
-            CallSiteBinder callSiteBinder,
             Map<Symbol, Integer> layout,
-            Variable leftPosition,
-            Variable leftPage,
-            Variable rightPosition,
-            Variable rightPage,
+            Parameter leftPosition,
+            Parameter leftPage,
+            Parameter rightPosition,
+            Parameter rightPage,
             int leftBlocksSize)
     {
-        return (reference, scope) -> {
+        return (reference, wasNull) -> {
             Integer field = layout.get(Symbol.from(reference));
             if (field == null) {
                 throw new UnsupportedOperationException("Reference not found in join layout: " + reference.name());
             }
             if (field < leftBlocksSize) {
-                return generateInputReference(
+                return new InputReferenceExpression(
                         typeOperators,
-                        callSiteBinder,
-                        scope,
                         reference.type(),
                         leftPage.invoke("getBlock", Block.class, constantInt(field)),
-                        leftPosition);
+                        leftPosition,
+                        wasNull);
             }
-            return generateInputReference(
+            return new InputReferenceExpression(
                     typeOperators,
-                    callSiteBinder,
-                    scope,
                     reference.type(),
                     rightPage.invoke("getBlock", Block.class, constantInt(field - leftBlocksSize)),
-                    rightPosition);
+                    rightPosition,
+                    wasNull);
         };
     }
 
     /**
-     * Replaces Reference names with their layout field positions so that expressions
-     * with different symbol names but identical field positions share a cache entry.
-     * This matches the old RowExpression behavior where InputReferenceExpression
-     * used field indices, not names.
+     * Replaces Reference names with their layout field positions, except names bound by an
+     * enclosing lambda or LET, so cache keys depend on field positions, not symbol names.
      */
     private static Expression canonicalizeReferences(Expression expression, Map<Symbol, Integer> layout)
     {
-        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
+        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<Set<String>>()
         {
             @Override
-            public Expression rewriteReference(Reference node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
+            public Expression rewriteReference(Reference node, Set<String> boundNames, ExpressionTreeRewriter<Set<String>> treeRewriter)
             {
+                if (boundNames.contains(node.name())) {
+                    return node;
+                }
                 Integer field = layout.get(Symbol.from(node));
                 if (field != null) {
                     return new Reference(node.type(), String.valueOf(field));
                 }
                 return node;
             }
-        }, expression);
+
+            @Override
+            public Expression rewriteLambda(Lambda node, Set<String> boundNames, ExpressionTreeRewriter<Set<String>> treeRewriter)
+            {
+                Set<String> nested = ImmutableSet.<String>builder()
+                        .addAll(boundNames)
+                        .addAll(node.arguments().stream().map(Symbol::name).collect(toImmutableList()))
+                        .build();
+                return treeRewriter.defaultRewrite(node, nested);
+            }
+
+            @Override
+            public Expression rewriteLet(Let node, Set<String> boundNames, ExpressionTreeRewriter<Set<String>> treeRewriter)
+            {
+                Expression value = treeRewriter.rewrite(node.value(), boundNames);
+                Set<String> nested = ImmutableSet.<String>builder()
+                        .addAll(boundNames)
+                        .add(node.name().name())
+                        .build();
+                Expression body = treeRewriter.rewrite(node.body(), nested);
+                if (value == node.value() && body == node.body()) {
+                    return node;
+                }
+                return new Let(node.name(), value, body);
+            }
+        }, expression, ImmutableSet.of());
+    }
+
+    private static Map<Symbol, Integer> canonicalizeLayout(Map<Symbol, Integer> layout)
+    {
+        Map<Symbol, Integer> canonicalLayout = new HashMap<>(layout.size());
+        for (Map.Entry<Symbol, Integer> entry : layout.entrySet()) {
+            canonicalLayout.put(new Symbol(entry.getKey().type(), String.valueOf(entry.getValue())), entry.getValue());
+        }
+        return canonicalLayout;
     }
 
     private record JoinFilterCacheKey(Expression filter, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
