@@ -88,6 +88,7 @@ import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
 import static io.trino.sql.gen.tile.TileStorage.storageOf;
 import static io.trino.sql.ir.IrUtils.preOrder;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
+import static java.lang.Double.doubleToLongBits;
 import static java.util.Objects.requireNonNull;
 
 /// Translates an expression to a [TileProgram], if there is a kernel for every operation in it.
@@ -651,6 +652,7 @@ public final class TileProgramCompiler
             case null -> constant.type() instanceof DecimalType type && !type.isShort() ? Int128.ZERO : 0L;
             case Boolean value -> value ? -1L : 0L;
             case Long value -> value;
+            case Double value -> doubleToLongBits(value);
             case Int128 value -> value;
             default -> throw new IllegalArgumentException("Unsupported constant: " + constant);
         };
@@ -803,7 +805,7 @@ public final class TileProgramCompiler
         return storageOf(type).flatMap(storage -> switch (storage) {
             case INT, BOOLEAN -> Optional.of(new IntCoalesceKernel());
             case LONG -> Optional.of(new LongCoalesceKernel());
-            case INT128 -> Optional.empty();
+            case BYTE, SHORT, INT128 -> Optional.empty();
         });
     }
 
@@ -812,7 +814,7 @@ public final class TileProgramCompiler
         return storageOf(type).flatMap(storage -> switch (storage) {
             case INT, BOOLEAN -> Optional.of(new IntSelectKernel());
             case LONG -> Optional.of(new LongSelectKernel());
-            case INT128 -> Optional.empty();
+            case BYTE, SHORT, INT128 -> Optional.empty();
         });
     }
 
