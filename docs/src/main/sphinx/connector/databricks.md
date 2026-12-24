@@ -225,6 +225,10 @@ it for [cost based optimizations](/optimizer/cost-based-optimizations). A row
 count is available after `ANALYZE TABLE ... COMPUTE STATISTICS` ran in
 Databricks. Set `statistics.enabled=false` to disable this.
 
+Reading the row count is one statement on the SQL warehouse for each table of a
+query. Set `metadata.cache-ttl`, or `metadata.statistics.cache-ttl` alone, so
+that the row count is read once per table in that time and not for every query.
+
 (databricks-pushdown)=
 ### Pushdown
 
