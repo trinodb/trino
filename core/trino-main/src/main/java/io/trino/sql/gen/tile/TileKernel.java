@@ -18,9 +18,15 @@ interface TileKernel
 {
     /// Computes the first `length` rows of the output, and returns true if a row may have failed.
     ///
-    /// A kernel does not know which operands are null, so it may report a failure for a null row, but it must not miss a
-    /// row that the row-wise operation rejects. The operands of a unary kernel are the same register.
+    /// A kernel checks rows without regard to nulls, so it may report a failure for a null row, but it must not miss a row
+    /// that the row-wise operation rejects. The operands of a unary kernel are the same register.
     boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length);
+
+    /// Decides which rows of the output are null. The caller applies this, so kernels only write values.
+    default NullRule nullRule()
+    {
+        return NullRule.ANY_NULL;
+    }
 
     /// Returns true if a kernel can use one index for all of its arrays.
     ///
@@ -31,5 +37,13 @@ interface TileKernel
     static boolean haveSameOffset(TileRegister left, TileRegister right, TileRegister output)
     {
         return left.offset() == output.offset() && right.offset() == output.offset();
+    }
+
+    enum NullRule
+    {
+        /// The result is null if any operand is null.
+        ANY_NULL,
+        /// The result is null only if both operands are null.
+        BOTH_NULL,
     }
 }

@@ -355,6 +355,12 @@ public class PageFunctionCompiler
             Optional<String> classNameSuffix)
     {
         PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
+        // Tiles load every input, but the row-wise code loads a column that only a fallback of COALESCE reads when a row needs it
+        for (int channel = 0; channel < result.inputChannels().size(); channel++) {
+            if (!result.inputChannels().isEagerlyLoaded(channel)) {
+                return Optional.empty();
+            }
+        }
         Optional<TileProgram> program = compileTileProgram(projection, result.compactLayout());
         if (program.isEmpty()) {
             return Optional.empty();

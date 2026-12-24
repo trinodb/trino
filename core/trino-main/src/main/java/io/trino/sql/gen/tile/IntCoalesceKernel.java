@@ -1,0 +1,53 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.sql.gen.tile;
+
+/// Selects the left value, or the right value where the left one is null, for types that are stored as an int.
+final class IntCoalesceKernel
+        implements TileKernel
+{
+    @Override
+    public NullRule nullRule()
+    {
+        return NullRule.BOTH_NULL;
+    }
+
+    @Override
+    public boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length)
+    {
+        int[] leftValues = left.ints();
+        int leftOffset = left.offset();
+        int[] results = output.ints();
+        int resultsOffset = output.offset();
+        long[] validity = left.validity();
+        if (validity == null) {
+            System.arraycopy(leftValues, leftOffset, results, resultsOffset, length);
+            return false;
+        }
+
+        int validityOffset = left.validityOffset();
+        int[] rightValues = right.ints();
+        int rightOffset = right.offset();
+        for (int row = 0; row < length; row++) {
+            int index = validityOffset + row;
+            // All ones if the left value is valid, and zero if it is null. A branch would be slow, because nulls are often
+            // unpredictable.
+            int mask = -(int) ((validity[index >>> 6] >>> index) & 1);
+            int leftValue = leftValues[leftOffset + row];
+            int rightValue = rightValues[rightOffset + row];
+            results[resultsOffset + row] = rightValue ^ ((leftValue ^ rightValue) & mask);
+        }
+        return false;
+    }
+}
