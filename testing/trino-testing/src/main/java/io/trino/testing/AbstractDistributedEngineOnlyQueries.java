@@ -290,7 +290,8 @@ public abstract class AbstractDistributedEngineOnlyQueries
 
         // EXPLAIN ANALYZE covers every stage below the one running it
         StagesInfo stages = queryRunner.getCoordinator().getQueryManager().getFullQueryInfo(result.queryId()).getStages().orElseThrow();
-        Set<String> outputOperatorTypes = ImmutableSet.of("PartitionedOutputOperator", "TaskOutputOperator");
+        // V2 sinks report their own names
+        Set<String> outputOperatorTypes = ImmutableSet.of("PartitionedOutputOperator", "TaskOutputOperator", "PartitionedOutputSink", "TaskOutputSink");
         long serializedBytes = stages.getSubStagesDeep(stages.getOutputStageId()).stream()
                 .flatMap(stage -> stage.stageStats().getOperatorSummaries().stream())
                 .filter(operator -> outputOperatorTypes.contains(operator.getOperatorType()))
