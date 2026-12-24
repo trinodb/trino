@@ -23,6 +23,7 @@ import io.trino.operator.PageTestUtils;
 import io.trino.operator.unnest.TestingUnnesterUtil.UnnestedLengths;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
@@ -46,6 +47,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
+import static io.trino.operator.OperatorAssertion.toPages;
 import static io.trino.operator.PageAssertions.assertSameDataInOrder;
 import static io.trino.operator.PageTestUtils.Wrapping.DICTIONARY;
 import static io.trino.operator.PageTestUtils.Wrapping.RUN_LENGTH;
@@ -166,6 +168,26 @@ public class TestUnnestOperator
                 .build();
 
         assertOperatorEquals(operatorFactory, driverContext, input, expected);
+    }
+
+    @Test
+    public void testBatchBoundaries()
+    {
+        Type arrayType = new ArrayType(BIGINT);
+        List<Page> input = rowPagesBuilder(arrayType)
+                .row(arrayBlockOf(BIGINT, 1L, 2L))
+                .row(arrayBlockOf(BIGINT, Collections.nCopies(1001, 3L).toArray()))
+                .row(arrayBlockOf(BIGINT, 4L, 5L))
+                .build();
+
+        OperatorFactory operatorFactory = new UnnestOperator.UnnestOperatorFactory(
+                0, new PlanNodeId("test"), ImmutableList.of(), ImmutableList.of(), ImmutableList.of(0), ImmutableList.of(arrayType), true, false);
+        List<Page> pages = toPages(operatorFactory, driverContext, input);
+        assertThat(pages).extracting(Page::getPositionCount).containsExactly(2, 1001, 2);
+        Block ordinality = pages.get(1).getBlock(1);
+        for (int position = 0; position < ordinality.getPositionCount(); position++) {
+            assertThat(BIGINT.getLong(ordinality, position)).isEqualTo(position + 1);
+        }
     }
 
     @Test
