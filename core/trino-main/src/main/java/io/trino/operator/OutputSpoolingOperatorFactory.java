@@ -19,6 +19,7 @@ import io.airlift.log.Logger;
 import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.Session;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
@@ -28,6 +29,7 @@ import io.trino.server.protocol.spooling.QueryDataEncoder;
 import io.trino.server.protocol.spooling.SpooledMetadataBlock;
 import io.trino.spi.Mergeable;
 import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.spool.SpooledSegmentHandle;
 import io.trino.spi.spool.SpoolingContext;
 import io.trino.spi.spool.SpoolingManager;
@@ -56,10 +58,10 @@ import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.client.spooling.DataAttribute.EXPIRES_AT;
 import static io.trino.client.spooling.DataAttribute.ROWS_COUNT;
 import static io.trino.client.spooling.DataAttribute.SEGMENT_SIZE;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpoolingOperator.State.FINISHED;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpoolingOperator.State.HAS_LAST_OUTPUT;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpoolingOperator.State.HAS_OUTPUT;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpoolingOperator.State.NEEDS_INPUT;
+import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.FINISHED;
+import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.HAS_LAST_OUTPUT;
+import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.HAS_OUTPUT;
+import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.NEEDS_INPUT;
 import static io.trino.operator.SpoolingController.Mode.INLINE;
 import static io.trino.operator.SpoolingController.Mode.SPOOL;
 import static io.trino.server.protocol.spooling.SpooledMetadataBlockSerde.serialize;
@@ -149,6 +151,68 @@ public class OutputSpoolingOperatorFactory
     static class OutputSpoolingOperator
             implements Operator
     {
+        private final OperatorContext operatorContext;
+        private final OutputSpooler spooler;
+
+        public OutputSpoolingOperator(OperatorContext operatorContext, QueryDataEncoder queryDataEncoder, SpoolingManager spoolingManager)
+        {
+            this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
+            this.spooler = new OutputSpooler(
+                    operatorContext.getDriverContext().getPipelineContext(),
+                    operatorContext.newAggregateUserMemoryContext(),
+                    queryDataEncoder,
+                    spoolingManager);
+            operatorContext.setInfoSupplier(spooler.infoSupplier());
+        }
+
+        @Override
+        public OperatorContext getOperatorContext()
+        {
+            return operatorContext;
+        }
+
+        @Override
+        public boolean needsInput()
+        {
+            return spooler.needsInput();
+        }
+
+        @Override
+        public void addInput(Page page)
+        {
+            spooler.addInput(page);
+        }
+
+        @Override
+        public Page getOutput()
+        {
+            return spooler.getOutput();
+        }
+
+        @Override
+        public void finish()
+        {
+            spooler.finish();
+        }
+
+        @Override
+        public boolean isFinished()
+        {
+            return spooler.isFinished();
+        }
+
+        @Override
+        public void close()
+                throws Exception
+        {
+            spooler.close();
+        }
+    }
+
+    static final class OutputSpooler
+            implements AutoCloseable
+    {
+        // The logger and the memory context tag keep the operator's name on purpose
         private static final Logger log = Logger.get(OutputSpoolingOperator.class);
         @VisibleForTesting
         static final long SPOOLING_THRESHOLD = DataSize.of(2, MEGABYTE).toBytes(); // this roughly translates to 400 KB compressed segment
@@ -169,8 +233,8 @@ public class OutputSpoolingOperatorFactory
             FINISHED, // no more pages will be ever produced
         }
 
-        private OutputSpoolingOperator.State state = NEEDS_INPUT;
-        private final OperatorContext operatorContext;
+        private State state = NEEDS_INPUT;
+        private final QueryId queryId;
         private final AggregatedMemoryContext aggregatedMemoryContext;
         private final LocalMemoryContext localMemoryContext;
         private final QueryDataEncoder queryDataEncoder;
@@ -179,45 +243,48 @@ public class OutputSpoolingOperatorFactory
         private final OperationTiming spoolingTiming = new OperationTiming();
         private final AtomicLong spooledEncodedBytes = new AtomicLong();
         private final AtomicLong inlinedEncodedBytes = new AtomicLong();
+        private final OutputSpoolingInfoSupplier infoSupplier;
 
         private Page outputPage;
 
-        public OutputSpoolingOperator(OperatorContext operatorContext, QueryDataEncoder queryDataEncoder, SpoolingManager spoolingManager)
+        OutputSpooler(
+                PipelineContext pipelineContext,
+                AggregatedMemoryContext aggregatedMemoryContext,
+                QueryDataEncoder queryDataEncoder,
+                SpoolingManager spoolingManager)
         {
-            this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
-            this.clientZoneId = operatorContext.getSession().getTimeZoneKey().getZoneId();
+            Session session = pipelineContext.getSession();
+            this.queryId = session.getQueryId();
+            this.clientZoneId = session.getTimeZoneKey().getZoneId();
             this.controller = new PipelineSpoolingController(
-                    operatorContext.getDriverContext().getPipelineContext(),
+                    pipelineContext,
                     new OperatorSpoolingController(
-                            getInitialSegmentSize(operatorContext.getSession()).toBytes(),
-                            getMaxSegmentSize(operatorContext.getSession()).toBytes()));
+                            getInitialSegmentSize(session).toBytes(),
+                            getMaxSegmentSize(session).toBytes()));
 
-            this.minSegmentSize = getInitialSegmentSize(operatorContext.getSession()).toBytes();
-            this.maxSegmentSize = getMaxSegmentSize(operatorContext.getSession()).toBytes();
-            this.inliningEnabled = isInliningEnabled(operatorContext.getSession());
-            this.aggregatedMemoryContext = operatorContext.newAggregateUserMemoryContext();
+            this.minSegmentSize = getInitialSegmentSize(session).toBytes();
+            this.maxSegmentSize = getMaxSegmentSize(session).toBytes();
+            this.inliningEnabled = isInliningEnabled(session);
+            this.aggregatedMemoryContext = requireNonNull(aggregatedMemoryContext, "aggregatedMemoryContext is null");
             this.queryDataEncoder = requireNonNull(queryDataEncoder, "queryDataEncoder is null");
             this.spoolingManager = requireNonNull(spoolingManager, "spoolingManager is null");
             this.buffer = PageBuffer.create();
             this.localMemoryContext = aggregatedMemoryContext.newLocalMemoryContext(OutputSpoolingOperator.class.getSimpleName());
 
-            operatorContext.setInfoSupplier(new OutputSpoolingInfoSupplier(spoolingTiming, controller, inlinedEncodedBytes, spooledEncodedBytes, inlinedSegmentsCount, spooledSegmentsCount));
+            this.infoSupplier = new OutputSpoolingInfoSupplier(spoolingTiming, controller, inlinedEncodedBytes, spooledEncodedBytes, inlinedSegmentsCount, spooledSegmentsCount);
         }
 
-        @Override
-        public OperatorContext getOperatorContext()
+        Supplier<OutputSpoolingInfo> infoSupplier()
         {
-            return operatorContext;
+            return infoSupplier;
         }
 
-        @Override
-        public boolean needsInput()
+        boolean needsInput()
         {
             return state == NEEDS_INPUT;
         }
 
-        @Override
-        public void addInput(Page page)
+        void addInput(Page page)
         {
             checkState(needsInput(), "Operator is already finishing");
             requireNonNull(page, "page is null");
@@ -241,8 +308,7 @@ public class OutputSpoolingOperatorFactory
             updateMemoryReservation();
         }
 
-        @Override
-        public Page getOutput()
+        Page getOutput()
         {
             if (state != HAS_OUTPUT && state != HAS_LAST_OUTPUT) {
                 return null;
@@ -255,8 +321,7 @@ public class OutputSpoolingOperatorFactory
             return toReturn;
         }
 
-        @Override
-        public void finish()
+        void finish()
         {
             if (state == NEEDS_INPUT) {
                 outputPage = spoolOrInline(true);
@@ -270,8 +335,7 @@ public class OutputSpoolingOperatorFactory
             }
         }
 
-        @Override
-        public boolean isFinished()
+        boolean isFinished()
         {
             return state == FINISHED;
         }
@@ -325,7 +389,7 @@ public class OutputSpoolingOperatorFactory
         {
             SpooledSegmentHandle segmentHandle = spoolingManager.create(new SpoolingContext(
                     queryDataEncoder.encoding(),
-                    operatorContext.getDriverContext().getSession().getQueryId(),
+                    queryId,
                     rows,
                     size));
 
@@ -394,7 +458,6 @@ public class OutputSpoolingOperatorFactory
 
         @Override
         public void close()
-                throws Exception
         {
             aggregatedMemoryContext.close();
             queryDataEncoder.close();
