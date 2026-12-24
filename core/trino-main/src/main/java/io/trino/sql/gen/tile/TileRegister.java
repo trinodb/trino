@@ -81,15 +81,10 @@ final class TileRegister
     /// Returns a bit for each of up to 64 rows from `position`, which is set if the boolean is true.
     public long booleanBits(int position, int count)
     {
-        return maskBits(ints(), position, count);
-    }
-
-    /// Returns a bit for each of up to 64 rows from `position`, which is set if the mask of the row is -1, and not if it is 0.
-    static long maskBits(int[] masks, int position, int count)
-    {
+        int[] values = ints();
         long bits = 0;
         for (int bit = 0; bit < count; bit++) {
-            bits |= (masks[position + bit] & 1L) << bit;
+            bits |= (values[position + bit] & 1L) << bit;
         }
         return bits;
     }
