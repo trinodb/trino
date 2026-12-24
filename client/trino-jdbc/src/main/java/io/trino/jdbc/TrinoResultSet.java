@@ -18,6 +18,7 @@ import io.trino.client.Column;
 import io.trino.client.QueryStatusInfo;
 import io.trino.client.StatementClient;
 
+import java.net.URI;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
@@ -36,13 +37,14 @@ public class TrinoResultSet
     private final Statement statement;
     private final StatementClient client;
     private final String queryId;
+    private final Optional<URI> infoUri;
 
     // written while holding the lock, but read without it, because every column access checks it
     private volatile boolean closed;
     @GuardedBy("this")
     private boolean closeStatementOnClose;
 
-    static TrinoResultSet create(Statement statement, StatementClient client, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
+    static TrinoResultSet create(TrinoStatement statement, StatementClient client, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
             throws SQLException
     {
         requireNonNull(client, "client is null");
@@ -52,18 +54,21 @@ public class TrinoResultSet
         return new TrinoResultSet(statement, client, columns, rowsLimit, progressCallback, warningsManager);
     }
 
-    private TrinoResultSet(Statement statement, StatementClient client, List<Column> columns, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
+    private TrinoResultSet(TrinoStatement statement, StatementClient client, List<Column> columns, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
             throws SQLException
     {
         super(Optional.of(requireNonNull(statement, "statement is null")),
                 columns,
-                limit(new AsyncResultIterator(requireNonNull(client, "client is null"), progressCallback, warningsManager, Optional.empty()), maxRows));
+                limit(statement.isPrefetchRows()
+                        ? new AsyncResultIterator(client, progressCallback, warningsManager, Optional.empty())
+                        : new ResultRowsIterator(client, progressCallback, warningsManager), maxRows));
 
         this.statement = statement;
         this.client = requireNonNull(client, "client is null");
         requireNonNull(progressCallback, "progressCallback is null");
 
         this.queryId = client.currentStatusInfo().getId();
+        this.infoUri = Optional.ofNullable(client.currentStatusInfo().getInfoUri());
     }
 
     public String getQueryId()
@@ -73,7 +78,7 @@ public class TrinoResultSet
 
     public QueryStats getStats()
     {
-        return QueryStats.create(queryId, client.getStats());
+        return QueryStats.create(queryId, infoUri, client.getStats());
     }
 
     void setCloseStatementOnClose()
@@ -128,7 +133,7 @@ public class TrinoResultSet
     {
         while (client.isRunning()) {
             QueryStatusInfo results = client.currentStatusInfo();
-            progressCallback.accept(QueryStats.create(results.getId(), results.getStats()));
+            progressCallback.accept(QueryStats.create(results));
             warningsManager.addWarnings(results.getWarnings());
             List<Column> columns = results.getColumns();
             if (columns != null) {

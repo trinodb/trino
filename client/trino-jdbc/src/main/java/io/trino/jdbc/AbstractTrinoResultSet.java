@@ -59,6 +59,8 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Calendar;
 import java.util.GregorianCalendar;
 import java.util.List;
@@ -86,7 +88,7 @@ import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
 abstract class AbstractTrinoResultSet
-        implements ResultSet
+        implements TrinoRawResultSet
 {
     private static final ZoneId SYSTEM_DEFAULT_ZONE_ID = ZoneId.systemDefault();
 
@@ -203,6 +205,7 @@ abstract class AbstractTrinoResultSet
     protected final CloseableIterator<List<Object>> results;
     private final Map<String, Integer> fieldMap;
     private final List<ColumnInfo> columnInfoList;
+    private final BitSet rawConversionRequired = new BitSet();
     private final ResultSetMetaData resultSetMetaData;
     private final AtomicReference<List<Object>> row = new AtomicReference<>();
     private final AtomicLong currentRowNumber = new AtomicLong(); // Index into 'rows' of our current row (1-based)
@@ -217,6 +220,9 @@ abstract class AbstractTrinoResultSet
         requireNonNull(columns, "columns is null");
         this.fieldMap = getFieldMap(columns);
         this.columnInfoList = getColumnInfo(columns);
+        for (int i = 0; i < columns.size(); i++) {
+            rawConversionRequired.set(i, isRawConversionRequired(columns.get(i).getTypeSignature()));
+        }
         this.resultSetMetaData = new TrinoResultSetMetaData(columnInfoList);
 
         this.results = requireNonNull(results, "results is null");
@@ -682,8 +688,61 @@ abstract class AbstractTrinoResultSet
         return column(columnIndex);
     }
 
+    @Override
+    public List<Object> getRawRow()
+            throws SQLException
+    {
+        List<Object> values = currentRow();
+        if (rawConversionRequired.isEmpty()) {
+            return unmodifiableList(values);
+        }
+        List<Object> converted = new ArrayList<>(values);
+        for (int index = rawConversionRequired.nextSetBit(0); index >= 0; index = rawConversionRequired.nextSetBit(index + 1)) {
+            converted.set(index, convertValue(columnInfoList.get(index).getColumnTypeSignature(), values.get(index), Representation.RAW));
+        }
+        return unmodifiableList(converted);
+    }
+
+    @Override
+    public Object getRawObject(int columnIndex)
+            throws SQLException
+    {
+        Object value = column(columnIndex);
+        // column() already validated the index
+        if (value == null || !rawConversionRequired.get(columnIndex - 1)) {
+            return value;
+        }
+        return convertValue(columnInfoList.get(columnIndex - 1).getColumnTypeSignature(), value, Representation.RAW);
+    }
+
+    private static boolean isRawConversionRequired(ClientTypeSignature type)
+    {
+        switch (type.getRawType()) {
+            case "array":
+            case "map":
+                return type.getArgumentsAsTypeSignatures().stream().anyMatch(AbstractTrinoResultSet::isRawConversionRequired);
+            case "row":
+            case "variant":
+                return true;
+        }
+        return false;
+    }
+
     @Nullable
     private static Object convertFromClientRepresentation(ClientTypeSignature columnType, @Nullable Object value)
+            throws SQLException
+    {
+        return convertValue(columnType, value, Representation.JDBC);
+    }
+
+    private enum Representation
+    {
+        JDBC,
+        RAW,
+    }
+
+    @Nullable
+    private static Object convertValue(ClientTypeSignature columnType, @Nullable Object value, Representation representation)
             throws SQLException
     {
         requireNonNull(columnType, "columnType is null");
@@ -698,7 +757,7 @@ abstract class AbstractTrinoResultSet
                 List<?> listValue = (List<?>) value;
                 List<Object> converted = Lists.newArrayListWithExpectedSize(listValue.size());
                 for (Object element : listValue) {
-                    converted.add(convertFromClientRepresentation(elementType, element));
+                    converted.add(convertValue(elementType, element, representation));
                 }
                 return unmodifiableList(converted);
             }
@@ -709,9 +768,12 @@ abstract class AbstractTrinoResultSet
                 ClientTypeSignature keyType = typeSignatures.get(0);
                 ClientTypeSignature valueType = typeSignatures.get(1);
                 Map<?, ?> mapValue = (Map<?, ?>) value;
-                Map<Object, Object> converted = Maps.newHashMapWithExpectedSize(mapValue.size());
+                // preserve the iteration order of the decoded map
+                Map<Object, Object> converted = representation == Representation.RAW
+                        ? Maps.newLinkedHashMapWithExpectedSize(mapValue.size())
+                        : Maps.newHashMapWithExpectedSize(mapValue.size());
                 for (Entry<?, ?> entry : mapValue.entrySet()) {
-                    converted.put(convertFromClientRepresentation(keyType, entry.getKey()), convertFromClientRepresentation(valueType, entry.getValue()));
+                    converted.put(convertValue(keyType, entry.getKey(), representation), convertValue(valueType, entry.getValue(), representation));
                 }
                 return unmodifiableMap(converted);
             }
@@ -727,11 +789,15 @@ abstract class AbstractTrinoResultSet
                     ClientTypeSignatureParameter clientTypeSignatureParameter = typeArguments.get(i);
                     verify(clientTypeSignatureParameter.getKind() == ClientTypeSignatureParameter.ParameterKind.NAMED_TYPE, "Not a NAMED_TYPE: %s", clientTypeSignatureParameter);
                     verify(field.getName().equals(clientTypeSignatureParameter.getName()), "Name mismatch: %s, %s", field, clientTypeSignatureParameter);
-                    Object converted = convertFromClientRepresentation(clientTypeSignatureParameter.getTypeSignature(), field.getValue());
+                    Object converted = convertValue(clientTypeSignatureParameter.getTypeSignature(), field.getValue(), representation);
                     builder.addField(field.getName(), converted);
                 }
                 return builder.build();
             }
+        }
+
+        if (representation == Representation.RAW) {
+            return value instanceof EncodedVariant ? decodeVariant((EncodedVariant) value).toJson() : value;
         }
 
         Class<?> defaultRepresentation = DEFAULT_OBJECT_REPRESENTATION.get(columnType.getRawType());

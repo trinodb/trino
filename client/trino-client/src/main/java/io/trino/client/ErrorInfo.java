@@ -16,12 +16,16 @@ package io.trino.client;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
+import java.io.Serializable;
 import java.util.Objects;
 
 import static java.util.Objects.requireNonNull;
 
 public class ErrorInfo
+        implements Serializable
 {
+    private static final long serialVersionUID = 1L;
+
     private final int code;
     private final String name;
     private final String type;
