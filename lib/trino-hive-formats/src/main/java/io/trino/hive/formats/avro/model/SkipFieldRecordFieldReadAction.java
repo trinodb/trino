@@ -17,7 +17,9 @@ import org.apache.avro.Schema;
 import org.apache.avro.io.Decoder;
 
 import java.io.IOException;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static java.util.Objects.requireNonNull;
 
@@ -38,6 +40,14 @@ public record SkipFieldRecordFieldReadAction(SkipAction skipAction)
 
     public static SkipAction createSkipActionForSchema(Schema schema)
     {
+        return createSkipActionForSchema(schema, new IdentityHashMap<>());
+    }
+
+    // Records can refer to themselves (directly or through arrays, maps and unions), so the skip action for each
+    // record is registered before its fields are built and reused when the record is met again. The map is keyed by
+    // identity so lookups never hash or compare recursive schemas structurally.
+    private static SkipAction createSkipActionForSchema(Schema schema, Map<Schema, SkipAction> recordSkipActions)
+    {
         return switch (schema.getType()) {
             case NULL -> Decoder::readNull;
             case BOOLEAN -> Decoder::readBoolean;
@@ -52,11 +62,24 @@ public record SkipFieldRecordFieldReadAction(SkipAction skipAction)
                 int size = schema.getFixedSize();
                 yield decoder -> decoder.skipFixed(size);
             }
-            case ARRAY -> new ArraySkipAction(schema.getElementType());
-            case MAP -> new MapSkipAction(schema.getValueType());
-            case RECORD -> new RecordSkipAction(schema.getFields());
-            case UNION -> new UnionSkipAction(schema.getTypes());
+            case ARRAY -> new ArraySkipAction(schema.getElementType(), recordSkipActions);
+            case MAP -> new MapSkipAction(schema.getValueType(), recordSkipActions);
+            case RECORD -> createRecordSkipAction(schema, recordSkipActions);
+            case UNION -> new UnionSkipAction(schema.getTypes(), recordSkipActions);
         };
+    }
+
+    private static SkipAction createRecordSkipAction(Schema schema, Map<Schema, SkipAction> recordSkipActions)
+    {
+        SkipAction existing = recordSkipActions.get(schema);
+        if (existing != null) {
+            return existing;
+        }
+        List<Schema.Field> fields = schema.getFields();
+        RecordSkipAction recordSkipAction = new RecordSkipAction(fields.size());
+        recordSkipActions.put(schema, recordSkipAction);
+        recordSkipAction.initialize(fields, recordSkipActions);
+        return recordSkipAction;
     }
 
     private static class ArraySkipAction
@@ -64,9 +87,9 @@ public record SkipFieldRecordFieldReadAction(SkipAction skipAction)
     {
         private final SkipAction elementSkipAction;
 
-        public ArraySkipAction(Schema elementSchema)
+        public ArraySkipAction(Schema elementSchema, Map<Schema, SkipAction> recordSkipActions)
         {
-            elementSkipAction = createSkipActionForSchema(requireNonNull(elementSchema, "elementSchema is null"));
+            elementSkipAction = createSkipActionForSchema(requireNonNull(elementSchema, "elementSchema is null"), recordSkipActions);
         }
 
         @Override
@@ -86,9 +109,9 @@ public record SkipFieldRecordFieldReadAction(SkipAction skipAction)
     {
         private final SkipFieldRecordFieldReadAction.SkipAction valueSkipAction;
 
-        public MapSkipAction(Schema valueSchema)
+        public MapSkipAction(Schema valueSchema, Map<Schema, SkipAction> recordSkipActions)
         {
-            valueSkipAction = createSkipActionForSchema(requireNonNull(valueSchema, "valueSchema is null"));
+            valueSkipAction = createSkipActionForSchema(requireNonNull(valueSchema, "valueSchema is null"), recordSkipActions);
         }
 
         @Override
@@ -109,11 +132,16 @@ public record SkipFieldRecordFieldReadAction(SkipAction skipAction)
     {
         private final SkipFieldRecordFieldReadAction.SkipAction[] fieldSkips;
 
-        public RecordSkipAction(List<Schema.Field> fields)
+        public RecordSkipAction(int fieldCount)
         {
-            fieldSkips = new SkipFieldRecordFieldReadAction.SkipAction[requireNonNull(fields, "fields is null").size()];
+            fieldSkips = new SkipFieldRecordFieldReadAction.SkipAction[fieldCount];
+        }
+
+        // Fields are filled in after construction so the action can be registered before its fields are built
+        private void initialize(List<Schema.Field> fields, Map<Schema, SkipAction> recordSkipActions)
+        {
             for (int i = 0; i < fields.size(); i++) {
-                fieldSkips[i] = createSkipActionForSchema(fields.get(i).schema());
+                fieldSkips[i] = createSkipActionForSchema(fields.get(i).schema(), recordSkipActions);
             }
         }
 
@@ -132,11 +160,11 @@ public record SkipFieldRecordFieldReadAction(SkipAction skipAction)
     {
         private final SkipFieldRecordFieldReadAction.SkipAction[] skipActions;
 
-        private UnionSkipAction(List<Schema> types)
+        private UnionSkipAction(List<Schema> types, Map<Schema, SkipAction> recordSkipActions)
         {
             skipActions = new SkipFieldRecordFieldReadAction.SkipAction[requireNonNull(types, "types is null").size()];
             for (int i = 0; i < types.size(); i++) {
-                skipActions[i] = createSkipActionForSchema(types.get(i));
+                skipActions[i] = createSkipActionForSchema(types.get(i), recordSkipActions);
             }
         }
 
