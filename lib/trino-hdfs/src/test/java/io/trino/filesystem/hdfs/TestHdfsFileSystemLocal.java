@@ -138,6 +138,23 @@ public class TestHdfsFileSystemLocal
         }
     }
 
+    @Test
+    public void testCreateTemporaryDirectoryOnViewFileSystem()
+            throws IOException
+    {
+        Location targetLocation = Location.of("viewfs://abc/warehouse/test_table");
+        Location temporaryLocation = fileSystem.createTemporaryDirectory(targetLocation, "/tmp/presto-test", ".hive-staging").orElseThrow();
+
+        // the temporary directory is a sibling of the target, so creating it does not create the target
+        assertThat(temporaryLocation.toString())
+                .matches("viewfs://abc/warehouse/\\.hive-staging/test_table/[0-9a-f-]{36}");
+        assertThat(fileSystem.directoryExists(targetLocation)).contains(false);
+
+        // the target directory is created by renaming the temporary directory, as done at commit time
+        fileSystem.renameDirectory(temporaryLocation, targetLocation);
+        assertThat(fileSystem.directoryExists(targetLocation)).contains(true);
+    }
+
     @Disabled("ViewFs allows traversal outside root")
     @Test
     @Override
