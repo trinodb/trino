@@ -1,0 +1,393 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.operator.aggregation.builder;
+
+import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.collect.ImmutableList;
+import com.google.inject.Inject;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.CompiledUnit;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
+import io.airlift.log.Logger;
+import io.trino.cache.CacheStatsMBean;
+import io.trino.cache.NonEvictableLoadingCache;
+import io.trino.operator.FixedSizeRecords;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.function.AccumulatorState;
+import io.trino.spi.function.GroupedAccumulatorState;
+import org.weakref.jmx.Managed;
+import org.weakref.jmx.Nested;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.inlineIf;
+import static io.airlift.classfile.Parameter.arg;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.operator.aggregation.builder.FusedBatchPlanner.MAX_BATCH_MEMBERS;
+import static io.trino.operator.aggregation.builder.FusedBatchPlanner.planBatches;
+import static io.trino.util.CompilerUtils.compileHiddenClassUnit;
+import static io.trino.util.CompilerUtils.defineHiddenClassUnit;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static java.lang.invoke.MethodType.methodType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
+import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.HOURS;
+
+/**
+ * Generates loops that add raw input to several aggregations whose states share flat rows, so
+ * every aggregation of a batch updates a group's row together, finding it once, instead of each
+ * aggregation making its own pass over the page. For each position, a loop finds the group's row
+ * once, and for each member creates a view of the row at the member's state placements (see
+ * {@code FlatStateCompiler}) and calls the member's own input function with it. With the input
+ * function inlined, the JIT removes the views, leaving loads and stores at constant offsets from
+ * the row.
+ * <p>
+ * The members are split into batches ({@link FusedBatchPlanner}), and each batch gets two loops,
+ * one over every position in a range and one over the positions any member selects, each added
+ * to the members whose bit is set in the position's selection byte. They are public static
+ * methods of one generated class, called through method handles rather than from one generated
+ * method, so the JIT compiles each loop on its own instead of inlining all of them into one method
+ * too large for it to inline the members. A loop takes {@code (slabs, groupIds, fromPosition,
+ * toPosition, arguments, selection, owners)}: the slabs of the rows, the group id of each
+ * position, the range of positions, the argument blocks of the members in batch order, the
+ * selection byte of each position (ignored by the loop over every position), and the flat states
+ * of the members in batch order, which keep any field a view reads outside the row.
+ * <p>
+ * Loops bake in the views' placements and the row size, so a compiled update serves only the
+ * layout it was compiled for.
+ */
+public final class FusedAggregationCompiler
+{
+    private static final Logger log = Logger.get(FusedAggregationCompiler.class);
+
+    private static final MethodType LOOP_TYPE = methodType(
+            void.class,
+            byte[][].class,
+            int[].class,
+            int.class,
+            int.class,
+            Block[].class,
+            byte[].class,
+            GroupedAccumulatorState[].class);
+
+    private final NonEvictableLoadingCache<CacheKey, Optional<CompiledFusedUpdate>> fusedUpdates;
+
+    @Inject
+    public FusedAggregationCompiler()
+    {
+        this.fusedUpdates = buildNonEvictableCache(
+                CacheBuilder.newBuilder()
+                        .recordStats()
+                        .maximumSize(1000)
+                        .expireAfterAccess(1, HOURS),
+                CacheLoader.from(FusedAggregationCompiler::compileFusedUpdate));
+    }
+
+    @Managed
+    @Nested
+    public CacheStatsMBean getFusedUpdatesStats()
+    {
+        return new CacheStatsMBean(fusedUpdates);
+    }
+
+    /**
+     * Returns the fused update of {@code members}, whose states are in rows of {@code rowSize}
+     * bytes, or empty if its loops cannot be generated, so each aggregation must add its input
+     * on its own.
+     */
+    Optional<CompiledFusedUpdate> compile(int rowSize, List<Member> members)
+    {
+        return fusedUpdates.getUnchecked(new CacheKey(rowSize, members));
+    }
+
+    private static Optional<CompiledFusedUpdate> compileFusedUpdate(CacheKey key)
+    {
+        try {
+            List<List<Integer>> batches = planBatches(key.members());
+            Class<?> loopsClass = defineHiddenClassUnit(new LoopGenerator(key.rowSize(), key.members(), batches).generate(), Object.class);
+            MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+            ImmutableList.Builder<Batch> compiledBatches = ImmutableList.builder();
+            for (int batch = 0; batch < batches.size(); batch++) {
+                List<Integer> members = batches.get(batch);
+                compiledBatches.add(new Batch(
+                        members,
+                        members.stream()
+                                .map(member -> key.members().get(member).argumentCount())
+                                .collect(toImmutableList()),
+                        lookup.findStatic(loopsClass, allPositionsName(batch), LOOP_TYPE),
+                        lookup.findStatic(loopsClass, selectedPositionsName(batch), LOOP_TYPE)));
+            }
+            return Optional.of(new CompiledFusedUpdate(key.rowSize(), compiledBatches.build()));
+        }
+        catch (Throwable e) {
+            log.error(
+                    e,
+                    "Error compiling fused aggregation update for rows of %s bytes and aggregations %s",
+                    key.rowSize(),
+                    key.members().stream().map(Member::aggregation).collect(toImmutableList()));
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * An aggregation that adds raw input to its flat states.
+     *
+     * @param aggregation the aggregation, for messages
+     * @param inputFunction the aggregation's input function, typed {@code (AccumulatorState...,
+     *         ValueBlock, int, ValueBlock, int, ...)void}: one state per placement in {@code states},
+     *         then the value block and position of each argument
+     * @param states where the aggregation's states are in the row, each with views, in the order
+     *         of the input function's states
+     */
+    record Member(String aggregation, MethodHandle inputFunction, List<StatePlacement> states)
+    {
+        Member
+        {
+            requireNonNull(aggregation, "aggregation is null");
+            requireNonNull(inputFunction, "inputFunction is null");
+            states = ImmutableList.copyOf(requireNonNull(states, "states is null"));
+            checkArgument(!states.isEmpty(), "states is empty");
+            checkArgument(states.stream().allMatch(state -> state.factory().hasViews()), "a state of %s has no views", aggregation);
+            MethodType type = inputFunction.type();
+            checkArgument(type.returnType() == void.class, "input function returns a value: %s", type);
+            checkArgument((type.parameterCount() - states.size()) % 2 == 0, "input function does not take a state per placement and a block and position per argument: %s", type);
+            for (int state = 0; state < states.size(); state++) {
+                checkArgument(type.parameterType(state) == AccumulatorState.class, "input function parameter %s is not a state: %s", state, type);
+            }
+            for (int parameter = states.size(); parameter < type.parameterCount(); parameter += 2) {
+                checkArgument(
+                        type.parameterType(parameter) == ValueBlock.class && type.parameterType(parameter + 1) == int.class,
+                        "input function parameters %s and %s are not a block and a position: %s",
+                        parameter,
+                        parameter + 1,
+                        type);
+            }
+        }
+
+        int argumentCount()
+        {
+            return (inputFunction.type().parameterCount() - states.size()) / 2;
+        }
+    }
+
+    /**
+     * The batches of a fused update, which together cover every member.
+     */
+    record CompiledFusedUpdate(int rowSize, List<Batch> batches)
+    {
+        CompiledFusedUpdate
+        {
+            batches = ImmutableList.copyOf(requireNonNull(batches, "batches is null"));
+        }
+    }
+
+    /**
+     * A batch of members updated by the batch's loops, as indexes into the compiled members. The
+     * member at index {@code i} of the batch is selected by bit {@code 1 << i} of a position's
+     * selection byte.
+     *
+     * @param argumentCounts the number of arguments of each member's input function
+     * @param allPositions a loop that adds every position in the range
+     * @param selectedPositions a loop that adds each position in the range to the members selected
+     *         by the position's selection byte
+     */
+    record Batch(List<Integer> members, List<Integer> argumentCounts, MethodHandle allPositions, MethodHandle selectedPositions)
+    {
+        Batch
+        {
+            members = ImmutableList.copyOf(requireNonNull(members, "members is null"));
+            argumentCounts = ImmutableList.copyOf(requireNonNull(argumentCounts, "argumentCounts is null"));
+            checkArgument(!members.isEmpty() && members.size() <= MAX_BATCH_MEMBERS, "a batch has 1 to %s members: %s", MAX_BATCH_MEMBERS, members);
+            checkArgument(argumentCounts.size() == members.size(), "expected an argument count per member, got %s for %s", argumentCounts, members);
+            requireNonNull(allPositions, "allPositions is null");
+            requireNonNull(selectedPositions, "selectedPositions is null");
+        }
+    }
+
+    // Members are matched by the identity of their input function and state factory, as method
+    // handles have no value equality. Both live as long as the planner's accumulator factory cache
+    // entry they come from, so this cache's entries expire alike.
+    private record CacheKey(int rowSize, List<Member> members)
+    {
+        private CacheKey
+        {
+            members = ImmutableList.copyOf(members);
+        }
+    }
+
+    private static String allPositionsName(int batch)
+    {
+        return "addAllPositions" + batch;
+    }
+
+    private static String selectedPositionsName(int batch)
+    {
+        return "addSelectedPositions" + batch;
+    }
+
+    private static final class LoopGenerator
+    {
+        private final int rowSize;
+        private final int shift;
+        private final List<Member> members;
+        private final List<List<Integer>> batches;
+        private final ClassDefinition definition;
+
+        private LoopGenerator(int rowSize, List<Member> members, List<List<Integer>> batches)
+        {
+            this.rowSize = rowSize;
+            this.shift = FixedSizeRecords.slabShift(rowSize);
+            this.members = ImmutableList.copyOf(members);
+            this.batches = ImmutableList.copyOf(batches);
+            this.definition = ClassDefinition.define(makeClassDesc("FusedAggregationLoops"))
+                    .access(PUBLIC, FINAL);
+        }
+
+        CompiledUnit generate()
+        {
+            for (int batch = 0; batch < batches.size(); batch++) {
+                // every view of the batch is generated once, and shared by its two loops
+                List<List<MethodHandle>> viewConstructors = batches.get(batch).stream()
+                        .map(members::get)
+                        .map(member -> member.states().stream()
+                                .map(StatePlacement::generateViewConstructor)
+                                .collect(toImmutableList()))
+                        .collect(toImmutableList());
+                generateLoop(allPositionsName(batch), batches.get(batch), viewConstructors, false);
+                generateLoop(selectedPositionsName(batch), batches.get(batch), viewConstructors, true);
+            }
+            return compileHiddenClassUnit(definition.build());
+        }
+
+        private void generateLoop(String name, List<Integer> batch, List<List<MethodHandle>> viewConstructors, boolean selected)
+        {
+            Parameter slabs = arg("slabs", byte[][].class);
+            Parameter groupIds = arg("groupIds", int[].class);
+            Parameter fromPosition = arg("fromPosition", int.class);
+            Parameter toPosition = arg("toPosition", int.class);
+            Parameter arguments = arg("arguments", Block[].class);
+            Parameter selection = arg("selection", byte[].class);
+            Parameter owners = arg("owners", GroupedAccumulatorState[].class);
+            MethodDefinition method = definition.method(name, void.class, slabs, groupIds, fromPosition, toPosition, arguments, selection, owners).access(PUBLIC, STATIC);
+            CodeBlock.Builder body = method.body();
+
+            // per call: each argument's block and value block, and each state's owner
+            List<ArgumentAccess> argumentAccesses = new ArrayList<>();
+            List<Variable> ownerVariables = new ArrayList<>();
+            for (int memberIndex : batch) {
+                Member member = members.get(memberIndex);
+                for (int argument = 0; argument < member.argumentCount(); argument++) {
+                    int index = argumentAccesses.size();
+                    Variable block = body.declare("block" + index, arguments.getElement(constantInt(index)));
+                    Variable values = body.declare("values" + index, block.invoke("getUnderlyingValueBlock", ValueBlock.class));
+                    Variable direct = body.declare("direct" + index, block.instanceOf(ValueBlock.class));
+                    argumentAccesses.add(new ArgumentAccess(block, values, direct));
+                }
+                for (int state = 0; state < member.states().size(); state++) {
+                    int index = ownerVariables.size();
+                    ownerVariables.add(body.declare("owner" + index, owners.getElement(constantInt(index))));
+                }
+            }
+
+            // per position: the group's row, found once for every member
+            Variable position = body.declare(int.class, "position");
+            CodeBlock.Builder positionBody = CodeBlock.blockBuilder();
+            Variable groupId = positionBody.declare("groupId", groupIds.getElement(position));
+            Variable slab = positionBody.declare("slab", slabs.getElement(groupId.shiftRightUnsigned(constantInt(shift))));
+            Variable base = positionBody.declare("base", groupId.bitwiseAnd(constantInt((1 << shift) - 1)).multiply(constantInt(rowSize)));
+
+            int argumentIndex = 0;
+            int stateIndex = 0;
+            CodeBlock.Builder loopBody = CodeBlock.blockBuilder();
+            Variable selectedMembers = null;
+            if (selected) {
+                selectedMembers = loopBody.declare("selectedMembers", selection.getElement(position).cast(int.class));
+            }
+            for (int batchIndex = 0; batchIndex < batch.size(); batchIndex++) {
+                Member member = members.get(batch.get(batchIndex));
+                List<BytecodeExpression> inputArguments = new ArrayList<>();
+                for (int state = 0; state < member.states().size(); state++) {
+                    inputArguments.add(boundMethodHandle(viewConstructors.get(batchIndex).get(state)).invoke(slab, base, groupId, ownerVariables.get(stateIndex)));
+                    stateIndex++;
+                }
+                for (int argument = 0; argument < member.argumentCount(); argument++) {
+                    ArgumentAccess access = argumentAccesses.get(argumentIndex);
+                    inputArguments.add(access.values());
+                    inputArguments.add(access.valuePosition(position));
+                    argumentIndex++;
+                }
+                BytecodeExpression input = boundMethodHandle(member.inputFunction()).invoke(inputArguments.toArray(BytecodeExpression[]::new));
+                if (selected) {
+                    positionBody.append(IfStatement.builder()
+                            .condition(selectedMembers.bitwiseAnd(constantInt(1 << batchIndex)).notEqual(constantInt(0)))
+                            .then(input)
+                            .build());
+                }
+                else {
+                    positionBody.append(input);
+                }
+            }
+
+            if (selected) {
+                // a position no member selects does not touch its row
+                loopBody.append(IfStatement.builder()
+                        .condition(selectedMembers.notEqual(constantInt(0)))
+                        .then(positionBody.build())
+                        .build());
+            }
+            else {
+                loopBody.append(positionBody.build());
+            }
+            body.append(ForLoop.builder()
+                    .initialize(position.set(fromPosition))
+                    .condition(position.lessThan(toPosition))
+                    .update(position.increment())
+                    .body(loopBody.build())
+                    .build());
+            body.ret();
+        }
+
+        /**
+         * An argument's block and its value block. A dictionary or run-length encoded block maps
+         * each position to its value block; a value block is read directly.
+         */
+        private record ArgumentAccess(Variable block, Variable values, Variable direct)
+        {
+            BytecodeExpression valuePosition(BytecodeExpression position)
+            {
+                return inlineIf(direct, position, block.invoke("getUnderlyingValuePosition", int.class, position));
+            }
+        }
+    }
+}

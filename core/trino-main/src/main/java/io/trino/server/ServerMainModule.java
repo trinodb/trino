@@ -93,6 +93,7 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
 import io.trino.operator.RetryPolicy;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexManager;
 import io.trino.operator.scalar.json.JsonExistsFunction;
@@ -326,6 +327,8 @@ public class ServerMainModule
         newExporter(binder).export(FlatHashStrategyCompiler.class).withGeneratedName();
         binder.bind(FlatSortCodecCompiler.class).in(Scopes.SINGLETON);
         newExporter(binder).export(FlatSortCodecCompiler.class).withGeneratedName();
+        binder.bind(FusedAggregationCompiler.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(FusedAggregationCompiler.class).withGeneratedName();
         binder.bind(OrderingCompiler.class).in(Scopes.SINGLETON);
         newExporter(binder).export(OrderingCompiler.class).withGeneratedName();
         binder.bind(NullSafeHashCompiler.class).in(Scopes.SINGLETON);

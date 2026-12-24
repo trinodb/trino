@@ -107,7 +107,8 @@ public class GroupedAggregator
      * Selects the aggregation's input in the page once, and grows the states to hold
      * {@code groupCount} groups, so that the page can be added in ranges of positions. Only an
      * aggregation over flat states may be added in ranges: its accumulator is compiled, and so
-     * adds ranges, since a distinct or ordered aggregation never has flat states.
+     * adds ranges, since a distinct or ordered aggregation never has flat states. Returns a
+     * {@link RawInput} when the step's input is raw.
      */
     public PageInput prepareInput(int groupCount, Page page)
     {
@@ -115,12 +116,7 @@ public class GroupedAggregator
 
         if (step.isInputRaw()) {
             Page arguments = page.getColumns(inputChannels);
-            AggregationMask mask = buildAggregationMask(page, arguments);
-            return (groupIds, fromPosition, toPosition) -> {
-                if (!mask.isSelectNone()) {
-                    accumulator.addInput(groupIds, arguments, mask, fromPosition, toPosition);
-                }
-            };
+            return new RawInput(arguments, buildAggregationMask(page, arguments));
         }
         Block block = page.getBlock(inputChannels[0]);
         return (groupIds, fromPosition, toPosition) -> accumulator.addIntermediate(groupIds, block, fromPosition, toPosition);
@@ -168,5 +164,46 @@ public class GroupedAggregator
          * exclusive.
          */
         void addPositions(int[] groupIds, int fromPosition, int toPosition);
+    }
+
+    /**
+     * The raw input of an aggregation in a page, for a caller that adds it to the states itself.
+     */
+    public final class RawInput
+            implements PageInput
+    {
+        private final Page arguments;
+        private final AggregationMask mask;
+
+        private RawInput(Page arguments, AggregationMask mask)
+        {
+            this.arguments = arguments;
+            this.mask = mask;
+        }
+
+        /**
+         * Returns the aggregation's argument columns of the page.
+         */
+        public Page arguments()
+        {
+            return arguments;
+        }
+
+        /**
+         * Returns the positions to add: those the aggregation's filter selects, less the positions
+         * with a null in an argument the aggregation requires.
+         */
+        public AggregationMask mask()
+        {
+            return mask;
+        }
+
+        @Override
+        public void addPositions(int[] groupIds, int fromPosition, int toPosition)
+        {
+            if (!mask.isSelectNone()) {
+                accumulator.addInput(groupIds, arguments, mask, fromPosition, toPosition);
+            }
+        }
     }
 }

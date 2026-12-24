@@ -18,6 +18,7 @@ import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlace
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.GroupedAccumulatorState;
+import io.trino.spi.function.InOut;
 
 import java.lang.invoke.MethodHandle;
 import java.util.List;
@@ -139,6 +140,15 @@ public final class FlatStateFactory<T extends AccumulatorState>
             throwIfUnchecked(e);
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * Returns whether {@link #generateViewConstructor} can generate views of the state. An
+     * {@link InOut} state has none.
+     */
+    public boolean hasViews()
+    {
+        return viewConstructor.isPresent();
     }
 
     /**
