@@ -53,6 +53,11 @@ describe('sql', () => {
         expect(isDestructive('SELECT * FROM dropped')).toBe(false)
         expect(isDestructive('SHOW CATALOGS')).toBe(false)
         expect(isDestructive('CREATE TABLE t (a int)')).toBe(false)
+        // EXPLAIN ANALYZE runs the statement, plain EXPLAIN does not
+        expect(isDestructive('EXPLAIN ANALYZE VERBOSE DELETE FROM t')).toBe(true)
+        expect(isDestructive('explain analyze insert into t values 1')).toBe(true)
+        expect(isDestructive('EXPLAIN ANALYZE SELECT 1')).toBe(false)
+        expect(isDestructive('EXPLAIN DELETE FROM t')).toBe(false)
     })
 
     test('orders result values', () => {
@@ -70,6 +75,8 @@ describe('sql', () => {
     test('quotes identifiers and escapes CSV', () => {
         expect(qualifiedName('tpch', 'tiny', 'Line Item')).toBe('tpch.tiny."Line Item"')
         expect(qualifiedName('a"b')).toBe('"a""b"')
+        // a reserved keyword is an identifier only when quoted
+        expect(qualifiedName('sales', 'order', 'group_id')).toBe('sales."order".group_id')
         expect(
             toCsv(
                 ['a', 'b'],
