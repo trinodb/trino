@@ -42,6 +42,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableHandle;
 import io.trino.plugin.base.metrics.DistributionSnapshot;
 import io.trino.plugin.base.metrics.DurationTiming;
+import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.server.DynamicFilterService.DynamicFilterDomainStats;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.connector.ColumnHandle;
@@ -50,6 +51,7 @@ import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.table.Argument;
 import io.trino.spi.function.table.DescriptorArgument;
 import io.trino.spi.function.table.ScalarArgument;
+import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
@@ -142,6 +144,8 @@ import io.trino.sql.planner.rowpattern.ir.IrLabel;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -181,6 +185,7 @@ import static java.lang.Math.abs;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toCollection;
@@ -191,6 +196,9 @@ public class PlanPrinter
     private static final JsonCodec<Map<PlanFragmentId, JsonRenderedNode>> DISTRIBUTED_PLAN_CODEC =
             mapJsonCodec(PlanFragmentId.class, JsonRenderedNode.class);
     private static final CatalogSchemaFunctionName COUNT_NAME = builtinFunctionName("count");
+    private static final Set<String> TIME_DISTRIBUTION_METRICS = ImmutableSet.of(
+            "CPU time distribution (s)",
+            "Scheduled time distribution (s)");
 
     private final PlanRepresentation representation;
     private final Function<TableScanNode, TableInfo> tableInfoSupplier;
@@ -248,7 +256,8 @@ public class PlanPrinter
         planRoot.accept(visitor, new Context(Optional.empty(), false));
     }
 
-    private String toText(boolean verbose, int level)
+    @VisibleForTesting
+    String toText(boolean verbose, int level)
     {
         return new TextRenderer(verbose, level).render(representation);
     }
@@ -1285,7 +1294,7 @@ public class PlanPrinter
 
             if (scanNode.isPresent()) {
                 printTableScanInfo(nodeOutput, scanNode.get(), tableInfoSupplier.apply(scanNode.get()));
-                PlanNodeStats nodeStats = stats.map(s -> s.get(node.getId())).orElse(null);
+                PlanNodeStats nodeStats = nodeOutput.getStats().orElse(null);
                 if (nodeStats != null) {
                     // Add to 'details' rather than 'statistics', since these stats are node-specific
                     double filtered = 100.0d * (nodeStats.getPlanNodeInputPositions() - nodeStats.getPlanNodeOutputPositions()) / nodeStats.getPlanNodeInputPositions();
@@ -2174,7 +2183,7 @@ public class PlanPrinter
                     rootNode.getOutputSymbols().stream()
                             .map(s -> new Symbol(s.type(), anonymizer.anonymize(s)))
                             .collect(toImmutableList()),
-                    stats.map(s -> s.get(rootNode.getId())),
+                    stats.map(s -> combineStats(allNodes, s, rootNode.getId())),
                     estimatedStats,
                     estimatedCosts,
                     reorderJoinStatsAndCost,
@@ -2190,6 +2199,130 @@ public class PlanPrinter
             }
             return nodeOutput;
         }
+    }
+
+    @VisibleForTesting
+    static PlanNodeStats combineStats(List<PlanNodeId> allNodes, Map<PlanNodeId, PlanNodeStats> stats, PlanNodeId rootNodeId)
+    {
+        List<PlanNodeStats> present = new ArrayList<>(allNodes.size());
+        for (PlanNodeId nodeId : allNodes) {
+            PlanNodeStats nodeStats = stats.get(nodeId);
+            if (nodeStats != null) {
+                present.add(nodeStats);
+            }
+        }
+        if (present.isEmpty()) {
+            return null;
+        }
+        if (present.size() == 1) {
+            return present.getFirst();
+        }
+
+        PlanNodeStats first = present.getFirst();
+        PlanNodeStats last = present.getLast();
+        long scheduledMillis = 0;
+        long cpuMillis = 0;
+        long blockedMillis = 0;
+        long physicalInputBytes = 0;
+        double physicalInputReadNanos = 0;
+        long spilledBytes = 0;
+        for (PlanNodeStats nodeStats : present) {
+            scheduledMillis += nodeStats.getPlanNodeScheduledTime().toMillis();
+            cpuMillis += nodeStats.getPlanNodeCpuTime().toMillis();
+            blockedMillis += nodeStats.getPlanNodeBlockedTime().toMillis();
+            physicalInputBytes += nodeStats.getPlanNodePhysicalInputDataSize().toBytes();
+            physicalInputReadNanos += nodeStats.getPlanNodePhysicalInputReadTime().getValue(NANOSECONDS);
+            spilledBytes += nodeStats.getPlanNodeSpilledDataSize().toBytes();
+        }
+
+        return new PlanNodeStats(
+                rootNodeId,
+                new Duration(scheduledMillis, MILLISECONDS),
+                new Duration(cpuMillis, MILLISECONDS),
+                new Duration(blockedMillis, MILLISECONDS),
+                first.getPlanNodeInputPositions(),
+                first.getPlanNodeInputDataSize(),
+                succinctBytes(physicalInputBytes),
+                new Duration(physicalInputReadNanos, NANOSECONDS),
+                last.getPlanNodeOutputPositions(),
+                last.getPlanNodeOutputDataSize(),
+                succinctBytes(spilledBytes),
+                combineOperatorStats(present));
+    }
+
+    private static Map<String, BasicOperatorStats> combineOperatorStats(List<PlanNodeStats> present)
+    {
+        String operatorType = null;
+        BasicOperatorStats base = null;
+        for (PlanNodeStats nodeStats : present) {
+            if (!nodeStats.getOperatorStats().isEmpty()) {
+                operatorType = nodeStats.getOperatorStats().keySet().iterator().next();
+                base = BasicOperatorStats.merge(List.copyOf(nodeStats.getOperatorStats().values()));
+                break;
+            }
+        }
+        if (base == null) {
+            return ImmutableMap.of();
+        }
+
+        Metrics.Accumulator connectorMetrics = Metrics.accumulator();
+        Metrics.Accumulator nonHistogramMetrics = Metrics.accumulator();
+        Map<String, TDigestHistogram> histograms = new LinkedHashMap<>();
+        Set<String> droppedHistograms = new HashSet<>();
+        for (PlanNodeStats nodeStats : present) {
+            for (BasicOperatorStats operatorStats : nodeStats.getOperatorStats().values()) {
+                connectorMetrics.add(operatorStats.getConnectorMetrics());
+                ImmutableMap.Builder<String, Metric<?>> nonHistograms = ImmutableMap.builder();
+                for (Entry<String, Metric<?>> entry : operatorStats.getMetrics().getMetrics().entrySet()) {
+                    if (entry.getValue() instanceof TDigestHistogram incoming) {
+                        String key = entry.getKey();
+                        if (droppedHistograms.contains(key)) {
+                            continue;
+                        }
+                        TDigestHistogram existing = histograms.get(key);
+                        if (existing == null) {
+                            // TDigestHistogram.mergeWith sums sample counts across operators; keep
+                            // the first non-zero histogram per key instead of double-counting drivers.
+                            histograms.put(key, incoming);
+                        }
+                        else if (isNonZero(incoming)) {
+                            if (!isNonZero(existing)) {
+                                histograms.put(key, incoming);
+                            }
+                            else if (TIME_DISTRIBUTION_METRICS.contains(key)) {
+                                // Per-operator time digests cannot be summed per driver when multiple
+                                // operators contribute time; drop rather than show one operator's digest.
+                                histograms.remove(key);
+                                droppedHistograms.add(key);
+                            }
+                        }
+                    }
+                    else {
+                        nonHistograms.put(entry);
+                    }
+                }
+                Map<String, Metric<?>> nonHistogramMap = nonHistograms.buildOrThrow();
+                if (!nonHistogramMap.isEmpty()) {
+                    nonHistogramMetrics.add(new Metrics(nonHistogramMap));
+                }
+            }
+        }
+
+        ImmutableMap.Builder<String, Metric<?>> combinedMetrics = ImmutableMap.builder();
+        combinedMetrics.putAll(nonHistogramMetrics.get().getMetrics());
+        combinedMetrics.putAll(histograms);
+        return ImmutableMap.of(
+                operatorType, new BasicOperatorStats(
+                        base.getTotalDrivers(),
+                        base.getInputPositions(),
+                        base.getSumSquaredInputPositions(),
+                        new Metrics(combinedMetrics.buildOrThrow()),
+                        connectorMetrics.get()));
+    }
+
+    private static boolean isNonZero(TDigestHistogram histogram)
+    {
+        return histogram.getTotal() > 0 && (histogram.getMin() != 0. || histogram.getMax() != 0.);
     }
 
     private static String formatOrderingScheme(Anonymizer anonymizer, OrderingScheme orderingScheme)

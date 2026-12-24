@@ -172,7 +172,8 @@ public final class SortedRunMerger
     /// not what is free. The share is half the limit divided among the
     /// drivers. The other half stays free for the consumers downstream, which
     /// fill while the merge emits, and for the query's other operators, none
-    /// of which can be reclaimed either.
+    /// of which can be reclaimed either. The V2 local execution planner bounds
+    /// each local exchange within the other half of the hard cap.
     public static long finalPhaseShareBytes(DynamicQueryBudget budget, int liveDrivers)
     {
         checkArgument(liveDrivers > 0, "liveDrivers must be positive: %s", liveDrivers);
