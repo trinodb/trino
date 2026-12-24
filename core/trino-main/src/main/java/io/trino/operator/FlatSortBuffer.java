@@ -61,11 +61,17 @@ import static java.util.Collections.emptyIterator;
  * variable-width column at a cursor per row that moves through the row's region. Gathering a tile moves a cursor per
  * row through the regions the same way.
  * <p>
+ * Repeated strings of a payload column that arrives run-length or dictionary-encoded are stored once, and its rows hold
+ * references to them (see {@link FlatSortSharedStrings}). Which way a column is stored is decided once per page, and
+ * its output follows references only when some page of the column produced one, checked outside the row loops, so the
+ * loops of a column without references never check for one.
+ * <p>
  * The buffer does no memory accounting of its rows: its owner reports {@link #retainedSizeInBytes()}, the row slabs,
- * the variable-width chunks and the sort entries, after it adds rows. The sort's working memory is charged to the
- * memory context passed to {@link #sort} while it sorts. The buffer's small per-column, per-page and per-tile arrays
- * and the output pages are not counted. Output pages are bounded like those of {@code PagesIndex.getSortedPages()}: a
- * page ends with the row that brings it to {@link io.trino.spi.block.PageBuilderStatus#DEFAULT_MAX_PAGE_SIZE_IN_BYTES}.
+ * the variable-width chunks, the shared strings and the sort entries, after it adds rows. The sort's working memory is
+ * charged to the memory context passed to {@link #sort} while it sorts. The buffer's small per-column, per-page and
+ * per-tile arrays and the output pages are not counted. Output pages are bounded like those of
+ * {@code PagesIndex.getSortedPages()}: a page ends with the row that brings it to
+ * {@link io.trino.spi.block.PageBuilderStatus#DEFAULT_MAX_PAGE_SIZE_IN_BYTES}.
  */
 public final class FlatSortBuffer
 {
@@ -81,11 +87,14 @@ public final class FlatSortBuffer
     private final Optional<KeySegment> firstSegment;
     private final FixedSizeRecords rows;
     private final AppendOnlyVariableWidthData variableData;
+    private final FlatSortSharedStrings sharedStrings;
     private final FlatSortEntries entries;
     private final FlatSortRadixSorter sorter;
     // per column: whether a value may be null, and the variable-width bytes of its values, which size the output pages
     private final boolean[] mayHaveNull;
     private final long[] variableBytes;
+    // per column, whether the strings of the page being added are stored once in the shared strings
+    private final boolean[] shared;
     private final int[] tileSlabs = new int[TILE_ROWS];
     private final int[] tileOffsets = new int[TILE_ROWS];
     // per row of a tile, the chunk of its variable-width region and the cursor in it
@@ -120,6 +129,7 @@ public final class FlatSortBuffer
         this.firstSegment = keyLayout.firstSegment();
         this.rows = new FixedSizeRecords(rowLayout.rowSize());
         this.variableData = new AppendOnlyVariableWidthData();
+        this.sharedStrings = new FlatSortSharedStrings(rowLayout);
         this.entries = new FlatSortEntries();
         this.sorter = new FlatSortRadixSorter(entries, keyLayout, new RowSegmentEncoder(), smallSortMaxEntries);
         this.mayHaveNull = new boolean[rowLayout.columns().size()];
@@ -128,6 +138,7 @@ public final class FlatSortBuffer
             mayHaveNull[column.index()] = column.parent() >= 0;
         }
         this.variableBytes = new long[rowLayout.columns().size()];
+        this.shared = new boolean[rowLayout.columns().size()];
     }
 
     public int positionCount()
@@ -158,7 +169,13 @@ public final class FlatSortBuffer
             allocateRegions(page, count, firstRow);
         }
         for (Column column : rowLayout.copyOrder()) {
-            variableBytes[column.index()] += ingestColumn(column, page.getBlock(column.channel()), count, firstRow);
+            Block block = page.getBlock(column.channel());
+            if (shared[column.index()]) {
+                variableBytes[column.index()] += sharedStrings.ingest(column, block, rows.slabs(), firstRow);
+            }
+            else {
+                variableBytes[column.index()] += ingestColumn(column, block, count, firstRow);
+            }
         }
         if (firstSegment.isPresent() && firstSegment.get().kind() != KeyKind.COMPARATOR) {
             codec.encodeFirstSegment(page, count, entries.chunks(), firstRow);
@@ -169,7 +186,9 @@ public final class FlatSortBuffer
 
     /**
      * Allocates the variable-width region of each of the {@code count} rows of the page, appended at {@code firstRow},
-     * writes its pointer into the row, and starts the cursor of the row at the start of the region.
+     * writes its pointer into the row, and starts the cursor of the row at the start of the region. First decides
+     * for every variable-width column whether the strings of the page are stored once, since those take no bytes in the
+     * regions, and records it in {@code shared}.
      */
     private void allocateRegions(Page page, int count, int firstRow)
     {
@@ -182,7 +201,13 @@ public final class FlatSortBuffer
         Arrays.fill(rowSizes, 0, count, 0);
         List<Column> variableColumns = rowLayout.variableColumns();
         for (int i = 0; i < variableColumns.size(); i++) {
-            measureColumn(i, page.getBlock(variableColumns.get(i).channel()), count, firstRow);
+            Column column = variableColumns.get(i);
+            Block block = page.getBlock(column.channel());
+            shared[column.index()] = column.shareable() && sharedStrings.tryShare(column, block);
+            // a shared string has no bytes in the region
+            if (!shared[column.index()]) {
+                measureColumn(i, block, count, firstRow);
+            }
         }
         variableData.allocateAll(rowSizes, count, rowChunkIndexes, rowCursors);
         byte[][] slabs = rows.slabs();
@@ -309,7 +334,7 @@ public final class FlatSortBuffer
             outputBytes[column] = (int) min(columnBytesPerRow[column] * capacity * 9 / 8, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         }
 
-        Object[] outputs = rowLayout.beginOutput(capacity, mayHaveNull, outputBytes);
+        Object[] outputs = rowLayout.beginOutput(capacity, mayHaveNull, outputBytes, sharedStrings);
         byte[][] slabs = rows.slabs();
         int shift = rowLayout.shift();
         int mask = rowLayout.mask();
@@ -326,7 +351,7 @@ public final class FlatSortBuffer
             }
             if (hasVariableWidthData) {
                 // measure the rows before gathering them, so the page ends at the row that reaches the size limit
-                long tileBytes = tileCount * fixedBytesPerRow + rowLayout.variableOutputBytes(slabs, tileSlabs, tileOffsets, 0, tileCount);
+                long tileBytes = tileCount * fixedBytesPerRow + rowLayout.variableOutputBytes(slabs, sharedStrings, tileSlabs, tileOffsets, 0, tileCount);
                 if (pageBytes + tileBytes >= DEFAULT_MAX_PAGE_SIZE_IN_BYTES) {
                     tileCount = rowsToLimit(pageBytes, fixedBytesPerRow, slabs, tileCount);
                     full = true;
@@ -357,18 +382,18 @@ public final class FlatSortBuffer
         long bytes = pageBytes;
         int count = 0;
         while (count < tileCount && bytes < DEFAULT_MAX_PAGE_SIZE_IN_BYTES) {
-            bytes += fixedBytesPerRow + rowLayout.variableOutputBytes(slabs, tileSlabs, tileOffsets, count, count + 1);
+            bytes += fixedBytesPerRow + rowLayout.variableOutputBytes(slabs, sharedStrings, tileSlabs, tileOffsets, count, count + 1);
             count++;
         }
         return count;
     }
 
     /**
-     * Bytes held by the buffer, the row slabs, the variable-width chunks and the sort entries.
+     * Bytes held by the buffer, the row slabs, the variable-width chunks, the shared strings and the sort entries.
      */
     public long retainedSizeInBytes()
     {
-        return INSTANCE_SIZE + rows.retainedSizeInBytes() + variableData.getRetainedSizeBytes() + entries.retainedSizeInBytes();
+        return INSTANCE_SIZE + rows.retainedSizeInBytes() + variableData.getRetainedSizeBytes() + sharedStrings.retainedSizeInBytes() + entries.retainedSizeInBytes();
     }
 
     /**
@@ -378,6 +403,7 @@ public final class FlatSortBuffer
     {
         entries.release();
         variableData.release();
+        sharedStrings.release();
         rows.release();
         // drop the references to the chunks
         rowChunks = new byte[0][];

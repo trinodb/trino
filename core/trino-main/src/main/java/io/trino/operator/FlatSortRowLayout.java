@@ -72,7 +72,9 @@ import static java.util.Objects.requireNonNull;
  * <li>{@link ColumnKind#INT}: the 4 raw bytes of an {@link IntArrayBlock} value.</li>
  * <li>{@link ColumnKind#STRING} (VARCHAR, VARBINARY): the 4-byte slot of Trino's flat format for variable-width
  * types: for a string of at most {@link #SHORT_STRING_MAX_LENGTH} bytes, {@code 0x80 | length} and the bytes;
- * otherwise the big-endian length, with the bytes in the row's region.</li>
+ * otherwise the big-endian length, with the bytes in the row's region. A longer string of a {@link Column#shareable()}
+ * column can instead be a reference, with the top two bits set, to an entry of the buffer's
+ * {@link FlatSortSharedStrings}, and then has no bytes in the region.</li>
  * <li>{@link ColumnKind#ROW}: nothing; the null bit, and the fields in their own columns.</li>
  * <li>{@link ColumnKind#ARRAY} (of a fixed-width or string element type), {@link ColumnKind#ARRAY_ROW} (of rows of
  * such fields) and {@link ColumnKind#MAP} (of such keys and values): the element or entry count, with
@@ -105,6 +107,8 @@ final class FlatSortRowLayout
     static final int OUTPUT_BYTES = 1;
     static final int OUTPUT_VALID = 2;
     static final int OUTPUT_ARRAY_ROW_VALID = 3;
+    // a shareable string column instead has the buffer's shared strings here, or null when no row refers to them
+    static final int OUTPUT_SHARED_STRINGS = 3;
 
     private static final int STRING_SLOT_SIZE = Integer.BYTES;
     private static final int SHORT_STRING_FLAG = 0x80;
@@ -138,7 +142,9 @@ final class FlatSortRowLayout
     /**
      * A channel ({@code parent} -1) or a field of a ROW column: {@code fields} are the columns of a ROW column's fields,
      * {@code field} is the index of this column in its parent row, {@code sectionKinds} are the kinds of the sections of
-     * a packed column, and {@code outputSlot} is the first of the column's slots in the output arrays.
+     * a packed column, {@code shareable} is whether rows can refer to a string of the column that is stored once for all
+     * of them (a string channel that is not a sort key), and {@code outputSlot} is the first of the column's slots in the
+     * output arrays.
      */
     record Column(
             int index,
@@ -149,6 +155,7 @@ final class FlatSortRowLayout
             ColumnKind kind,
             List<Integer> fields,
             List<ElementKind> sectionKinds,
+            boolean shareable,
             int fixedOffset,
             int outputSlot)
     {
@@ -158,6 +165,7 @@ final class FlatSortRowLayout
             requireNonNull(kind, "kind is null");
             fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
             sectionKinds = ImmutableList.copyOf(requireNonNull(sectionKinds, "sectionKinds is null"));
+            checkArgument(!shareable || (kind == ColumnKind.STRING && parent < 0), "a shareable column must be a string channel");
         }
 
         public boolean packed()
@@ -219,6 +227,9 @@ final class FlatSortRowLayout
         {
             if (packed()) {
                 return OUTPUT_ARRAY_ROW_VALID + 1 + sectionKinds.size() * OUTPUT_SECTION_SLOTS;
+            }
+            if (shareable) {
+                return OUTPUT_SHARED_STRINGS + 1;
             }
             return OUTPUT_VALID + 1;
         }
@@ -297,6 +308,9 @@ final class FlatSortRowLayout
         int outputSlot = 0;
         for (int index = 0; index < specs.size(); index++) {
             ColumnSpec spec = specs.get(index);
+            // TODO: share repeated strings of the fields of decomposed ROW columns, and of CHAR and JSON columns, which are
+            //  still copied into every row
+            boolean shareable = spec.kind() == ColumnKind.STRING && spec.parent() < 0 && !keyChannels.contains(spec.channel());
             Column column = new Column(
                     index,
                     spec.channel(),
@@ -306,6 +320,7 @@ final class FlatSortRowLayout
                     spec.kind(),
                     spec.fields(),
                     spec.sectionKinds(),
+                    shareable,
                     fixedOffsets[index],
                     outputSlot);
             columns.add(column);
@@ -617,9 +632,9 @@ final class FlatSortRowLayout
     /**
      * Allocates the output arrays of a page of at most {@code capacity} rows. A column gets a validity bitmap only
      * when {@code mayHaveNull} says one of its values may be null, and a string or packed column starts with room for
-     * about {@code variableBytes[column]} bytes of values.
+     * about {@code variableBytes[column]} bytes of values. A column with references gets the shared strings.
      */
-    Object[] beginOutput(int capacity, boolean[] mayHaveNull, int[] variableBytes)
+    Object[] beginOutput(int capacity, boolean[] mayHaveNull, int[] variableBytes, FlatSortSharedStrings sharedStrings)
     {
         Object[] outputs = new Object[outputSlots];
         for (Column column : columns) {
@@ -631,6 +646,9 @@ final class FlatSortRowLayout
                 case STRING -> {
                     outputs[slot + OUTPUT_VALUES] = new int[capacity + 1];
                     outputs[slot + OUTPUT_BYTES] = new byte[max(16, bytes)];
+                    if (sharedStrings.hasReferences(column)) {
+                        outputs[slot + OUTPUT_SHARED_STRINGS] = sharedStrings;
+                    }
                 }
                 case ROW -> {}
                 case ARRAY, ARRAY_ROW, MAP -> beginPackedOutput(outputs, column, capacity, bytes);
@@ -688,16 +706,21 @@ final class FlatSortRowLayout
      * slab and offset: the bytes of strings, the elements of packed values (and their string bytes), and the variable
      * part of generic values. Null values have none.
      */
-    long variableOutputBytes(byte[][] slabs, int[] tileSlabs, int[] tileOffsets, int from, int to)
+    long variableOutputBytes(byte[][] slabs, FlatSortSharedStrings sharedStrings, int[] tileSlabs, int[] tileOffsets, int from, int to)
     {
         long bytes = 0;
         for (Column column : variableColumns) {
             int fixedOffset = column.fixedOffset();
             switch (column.kind()) {
                 case STRING -> {
-                    // a null string has length 0
-                    for (int i = from; i < to; i++) {
-                        bytes += stringLength(slabs[tileSlabs[i]], tileOffsets[i] + fixedOffset);
+                    if (sharedStrings.hasReferences(column)) {
+                        bytes += sharedStrings.outputBytes(slabs, tileSlabs, tileOffsets, fixedOffset, from, to);
+                    }
+                    else {
+                        // a null string has length 0
+                        for (int i = from; i < to; i++) {
+                            bytes += stringLength(slabs[tileSlabs[i]], tileOffsets[i] + fixedOffset);
+                        }
                     }
                 }
                 case ARRAY, ARRAY_ROW, MAP -> {
@@ -871,15 +894,47 @@ final class FlatSortRowLayout
         return to;
     }
 
+    static int getStringSlot(byte[] slab, int slot)
+    {
+        return (int) INT_BE_HANDLE.get(slab, slot);
+    }
+
+    static void setStringSlot(byte[] slab, int slot, int value)
+    {
+        INT_BE_HANDLE.set(slab, slot, value);
+    }
+
     /**
-     * The length of the string in the string slot at {@code slot}; 0 for a null string, whose slot is zero.
+     * The value of the string slot of a string of at most {@link #SHORT_STRING_MAX_LENGTH} bytes, as
+     * {@link #writeString} writes it.
+     */
+    static int shortStringSlot(byte[] bytes, int start, int length)
+    {
+        int value = (SHORT_STRING_FLAG | length) << 24;
+        for (int i = 0; i < length; i++) {
+            value |= (bytes[start + i] & 0xFF) << (16 - 8 * i);
+        }
+        return value;
+    }
+
+    /**
+     * The length of the short string in a string slot of value {@code value}.
+     */
+    static int shortStringSlotLength(int value)
+    {
+        return (value >>> 24) & SHORT_STRING_LENGTH_MASK;
+    }
+
+    /**
+     * The length of the string in the string slot at {@code slot}, which is not a reference; 0 for a null string, whose
+     * slot is zero.
      */
     @UsedByGeneratedCode
     static int stringLength(byte[] slab, int slot)
     {
         int length = (int) INT_BE_HANDLE.get(slab, slot);
         if (length < 0) {
-            return slab[slot] & SHORT_STRING_LENGTH_MASK;
+            return shortStringSlotLength(length);
         }
         return length;
     }
