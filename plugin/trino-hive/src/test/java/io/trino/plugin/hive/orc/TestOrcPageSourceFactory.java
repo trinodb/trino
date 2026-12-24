@@ -20,6 +20,12 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
+import io.trino.orc.OrcWriter;
+import io.trino.orc.OrcWriterOptions;
+import io.trino.orc.OrcWriterStats;
+import io.trino.orc.OutputStreamOrcDataSink;
+import io.trino.orc.metadata.CompressionKind;
+import io.trino.orc.metadata.OrcType;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.AcidInfo;
 import io.trino.plugin.hive.HiveColumnHandle;
@@ -27,6 +33,9 @@ import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.HivePageSourceFactory;
 import io.trino.plugin.hive.Schema;
 import io.trino.plugin.hive.TransformConnectorPageSource;
+import io.trino.spi.Page;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
@@ -53,6 +62,8 @@ import java.util.function.LongPredicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.Resources.getResource;
+import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.orc.OrcWriteValidation.OrcWriteValidationMode.BOTH;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
 import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
 import static io.trino.plugin.hive.HiveStorageFormat.ORC;
@@ -137,6 +148,85 @@ public class TestOrcPageSourceFactory
             // Discarding the last page releases the reader without another poll
             assertThat(pageSource.isFinished()).isTrue();
         }
+    }
+
+    @Test
+    public void testCoveredBytesOfSharedDictionary()
+            throws IOException
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        TrinoFileSystem fileSystem = fileSystemFactory.create(ConnectorIdentity.ofUser("test"));
+        Location location = Location.of("memory:///dictionary.orc");
+        List<String> names = ImmutableList.of("name", "distinct_name");
+        List<Type> types = ImmutableList.of(VARCHAR, VARCHAR);
+        try (OrcWriter writer = new OrcWriter(
+                OutputStreamOrcDataSink.create(fileSystem.newOutputFile(location)),
+                names,
+                types,
+                OrcType.createRootOrcType(names, types),
+                CompressionKind.NONE,
+                new OrcWriterOptions(),
+                ImmutableMap.of(),
+                false,
+                BOTH,
+                new OrcWriterStats())) {
+            // a few distinct values, so the writer encodes the first column with a dictionary, and the second directly
+            BlockBuilder values = VARCHAR.createBlockBuilder(null, 1000);
+            BlockBuilder distinctValues = VARCHAR.createBlockBuilder(null, 1000);
+            for (int i = 0; i < 1000; i++) {
+                VARCHAR.writeString(values, "name " + (i % 7));
+                VARCHAR.writeString(distinctValues, "distinct name " + i);
+            }
+            writer.write(new Page(values.build(), distinctValues.build()));
+        }
+        long fileSize = fileSystem.newInputFile(location).length();
+
+        MemoryContext splitMemory = _ -> {};
+        // A plain table needs no Hive transform, which would hide the ORC source
+        ConnectorPageSource pageSource = new OrcPageSourceFactory(new OrcReaderConfig(), fileSystemFactory, new FileFormatDataSourceStats(), new HiveConfig())
+                .createPageSource(
+                        SESSION,
+                        location,
+                        0,
+                        fileSize,
+                        fileSize,
+                        12345,
+                        new Schema(ORC.getSerde(), false, ImmutableMap.of()),
+                        ImmutableList.of(
+                                createBaseColumn("name", 0, toHiveType(VARCHAR), VARCHAR, REGULAR, Optional.empty()),
+                                createBaseColumn("distinct_name", 1, toHiveType(VARCHAR), VARCHAR, REGULAR, Optional.empty())),
+                        TupleDomain.all(),
+                        Optional.empty(),
+                        OptionalInt.empty(),
+                        NO_ACID_TRANSACTION,
+                        splitMemory)
+                .orElseThrow();
+        SourcePage page;
+        try (pageSource) {
+            page = pageSource.getNextSourcePage();
+            assertThat(pageSource.coveredBytes(splitMemory, page)).isZero();
+            // The values come from the stripe dictionary that the reader holds in split memory
+            VariableWidthBlock dictionary = (VariableWidthBlock) page.getBlock(0).getUnderlyingValueBlock();
+            long dictionaryBytes = sizeOf(dictionary.getRawSlice().byteArray()) + sizeOf(dictionary.getRawOffsets());
+            assertThat(pageSource.coveredBytes(splitMemory, page)).isPositive().isEqualTo(dictionaryBytes);
+            // The reader keeps no copy of directly encoded values
+            assertThat(page.getBlock(1)).isInstanceOf(VariableWidthBlock.class);
+            assertThat(pageSource.coveredBytes(splitMemory, page)).isEqualTo(dictionaryBytes);
+            // Another split context does not hold the reader's memory
+            assertThat(pageSource.coveredBytes(_ -> {}, page)).isZero();
+
+            // Only the current page is covered
+            SourcePage previous = page;
+            page = pageSource.getNextSourcePage();
+            assertThat(pageSource.coveredBytes(splitMemory, previous)).isZero();
+            assertThat(pageSource.coveredBytes(splitMemory, page)).isZero();
+            page.getPage();
+            assertThat(pageSource.coveredBytes(splitMemory, page)).isEqualTo(dictionaryBytes);
+            // A selected row still references the dictionary
+            page.selectPositions(new int[] {1}, 0, 1);
+            assertThat(pageSource.coveredBytes(splitMemory, page)).isEqualTo(dictionaryBytes);
+        }
+        assertThat(pageSource.coveredBytes(splitMemory, page)).isZero();
     }
 
     @Test

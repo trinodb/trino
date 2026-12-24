@@ -82,6 +82,12 @@ public final class MemoryUsageReportingPageSource
     }
 
     @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        return page instanceof MemoryUsageReportingSourcePage reporting ? pageSource.coveredBytes(memoryContext, reporting.sourcePage) : 0;
+    }
+
+    @Override
     public CompletableFuture<?> isBlocked()
     {
         return pageSource.isBlocked();

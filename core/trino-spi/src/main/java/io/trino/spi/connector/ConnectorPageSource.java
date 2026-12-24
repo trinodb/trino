@@ -74,6 +74,34 @@ public interface ConnectorPageSource
         return 0;
     }
 
+    /// Returns how many bytes of the page's storage this page source has already
+    /// reserved in the memory context, so the caller does not reserve them again.
+    ///
+    /// The memory context is the exact instance passed to `createPageSource` of
+    /// [ConnectorPageSourceProvider], and the page is the one the last call to
+    /// [#getNextSourcePage()] returned. Return zero for any other memory context
+    /// or page.
+    ///
+    /// Count only storage that the retained size of the page's loaded blocks
+    /// includes, and that the page returned by [SourcePage#getPage()] still
+    /// references. Count each allocation once. This method must not load data or
+    /// change the reported memory usage.
+    ///
+    /// The result can change each time the caller loads a block, gets the whole
+    /// page or selects positions, even when [SourcePage#trySelectPositions(int[], int, int)]
+    /// returns `false`, so the caller asks again after each of these.
+    ///
+    /// The counted storage must stay reserved until the next call to
+    /// [#getNextSourcePage()] or [#close()]. A caller that keeps the data longer
+    /// reserves it independently before that call.
+    ///
+    /// A page source that wraps another one and overrides this method must answer
+    /// for the pages it returns itself.
+    default long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        return 0;
+    }
+
     /**
      * Immediately finishes this page source.  Trino will always call this method.
      */

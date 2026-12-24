@@ -14,6 +14,7 @@
 package io.trino.connector;
 
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metrics;
 
@@ -69,6 +70,12 @@ public class MockConnectorPageSource
     public long getMemoryUsage()
     {
         return delegate.getMemoryUsage();
+    }
+
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        return delegate.coveredBytes(memoryContext, page);
     }
 
     @Override
