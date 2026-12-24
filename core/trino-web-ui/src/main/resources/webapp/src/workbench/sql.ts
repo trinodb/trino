@@ -107,6 +107,24 @@ export function toCsv(columns: string[], rows: unknown[][]): string {
 
 export const rowsText = (count: number) => `${count.toLocaleString()} ${count === 1 ? 'row' : 'rows'}`
 
+const COLLATOR = new Intl.Collator(undefined, { numeric: true })
+// Trino sends decimals, and integers too large for a JavaScript number, as text
+const NUMERIC_TEXT = /^-?\d+(\.\d+)?$/
+
+/** Orders two result values for sorting. Nulls sort last. */
+export function compareCells(left: unknown, right: unknown): number {
+    if (left === right) return 0
+    if (left === null || left === undefined) return 1
+    if (right === null || right === undefined) return -1
+    if (typeof left === 'number' && typeof right === 'number') return left - right
+    if (typeof left === 'string' && typeof right === 'string' && NUMERIC_TEXT.test(left) && NUMERIC_TEXT.test(right)) {
+        const difference = Number(left) - Number(right)
+        // values that differ only beyond the precision of a number are ordered as text
+        if (difference !== 0) return difference
+    }
+    return COLLATOR.compare(cellText(left), cellText(right))
+}
+
 export function cellText(value: unknown): string {
     if (value === null || value === undefined) return 'NULL'
     return typeof value === 'object' ? JSON.stringify(value) : String(value)
