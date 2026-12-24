@@ -19,6 +19,7 @@ import com.google.common.collect.ListMultimap;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.spi.Mergeable;
+import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
@@ -53,6 +54,7 @@ public class PlanNodeStats
     private final DataSize planNodeSpilledDataSize;
 
     protected final Map<String, BasicOperatorStats> operatorStats;
+    private final Metrics outputOperatorMetrics;
 
     PlanNodeStats(
             PlanNodeId planNodeId,
@@ -66,7 +68,8 @@ public class PlanNodeStats
             long planNodeOutputPositions,
             DataSize planNodeOutputDataSize,
             DataSize planNodeSpilledDataSize,
-            Map<String, BasicOperatorStats> operatorStats)
+            Map<String, BasicOperatorStats> operatorStats,
+            Metrics outputOperatorMetrics)
     {
         this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
 
@@ -81,6 +84,7 @@ public class PlanNodeStats
         this.planNodeOutputDataSize = planNodeOutputDataSize;
         this.planNodeSpilledDataSize = requireNonNull(planNodeSpilledDataSize, "planNodeSpilledDataSize is null");
         this.operatorStats = ImmutableMap.copyOf(requireNonNull(operatorStats, "operatorStats is null"));
+        this.outputOperatorMetrics = requireNonNull(outputOperatorMetrics, "outputOperatorMetrics is null");
     }
 
     private static double computedStdDev(double sumSquared, double sum, long n)
@@ -175,6 +179,11 @@ public class PlanNodeStats
         return operatorStats;
     }
 
+    public Metrics getOutputOperatorMetrics()
+    {
+        return outputOperatorMetrics;
+    }
+
     @Override
     public PlanNodeStats mergeWith(PlanNodeStats other)
     {
@@ -199,7 +208,8 @@ public class PlanNodeStats
                 planNodeOutputPositions,
                 planNodeOutputDataSize,
                 succinctBytes(this.planNodeSpilledDataSize.toBytes() + other.planNodeSpilledDataSize.toBytes()),
-                operatorStats);
+                operatorStats,
+                outputOperatorMetrics.mergeWith(other.outputOperatorMetrics));
     }
 
     @Override
@@ -219,6 +229,7 @@ public class PlanNodeStats
         for (Entry<String, BasicOperatorStats> entry : this.operatorStats.entrySet()) {
             groupedOperatorStats.put(entry.getKey(), entry.getValue());
         }
+        Metrics.Accumulator outputOperatorMetricsAccumulator = Metrics.accumulator().add(outputOperatorMetrics);
 
         for (PlanNodeStats other : others) {
             checkArgument(planNodeId.equals(other.getPlanNodeId()), "planNodeIds do not match. %s != %s", planNodeId, other.getPlanNodeId());
@@ -235,6 +246,7 @@ public class PlanNodeStats
             for (Entry<String, BasicOperatorStats> entry : other.operatorStats.entrySet()) {
                 groupedOperatorStats.put(entry.getKey(), entry.getValue());
             }
+            outputOperatorMetricsAccumulator.add(other.outputOperatorMetrics);
         }
 
         ImmutableMap.Builder<String, BasicOperatorStats> mergedOperatorStatsBuilder = ImmutableMap.builder();
@@ -254,6 +266,7 @@ public class PlanNodeStats
                 planNodeOutputPositions,
                 succinctBytes(planNodeOutputDataSizeBytes),
                 succinctBytes(planNodeSpilledDataSizeBytes),
-                mergedOperatorStatsBuilder.buildOrThrow());
+                mergedOperatorStatsBuilder.buildOrThrow(),
+                outputOperatorMetricsAccumulator.get());
     }
 }

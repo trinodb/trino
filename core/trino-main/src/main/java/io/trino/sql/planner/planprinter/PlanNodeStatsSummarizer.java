@@ -23,6 +23,7 @@ import io.trino.operator.OperatorStats;
 import io.trino.operator.PipelineStats;
 import io.trino.operator.TaskStats;
 import io.trino.operator.WindowInfo;
+import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.ArrayList;
@@ -91,6 +92,7 @@ public final class PlanNodeStatsSummarizer
 
         Map<PlanNodeId, Map<String, BasicOperatorStats>> basicOperatorStats = new HashMap<>();
         Map<PlanNodeId, WindowOperatorStats> windowNodeStats = new HashMap<>();
+        Map<PlanNodeId, Metrics> planNodeOutputOperatorMetrics = new HashMap<>();
 
         for (PipelineStats pipelineStats : taskStats.pipelines()) {
             // Due to eventual consistently collected stats, these could be empty
@@ -100,7 +102,15 @@ public final class PlanNodeStatsSummarizer
 
             Set<PlanNodeId> processedNodes = new HashSet<>();
             PlanNodeId inputPlanNode = pipelineStats.getOperatorSummaries().iterator().next().getPlanNodeId();
-            PlanNodeId outputPlanNode = getLast(pipelineStats.getOperatorSummaries()).getPlanNodeId();
+            OperatorStats lastOperator = getLast(pipelineStats.getOperatorSummaries());
+            PlanNodeId outputPlanNode = lastOperator.getPlanNodeId();
+
+            // The last operator of an output pipeline is the stage output operator, and it carries the fragment root's
+            // plan node id. Its metrics, including those it reports once for its pipeline, are kept apart from those of
+            // the operators implementing that plan node.
+            if (pipelineStats.isOutputPipeline()) {
+                planNodeOutputOperatorMetrics.merge(outputPlanNode, lastOperator.getMetrics().mergeWith(lastOperator.getPipelineMetrics()), Metrics::mergeWith);
+            }
 
             // Gather input statistics
             for (OperatorStats operatorStats : pipelineStats.getOperatorSummaries()) {
@@ -130,6 +140,7 @@ public final class PlanNodeStatsSummarizer
                     continue;
                 }
 
+                boolean isOutputOperator = pipelineStats.isOutputPipeline() && operatorStats.getOperatorId() == lastOperator.getOperatorId();
                 basicOperatorStats.merge(
                         planNodeId,
                         ImmutableMap.of(
@@ -137,7 +148,8 @@ public final class PlanNodeStatsSummarizer
                                         operatorStats.getTotalDrivers(),
                                         operatorStats.getInputPositions(),
                                         operatorStats.getSumSquaredInputPositions(),
-                                        operatorStats.getMetrics(),
+                                        // The output operator keeps its entry for drivers and input positions, while its metrics print as output metrics
+                                        isOutputOperator ? Metrics.EMPTY : operatorStats.getMetrics(),
                                         operatorStats.getConnectorMetrics())),
                         (map1, map2) -> mergeMaps(map1, map2, BasicOperatorStats::merge));
 
@@ -201,6 +213,7 @@ public final class PlanNodeStatsSummarizer
                         succinctBytes(planNodeOutputBytes.getOrDefault(planNodeId, 0L)),
                         succinctBytes(planNodeSpilledDataSize.get(planNodeId)),
                         basicOperatorStats.get(planNodeId),
+                        planNodeOutputOperatorMetrics.getOrDefault(planNodeId, Metrics.EMPTY),
                         windowNodeStats.get(planNodeId));
             }
             else {
@@ -216,7 +229,8 @@ public final class PlanNodeStatsSummarizer
                         outputPositions,
                         succinctBytes(planNodeOutputBytes.getOrDefault(planNodeId, 0L)),
                         succinctBytes(planNodeSpilledDataSize.get(planNodeId)),
-                        basicOperatorStats.get(planNodeId));
+                        basicOperatorStats.get(planNodeId),
+                        planNodeOutputOperatorMetrics.getOrDefault(planNodeId, Metrics.EMPTY));
             }
 
             stats.add(nodeStats);
