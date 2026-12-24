@@ -104,6 +104,9 @@ interface WorkbenchState {
     // catalog, schema, table paths
     favorites: string[][]
     recents: string[][]
+    // the Web UI user this state belongs to, or null before anyone opened the workbench
+    owner: string | null
+    claim: (owner: string) => void
     duplicateTab: (id: string) => void
     closeOtherTabs: (id: string) => void
     removeHistory: (id: string) => void
@@ -137,6 +140,32 @@ export const useWorkbenchStore = create<WorkbenchState>()(
             preferences: DEFAULT_PREFERENCES,
             favorites: [],
             recents: [],
+            owner: null,
+
+            // Everything here is kept in the browser, which several users can share. Queries, results and
+            // metadata of one user must not be shown to the next one.
+            claim(owner) {
+                const previous = get().owner
+                if (previous === owner) return
+                if (previous === null) {
+                    set({ owner })
+                    return
+                }
+                cancelAllRuns()
+                useRunStore.setState({ runs: {} })
+                metadataCache.invalidate()
+                const tab = newTab(1)
+                set({
+                    tabs: [tab],
+                    activeTabId: tab.id,
+                    tabCounter: 1,
+                    saved: [],
+                    history: [],
+                    favorites: [],
+                    recents: [],
+                    owner,
+                })
+            },
 
             duplicateTab(id) {
                 const tab = get().tabs.find((item) => item.id === id)
@@ -272,6 +301,7 @@ export const useWorkbenchStore = create<WorkbenchState>()(
                 preferences: state.preferences,
                 favorites: state.favorites,
                 recents: state.recents,
+                owner: state.owner,
             }),
             merge: (persisted, current) => {
                 const state = { ...current, ...(persisted as Partial<WorkbenchState>) }

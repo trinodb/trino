@@ -16,7 +16,7 @@ import { isDestructive, qualifiedName, splitStatements, statementAt, toCsv } fro
 import { MetadataCache } from './metadataCache'
 import { flattenTree, keyOf } from './explorerTree'
 import { estimateOf, parsePlan } from './plan'
-import { isDirty, useWorkbenchStore } from './store'
+import { isDirty, useRunStore, useWorkbenchStore } from './store'
 import { crc32, toXlsx } from './xlsx'
 import {
     applySessionHeaders,
@@ -487,5 +487,35 @@ describe('store', () => {
         store().addHistory({ sql: 'SELECT 1', startedAt: 0, elapsedMillis: 1, status: 'finished', rows: 1 })
         store().removeHistory(store().history[0].id)
         expect(store().history).toHaveLength(0)
+    })
+
+    test('gives another user a clean state', () => {
+        const store = () => useWorkbenchStore.getState()
+        store().claim('alice')
+        const tab = store().openTab({ sql: 'SELECT secret' })
+        store().saveQuery(tab.id, 'Mine')
+        store().addHistory({ sql: 'SELECT secret', startedAt: 0, elapsedMillis: 1, status: 'finished', rows: 1 })
+        store().addRecent(['c', 's', 't'])
+        useRunStore.getState().setRun(tab.id, {
+            status: 'finished',
+            sql: 'SELECT secret',
+            origin: { lineNumber: 1, column: 1 },
+            rows: [['secret']],
+            rowCount: 1,
+            bytes: 1,
+            warnings: [],
+            startedAt: 0,
+        })
+
+        // the same user keeps everything
+        const saved = store().saved.length
+        store().claim('alice')
+        expect(store().saved).toHaveLength(saved)
+
+        store().claim('bob')
+        expect(store().owner).toBe('bob')
+        expect(store().tabs.map((item) => item.sql)).toEqual([''])
+        expect([store().saved, store().history, store().recents, store().favorites]).toEqual([[], [], [], []])
+        expect(useRunStore.getState().runs).toEqual({})
     })
 })
