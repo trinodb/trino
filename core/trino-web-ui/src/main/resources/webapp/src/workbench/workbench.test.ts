@@ -12,7 +12,7 @@
  * limitations under the License.
  */
 import { describe, expect, test } from 'bun:test'
-import { isDestructive, qualifiedName, splitStatements, statementAt, toCsv } from './sql'
+import { compareCells, isDestructive, qualifiedName, splitStatements, statementAt, toCsv } from './sql'
 import { MetadataCache } from './metadataCache'
 import { flattenTree, keyOf } from './explorerTree'
 import { estimateOf, parsePlan } from './plan'
@@ -53,6 +53,18 @@ describe('sql', () => {
         expect(isDestructive('SELECT * FROM dropped')).toBe(false)
         expect(isDestructive('SHOW CATALOGS')).toBe(false)
         expect(isDestructive('CREATE TABLE t (a int)')).toBe(false)
+    })
+
+    test('orders result values', () => {
+        const sorted = (values: unknown[]) => values.slice().sort(compareCells)
+        // decimals and large integers arrive as text
+        expect(sorted(['1.5', '1.25', '-5', '-10', '100'])).toEqual(['-10', '-5', '1.25', '1.5', '100'])
+        expect(sorted(['12345678901234567891', '12345678901234567890'])).toEqual([
+            '12345678901234567890',
+            '12345678901234567891',
+        ])
+        expect(sorted([3, null, 1, undefined, 2]).slice(0, 3)).toEqual([1, 2, 3])
+        expect(sorted(['b', 'a10', 'a9'])).toEqual(['a9', 'a10', 'b'])
     })
 
     test('quotes identifiers and escapes CSV', () => {

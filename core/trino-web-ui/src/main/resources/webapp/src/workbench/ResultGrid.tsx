@@ -11,12 +11,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-import { useDeferredValue, useMemo, useState } from 'react'
+import { memo, useDeferredValue, useMemo, useState } from 'react'
 import { Box, Button, InputBase, Stack, TablePagination, Typography } from '@mui/material'
 import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward'
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward'
 import { useSnackbar } from '../components/SnackbarContext'
-import { cellText, rowsText, toCsv } from './sql'
+import { cellText, compareCells, rowsText, toCsv } from './sql'
 import { Column } from './statementClient'
 import { useViewport } from './virtual'
 import { toXlsx } from './xlsx'
@@ -39,15 +39,6 @@ interface Sort {
     descending: boolean
 }
 
-function compare(left: unknown, right: unknown): number {
-    if (left === right) return 0
-    // nulls sort last regardless of direction
-    if (left === null || left === undefined) return 1
-    if (right === null || right === undefined) return -1
-    if (typeof left === 'number' && typeof right === 'number') return left - right
-    return cellText(left).localeCompare(cellText(right), undefined, { numeric: true })
-}
-
 function download(name: string, type: string, content: string | ArrayBuffer) {
     const url = URL.createObjectURL(new Blob([content], { type }))
     const link = document.createElement('a')
@@ -57,7 +48,8 @@ function download(name: string, type: string, content: string | ArrayBuffer) {
     URL.revokeObjectURL(url)
 }
 
-export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProps) => {
+// Memoized, as the panel around it renders on every change of the workbench state
+export const ResultGrid = memo(({ columns, rows, rowCount, pageSize }: ResultGridProps) => {
     const { showSnackbar } = useSnackbar()
     const viewport = useViewport<HTMLDivElement>()
     // widths the user dragged columns to, by column index
@@ -89,7 +81,8 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
                 const left = rows[a][sort.column]
                 const right = rows[b][sort.column]
                 const nullOrder = (left ?? null) === null || (right ?? null) === null
-                return nullOrder ? compare(left, right) : direction * compare(left, right)
+                // nulls sort last regardless of direction
+                return nullOrder ? compareCells(left, right) : direction * compareCells(left, right)
             })
         }
         return indexes
@@ -347,4 +340,5 @@ export const ResultGrid = ({ columns, rows, rowCount, pageSize }: ResultGridProp
             />
         </Box>
     )
-}
+})
+ResultGrid.displayName = 'ResultGrid'
