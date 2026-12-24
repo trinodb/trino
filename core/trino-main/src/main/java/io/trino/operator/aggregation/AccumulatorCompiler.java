@@ -14,6 +14,7 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.bytecode.BytecodeBlock;
 import io.airlift.bytecode.ClassDefinition;
 import io.airlift.bytecode.FieldDefinition;
@@ -25,10 +26,15 @@ import io.airlift.bytecode.control.ForLoop;
 import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.expression.BytecodeExpression;
 import io.airlift.bytecode.expression.BytecodeExpressions;
+import io.airlift.slice.Slice;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.UpdateMemory;
 import io.trino.operator.aggregation.state.CompactableGroupedState;
+import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
+import io.trino.operator.aggregation.state.NullableLongState;
+import io.trino.operator.aggregation.state.TriStateBooleanState;
+import io.trino.operator.window.CombinableWindowAccumulator;
 import io.trino.operator.window.InternalWindowIndex;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -37,16 +43,21 @@ import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RowValueBuilder;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.AccumulatorStateSerializer;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.AggregationImplementation.AccumulatorStateDescriptor;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.GroupedAccumulatorState;
+import io.trino.spi.function.InOut;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
+import io.trino.spi.type.TrinoNumber;
+import io.trino.spi.type.Type;
 import io.trino.sql.gen.Binding;
 import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.CompilerOperations;
@@ -59,6 +70,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -77,6 +89,7 @@ import static io.airlift.bytecode.expression.BytecodeExpressions.constantString;
 import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
 import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
 import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
+import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.aggregation.AggregationLoopBuilder.buildLoop;
 import static io.trino.operator.aggregation.AggregationMaskCompiler.generateAggregationMaskBuilder;
 import static io.trino.sql.gen.BytecodeUtils.invoke;
@@ -90,6 +103,24 @@ import static java.util.Objects.requireNonNull;
 
 public final class AccumulatorCompiler
 {
+    // States of the window accumulators that can be combined. A segment tree keeps many accumulators and combines
+    // each of them into others many times, so the size of a state must not grow with the number of rows, and every
+    // combine function that uses it must accept an empty other state, leave the other state unchanged, and keep no
+    // reference to its mutable objects. A sum that can fail on overflow is not listed, because the sum of a part of
+    // the frame could overflow when the sum of the frame in row order does not.
+    private static final Set<Class<? extends AccumulatorState>> COMBINABLE_WINDOW_STATES = ImmutableSet.of(
+            LongDecimalWithOverflowAndLongState.class,
+            NullableLongState.class,
+            TriStateBooleanState.class);
+
+    // InOut is part of the SPI, so only the functions that are known to meet the requirements above are listed
+    private static final Set<CatalogSchemaFunctionName> COMBINABLE_IN_OUT_FUNCTIONS = ImmutableSet.of(
+            builtinFunctionName("any_value"),
+            builtinFunctionName("max"),
+            builtinFunctionName("max_by"),
+            builtinFunctionName("min"),
+            builtinFunctionName("min_by"));
+
     private AccumulatorCompiler() {}
 
     public static AccumulatorFactory generateAccumulatorFactory(
@@ -255,11 +286,13 @@ public final class AccumulatorCompiler
         List<Boolean> argumentNullable = functionNullability.getArgumentNullable()
                 .subList(0, functionNullability.getArgumentNullable().size() - implementation.getLambdaInterfaces().size());
 
+        boolean combinable = isCombinable(boundSignature, implementation);
+
         ClassDefinition definition = new ClassDefinition(
                 a(PUBLIC, FINAL),
                 makeClassName(boundSignature.getName().functionName() + WindowAccumulator.class.getSimpleName()),
                 type(Object.class),
-                type(WindowAccumulator.class));
+                type(combinable ? CombinableWindowAccumulator.class : WindowAccumulator.class));
 
         CallSiteBinder callSiteBinder = new CallSiteBinder();
 
@@ -301,11 +334,42 @@ public final class AccumulatorCompiler
                 implementation.getInputFunction(),
                 callSiteBinder);
 
+        if (combinable) {
+            generateWindowCombine(
+                    definition,
+                    stateFields,
+                    lambdaProviderFields,
+                    implementation.getCombineFunction().orElseThrow(),
+                    callSiteBinder);
+        }
+
         generateEvaluateFinal(definition, "output", stateFields, implementation.getOutputFunction(), callSiteBinder);
         generateGetEstimatedSize(definition, stateFields);
 
         Class<? extends WindowAccumulator> windowAccumulatorClass = defineHiddenClass(definition, WindowAccumulator.class, callSiteBinder.getClassData());
         return createWindowAccumulatorFactory(windowAccumulatorClass);
+    }
+
+    private static boolean isCombinable(BoundSignature boundSignature, AggregationImplementation implementation)
+    {
+        // TODO: let each aggregation function declare this, instead of inferring it from states that several functions share
+        List<AccumulatorStateDescriptor<?>> stateDescriptors = implementation.getAccumulatorStateDescriptors();
+        if (implementation.getCombineFunction().isEmpty() || stateDescriptors.isEmpty()) {
+            return false;
+        }
+        return stateDescriptors.stream().allMatch(descriptor -> {
+            if (descriptor.getStateInterface() == InOut.class) {
+                return COMBINABLE_IN_OUT_FUNCTIONS.contains(boundSignature.getName()) && !isDeserializedValue(descriptor.getSerializer().getSerializedType());
+            }
+            return COMBINABLE_WINDOW_STATES.contains(descriptor.getStateInterface());
+        });
+    }
+
+    // Values such as digests and geometries are deserialized into objects that can be large, and a segment tree would
+    // keep many of them. Other values are small, or refer to the memory of the input, as Slice and TrinoNumber do.
+    private static boolean isDeserializedValue(Type type)
+    {
+        return type.getValueBlockType() == VariableWidthBlock.class && type.getJavaType() != Slice.class && type.getJavaType() != TrinoNumber.class;
     }
 
     /**
@@ -521,6 +585,37 @@ public final class AccumulatorCompiler
                         .body(new IfStatement()
                                 .condition(anyParametersAreNull(argumentNullable, index, position))
                                 .ifFalse(invokeInputFunction)))
+                .ret();
+    }
+
+    private static void generateWindowCombine(
+            ClassDefinition definition,
+            List<FieldDefinition> stateFields,
+            List<FieldDefinition> lambdaProviderFields,
+            MethodHandle combineFunction,
+            CallSiteBinder callSiteBinder)
+    {
+        Parameter otherArgument = arg("other", CombinableWindowAccumulator.class);
+        MethodDefinition method = definition.declareMethod(a(PUBLIC), "combine", type(void.class), otherArgument);
+        BytecodeBlock body = method.getBody();
+        Variable thisVariable = method.getThis();
+
+        Variable other = method.getScope().declareVariable(definition.getType(), "typedOther");
+        body.append(other.set(otherArgument.cast(definition.getType())));
+
+        body.comment("combine(state_0, state_1, ... other.state_0, other.state_1, ... lambda_0, lambda_1, ...)");
+        List<BytecodeExpression> combineArguments = new ArrayList<>();
+        for (FieldDefinition stateField : stateFields) {
+            combineArguments.add(thisVariable.getField(stateField));
+        }
+        for (FieldDefinition stateField : stateFields) {
+            combineArguments.add(other.getField(stateField));
+        }
+        for (FieldDefinition lambdaProviderField : lambdaProviderFields) {
+            combineArguments.add(thisVariable.getField(lambdaProviderField)
+                    .invoke("get", Object.class));
+        }
+        body.append(invoke(callSiteBinder.bind(combineFunction), "combine", combineArguments))
                 .ret();
     }
 

@@ -72,6 +72,10 @@ public final class MinAggregationFunction
             @AggregationState("T") InOut otherState)
             throws Throwable
     {
+        if (otherState.isNull()) {
+            // window aggregation combines states of rows that are all null
+            return;
+        }
         if (state.isNull() || ((long) compare.invokeExact(otherState, state)) < 0) {
             state.set(otherState);
         }
