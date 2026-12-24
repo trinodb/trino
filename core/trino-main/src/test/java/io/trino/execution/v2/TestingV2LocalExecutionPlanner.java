@@ -24,7 +24,9 @@ import io.trino.execution.TestingPageSourceProvider;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.operator.PagesIndex;
 import io.trino.server.protocol.spooling.QueryDataEncoders;
 import io.trino.server.protocol.spooling.SpoolingEnabledConfig;
 import io.trino.spi.NodeVersion;
@@ -33,6 +35,7 @@ import io.trino.split.PageSourceManager;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
+import io.trino.sql.planner.CompilerConfig;
 import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.type.BlockTypeOperators;
 
@@ -63,6 +66,11 @@ public final class TestingV2LocalExecutionPlanner
         return createTestingV2Planner(provider, orderingCompiler, new TaskManagerConfig(), Optional.empty());
     }
 
+    static V2LocalExecutionPlanner createTestingV2Planner(TaskManagerConfig taskManagerConfig)
+    {
+        return createTestingV2Planner(new TestingPageSourceProvider(), new OrderingCompiler(PLANNER_CONTEXT.getTypeOperators()), taskManagerConfig, Optional.empty());
+    }
+
     private static V2LocalExecutionPlanner createTestingV2Planner(
             ConnectorPageSourceProviderFactory provider,
             OrderingCompiler orderingCompiler,
@@ -89,12 +97,15 @@ public final class TestingV2LocalExecutionPlanner
                 new BlockTypeOperators(PLANNER_CONTEXT.getTypeOperators()),
                 taskManagerConfig,
                 new FlatHashStrategyCompiler(PLANNER_CONTEXT.getTypeOperators(), hashCompiler),
+                new CompilerConfig(),
                 columnarFilterCompiler,
                 pageFunctionCompiler,
                 exchangeClients,
                 new ExchangeManagerRegistry(noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
                 orderingCompiler,
+                new FlatSortCodecCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 hashCompiler,
+                new PagesIndex.TestingFactory(false),
                 spillStorage,
                 new QueryDataEncoders(new SpoolingEnabledConfig(), Set.of()),
                 Optional.empty(),
