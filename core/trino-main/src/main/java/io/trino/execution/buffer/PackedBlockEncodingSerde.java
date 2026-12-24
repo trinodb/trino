@@ -28,31 +28,79 @@ import java.util.function.Function;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 /// The block encoding serde of one exchange page serializer, which writes the packed block encodings in place of the
 /// default ones for the block classes that have one.
 ///
 /// It runs the write loop itself, so every encoding, including the default container encodings that write their
-/// children through the serde, receives this serde and through it the state of the serializer. Reading goes to the
-/// serde it wraps, which resolves the names of both the packed and the default encodings.
+/// children through the serde, receives this serde and through it the scratch buffers and compression state of the
+/// serializer. Compression backs off per compression slot: each top-level channel has its own slots, one for the
+/// column and one for each of its first nested blocks in write order, so a column that switches between flat,
+/// dictionary and run-length blocks never moves the slots of another column. Reading goes to the serde it wraps,
+/// which resolves the names of both the packed and the default encodings.
 public final class PackedBlockEncodingSerde
         implements BlockEncodingSerde
 {
     private static final int INSTANCE_SIZE = instanceSize(PackedBlockEncodingSerde.class);
+    private static final int SLOTS_PER_CHANNEL = 8;
     // a hash map entry, the named encoding and its name
     private static final int ENCODING_ENTRY_RETAINED_SIZE = 32 + instanceSize(NamedBlockEncoding.class) + instanceSize(Slice.class) + 32;
 
     private final BlockEncodingSerde blockEncodingSerde;
     private final Function<Class<? extends Block>, BlockEncoding> blockToEncoding;
     private final Map<Class<? extends Block>, NamedBlockEncoding> encodingsByBlockClass = new HashMap<>();
+    private final PackedValueWriter valueWriter;
+
+    private int channel;
+    private int nestedBlocks;
+    private int depth;
+    private long packedBlocks;
 
     /// Creates a serde that reads and handles types through `blockEncodingSerde`, and writes each block with the
-    /// encoding `blockToEncoding` returns for its class.
-    public PackedBlockEncodingSerde(BlockEncodingSerde blockEncodingSerde, Function<Class<? extends Block>, BlockEncoding> blockToEncoding)
+    /// encoding `blockToEncoding` returns for its class. With `compress`, native width values are LZ4 compressed when
+    /// a sample shows them to be compressible.
+    public PackedBlockEncodingSerde(BlockEncodingSerde blockEncodingSerde, Function<Class<? extends Block>, BlockEncoding> blockToEncoding, boolean compress)
     {
         this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
         this.blockToEncoding = requireNonNull(blockToEncoding, "blockToEncoding is null");
+        this.valueWriter = new PackedValueWriter(compress);
+    }
+
+    /// Starts the top-level block of `channel`, so its compression state is kept apart from other channels.
+    void beginChannel(int channel)
+    {
+        this.channel = channel;
+        nestedBlocks = 0;
+    }
+
+    /// Returns the number of blocks written with a packed encoding since the last reset.
+    long packedBlockCount()
+    {
+        return packedBlocks;
+    }
+
+    void resetPackedBlockCount()
+    {
+        packedBlocks = 0;
+    }
+
+    /// Returns the bytes the packed encodings saved since the last reset, by packing and compressing values, which with
+    /// the bytes written give the size of the values at native width, uncompressed.
+    long savedBytes()
+    {
+        return valueWriter.savedBytes();
+    }
+
+    void resetSavedBytes()
+    {
+        valueWriter.resetSavedBytes();
+    }
+
+    PackedValueWriter valueWriter()
+    {
+        return valueWriter;
     }
 
     @Override
@@ -83,8 +131,28 @@ public final class PackedBlockEncodingSerde
             Slice encodedName = namedBlockEncoding.encodedName();
             output.writeInt(encodedName.length());
             output.writeBytes(encodedName);
+            if (blockEncoding instanceof PackedBlockEncoding) {
+                packedBlocks++;
+            }
 
-            blockEncoding.writeBlock(this, output, block);
+            int parentSlot = valueWriter.compressionSlot();
+            int slot = channel * SLOTS_PER_CHANNEL;
+            if (depth > 0) {
+                nestedBlocks++;
+                slot += min(nestedBlocks, SLOTS_PER_CHANNEL - 1);
+            }
+            valueWriter.setCompressionSlot(slot);
+            depth++;
+            try {
+                blockEncoding.writeBlock(this, output, block);
+            }
+            finally {
+                depth--;
+                valueWriter.setCompressionSlot(parentSlot);
+                if (depth == 0) {
+                    valueWriter.releaseOversizedScratch();
+                }
+            }
             return;
         }
     }
@@ -109,7 +177,7 @@ public final class PackedBlockEncodingSerde
 
     long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + (long) encodingsByBlockClass.size() * ENCODING_ENTRY_RETAINED_SIZE;
+        return INSTANCE_SIZE + valueWriter.getRetainedSizeInBytes() + (long) encodingsByBlockClass.size() * ENCODING_ENTRY_RETAINED_SIZE;
     }
 
     private record NamedBlockEncoding(BlockEncoding blockEncoding, Slice encodedName) {}

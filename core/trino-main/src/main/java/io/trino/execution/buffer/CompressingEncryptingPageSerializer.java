@@ -90,8 +90,13 @@ public class CompressingEncryptingPageSerializer
     public Slice serialize(Page page)
     {
         output.startPage(page.getPositionCount(), estimateSerializedSizeInBytes(page));
+        packedBlockEncodingSerde.ifPresent(PackedBlockEncodingSerde::resetSavedBytes);
         writeRawPage(page, output, blockEncodingSerde);
-        SerializedPage serializedPage = output.closePage();
+        long savedBytes = 0;
+        if (packedBlockEncodingSerde.isPresent()) {
+            savedBytes = packedBlockEncodingSerde.get().savedBytes();
+        }
+        SerializedPage serializedPage = output.closePage(savedBytes);
         inputBytes += serializedPage.uncompressedSize();
         outputBytes += serializedPage.compressedSize();
         return serializedPage.slice();
@@ -109,12 +114,19 @@ public class CompressingEncryptingPageSerializer
         Metrics finalMetrics = getMetrics();
         inputBytes = 0;
         outputBytes = 0;
+        packedBlockEncodingSerde.ifPresent(PackedBlockEncodingSerde::resetPackedBlockCount);
         return finalMetrics;
     }
 
     @Override
     public Metrics getMetrics()
     {
+        if (packedBlockEncodingSerde.isPresent()) {
+            return new Metrics(ImmutableMap.of(
+                    "exchangeSerializerInputBytes", new LongCount(inputBytes),
+                    "exchangeSerializerOutputBytes", new LongCount(outputBytes),
+                    "exchangeSerializerPackedBlocks", new LongCount(packedBlockEncodingSerde.get().packedBlockCount())));
+        }
         return new Metrics(ImmutableMap.of(
                 "exchangeSerializerInputBytes", new LongCount(inputBytes),
                 "exchangeSerializerOutputBytes", new LongCount(outputBytes)));
@@ -360,7 +372,10 @@ public class CompressingEncryptingPageSerializer
             uncompressedSize += length * Double.BYTES;
         }
 
-        public SerializedPage closePage()
+        /// Finishes the page, which reports its uncompressed size with the `savedBytes` that packed block encodings did
+        /// not write, so consumers that size work by it, such as fault tolerant execution, see the size of the values at
+        /// native width as with the default encodings. The reader only needs it to be at least the bytes written.
+        public SerializedPage closePage(long savedBytes)
         {
             compress();
             encrypt();
@@ -368,8 +383,9 @@ public class CompressingEncryptingPageSerializer
             WriteBuffer pageBuffer = buffers[buffers.length - 1];
             int serializedPageSize = pageBuffer.getPosition();
             int compressedSize = serializedPageSize - SERIALIZED_PAGE_HEADER_SIZE;
+            int reportedUncompressedSize = toIntExact(min(uncompressedSize + savedBytes, Integer.MAX_VALUE));
             Slice slice = pageBuffer.getSlice();
-            slice.setInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET, uncompressedSize);
+            slice.setInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET, reportedUncompressedSize);
             slice.setInt(SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET, compressedSize);
 
             // keep the buffer for the next page and copy the page out, so the page holds no unused buffer space;
@@ -385,7 +401,7 @@ public class CompressingEncryptingPageSerializer
             if (!keepBuffer) {
                 buffers[buffers.length - 1] = new WriteBuffer();
             }
-            return new SerializedPage(uncompressedSize, compressedSize, page);
+            return new SerializedPage(reportedUncompressedSize, compressedSize, page);
         }
 
         private void ensureCapacityFor(int bytes)

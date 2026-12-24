@@ -60,6 +60,10 @@ public final class PagesSerdeUtil
     {
         output.writeInt(page.getChannelCount());
         for (int channel = 0; channel < page.getChannelCount(); channel++) {
+            if (serde instanceof PackedBlockEncodingSerde packedSerde) {
+                // packed block encodings keep their compression state per channel
+                packedSerde.beginChannel(channel);
+            }
             writeBlock(serde, output, page.getBlock(channel));
         }
     }

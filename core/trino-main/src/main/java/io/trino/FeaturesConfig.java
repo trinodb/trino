@@ -102,6 +102,7 @@ public class FeaturesConfig
      * default value is overwritten for fault tolerant execution in {@link #applyFaultTolerantExecutionDefaults()}}
      */
     private CompressionCodec exchangeCompressionCodec = NONE;
+    private boolean exchangePackedBlockEncodingsEnabled;
     private boolean exchangeVectorizedSerdeEnabled = true;
     private boolean pagesIndexEagerCompactionEnabled;
     private int maxRecursionDepth = 10;
@@ -373,6 +374,19 @@ public class FeaturesConfig
     public FeaturesConfig setExchangeCompressionCodec(CompressionCodec exchangeCompressionCodec)
     {
         this.exchangeCompressionCodec = exchangeCompressionCodec;
+        return this;
+    }
+
+    public boolean isExchangePackedBlockEncodingsEnabled()
+    {
+        return exchangePackedBlockEncodingsEnabled;
+    }
+
+    @Config("exchange.packed-block-encodings.enabled")
+    @ConfigDescription("Serialize exchange data with packed block encodings")
+    public FeaturesConfig setExchangePackedBlockEncodingsEnabled(boolean exchangePackedBlockEncodingsEnabled)
+    {
+        this.exchangePackedBlockEncodingsEnabled = exchangePackedBlockEncodingsEnabled;
         return this;
     }
 
