@@ -425,7 +425,7 @@ public final class AggregationFromAnnotationsParser
             allDependencies.addAll(dependencies);
         }
         else {
-            // Eagerly generate to avoid creating a new DynamicClassLoader on every invocation
+            // Eagerly generate to avoid regenerating classes on every invocation
             AccumulatorStateSerializer<T> serializer = generateStateSerializer(stateClass);
             serializerGenerator = (_, _) -> serializer;
         }
@@ -452,7 +452,7 @@ public final class AggregationFromAnnotationsParser
             allDependencies.addAll(dependencies);
         }
         else {
-            // Eagerly generate to avoid creating a new DynamicClassLoader on every invocation
+            // Eagerly generate to avoid regenerating classes on every invocation
             AccumulatorStateFactory<T> factory = generateStateFactory(stateClass);
             factoryGenerator = (_, _) -> factory;
         }
