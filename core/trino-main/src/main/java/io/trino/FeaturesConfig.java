@@ -140,6 +140,7 @@ public class FeaturesConfig
     //  and measure the first pages on AVX2, before the JIT has compiled the loops
     private boolean vectorizedExpressionsEnabled;
     private boolean flatAggregationStateEnabled = true;
+    private boolean fusedAggregationUpdateEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
 
@@ -668,6 +669,19 @@ public class FeaturesConfig
     public FeaturesConfig setFlatAggregationStateEnabled(boolean flatAggregationStateEnabled)
     {
         this.flatAggregationStateEnabled = flatAggregationStateEnabled;
+        return this;
+    }
+
+    public boolean isFusedAggregationUpdateEnabled()
+    {
+        return fusedAggregationUpdateEnabled;
+    }
+
+    @Config("experimental.fused-aggregation-update.enabled")
+    @ConfigDescription("Update the flat state of several grouped aggregations together in generated loops; has no effect unless flat aggregation state is enabled")
+    public FeaturesConfig setFusedAggregationUpdateEnabled(boolean fusedAggregationUpdateEnabled)
+    {
+        this.fusedAggregationUpdateEnabled = fusedAggregationUpdateEnabled;
         return this;
     }
 
