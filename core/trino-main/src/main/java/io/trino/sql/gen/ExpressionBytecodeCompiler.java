@@ -50,6 +50,7 @@ import io.trino.sql.ir.ExpressionRewriter;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.In;
+import io.trino.sql.ir.IrUtils.FieldPath;
 import io.trino.sql.ir.IrVisitor;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
@@ -87,6 +88,7 @@ import static io.trino.sql.gen.ExpressionCompilerUtils.nonNullConstant;
 import static io.trino.sql.gen.ExpressionCompilerUtils.syntheticExpression;
 import static io.trino.sql.gen.SqlTypeExpression.constantType;
 import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
+import static io.trino.sql.ir.IrUtils.collectFieldPath;
 import static io.trino.sql.ir.IrUtils.extractPredicates;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.CompilerUtils.accessibleType;
@@ -253,19 +255,6 @@ public final class ExpressionBytecodeCompiler
         }
         return current;
     }
-
-    private static FieldPath collectFieldPath(FieldReference fieldReference)
-    {
-        List<Integer> reversedFields = new ArrayList<>();
-        Expression base = fieldReference;
-        while (base instanceof FieldReference nested) {
-            reversedFields.add(nested.field());
-            base = nested.base();
-        }
-        return new FieldPath(base, ImmutableList.copyOf(reversedFields.reversed()));
-    }
-
-    private record FieldPath(Expression base, List<Integer> fields) {}
 
     public void compileToBlock(CodeBlock.Builder block, Expression expression, Type type, Variable wasNull, BytecodeExpression blockBuilder)
     {

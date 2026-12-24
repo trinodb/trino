@@ -22,6 +22,7 @@ import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
@@ -261,6 +262,20 @@ public final class IrUtils
         }
         return result.build();
     }
+
+    /// Splits a chain of field references into the expression that it starts with and the fields, from the outermost row inward.
+    public static FieldPath collectFieldPath(Expression expression)
+    {
+        List<Integer> reversedFields = new ArrayList<>();
+        Expression base = expression;
+        while (base instanceof FieldReference nested) {
+            reversedFields.add(nested.field());
+            base = nested.base();
+        }
+        return new FieldPath(base, ImmutableList.copyOf(reversedFields.reversed()));
+    }
+
+    public record FieldPath(Expression base, List<Integer> fields) {}
 
     public static Stream<Expression> preOrder(Expression node)
     {

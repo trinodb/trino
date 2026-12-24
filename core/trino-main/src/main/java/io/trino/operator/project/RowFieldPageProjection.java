@@ -55,11 +55,16 @@ public final class RowFieldPageProjection
     @Override
     public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
     {
-        Block block = page.getBlock(0);
-        for (int field : fields) {
+        return selectedPositions.select(getRowField(page.getBlock(0), fields));
+    }
+
+    /// Returns a field of every row in a block. The path has the field of the outermost row first, and an empty one returns the block.
+    public static Block getRowField(Block block, List<Integer> path)
+    {
+        for (int field : path) {
             block = getRowField(block, field);
         }
-        return selectedPositions.select(block);
+        return block;
     }
 
     private static Block getRowField(Block block, int field)
