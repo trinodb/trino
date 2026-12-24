@@ -51,6 +51,7 @@ import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfCharArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
@@ -1530,6 +1531,107 @@ public class TestGroupByHash
                 true,
                 HASH_STRATEGY_COMPILER,
                 updateMemory);
+    }
+
+    @Test
+    public void testBorrowedDictionary()
+    {
+        for (GroupByHashType type : GroupByHashType.values()) {
+            GroupByHash hash = type.createGroupByHash(100, new BorrowedMemory());
+            long[] values = new long[100_000];
+            Block dictionary = new LongArrayBlock(values.length, Optional.empty(), values);
+            Page page = new Page(DictionaryBlock.create(3, dictionary, new int[] {0, 1, 0}));
+            values[0] = 10;
+            values[1] = 20;
+            assertThat(hash.addPage(page).process()).isTrue();
+            values[0] = 20;
+            values[1] = 30;
+            assertThat(getGroupIds(hash, page)).containsExactly(1, 2, 1);
+            values[0] = 40;
+            long before = hash.getEstimatedSize();
+            Work<int[]> work = hash.getGroupIds(page);
+            assertThat(work.process()).isTrue();
+            assertThat(hash.getEstimatedSize() - before).isEqualTo(sizeOfIntArray(3));
+            assertThat(work.getResult()).containsExactly(3, 2, 3);
+            assertThat(hash.getEstimatedSize()).isEqualTo(before);
+            assertThat(hash.getEstimatedSize()).isLessThan(dictionary.getRetainedSizeInBytes());
+        }
+    }
+
+    @Test
+    public void testBorrowedLowCardinalityDictionaryReuse()
+    {
+        for (GroupByHashType type : GroupByHashType.values()) {
+            GroupByHash hash = type.createGroupByHash(100, new BorrowedMemory());
+            long[] values = {10, 20};
+            Block dictionary = new LongArrayBlock(values.length, Optional.empty(), values);
+            Page page = new Page(DictionaryBlock.create(8, dictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1}));
+            assertThat(getGroupIds(hash, page)).containsExactly(0, 1, 0, 1, 0, 1, 0, 1);
+            values[0] = 20;
+            values[1] = 30;
+            assertThat(getGroupIds(hash, page)).containsExactly(1, 2, 1, 2, 1, 2, 1, 2);
+            values[0] = 40;
+            assertThat(hash.addPage(page).process()).isTrue();
+            assertThat(hash.getGroupCount()).isEqualTo(4);
+            assertThat(hash.getDictionaryLookBackSizeInBytes()).isZero();
+        }
+    }
+
+    @Test
+    public void testBorrowedLowCardinalityDictionary()
+    {
+        int[] ids = IntStream.range(0, 128).map(i -> i % 32).toArray();
+        Page page = new Page(DictionaryBlock.create(ids.length, createLongSequenceBlock(0, 32), ids));
+        // Both paths wait at the same rehash. Only getGroupIds retains a
+        // per-position group id across the wait.
+        long addPage = blockedDictionaryBytes(page, false);
+        long getGroupIds = blockedDictionaryBytes(page, true);
+        assertThat(getGroupIds - addPage).isEqualTo(sizeOfIntArray(ids.length));
+    }
+
+    private static long blockedDictionaryBytes(Page page, boolean getGroupIds)
+    {
+        var memory = new BorrowedMemory();
+        GroupByHash hash = GroupByHashType.FLAT.createGroupByHash(1, memory);
+        long before = hash.getEstimatedSize();
+        Work<?> work = getGroupIds ? hash.getGroupIds(page) : hash.addPage(page);
+        int positions = page.getPositionCount();
+        long mappings = sizeOfIntArray(32) + sizeOf(new short[positions]) + (getGroupIds ? sizeOfIntArray(positions) : 0);
+        assertThat(hash.getEstimatedSize() - before).isEqualTo(mappings);
+
+        memory.blocked = true;
+        assertThat(work.process()).isFalse();
+        long waiting = hash.getEstimatedSize();
+        memory.blocked = false;
+        assertThat(work.process()).isTrue();
+        if (getGroupIds) {
+            assertThat((int[]) work.getResult()).containsExactly(IntStream.range(0, positions).map(i -> i % 32).toArray());
+        }
+        assertThat(hash.getGroupCount()).isEqualTo(32);
+
+        // Repeating a key without a dictionary must have nothing left to release.
+        long released = hash.getEstimatedSize();
+        assertThat(hash.addPage(new Page(RunLengthEncodedBlock.create(BIGINT, 0L, 2))).process()).isTrue();
+        assertThat(hash.getEstimatedSize()).isEqualTo(released);
+        return waiting;
+    }
+
+    private static class BorrowedMemory
+            implements UpdateMemory
+    {
+        private boolean blocked;
+
+        @Override
+        public boolean update()
+        {
+            return !blocked;
+        }
+
+        @Override
+        public boolean isInputBorrowed()
+        {
+            return true;
+        }
     }
 
     @Test

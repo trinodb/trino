@@ -79,6 +79,10 @@ public class LongGroupByHash
     private long preallocatedMemoryInBytes;
     private long currentPageSizeInBytes;
 
+    // whether the caller reserves the pages and may reuse them, and what the work in progress owns for such a page
+    private final boolean borrowedInput;
+    private long borrowedWorkSizeInBytes;
+
     public LongGroupByHash(Type type, int expectedSize, boolean processDictionary, UpdateMemory updateMemory)
     {
         this.type = requireNonNull(type, "type is null");
@@ -91,6 +95,7 @@ public class LongGroupByHash
         // This interface is used for actively reserving memory (push model) for growth.
         // The caller can also query memory usage on this object (pull model)
         this.updateMemory = requireNonNull(updateMemory, "updateMemory is null");
+        borrowedInput = updateMemory.isInputBorrowed();
     }
 
     private LongGroupByHash(LongGroupByHash other)
@@ -104,6 +109,8 @@ public class LongGroupByHash
         updateMemory = other.updateMemory;
         preallocatedMemoryInBytes = other.preallocatedMemoryInBytes;
         currentPageSizeInBytes = other.currentPageSizeInBytes;
+        borrowedInput = other.borrowedInput;
+        borrowedWorkSizeInBytes = other.borrowedWorkSizeInBytes;
     }
 
     /**
@@ -130,7 +137,8 @@ public class LongGroupByHash
         return INSTANCE_SIZE +
                 table.getRetainedSizeInBytes() +
                 getDictionaryLookBackSizeInBytes() +
-                preallocatedMemoryInBytes;
+                preallocatedMemoryInBytes +
+                borrowedWorkSizeInBytes;
     }
 
     @Override
@@ -170,6 +178,9 @@ public class LongGroupByHash
     public Work<?> addPage(Page page)
     {
         checkNotReleasingOutput();
+        if (borrowedInput) {
+            return addBorrowedPage(page);
+        }
         currentPageSizeInBytes = page.getRetainedSizeInBytes();
         return switch (page.getBlock(0)) {
             case RunLengthEncodedBlock rleBlock -> new AddRunLengthEncodedPageWork(rleBlock);
@@ -187,6 +198,9 @@ public class LongGroupByHash
     public Work<int[]> getGroupIds(Page page)
     {
         checkNotReleasingOutput();
+        if (borrowedInput) {
+            return getBorrowedGroupIds(page);
+        }
         // the page and the group ids it returns are reserved as part of a growth request
         currentPageSizeInBytes = page.getRetainedSizeInBytes() + sizeOfIntArray(page.getPositionCount());
         return switch (page.getBlock(0)) {
@@ -199,6 +213,43 @@ public class LongGroupByHash
             }
             case ValueBlock valueBlock -> new GetGroupIdsWork(valueBlock);
         };
+    }
+
+    private Work<?> addBorrowedPage(Page page)
+    {
+        borrowedWorkSizeInBytes = 0;
+        return new BorrowedPageWork<>(
+                switch (page.getBlock(0)) {
+                    case RunLengthEncodedBlock rleBlock -> new AddRunLengthEncodedPageWork(rleBlock);
+                    case DictionaryBlock dictionaryBlock -> new AddPageWork(copyBorrowedKeys(dictionaryBlock));
+                    case ValueBlock valueBlock -> new AddPageWork(valueBlock);
+                },
+                0);
+    }
+
+    private Work<int[]> getBorrowedGroupIds(Page page)
+    {
+        long groupIdsSizeInBytes = sizeOfIntArray(page.getPositionCount());
+        borrowedWorkSizeInBytes = groupIdsSizeInBytes;
+        return new BorrowedPageWork<>(
+                switch (page.getBlock(0)) {
+                    case RunLengthEncodedBlock rleBlock -> new GetRunLengthEncodedGroupIdsWork(rleBlock);
+                    case DictionaryBlock dictionaryBlock -> new GetGroupIdsWork(copyBorrowedKeys(dictionaryBlock));
+                    case ValueBlock valueBlock -> new GetGroupIdsWork(valueBlock);
+                },
+                groupIdsSizeInBytes);
+    }
+
+    /**
+     * Copies the keys instead of using the look-back, because the caller may reuse the dictionary after this page.
+     */
+    private ValueBlock copyBorrowedKeys(DictionaryBlock block)
+    {
+        ValueBlock keys = copyKeys(block);
+        // the estimated size has the keys until the page is processed, so a growth request does not add them
+        currentPageSizeInBytes = 0;
+        borrowedWorkSizeInBytes += keys.getRetainedSizeInBytes();
+        return keys;
     }
 
     @Override
@@ -692,6 +743,40 @@ public class LongGroupByHash
 
             int[] result = new int[block.getPositionCount()];
             Arrays.fill(result, groupId);
+            return result;
+        }
+    }
+
+    /**
+     * Releases the copied keys when the page is processed, and the group ids when the caller takes them.
+     */
+    private final class BorrowedPageWork<T>
+            implements Work<T>
+    {
+        private final Work<T> work;
+        private final long resultSizeInBytes;
+
+        private BorrowedPageWork(Work<T> work, long resultSizeInBytes)
+        {
+            this.work = requireNonNull(work, "work is null");
+            this.resultSizeInBytes = resultSizeInBytes;
+        }
+
+        @Override
+        public boolean process()
+        {
+            if (!work.process()) {
+                return false;
+            }
+            borrowedWorkSizeInBytes = resultSizeInBytes;
+            return true;
+        }
+
+        @Override
+        public T getResult()
+        {
+            T result = work.getResult();
+            borrowedWorkSizeInBytes = 0;
             return result;
         }
     }
