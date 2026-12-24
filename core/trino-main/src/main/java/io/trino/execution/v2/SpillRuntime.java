@@ -111,6 +111,13 @@ interface SpillRuntime
         return 0;
     }
 
+    /// Whether an operator can spill to stay within the budget. A query that fails at its budget, or
+    /// whose headroom cannot fund the smallest spill write, waits for memory and fails at the limit.
+    default boolean canSpill(long minWriteBytes)
+    {
+        return !failAtBudget() && maxHeadroomTicketBytes() >= minWriteBytes;
+    }
+
     default ListenableFuture<MaintenanceHeadroom.Ticket> acquireHeadroom(long minBytes, long preferredBytes, ReclaimPriority priority)
     {
         throw new IllegalStateException("Maintenance headroom is not available");
