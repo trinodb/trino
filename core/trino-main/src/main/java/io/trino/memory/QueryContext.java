@@ -25,6 +25,7 @@ import io.trino.execution.TaskStateMachine;
 import io.trino.execution.v2.memory.DynamicQueryBudget;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
+import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.memory.context.MemoryTrackingContext;
@@ -356,14 +357,22 @@ public class QueryContext
     {
         TaskId taskId = taskStateMachine.getTaskId();
         DynamicQueryBudget budget = getOrCreateDynamicQueryBudget(budgetMode, elasticBudget);
+        V2TaskMemory v2TaskMemory = new V2TaskMemory(taskId, budget);
         UncheckedCloseable failureHook = budget.registerTaskFailureHook(taskStateMachine::failed);
         taskStateMachine.addStateChangeListener(state -> {
             if (state.isTerminatingOrDone()) {
                 failureHook.close();
             }
+            if (state.isDone()) {
+                // Backstop for task contexts without a SqlTask and executions never published before done
+                v2TaskMemory.close();
+            }
         });
         if (taskStateMachine.getState().isTerminatingOrDone()) {
             failureHook.close();
+        }
+        if (taskStateMachine.getState().isDone()) {
+            v2TaskMemory.close();
         }
 
         AggregatedMemoryContext taskUserMemory = newRootAggregatedMemoryContext(
@@ -391,6 +400,7 @@ public class QueryContext
                 notifyStatusChanged,
                 perOperatorCpuTimerEnabled,
                 cpuTimerEnabled);
+        taskContext.attachV2TaskMemory(v2TaskMemory);
         taskContexts.put(taskId, taskContext);
         return taskContext;
     }
