@@ -63,7 +63,7 @@ import static io.airlift.bytecode.Access.a;
 import static io.airlift.bytecode.ParameterizedType.type;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
-import static io.trino.simd.SimdCapability.COMPRESS_INT;
+import static io.trino.simd.SimdCapability.COMPRESS_POSITIONS;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -138,7 +138,7 @@ public class ColumnarFilterCompiler
      */
     public ColumnarFilterCompiler withVectorizedFilters(SimdSupport simdSupport)
     {
-        return new ColumnarFilterCompiler(this, simdSupport.supports(COMPRESS_INT));
+        return new ColumnarFilterCompiler(this, simdSupport.supports(COMPRESS_POSITIONS));
     }
 
     @Nullable

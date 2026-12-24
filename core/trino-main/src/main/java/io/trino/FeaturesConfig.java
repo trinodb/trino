@@ -131,7 +131,8 @@ public class FeaturesConfig
 
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean columnarProjectionEnabled = true;
-    // TODO measure the vectorized filter loops on Graviton3 and AMD AVX-512 before enabling them by default
+    // TODO before enabling the vectorized filter loops by default, measure them on Graviton3, AMD AVX-512 and Intel AVX2 without AVX-512,
+    //  and measure the first pages on AVX2, before the JIT has compiled the loops
     private boolean vectorizedExpressionsEnabled;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
