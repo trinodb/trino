@@ -92,6 +92,12 @@ public final class RuntimeConstraintOutputOperatorFactory
             context.stop(this, request);
             return;
         }
+        if (request.isProducerOutputScoped()) {
+            // the output operator sees pages in the output layout, so it takes the request unmapped; nothing below the
+            // fragment's output may consume it
+            delegate.propagateRuntimeConstraint(request, unconsumed -> context.stop(this, unconsumed), context);
+            return;
+        }
         RuntimeConstraintRequest inputRequest = request.mapChannels(inputChannels::get);
         if (!request.isCollection()) {
             input.accept(inputRequest);
