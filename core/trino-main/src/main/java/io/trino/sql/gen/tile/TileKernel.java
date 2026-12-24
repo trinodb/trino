@@ -23,7 +23,7 @@ interface TileKernel
     boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length);
 
     /// Returns true if the kernel ignores the offsets of its registers, so all of them must be 0. Columns are then copied instead
-    /// of read in place, and the last step copies the result to the output block.
+    /// of read in place, and the last step copies the result, which must not be stored as INT128, to the output block.
     ///
     /// C2 does not vectorize a loop that writes an array and reads arrays of the same element type at other offsets, because the
     /// arrays could overlap. A kernel without offsets is vectorized in every tile, but that has to save more than the copies cost.
@@ -31,5 +31,14 @@ interface TileKernel
     default boolean needsZeroOffsets()
     {
         return false;
+    }
+
+    /// Returns true if a kernel can use one index for all of its arrays.
+    ///
+    /// Such a loop is vectorized without copies, see [#needsZeroOffsets]. A second loop can also slow down a kernel, so only
+    /// kernels that are faster with it in a projection have one.
+    static boolean haveSameOffset(TileRegister left, TileRegister right, TileRegister output)
+    {
+        return left.offset() == output.offset() && right.offset() == output.offset();
     }
 }

@@ -14,6 +14,7 @@
 package io.trino.sql.gen.tile;
 
 import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.tile.TileProgram.Load;
 import io.trino.sql.gen.tile.TileProgram.Scratch;
@@ -31,10 +32,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.Decimals.MAX_SHORT_PRECISION;
+import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
 import static io.trino.sql.gen.tile.TileStorage.storageOf;
@@ -74,6 +80,7 @@ public final class TileProgramCompiler
         }
         Operation result = operation.orElseThrow();
         if (result.kernel().needsZeroOffsets()) {
+            checkState(outputStorage.orElseThrow() != TileStorage.INT128, "A copied result cannot be stored as INT128");
             // The rows of a tile do not start at offset 0 of the output block
             int register = scratchRegister(outputStorage.orElseThrow());
             addStep(result, register);
@@ -123,31 +130,62 @@ public final class TileProgramCompiler
 
     private Optional<Operation> compileOperation(Expression expression)
     {
-        Optional<TileKernel> kernel = switch (expression) {
-            case Call call when call.arguments().size() == 2 -> arithmeticKernel(
-                    call.function().name(),
-                    call.arguments().getFirst().type(),
-                    call.arguments().getLast().type(),
-                    call.type());
-            case Cast cast when cast.kind() == Cast.Kind.CONVERT -> castKernel(cast.expression().type(), cast.type());
+        return switch (expression) {
+            case Call call when call.arguments().size() == 2 -> compileCall(call);
+            case Cast cast when cast.kind() == Cast.Kind.CONVERT -> compileCast(cast);
             default -> Optional.empty();
         };
+    }
+
+    private Optional<Operation> compileCall(Call call)
+    {
+        CatalogSchemaFunctionName name = call.function().name();
+        Expression left = call.arguments().getFirst();
+        Expression right = call.arguments().getLast();
+        if ((name.equals(builtinFunctionName(ADD)) || name.equals(builtinFunctionName(SUBTRACT))) &&
+                call.type() instanceof DecimalType resultType && resultType.isShort() &&
+                left.type() instanceof DecimalType leftType && leftType.isShort() &&
+                right.type() instanceof DecimalType rightType && rightType.isShort()) {
+            left = scaleConstant(left, resultType.getScale());
+            right = scaleConstant(right, resultType.getScale());
+        }
+
+        Optional<TileKernel> kernel = arithmeticKernel(name, left.type(), right.type(), call.type());
         if (kernel.isEmpty()) {
             return Optional.empty();
         }
-
-        OptionalInt left = compileOperand(expression.children().getFirst());
-        if (left.isEmpty()) {
+        OptionalInt leftRegister = compileOperand(left);
+        if (leftRegister.isEmpty()) {
             return Optional.empty();
         }
-        OptionalInt right = left;
-        if (expression instanceof Call) {
-            right = compileOperand(expression.children().getLast());
-            if (right.isEmpty()) {
-                return Optional.empty();
-            }
+        OptionalInt rightRegister = compileOperand(right);
+        if (rightRegister.isEmpty()) {
+            return Optional.empty();
         }
-        return Optional.of(new Operation(kernel.orElseThrow(), left.orElseThrow(), right.orElseThrow()));
+        return Optional.of(new Operation(kernel.orElseThrow(), leftRegister.orElseThrow(), rightRegister.orElseThrow()));
+    }
+
+    private Optional<Operation> compileCast(Cast cast)
+    {
+        Optional<TileKernel> kernel = castKernel(cast.expression().type(), cast.type());
+        if (kernel.isEmpty()) {
+            return Optional.empty();
+        }
+        OptionalInt operand = compileOperand(cast.expression());
+        if (operand.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new Operation(kernel.orElseThrow(), operand.orElseThrow(), operand.orElseThrow()));
+    }
+
+    /// Scales a constant operand of a short decimal sum once, instead of for every row. The scaled value fits in a long,
+    /// because the precision of the sum covers it.
+    private static Expression scaleConstant(Expression operand, int scale)
+    {
+        if (operand instanceof Constant constant && constant.value() != null && constant.type() instanceof DecimalType type) {
+            return new Constant(createDecimalType(MAX_SHORT_PRECISION, scale), (long) constant.value() * longTenToNth(scale - type.getScale()));
+        }
+        return operand;
     }
 
     private static Optional<TileKernel> arithmeticKernel(CatalogSchemaFunctionName name, Type left, Type right, Type result)
@@ -160,6 +198,29 @@ public final class TileProgramCompiler
                 return Optional.of(new IntegerSubtractKernel());
             }
         }
+        if (left instanceof DecimalType leftDecimal && leftDecimal.isShort() &&
+                right instanceof DecimalType rightDecimal && rightDecimal.isShort() &&
+                result instanceof DecimalType resultDecimal) {
+            return shortDecimalKernel(name, leftDecimal, rightDecimal, resultDecimal);
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<TileKernel> shortDecimalKernel(CatalogSchemaFunctionName name, DecimalType left, DecimalType right, DecimalType result)
+    {
+        if (name.equals(builtinFunctionName(MULTIPLY))) {
+            return Optional.of(result.isShort() ? new ShortDecimalMultiplyKernel() : new ShortDecimalMultiplyToLongKernel());
+        }
+        // The scale of a short sum is the larger scale of the operands, so only the operands are scaled
+        if (result.isShort() && (name.equals(builtinFunctionName(ADD)) || name.equals(builtinFunctionName(SUBTRACT)))) {
+            boolean add = name.equals(builtinFunctionName(ADD));
+            long leftFactor = longTenToNth(result.getScale() - left.getScale());
+            long rightFactor = longTenToNth(result.getScale() - right.getScale());
+            if (leftFactor == 1 && rightFactor == 1) {
+                return Optional.of(add ? new ShortDecimalAddKernel() : new ShortDecimalSubtractKernel());
+            }
+            return Optional.of(new ShortDecimalScaledAddKernel(leftFactor, add ? rightFactor : -rightFactor));
+        }
         return Optional.empty();
     }
 
@@ -167,6 +228,9 @@ public final class TileProgramCompiler
     {
         if (source.equals(INTEGER) && target.equals(BIGINT)) {
             return Optional.of(new IntegerToBigintKernel());
+        }
+        if (source.equals(INTEGER) && target instanceof DecimalType decimalType && decimalType.isShort()) {
+            return Optional.of(new IntegerToShortDecimalKernel(decimalType));
         }
         return Optional.empty();
     }
