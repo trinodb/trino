@@ -282,6 +282,8 @@ public class TableScanOperator
         if (source == null) {
             source = pageSourceProvider.createPageSource(operatorContext.getSession(), split, table, tableCredentials, columns, DynamicFilter.EMPTY, pageSourceMemoryContext::setBytes);
             if (source.isFinished()) {
+                // Opening the split can read input even when it produces no pages.
+                recordInput(null);
                 return null;
             }
         }
@@ -292,7 +294,12 @@ public class TableScanOperator
             page = sourcePage.getPage();
         }
 
-        // update operator stats
+        recordInput(page);
+        return page;
+    }
+
+    private void recordInput(@Nullable Page page)
+    {
         long endCompletedBytes = source.getCompletedBytes();
         long endReadTimeNanos = source.getReadTimeNanos();
         long positionCount = page == null ? 0 : page.getPositionCount();
@@ -308,6 +315,5 @@ public class TableScanOperator
         readTimeNanos = endReadTimeNanos;
 
         operatorContext.setLatestConnectorMetrics(source.getMetrics());
-        return page;
     }
 }
