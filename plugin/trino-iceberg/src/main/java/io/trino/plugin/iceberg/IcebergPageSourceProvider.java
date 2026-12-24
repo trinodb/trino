@@ -55,6 +55,7 @@ import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.ChannelPageMemory.ChannelView;
+import io.trino.plugin.hive.PrunedPageSource;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.orc.OrcPageSource;
 import io.trino.plugin.hive.parquet.ParquetPageSource;
@@ -371,7 +372,8 @@ public class IcebergPageSourceProvider
                 tableHandle.getNameMappingJson().map(NameMappingParser::fromJson),
                 newAggregatedMemoryContext(memoryContext),
                 split.parquetFileDecryptionData(),
-                memoryContext);
+                memoryContext,
+                true);
     }
 
     public ConnectorPageSource createPageSource(
@@ -397,7 +399,7 @@ public class IcebergPageSourceProvider
             AggregatedMemoryContext memoryContext,
             Optional<ParquetFileDecryptionData> parquetFileDecryptionData)
     {
-        // Other callers do not account the split, so their readers report no page coverage
+        // Other callers do not account the split, so their readers report no page coverage, and they keep their reader lifecycle
         return createPageSource(
                 session,
                 icebergColumns,
@@ -420,7 +422,8 @@ public class IcebergPageSourceProvider
                 nameMapping,
                 memoryContext,
                 parquetFileDecryptionData,
-                MemoryContext.NO_LIMIT);
+                MemoryContext.NO_LIMIT,
+                false);
     }
 
     /// The memory context must report to the split memory context.
@@ -446,7 +449,8 @@ public class IcebergPageSourceProvider
             Optional<NameMapping> nameMapping,
             AggregatedMemoryContext memoryContext,
             Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
-            MemoryContext splitMemory)
+            MemoryContext splitMemory,
+            boolean finishPrunedSplit)
     {
         Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(partitionData, partitionSpec);
         // Only the $partition column and the partition fields projected out of it read the partition field values
@@ -500,6 +504,7 @@ public class IcebergPageSourceProvider
                 .forEach(requiredColumns::add);
 
         Optional<FileDecryptionProperties> parquetFileDecryptionProperties = createParquetFileDecryptionProperties(parquetFileDecryptionData, arePlaintextFilesAllowedForEncryptedTables(session));
+        AggregatedMemoryContext readerMemoryContext = memoryContext.newAggregatedMemoryContext();
         ReaderPageSourceWithRowPositions readerPageSourceWithRowPositions = createDataPageSource(
                 session,
                 inputFile,
@@ -518,11 +523,15 @@ public class IcebergPageSourceProvider
                 partitionKeys,
                 dataSequenceNumber,
                 fileFirstRowId,
-                memoryContext.newAggregatedMemoryContext(),
+                readerMemoryContext,
                 parquetFileDecryptionProperties,
                 splitMemory);
 
         ConnectorPageSource pageSource = readerPageSourceWithRowPositions.pageSource();
+        if (finishPrunedSplit && fileFormat == PARQUET && readerPageSourceWithRowPositions.allRowsPruned()) {
+            // The reader's context also holds the file the data source cached. The page source owns the input now.
+            return PrunedPageSource.finish(pageSource, readerMemoryContext);
+        }
 
         // No need to load deletes if empty or all data rows are pruned so no pages will be produced
         if (!deletes.isEmpty() && !readerPageSourceWithRowPositions.allRowsPruned()) {

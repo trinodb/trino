@@ -54,6 +54,7 @@ import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -96,6 +97,7 @@ import java.util.function.Function;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
@@ -349,6 +351,50 @@ class TestIcebergPageSourceProvider
         // The label has a dictionary of its own
         assertThat(name).isPositive().isLessThan(coveredBytes(split, ImmutableList.of(NAME, LABEL), false));
         assertThat(coveredBytes(split, projection.columns, projection.deleteByLabel)).isEqualTo(name);
+    }
+
+    @Test
+    void testPrunedSplitReleasesReaderAtOpen(@TempDir Path directory)
+            throws IOException
+    {
+        Split split = writeSplit(directory);
+        TupleDomain<IcebergColumnHandle> absent = TupleDomain.withColumnDomains(ImmutableMap.of(NAME, Domain.singleValue(VARCHAR, utf8Slice("absent"))));
+        AtomicLong splitBytes = new AtomicLong();
+        // Other callers keep the reader open until the first read, as every split did before
+        try (ConnectorPageSource pruned = openSplit(split, ImmutableList.of(NAME), false, absent, splitBytes::set);
+                ConnectorPageSource unfinished = createPageSourceProvider(MemoryContext.NO_LIMIT).createPageSource(
+                        createSession(),
+                        ImmutableList.of(NAME),
+                        SCHEMA,
+                        SPEC,
+                        new PartitionData(new Object[] {PARTITION}),
+                        ImmutableList.of(),
+                        DynamicFilter.EMPTY,
+                        absent,
+                        TupleDomain.all(),
+                        split.data(),
+                        0,
+                        split.dataSize(),
+                        split.dataSize(),
+                        ROWS,
+                        PARQUET,
+                        new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                        OptionalLong.of(0),
+                        OptionalLong.empty(),
+                        Optional.empty(),
+                        newSimpleAggregatedMemoryContext(),
+                        Optional.empty())) {
+            assertThat(splitBytes.get()).isZero();
+            assertThat(pruned.isFinished()).isTrue();
+            assertThat(unfinished.isFinished()).isFalse();
+            assertThat(pruned.getNextSourcePage()).isNull();
+            assertThat(unfinished.getNextSourcePage()).isNull();
+            assertThat(unfinished.isFinished()).isTrue();
+            // The split reads the same rows and input
+            assertThat(pruned.getCompletedPositions()).isEqualTo(unfinished.getCompletedPositions()).hasValue(0);
+            assertThat(pruned.getCompletedBytes()).isPositive().isEqualTo(unfinished.getCompletedBytes());
+            assertThat(pruned.getMetrics()).isEqualTo(unfinished.getMetrics());
+        }
     }
 
     @Test
