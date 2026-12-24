@@ -51,11 +51,16 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.TaskContext;
+import io.trino.operator.WindowFunctionDefinition;
 import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.exchange.LocalExchange;
+import io.trino.operator.function.RegularTableFunctionPartition.PassThroughColumnSpecification;
 import io.trino.operator.join.JoinType;
+import io.trino.operator.window.AggregationWindowFunctionSupplier;
+import io.trino.operator.window.FrameInfo;
+import io.trino.operator.window.PartitionerSupplier;
 import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.server.protocol.spooling.QueryDataEncoders;
@@ -66,6 +71,7 @@ import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.FunctionKind;
+import io.trino.spi.function.table.TableFunctionProcessorProvider;
 import io.trino.spi.spool.SpoolingManager;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
@@ -106,6 +112,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.AssignUniqueId;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.DistinctLimitNode;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
@@ -119,6 +126,7 @@ import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PatternRecognitionNode;
+import io.trino.sql.planner.plan.PatternRecognitionNode.Measure;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -128,6 +136,8 @@ import io.trino.sql.planner.plan.SampleNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.SpatialJoinNode;
+import io.trino.sql.planner.plan.TableFunctionNode.PassThroughColumn;
+import io.trino.sql.planner.plan.TableFunctionNode.PassThroughSpecification;
 import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TopNNode;
@@ -186,6 +196,8 @@ import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.RetryPolicy.NONE;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
+import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
+import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -214,14 +226,20 @@ import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
+import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -258,6 +276,9 @@ public final class V2LocalExecutionPlanner
     private final FlatHashStrategyCompiler hashStrategyCompiler;
     private final boolean specializeAggregationLoops;
     private final NonEvictableCache<ResolvedFunction, AccumulatorFactory> accumulators = buildNonEvictableCache(CacheBuilder.newBuilder()
+            .maximumSize(1000)
+            .expireAfterAccess(1, HOURS));
+    private final NonEvictableCache<ResolvedFunction, AggregationWindowFunctionSupplier> windowAggregates = buildNonEvictableCache(CacheBuilder.newBuilder()
             .maximumSize(1000)
             .expireAfterAccess(1, HOURS));
     private final ColumnarFilterCompiler columnarFilterCompiler;
@@ -523,6 +544,7 @@ public final class V2LocalExecutionPlanner
         private static final int MAX_GROUPING_SET_CALLS = 7;
         // TODO Replace these function and type lists with an accumulator property that says whether its state retains input
         // These signatures also support grouped INTERMEDIATE.
+        private static final String SINGLE_STREAM_REQUIRED = "Single stream required";
         private static final SetMultimap<CatalogSchemaFunctionName, List<Type>> AGGREGATES = ImmutableSetMultimap.<CatalogSchemaFunctionName, List<Type>>builder()
                 .putAll(builtinFunctionName("count"), ImmutableList.of(), ImmutableList.of(DOUBLE))
                 .putAll(builtinFunctionName("avg"), ImmutableList.of(BIGINT), ImmutableList.of(DOUBLE))
@@ -732,12 +754,19 @@ public final class V2LocalExecutionPlanner
                             outer));
                     input.layout = new ChannelLayout(unnest.getOutputSymbols());
                 });
+                case WindowNode window when supports(window) -> window(window, window.getPartitionBy(), required, (binding, input) -> binding.window(window, input));
+                case PatternRecognitionNode recognition when supports(recognition) -> window(recognition, recognition.getPartitionBy(), required, (binding, input) -> binding.patternRecognition(recognition, input));
                 case TopNRankingNode ranking when supports(ranking) -> {
                     boolean single = !ranking.isPartial() && !keepsPartitionsInStreams(ranking.getSource(), ranking.getPartitionBy());
                     yield append(ranking.getSource(),
                             single ? StreamRequirement.SINGLE : required,
                             (binding, input) -> binding.rank(ranking, input));
                 }
+                case TableFunctionProcessorNode function when function.getSource().isPresent() && !function.getPrePartitioned().isEmpty() -> new Declined("Unsupported pre-partitioned TableFunctionProcessorNode at " + function.getId());
+                case TableFunctionProcessorNode function when function.getSource().isPresent() && supports(function) -> append(
+                        function.getSource().orElseThrow(),
+                        requiresSingleStream(function) ? StreamRequirement.SINGLE : required,
+                        (binding, input) -> binding.tableFunction(function, input));
                 case MarkDistinctNode mark when supports(mark) -> append(
                         mark.getSource(),
                         required,
@@ -783,7 +812,7 @@ public final class V2LocalExecutionPlanner
                 case RemoteSourceNode remote when supports(remote) -> {
                     int readers = remote.getOrderingScheme().isPresent() ? 1 : getTaskConcurrency(session);
                     if (required == StreamRequirement.SINGLE && readers != 1) {
-                        yield new Declined("Single stream required above remote source " + remote.getId());
+                        yield new Declined(SINGLE_STREAM_REQUIRED + " above remote source " + remote.getId());
                     }
                     Preparation prepared = new Prepared(session, fragment, binding -> binding.remote(remote, readers));
                     yield remote.getOrderingScheme().isPresent() ? ordered(prepared) : prepared;
@@ -933,13 +962,38 @@ public final class V2LocalExecutionPlanner
             return input;
         }
 
+        // AddExchanges and AddLocalExchanges plan a window and a row pattern match alike
+        private Preparation window(PlanNode node, List<Symbol> partitionBy, StreamRequirement required, BiConsumer<Binding, Pipeline> operation)
+        {
+            PlanNode source = getOnlyElement(node.getSources());
+            if (partitionBy.isEmpty()) {
+                return append(source, StreamRequirement.SINGLE, operation);
+            }
+            if (hasWindowPartitionStream(source, partitionBy)) {
+                return append(source, required, operation);
+            }
+            if (isPartitionedSplitScan(source, required)) {
+                return append(source, StreamRequirement.PER_SPLIT, operation);
+            }
+            Preparation single = append(source, StreamRequirement.SINGLE, operation);
+            if (single instanceof Declined declined && requiresSingleStream(declined)) {
+                return new Declined("Unproven window partition stream at " + node.getId());
+            }
+            return single;
+        }
+
+        private static boolean requiresSingleStream(Declined declined)
+        {
+            return declined.reason().startsWith(SINGLE_STREAM_REQUIRED);
+        }
+
         private Preparation scan(PlanNode scan, StreamRequirement required, Function<Binding, Pipeline> source)
         {
             if (required == StreamRequirement.FIXED) {
                 return new Declined("Fixed producer count required above scan " + scan.getId());
             }
             if (required == StreamRequirement.SINGLE) {
-                return new Declined("Single stream required above scan " + scan.getId());
+                return new Declined(SINGLE_STREAM_REQUIRED + " above scan " + scan.getId());
             }
             if (!scans.remove(scan.getId())) {
                 return new Declined("Missing or duplicate split source " + scan.getId());
@@ -969,7 +1023,7 @@ public final class V2LocalExecutionPlanner
                 return new Declined("Unsupported local exchange at " + exchange.getId());
             }
             if (required == StreamRequirement.SINGLE && exchange.getType() != GATHER) {
-                return new Declined("Single stream required above exchange " + exchange.getId());
+                return new Declined(SINGLE_STREAM_REQUIRED + " above exchange " + exchange.getId());
             }
             return exchange(exchange, exchange.getType() == GATHER ? 1 : getTaskConcurrency(session));
         }
@@ -1755,7 +1809,8 @@ public final class V2LocalExecutionPlanner
 
         // Whether a node between a LOCAL hash exchange and its reader keeps each row on its stream
         // and the hashed symbols unchanged, so every stream above it still holds complete groups of
-        // them. localStream judges each one here, following StreamPropertyDerivations.
+        // them. localStream and hasWindowPartitionStream pass different nodes, but judge each one
+        // here, following StreamPropertyDerivations.
         private static boolean preservesHashedColumns(PlanNode link, Set<Symbol> hashed)
         {
             return switch (link) {
@@ -1763,7 +1818,16 @@ public final class V2LocalExecutionPlanner
                 case AggregationNode grouped -> grouped.getGroupingKeys().containsAll(hashed);
                 case TopNRankingNode ranking -> ranking.getSource().getOutputSymbols().containsAll(hashed) &&
                         !hashed.contains(ranking.getRankingSymbol());
+                case RowNumberNode rowNumber -> rowNumber.getSource().getOutputSymbols().containsAll(hashed) &&
+                        !hashed.contains(rowNumber.getRowNumberSymbol());
                 case JoinNode join -> join.getLeftOutputSymbols().containsAll(hashed);
+                case WindowNode window -> window.getSource().getOutputSymbols().containsAll(hashed) &&
+                        window.getWindowFunctions().keySet().stream().noneMatch(hashed::contains);
+                case PatternRecognitionNode recognition -> recognition.getSource().getOutputSymbols().containsAll(hashed) &&
+                        recognition.getOutputSymbols().containsAll(hashed) &&
+                        recognition.getCreatedSymbols().stream().noneMatch(hashed::contains);
+                case SemiJoinNode semiJoin -> semiJoin.getSource().getOutputSymbols().containsAll(hashed) &&
+                        !hashed.contains(semiJoin.getSemiJoinOutput());
                 // Every set copies its rows to the same stream, but a set without a grouping column
                 // nulls it, so like stock only the columns common to every set stay hashed. Unlike
                 // stock, V2 also requires each to keep its input symbol rather than track a rename.
@@ -3037,6 +3101,143 @@ public final class V2LocalExecutionPlanner
                     node.getSource().getOutputSymbols().containsAll(node.getGroupingKeys());
         }
 
+        private boolean supports(WindowNode node)
+        {
+            Set<Symbol> inputs = ImmutableSet.copyOf(node.getSource().getOutputSymbols());
+            boolean global = node.getPartitionBy().isEmpty();
+            return !node.getWindowFunctions().isEmpty() &&
+                    (!global || supportsGlobalWindowFragment(node.getSource())) &&
+                    inputs.containsAll(node.getPartitionBy()) &&
+                    node.getPartitionBy().containsAll(node.getPrePartitionedInputs()) &&
+                    node.getOrderingScheme().stream().allMatch(scheme -> inputs.containsAll(scheme.orderBy())) &&
+                    node.getWindowFunctions().values().stream().allMatch(function -> supportsWindowFunction(function, inputs, node.getOrderingScheme().isPresent()));
+        }
+
+        private boolean supports(PatternRecognitionNode node)
+        {
+            Set<Symbol> inputs = ImmutableSet.copyOf(node.getSource().getOutputSymbols());
+            boolean global = node.getPartitionBy().isEmpty();
+            if ((global && !supportsGlobalWindowFragment(node.getSource())) ||
+                    !inputs.containsAll(node.getPartitionBy()) ||
+                    !node.getPartitionBy().containsAll(node.getPrePartitionedInputs()) ||
+                    !node.getOrderingScheme().stream().allMatch(scheme -> inputs.containsAll(scheme.orderBy())) ||
+                    !hasDistinctSymbols(node.getOutputSymbols())) {
+                return false;
+            }
+            if (node.getCommonBaseFrame().isPresent()) {
+                WindowNode.Frame baseFrame = node.getCommonBaseFrame().orElseThrow();
+                if (baseFrame.getType() != ROWS || baseFrame.getStartType() != CURRENT_ROW ||
+                        ((baseFrame.getEndType() == PRECEDING || baseFrame.getEndType() == FOLLOWING) && baseFrame.getEndValue().isEmpty()) ||
+                        baseFrame.getEndValue().stream().anyMatch(symbol -> !inputs.contains(symbol))) {
+                    return false;
+                }
+            }
+            return node.getWindowFunctions().values().stream()
+                    .allMatch(function -> supportsWindowFunctionCall(function, inputs));
+        }
+
+        // A global window or MATCH_RECOGNIZE over UNION ALL lands in FIXED_HASH_DISTRIBUTION fed by 0-column
+        // REPARTITION exchanges (visitWindow, visitPatternRecognition and visitUnion in AddExchanges.Rewriter).
+        // Empty tasks emit 0 rows as in stock, and StreamRequirement.SINGLE enforces intra-task gathering.
+        private boolean supportsGlobalWindowFragment(PlanNode source)
+        {
+            if (fragment.getPartitioning().isSingleNode()) {
+                return true;
+            }
+            List<PlanNode> leaves = fragment.getPartitioning().equals(FIXED_HASH_DISTRIBUTION)
+                    ? searchFrom(source).where(child -> child.getSources().isEmpty()).findAll()
+                    : ImmutableList.of();
+            return !leaves.isEmpty() && leaves.stream().allMatch(leaf -> leaf instanceof RemoteSourceNode remote && remote.getExchangeType() == REPARTITION);
+        }
+
+        private boolean supports(TableFunctionProcessorNode node)
+        {
+            PlanNode source = node.getSource().orElse(null);
+            if (source == null || !hasDistinctSymbols(node.getOutputSymbols())) {
+                return false;
+            }
+            Set<Symbol> inputs = ImmutableSet.copyOf(source.getOutputSymbols());
+            if (node.getRequiredSymbols().stream().anyMatch(list -> !inputs.containsAll(list)) ||
+                    node.getMarkerSymbols().stream().anyMatch(map -> !inputs.containsAll(map.keySet()) || !inputs.containsAll(map.values())) ||
+                    node.getPassThroughSpecifications().stream()
+                            .flatMap(spec -> spec.columns().stream())
+                            .anyMatch(column -> !inputs.contains(column.symbol()))) {
+                return false;
+            }
+            Optional<DataOrganizationSpecification> specification = node.getSpecification();
+            if (specification.isEmpty()) {
+                // Row semantics: each driver's input is one partition; always prune-when-empty.
+                return node.isPruneWhenEmpty();
+            }
+            DataOrganizationSpecification organization = specification.orElseThrow();
+            if (!inputs.containsAll(organization.partitionBy()) ||
+                    organization.orderingScheme().stream().anyMatch(scheme -> !inputs.containsAll(scheme.orderBy()))) {
+                return false;
+            }
+            if (!node.isPruneWhenEmpty() || organization.partitionBy().isEmpty()) {
+                // KEEP WHEN EMPTY or unpartitioned set semantics must run on a single task.
+                return fragment.getPartitioning().isSingleNode();
+            }
+            return true;
+        }
+
+        private static boolean requiresSingleStream(TableFunctionProcessorNode node)
+        {
+            Optional<DataOrganizationSpecification> specification = node.getSpecification();
+            if (specification.isEmpty()) {
+                return false;
+            }
+            List<Symbol> partitionBy = specification.orElseThrow().partitionBy();
+            if (!node.isPruneWhenEmpty() || partitionBy.isEmpty()) {
+                return true;
+            }
+            return !hasWindowPartitionStream(node.getSource().orElseThrow(), partitionBy);
+        }
+
+        // Window-scoped check that an upstream local FIXED_HASH exchange owns complete partitions of `keys`,
+        // walking operators that stay in the reader's pipeline across which StreamPropertyDerivations
+        // preserves stream partitioning. It passes more nodes than localStream, which aggregation and
+        // TopNRanking planning use, and judges each one by preservesHashedColumns.
+        private static boolean hasWindowPartitionStream(PlanNode source, List<Symbol> keys)
+        {
+            if (keys.isEmpty()) {
+                return false;
+            }
+            ImmutableList.Builder<PlanNode> path = ImmutableList.builder();
+            PlanNode node = source;
+            while (!(node instanceof ExchangeNode exchange)) {
+                path.add(node);
+                switch (node) {
+                    case ProjectNode project -> node = project.getSource();
+                    case FilterNode filter -> node = filter.getSource();
+                    case AggregationNode grouped when grouped.getStep() == Step.FINAL || grouped.getStep() == Step.SINGLE -> node = grouped.getSource();
+                    case TopNRankingNode ranking when !ranking.isPartial() -> node = ranking.getSource();
+                    case RowNumberNode rowNumber -> node = rowNumber.getSource();
+                    case JoinNode join when join.getType() == INNER || join.getType() == LEFT -> node = join.getLeft();
+                    case WindowNode window -> node = window.getSource();
+                    case MarkDistinctNode mark -> node = mark.getSource();
+                    case GroupIdNode groupId -> node = groupId.getSource();
+                    case PatternRecognitionNode recognition -> node = recognition.getSource();
+                    case SemiJoinNode semiJoin -> node = semiJoin.getSource();
+                    case UnnestNode unnest -> node = unnest.getSource();
+                    case AssignUniqueId uniqueId -> node = uniqueId.getSource();
+                    default -> {
+                        return false;
+                    }
+                }
+            }
+            if (exchange.getScope() != LOCAL || exchange.getType() != REPARTITION ||
+                    exchange.getPartitioningScheme().isReplicateNullsAndAny() || exchange.getOrderingScheme().isPresent() ||
+                    !partitionedOn(exchange, keys)) {
+                return false;
+            }
+            Set<Symbol> hashed = exchange.getPartitioningScheme().getPartitioning().getColumns();
+            if (hashed.isEmpty()) {
+                return false;
+            }
+            return path.build().stream().allMatch(link -> preservesHashedColumns(link, hashed));
+        }
+
         // When a fragment uses connector node partitioning and AddLocalExchanges leaves a
         // grouped operator directly over a connector-partitioned scan (passing only split-local
         // filters, projects, grouping-set expansion, and coordinator-applied system sampling),
@@ -3066,6 +3267,65 @@ public final class V2LocalExecutionPlanner
                     }
                 }
             }
+        }
+
+        private static boolean supportsWindowFunction(WindowNode.Function function, Set<Symbol> inputs, boolean ordered)
+        {
+            return supportsWindowFunctionCall(function, inputs) &&
+                    supportsWindowFrame(function.getFrame(), inputs, ordered);
+        }
+
+        private static boolean supportsWindowFunctionCall(WindowNode.Function function, Set<Symbol> inputs)
+        {
+            ResolvedFunction resolved = function.getResolvedFunction();
+            FunctionKind kind = resolved.functionKind();
+            if (kind != FunctionKind.WINDOW && kind != FunctionKind.AGGREGATE) {
+                return false;
+            }
+            if (kind != FunctionKind.AGGREGATE && (function.getOrderingScheme().isPresent() || function.isDistinct())) {
+                return false;
+            }
+            if (function.getOrderingScheme().stream().anyMatch(scheme -> !inputs.containsAll(scheme.orderBy()))) {
+                return false;
+            }
+            int lambdas = 0;
+            for (Expression argument : function.getArguments()) {
+                if (argument instanceof Lambda) {
+                    lambdas++;
+                }
+                else if (!(argument instanceof Reference reference) || !inputs.contains(Symbol.from(reference))) {
+                    return false;
+                }
+            }
+            long functionTypes = resolved.signature().getArgumentTypes().stream().filter(FunctionType.class::isInstance).count();
+            return lambdas == functionTypes;
+        }
+
+        private static boolean supportsWindowFrame(WindowNode.Frame frame, Set<Symbol> inputs, boolean ordered)
+        {
+            if (frame.getStartValue().stream().anyMatch(symbol -> !inputs.contains(symbol)) ||
+                    frame.getEndValue().stream().anyMatch(symbol -> !inputs.contains(symbol)) ||
+                    frame.getSortKeyCoercedForFrameStartComparison().stream().anyMatch(symbol -> !inputs.contains(symbol)) ||
+                    frame.getSortKeyCoercedForFrameEndComparison().stream().anyMatch(symbol -> !inputs.contains(symbol))) {
+                return false;
+            }
+            if ((frame.getStartType() == PRECEDING || frame.getStartType() == FOLLOWING) && frame.getStartValue().isEmpty()) {
+                return false;
+            }
+            if ((frame.getEndType() == PRECEDING || frame.getEndType() == FOLLOWING) && frame.getEndValue().isEmpty()) {
+                return false;
+            }
+            if (frame.getType() == RANGE) {
+                if ((frame.getStartType() == PRECEDING || frame.getStartType() == FOLLOWING) &&
+                        (!ordered || frame.getSortKeyCoercedForFrameStartComparison().isEmpty())) {
+                    return false;
+                }
+                if ((frame.getEndType() == PRECEDING || frame.getEndType() == FOLLOWING) &&
+                        (!ordered || frame.getSortKeyCoercedForFrameEndComparison().isEmpty())) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static boolean supports(RowNumberNode rowNumber)
@@ -3269,6 +3529,193 @@ public final class V2LocalExecutionPlanner
             if (!node.isPartial()) {
                 input.layout = new ChannelLayout(node.getOutputSymbols());
             }
+        }
+
+        private void window(WindowNode node, Pipeline input)
+        {
+            var ordering = node.getOrderingScheme();
+            var sortChannels = ordering.map(scheme -> input.layout.channels(scheme.orderBy())).orElse(ImmutableList.of());
+            var sortOrders = ordering.map(OrderingScheme::orderingList).orElse(ImmutableList.of());
+            var functions = node.getWindowFunctions().values().stream()
+                    .map(function -> windowFunction(function, Optional.of(windowFrame(function.getFrame(), sortChannels, sortOrders, input.layout)), input.layout))
+                    .collect(toImmutableList());
+            List<Integer> partitionChannels = input.layout.channels(node.getPartitionBy());
+            List<Integer> preGroupedChannels = input.layout.channels(ImmutableList.copyOf(node.getPrePartitionedInputs()));
+            input.builder.add(WindowOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    node.getId(),
+                    input.layout.types(),
+                    partitionChannels,
+                    preGroupedChannels,
+                    sortChannels,
+                    sortOrders,
+                    node.getPreSortedOrderPrefix(),
+                    functions,
+                    pagesIndexFactory,
+                    windowSpillPlan(partitionChannels, preGroupedChannels, sortChannels, sortOrders, input.layout.types())));
+            input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        private void patternRecognition(PatternRecognitionNode node, Pipeline input)
+        {
+            var ordering = node.getOrderingScheme();
+            var sortChannels = ordering.map(scheme -> input.layout.channels(scheme.orderBy())).orElse(ImmutableList.of());
+            var sortOrders = ordering.map(OrderingScheme::orderingList).orElse(ImmutableList.of());
+            var functions = node.getWindowFunctions().values().stream()
+                    .map(function -> windowFunction(function, Optional.empty(), input.layout))
+                    .collect(toImmutableList());
+            List<Integer> partitionChannels = input.layout.channels(node.getPartitionBy());
+            List<Integer> preGroupedChannels = input.layout.channels(ImmutableList.copyOf(node.getPrePartitionedInputs()));
+            List<Integer> outputChannels = node.getRowsPerMatch() == ONE
+                    ? partitionChannels
+                    : input.layout.channels(node.getSource().getOutputSymbols());
+            List<Type> measureTypes = node.getMeasures().values().stream()
+                    .map(Measure::getType)
+                    .collect(toImmutableList());
+            PartitionerSupplier partitionerSupplier = LocalExecutionPlanner.createPatternRecognitionPartitionerSupplier(
+                    node,
+                    input.layout.channels(),
+                    plannerContext,
+                    pageFunctionCompiler,
+                    session,
+                    this::windowAggregate);
+            input.builder.add(WindowOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    node.getId(),
+                    input.layout.types(),
+                    outputChannels,
+                    partitionChannels,
+                    preGroupedChannels,
+                    sortChannels,
+                    sortOrders,
+                    node.getPreSortedOrderPrefix(),
+                    functions,
+                    measureTypes,
+                    partitionerSupplier,
+                    pagesIndexFactory,
+                    windowSpillPlan(partitionChannels, preGroupedChannels, sortChannels, sortOrders, input.layout.types())));
+            input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        // A window without ungrouped partition keys buffers one partition at a time, which spilling cannot split.
+        // A window that never spills never compiles the comparator that merges its runs.
+        private Optional<OrderByOperator.SpillPlan> windowSpillPlan(
+                List<Integer> partitionChannels,
+                List<Integer> preGroupedChannels,
+                List<Integer> sortChannels,
+                List<SortOrder> sortOrders,
+                List<Type> types)
+        {
+            List<Integer> unGroupedPartitions = partitionChannels.stream()
+                    .filter(channel -> !preGroupedChannels.contains(channel))
+                    .collect(toImmutableList());
+            if (unGroupedPartitions.isEmpty()) {
+                return Optional.empty();
+            }
+            List<Integer> mergeChannels = WindowOperator.sortKeyChannels(unGroupedPartitions, sortChannels);
+            List<SortOrder> mergeOrders = WindowOperator.sortKeyOrders(unGroupedPartitions, sortOrders);
+            List<Type> mergeTypes = mergeChannels.stream().map(types::get).collect(toImmutableList());
+            return spillStorage.map(storage -> new OrderByOperator.SpillPlan(
+                    storage,
+                    () -> orderingCompiler.compilePageWithPositionComparator(mergeTypes, mergeChannels, mergeOrders),
+                    maxSpillMergeFanIn));
+        }
+
+        private void tableFunction(TableFunctionProcessorNode node, Pipeline input)
+        {
+            TableFunctionProcessorProvider provider = plannerContext.getFunctionManager().getTableFunctionProcessorProvider(node.getHandle());
+            int properChannelsCount = node.getProperOutputs().size();
+            long passThroughSourcesCount = node.getPassThroughSpecifications().stream()
+                    .filter(PassThroughSpecification::declaredAsPassThrough)
+                    .count();
+            List<List<Integer>> requiredChannels = node.getRequiredSymbols().stream()
+                    .map(input.layout::channels)
+                    .collect(toImmutableList());
+            Optional<Map<Integer, Integer>> markerChannels = node.getMarkerSymbols()
+                    .map(map -> map.entrySet().stream()
+                            .collect(toImmutableMap(
+                                    entry -> input.layout.channel(entry.getKey()),
+                                    entry -> input.layout.channel(entry.getValue()))));
+            int channel = properChannelsCount;
+            ImmutableList.Builder<PassThroughColumnSpecification> passThroughSpecifications = ImmutableList.builder();
+            for (PassThroughSpecification specification : node.getPassThroughSpecifications()) {
+                int indexChannel = specification.declaredAsPassThrough() ? channel++ : -1;
+                for (PassThroughColumn column : specification.columns()) {
+                    passThroughSpecifications.add(new PassThroughColumnSpecification(
+                            column.isPartitioningColumn(),
+                            input.layout.channel(column.symbol()),
+                            indexChannel));
+                }
+            }
+            List<Integer> partitionChannels = node.getSpecification()
+                    .map(DataOrganizationSpecification::partitionBy)
+                    .map(input.layout::channels)
+                    .orElse(ImmutableList.of());
+            List<Integer> sortChannels = ImmutableList.of();
+            List<SortOrder> sortOrders = ImmutableList.of();
+            Optional<OrderingScheme> ordering = node.getSpecification().flatMap(DataOrganizationSpecification::orderingScheme);
+            if (ordering.isPresent()) {
+                sortChannels = input.layout.channels(ordering.orElseThrow().orderBy());
+                sortOrders = ordering.orElseThrow().orderingList();
+            }
+            input.builder.add(TableFunctionOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    node.getId(),
+                    provider,
+                    node.getHandle().catalogHandle(),
+                    node.getHandle().functionHandle(),
+                    properChannelsCount,
+                    toIntExact(passThroughSourcesCount),
+                    requiredChannels,
+                    markerChannels,
+                    passThroughSpecifications.build(),
+                    node.isPruneWhenEmpty(),
+                    partitionChannels,
+                    sortChannels,
+                    sortOrders,
+                    input.layout.types(),
+                    10_000,
+                    pagesIndexFactory));
+            input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        private static FrameInfo windowFrame(WindowNode.Frame frame, List<Integer> sortChannels, List<SortOrder> sortOrders, ChannelLayout input)
+        {
+            return new FrameInfo(
+                    frame.getType(),
+                    frame.getStartType(),
+                    frame.getStartValue().map(input::channel),
+                    frame.getSortKeyCoercedForFrameStartComparison().map(input::channel),
+                    frame.getEndType(),
+                    frame.getEndValue().map(input::channel),
+                    frame.getSortKeyCoercedForFrameEndComparison().map(input::channel),
+                    sortChannels.stream().findFirst(),
+                    sortOrders.stream().findFirst().map(order -> order.isAscending() ? ASCENDING : DESCENDING),
+                    frame.getExclusion());
+        }
+
+        private WindowFunctionDefinition windowFunction(WindowNode.Function function, Optional<FrameInfo> frame, ChannelLayout input)
+        {
+            return LocalExecutionPlanner.createWindowFunctionDefinition(
+                    function,
+                    frame,
+                    input.channels(),
+                    input.types(),
+                    plannerContext,
+                    session,
+                    blockTypeOperators,
+                    hashStrategyCompiler,
+                    pagesIndexFactory,
+                    this::windowAggregate);
+        }
+
+        private AggregationWindowFunctionSupplier windowAggregate(ResolvedFunction function)
+        {
+            AggregationImplementation implementation = plannerContext.getFunctionManager().getAggregationImplementation(function);
+            return uncheckedCacheGet(windowAggregates, function, () -> new AggregationWindowFunctionSupplier(
+                    function.signature(),
+                    implementation,
+                    function.functionNullability()));
         }
 
         private void assignUniqueId(AssignUniqueId node, Pipeline input)
