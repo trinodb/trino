@@ -35,8 +35,17 @@ public interface VarianceState
     default void update(double value)
     {
         setCount(getCount() + 1);
-        double delta = value - getMean();
-        setMean(getMean() + delta / getCount());
+        double mean = getMean();
+        double delta = value - mean;
+        if (Double.isInfinite(delta) && Double.isFinite(value) && Double.isFinite(mean)) {
+            // value and mean are large with opposite signs, so delta overflowed.
+            // The true M2 increment exceeds Double.MAX_VALUE, and the weighted
+            // mean below stays finite where mean + delta / count would not.
+            setMean(mean * (1 - 1.0 / getCount()) + value / getCount());
+            setM2(Double.POSITIVE_INFINITY);
+            return;
+        }
+        setMean(mean + delta / getCount());
         setM2(getM2() + delta * (value - getMean()));
     }
 
@@ -50,11 +59,32 @@ public interface VarianceState
         if (count == 0) {
             return;
         }
+        if (getCount() == 0) {
+            // Adopt the other state as-is. The general formula would compute
+            // delta * delta * count * 0 / newCount, which is NaN when
+            // delta * delta overflows to infinity.
+            setCount(count);
+            setMean(mean);
+            setM2(m2);
+            return;
+        }
         long newCount = count + getCount();
-        double newMean = ((count * mean) + (getCount() * getMean())) / (double) newCount;
         double delta = mean - getMean();
-        setM2(getM2() + m2 + delta * delta * count * getCount() / (double) newCount);
+        if (Double.isInfinite(delta) && Double.isFinite(mean) && Double.isFinite(getMean())) {
+            // The means are large with opposite signs, so delta overflowed.
+            // The true M2 correction exceeds Double.MAX_VALUE, and the
+            // weighted mean below stays finite.
+            setMean(getMean() * ((double) getCount() / newCount) + mean * ((double) count / newCount));
+            setM2(Double.POSITIVE_INFINITY);
+            setCount(newCount);
+            return;
+        }
+        // Order the correction as delta * (delta * factor) so that neither
+        // delta * delta nor the count product overflows when the final
+        // correction is representable.
+        double factor = ((double) count / newCount) * getCount();
+        setM2(getM2() + m2 + delta * (delta * factor));
+        setMean(getMean() + delta * ((double) count / newCount));
         setCount(newCount);
-        setMean(newMean);
     }
 }
