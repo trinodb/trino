@@ -24,11 +24,10 @@ import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.Objects;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.operator.ComputedStatisticsPages.getComputedStatistics;
-import static io.trino.spi.statistics.TableStatisticType.ROW_COUNT;
+import static io.trino.operator.ComputedStatisticsPages.getRowCount;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
 
@@ -159,16 +158,6 @@ public class StatisticsWriterOperator
     public boolean isFinished()
     {
         return state == State.FINISHED;
-    }
-
-    private static long getRowCount(Collection<ComputedStatistics> computedStatistics)
-    {
-        return computedStatistics.stream()
-                .map(statistics -> statistics.getTableStatistics().get(ROW_COUNT))
-                .filter(Objects::nonNull)
-                .mapToLong(block -> BIGINT.getLong(block, 0))
-                .reduce(Long::sum)
-                .orElse(0L);
     }
 
     public interface StatisticsWriter

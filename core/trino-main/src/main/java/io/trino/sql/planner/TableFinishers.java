@@ -29,11 +29,11 @@ import io.trino.sql.planner.plan.TableWriterNode.WriterTarget;
 import java.util.Map;
 import java.util.Optional;
 
-final class TableFinishers
+public final class TableFinishers
 {
     private TableFinishers() {}
 
-    static TableFinisher createTableFinisher(Session session, TableFinishNode node, Metadata metadata)
+    public static TableFinisher createTableFinisher(Session session, TableFinishNode node, Metadata metadata)
     {
         WriterTarget target = node.getTarget();
         return (fragments, statistics, tableExecuteContext) -> {
