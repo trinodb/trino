@@ -310,6 +310,14 @@ public abstract class StagedHiveScan
         return driver.getOperatorContexts().get(index).isWaitingForMemory();
     }
 
+    public static long operatorMemoryBytes(DriverContext driver, int index)
+    {
+        if (driver.getV2Accounting() != null) {
+            return driver.getV2Accounting().operators().get(index).operatorMemory().usedBytesOpaque();
+        }
+        return driver.getOperatorContexts().get(index).aggregateUserMemoryContext().getBytes();
+    }
+
     public static String operatorType(DriverContext driver, int index)
     {
         if (driver.getV2Accounting() != null) {
