@@ -20,11 +20,9 @@ import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.DecimalType;
-import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.NumberType;
-import io.trino.spi.type.RealType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
@@ -41,6 +39,7 @@ import io.trino.type.TypeCoercion;
 import jakarta.annotation.Nullable;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -54,6 +53,7 @@ import static io.trino.spi.block.RowValueBuilder.buildRowValue;
 import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -66,6 +66,7 @@ import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
+import static java.math.RoundingMode.HALF_UP;
 
 public final class IrExpressions
 {
@@ -548,7 +549,7 @@ public final class IrExpressions
             return false;
         }
         List<Expression> arguments = call.arguments();
-        if (isModulsOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor)) {
+        if (isModulsOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor) && !canOverflowDivision(function, divisor)) {
             return false;
         }
         return true;
@@ -557,6 +558,35 @@ public final class IrExpressions
     private static boolean isModulsOrDivide(ResolvedFunction function)
     {
         return (function.name().equals(builtinFunctionName(MODULO)) || function.name().equals(builtinFunctionName(DIVIDE))) && function.signature().getArity() == 2;
+    }
+
+    private static boolean canOverflowDivision(ResolvedFunction function, Constant divisor)
+    {
+        Object value = divisor.value();
+        if (value == null) {
+            return false;
+        }
+        boolean modulo = function.name().equals(builtinFunctionName(MODULO));
+        return switch (divisor.type()) {
+            case TinyintType _, SmallintType _, IntegerType _, BigintType _ -> !modulo && (long) value == -1; // the minimum value has no positive counterpart
+            case DecimalType divisorType -> {
+                DecimalType dividendType = (DecimalType) function.signature().getArgumentType(0);
+                BigInteger unscaledDivisor = divisorType.isShort() ? BigInteger.valueOf((long) value) : ((Int128) value).toBigInteger();
+                BigDecimal maxDividend = new BigDecimal(BigInteger.TEN.pow(dividendType.getPrecision()).subtract(BigInteger.ONE), dividendType.getScale());
+                BigDecimal positiveDivisor = new BigDecimal(unscaledDivisor.abs(), divisorType.getScale());
+                if (modulo) {
+                    // The operator computes the integer quotient too, and fails when it has more than 128 bits
+                    yield maxDividend.divideToIntegralValue(positiveDivisor).toBigInteger().bitLength() > 128;
+                }
+                // The result precision is capped, so the quotient of a small divisor may have too many digits. The operator
+                // also fails for every dividend when it has to scale the dividend up by the maximum precision or more.
+                DecimalType resultType = (DecimalType) function.signature().getReturnType();
+                BigDecimal maxQuotient = maxDividend.divide(positiveDivisor, resultType.getScale(), HALF_UP);
+                yield maxQuotient.precision() > resultType.getPrecision() ||
+                        resultType.getScale() - dividendType.getScale() + divisorType.getScale() >= MAX_PRECISION;
+            }
+            default -> false;
+        };
     }
 
     private static boolean canCauseDivisionByZeroError(Constant divisor)
@@ -577,7 +607,6 @@ public final class IrExpressions
                 case TrinoNumber.BigDecimalValue(BigDecimal bigdecimal) -> bigdecimal.signum() == 0;
                 case TrinoNumber.Infinity _, TrinoNumber.NotANumber _ -> false;
             };
-            case RealType _, DoubleType _ -> false; // will return NaN or ±Inf on division by 0
             default -> true;
         };
     }
