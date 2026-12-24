@@ -29,6 +29,7 @@ public class AggregateWindowFunction
 {
     private final Supplier<WindowAccumulator> accumulatorFactory;
     private final boolean hasRemoveInput;
+    private final WindowSegmentTree segmentTree;
 
     private WindowIndex windowIndex;
     private WindowAccumulator accumulator;
@@ -49,21 +50,43 @@ public class AggregateWindowFunction
     // reused by the incremental sliding path; forces a fresh rebuild on the next row
     private boolean accumulatorHasExcludedFrame;
 
+    // set after the first frame of the partition is built
+    private boolean hasBuiltFrame;
+
+    // the number of rows of the partition that were processed
+    private int processedRows;
+
     public AggregateWindowFunction(Supplier<WindowAccumulator> accumulatorFactory, boolean hasRemoveInput)
     {
         this.accumulatorFactory = requireNonNull(accumulatorFactory, "accumulatorFactory is null");
         this.hasRemoveInput = hasRemoveInput;
+        segmentTree = new WindowSegmentTree(accumulatorFactory);
     }
 
     @Override
     public void reset(WindowIndex windowIndex)
     {
         this.windowIndex = windowIndex;
+        segmentTree.reset(windowIndex);
+        hasBuiltFrame = false;
+        processedRows = 0;
         resetAccumulator();
     }
 
     @Override
     public void processRow(BlockBuilder output, int peerGroupStart, int peerGroupEnd, int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
+    {
+        updateAccumulator(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+        accumulator.output(output);
+
+        processedRows++;
+        if (processedRows == windowIndex.size()) {
+            // this was the last row, so do not keep the memory of this partition while the next one is loaded
+            segmentTree.clear();
+        }
+    }
+
+    private void updateAccumulator(int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
     {
         boolean hasHole = excludedStart <= excludedEnd;
 
@@ -71,7 +94,6 @@ public class AggregateWindowFunction
             // The accumulator cannot remove input (and may be order-sensitive, e.g. array_agg), so the
             // non-contiguous frame has to be rebuilt from scratch in frame order every row.
             buildExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
-            accumulator.output(output);
             return;
         }
 
@@ -108,8 +130,6 @@ public class AggregateWindowFunction
                 buildExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
             }
         }
-
-        accumulator.output(output);
     }
 
     private void buildExcludedFrame(int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
@@ -118,16 +138,19 @@ public class AggregateWindowFunction
         // Accumulate the surviving positions in frame order so that order-sensitive aggregates (e.g. array_agg)
         // see them in the right order: the positions before the excluded range, then the kept row (EXCLUDE TIES),
         // which sits within the excluded range, then the positions after the excluded range.
+        // Every excluded frame uses the segment tree, even the first one, because peer rows can have the same frame.
+        // An aggregation that rounds could otherwise return different results for them.
         if (frameStart <= excludedStart - 1) {
-            accumulate(frameStart, excludedStart - 1);
+            accumulateWithSegmentTree(frameStart, excludedStart - 1);
         }
         if (keptRow >= 0) {
             accumulate(keptRow, keptRow);
         }
         if (excludedEnd + 1 <= frameEnd) {
-            accumulate(excludedEnd + 1, frameEnd);
+            accumulateWithSegmentTree(excludedEnd + 1, frameEnd);
         }
         accumulatorHasExcludedFrame = true;
+        hasBuiltFrame = true;
     }
 
     // Add back the positions of a hole [start, end] previously removed from the accumulator, skipping keptRow
@@ -209,9 +232,28 @@ public class AggregateWindowFunction
     private void resetNewFrame(int frameStart, int frameEnd)
     {
         resetAccumulator();
-        accumulate(frameStart, frameEnd);
+        if (hasBuiltFrame) {
+            accumulateWithSegmentTree(frameStart, frameEnd);
+        }
+        else {
+            // The first frame does not use the segment tree, because it is often the only one: it covers the whole
+            // partition, or all later frames extend it.
+            accumulate(frameStart, frameEnd);
+        }
         currentStart = frameStart;
         currentEnd = frameEnd;
+        hasBuiltFrame = true;
+    }
+
+    // Add a range of a frame that is built from scratch, reusing the work done for earlier frames when possible.
+    private void accumulateWithSegmentTree(int start, int end)
+    {
+        if (accumulator instanceof CombinableWindowAccumulator combinableAccumulator) {
+            segmentTree.addInput(combinableAccumulator, start, end);
+        }
+        else {
+            accumulate(start, end);
+        }
     }
 
     private void accumulate(int start, int end)

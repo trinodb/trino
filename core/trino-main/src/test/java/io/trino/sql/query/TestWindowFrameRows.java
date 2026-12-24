@@ -190,4 +190,21 @@ public class TestWindowFrameRows
                 "WINDOW w AS (PARTITION BY p ORDER BY a)"))
                 .matches("VALUES (7, 2, 2, 2, 2), (2, 2, 7, 7, 2), (5, 1, 1, 1, 1), (3, 1, 1, 4, 3), (1, 1, 3, 4, 1), (4, 1, 1, 1, 1), (6, 4, 4, 4, 4)");
     }
+
+    @Test
+    public void testWideFrame()
+    {
+        // 10 consecutive rows have the same key, and the first of them within the frame is selected
+        assertThat(assertions.query(
+                """
+                SELECT count_if(sliding = greatest(a - 100, 1)), count_if(excluding = a + 1), count(*)
+                FROM (
+                    SELECT
+                        a,
+                        min_by(a, a / 10) OVER (ORDER BY a ROWS BETWEEN 100 PRECEDING AND 100 FOLLOWING) sliding,
+                        min_by(a, a / 10) OVER (ORDER BY a ROWS BETWEEN CURRENT ROW AND 100 FOLLOWING EXCLUDE CURRENT ROW) excluding
+                    FROM UNNEST(sequence(1, 1000)) t(a))
+                """))
+                .matches("VALUES (BIGINT '1000', BIGINT '999', BIGINT '1000')");
+    }
 }
