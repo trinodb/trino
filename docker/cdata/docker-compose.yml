@@ -12,6 +12,16 @@ services:
     # Every variable of .env reaches the container, so a catalog file can reference any of them
     # as ${ENV:NAME}. Trino refuses to start when a referenced variable is not set.
     env_file: .env
+    environment: &warehouses
+      # catalog/databricks.properties and catalog/snowflake.properties read these. Empty when .env does not set them: the catalog then loads, and its queries fail
+      DATABRICKS_HOST: ${DATABRICKS_HOST:-}
+      DATABRICKS_HTTP_PATH: ${DATABRICKS_HTTP_PATH:-}
+      DATABRICKS_TOKEN: ${DATABRICKS_TOKEN:-}
+      SNOWFLAKE_ACCOUNT: ${SNOWFLAKE_ACCOUNT:-}
+      SNOWFLAKE_USER: ${SNOWFLAKE_USER:-}
+      SNOWFLAKE_PASSWORD: ${SNOWFLAKE_PASSWORD:-}
+      SNOWFLAKE_DATABASE: ${SNOWFLAKE_DATABASE:-}
+      SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE:-}
     volumes:
       # keeps OAuth tokens refreshed by a driver across restarts (OAuthSettingsLocation)
       - cdata-oauth:/data/trino/cdata
@@ -39,6 +49,7 @@ services:
       args:
         TRINO_IMAGE: ${TRINO_IMAGE:?set TRINO_IMAGE in .env}
     env_file: .env
+    environment: *warehouses
     volumes:
       - ./etc/worker.properties:/etc/trino/config.properties:ro
     # The inherited health check needs curl, which this image does not have

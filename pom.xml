@@ -68,6 +68,7 @@
         <module>plugin/trino-cassandra</module>
         <module>plugin/trino-cdata</module>
         <module>plugin/trino-clickhouse</module>
+        <module>plugin/trino-databricks</module>
         <module>plugin/trino-datasketches</module>
         <module>plugin/trino-delta-lake</module>
         <module>plugin/trino-druid</module>
@@ -500,6 +501,12 @@
                 <groupId>com.google.re2j</groupId>
                 <artifactId>re2j</artifactId>
                 <version>1.9</version>
+            </dependency>
+
+            <dependency>
+                <groupId>com.databricks</groupId>
+                <artifactId>databricks-jdbc</artifactId>
+                <version>3.5.0</version>
             </dependency>
 
             <dependency>
