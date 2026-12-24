@@ -2251,32 +2251,7 @@ public class LocalExecutionPlanner
             // a values node must have a single driver
             context.setDriverInstanceCount(1);
 
-            if (node.getRowCount() == 0) {
-                OperatorFactory operatorFactory = new ValuesOperatorFactory(context.getNextOperatorId(), node.getId(), ImmutableList.of());
-                return new PhysicalOperation(operatorFactory, makeLayout(node));
-            }
-
-            List<Type> outputTypes = getSymbolTypes(node.getOutputSymbols());
-            PageBuilder pageBuilder = new PageBuilder(node.getRowCount(), outputTypes);
-            for (int i = 0; i < node.getRowCount(); i++) {
-                // declare position for every row
-                pageBuilder.declarePosition();
-                // evaluate values for non-empty rows
-                if (node.getRows().isPresent()) {
-                    Expression row = node.getRows().get().get(i);
-                    checkState(row.type() instanceof RowType, "unexpected type of Values row: %s", row.type());
-                    // evaluate the literal value
-                    SqlRow result = (SqlRow) evaluator.evaluate(row, session, ImmutableMap.of());
-                    int rawIndex = result.getRawIndex();
-                    for (int j = 0; j < outputTypes.size(); j++) {
-                        // divide row into fields
-                        Block fieldBlock = result.getRawFieldBlock(j);
-                        writeNativeValue(outputTypes.get(j), pageBuilder.getBlockBuilder(j), readNativeValue(outputTypes.get(j), fieldBlock, rawIndex));
-                    }
-                }
-            }
-
-            OperatorFactory operatorFactory = new ValuesOperatorFactory(context.getNextOperatorId(), node.getId(), ImmutableList.of(pageBuilder.build()));
+            OperatorFactory operatorFactory = new ValuesOperatorFactory(context.getNextOperatorId(), node.getId(), createValuesPages(node, evaluator, session));
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
 
@@ -4006,6 +3981,39 @@ public class LocalExecutionPlanner
                     fusedAggregationCompiler,
                     createPartialAggregationController(maxPartialAggregationMemorySize, step, session));
         }
+    }
+
+    /**
+     * Evaluates the rows of a VALUES node into the pages an operator emits.
+     */
+    public static List<Page> createValuesPages(ValuesNode node, IrExpressionEvaluator evaluator, Session session)
+    {
+        if (node.getRowCount() == 0) {
+            return ImmutableList.of();
+        }
+
+        List<Type> outputTypes = node.getOutputSymbols().stream()
+                .map(Symbol::type)
+                .collect(toImmutableList());
+        PageBuilder pageBuilder = new PageBuilder(node.getRowCount(), outputTypes);
+        for (int i = 0; i < node.getRowCount(); i++) {
+            // declare position for every row
+            pageBuilder.declarePosition();
+            // evaluate values for non-empty rows
+            if (node.getRows().isPresent()) {
+                Expression row = node.getRows().get().get(i);
+                checkState(row.type() instanceof RowType, "unexpected type of Values row: %s", row.type());
+                // evaluate the literal value
+                SqlRow result = (SqlRow) evaluator.evaluate(row, session, ImmutableMap.of());
+                int rawIndex = result.getRawIndex();
+                for (int j = 0; j < outputTypes.size(); j++) {
+                    // divide row into fields
+                    Block fieldBlock = result.getRawFieldBlock(j);
+                    writeNativeValue(outputTypes.get(j), pageBuilder.getBlockBuilder(j), readNativeValue(outputTypes.get(j), fieldBlock, rawIndex));
+                }
+            }
+        }
+        return ImmutableList.of(pageBuilder.build());
     }
 
     public static int getPartitionedWriterCountBasedOnMemory(Session session)
