@@ -75,6 +75,7 @@ import static io.trino.plugin.hive.HiveErrorCode.HIVE_PARTITION_SCHEMA_MISMATCH;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_PATH_ALREADY_EXISTS;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_TABLE_READ_ONLY;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_UNSUPPORTED_FORMAT;
+import static io.trino.plugin.hive.HivePageSourceProvider.BUCKET_CHANNEL;
 import static io.trino.plugin.hive.HivePageSourceProvider.ORIGINAL_TRANSACTION_CHANNEL;
 import static io.trino.plugin.hive.HivePageSourceProvider.ROW_ID_CHANNEL;
 import static io.trino.plugin.hive.HiveSessionProperties.getInsertExistingPartitionsBehavior;
@@ -550,9 +551,9 @@ public class HiveWriterFactory
         Location parentPath = setSchemeToFileIfAbsent(path.parentDirectory());
         Location tempFilePath = parentPath.appendPath(".tmp-sort." + path.fileName());
         // The columns are: originalTransaction, bucket, rowId
-        // The deleted rows should be sorted by originalTransaction, then by rowId
-        List<Integer> sortFields = ImmutableList.of(ORIGINAL_TRANSACTION_CHANNEL, ROW_ID_CHANNEL);
-        List<SortOrder> sortOrders = ImmutableList.of(ASC_NULLS_FIRST, ASC_NULLS_FIRST);
+        // Hive requires the deleted rows to be sorted by all three, and shows deleted rows again when they are not
+        List<Integer> sortFields = ImmutableList.of(ORIGINAL_TRANSACTION_CHANNEL, BUCKET_CHANNEL, ROW_ID_CHANNEL);
+        List<SortOrder> sortOrders = ImmutableList.of(ASC_NULLS_FIRST, ASC_NULLS_FIRST, ASC_NULLS_FIRST);
         // The types are indexed by sortField in the SortFileWriter stack
         List<Type> types = ImmutableList.of(BIGINT, INTEGER, BIGINT);
 
