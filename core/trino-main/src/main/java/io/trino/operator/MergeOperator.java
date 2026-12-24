@@ -131,6 +131,8 @@ public class MergeOperator
     private final List<Integer> outputChannels;
     private final List<Type> outputTypes;
     private final OptionalLong limit;
+    // one memory budget for the streams of all sources, when the sources stream pages
+    private final Optional<ExchangeCreditController> creditController;
 
     private final SettableFuture<Void> blockedOnSplits = SettableFuture.create();
 
@@ -159,6 +161,7 @@ public class MergeOperator
         this.outputChannels = requireNonNull(outputChannels, "outputChannels is null");
         this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
         this.limit = requireNonNull(limit, "limit is null");
+        this.creditController = directExchangeClientSupplier.createMergeCreditController();
 
         deserializerMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
         deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
@@ -179,7 +182,7 @@ public class MergeOperator
         checkState(!blockedOnSplits.isDone(), "noMoreSplits has been called already");
 
         TaskContext taskContext = operatorContext.getDriverContext().getPipelineContext().getTaskContext();
-        // Each client sets its context to its own buffer size, so each client needs a separate context.
+        // Each client sets its context to its own buffer size, plus the credit reserved for its stream, so each client needs a separate context.
         // The context is registered before the client so the client closes first.
         LocalMemoryContext clientMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName() + "-DirectExchangeClient");
         closer.register(clientMemoryContext::close);
@@ -189,7 +192,8 @@ public class MergeOperator
                 taskContext.getSession().getQuerySpan(),
                 clientMemoryContext,
                 taskContext::sourceTaskFailed,
-                RetryPolicy.NONE));
+                RetryPolicy.NONE,
+                creditController));
         RemoteSplit remoteSplit = (RemoteSplit) split.getConnectorSplit();
         // Only fault tolerant execution mode is expected to execute external exchanges.
         // MergeOperator is used for distributed sort only and it is not compatible (and disabled) with fault tolerant execution mode.
@@ -283,6 +287,8 @@ public class MergeOperator
     @Override
     public void close()
     {
+        // the credit the closing sources release goes to no other source
+        creditController.ifPresent(controller -> controller.setMemoryBudget(0));
         try {
             closer.close();
             closed = true;

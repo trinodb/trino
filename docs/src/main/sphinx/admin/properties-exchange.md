@@ -92,8 +92,9 @@ Protocol the exchange client uses to transfer data from other nodes. `PULL`
 fetches the data with one request after another. `STREAM` receives the data
 over one long-lived request per source task, and sends the source task credit
 for the data it can accept, so the data in flight and buffered never exceeds
-`exchange.max-buffer-size` by more than one page. With `retry-policy` set to
-`QUERY`, the credit bounds only the data in flight, and
+`exchange.max-buffer-size` by more than one page, or by one page per source
+task for a sorted merge. With `retry-policy` set to `QUERY`, the credit bounds
+only the data in flight, and
 [](prop-resource-exchange-deduplication-buffer-size) bounds the buffered data.
 `STREAM` requires HTTP/2 on the exchange HTTP client (enabled by default
 through `internal-communication.http2.enabled`), and the exchange client uses

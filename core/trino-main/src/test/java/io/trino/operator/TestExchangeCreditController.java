@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.operator.ExchangeCreditController.CreditListener;
 import io.trino.operator.ExchangeCreditController.Stream;
@@ -46,6 +47,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static java.lang.Math.max;
+import static java.util.Comparator.comparingLong;
 import static java.util.concurrent.Executors.newFixedThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -250,6 +252,147 @@ public class TestExchangeCreditController
     }
 
     @Test
+    public void testMergeAlwaysAdmitsHeadPage()
+    {
+        ExchangeCreditController controller = ExchangeCreditController.createOrdered(MB);
+        RecordingListener fastListener = new RecordingListener();
+        RecordingListener slowListener = new RecordingListener();
+        Stream fast = startStream(controller, fastListener);
+
+        // the transport may report the slow stream's first page before the stream starts
+        Stream slow = controller.createStream(slowListener);
+        slow.pageReady(512 * KB);
+        assertThat(slowListener.grantedBytes()).isZero();
+
+        // the fast stream fills the budget, and announces a third page
+        fast.pageReady(512 * KB);
+        fast.pagesReceived(512 * KB);
+        fast.pageReady(512 * KB);
+        fast.pagesReceived(512 * KB);
+        fast.pageReady(256 * KB);
+        assertThat(fastListener.grantedBytes()).isEqualTo(MB);
+
+        // the merge cannot proceed without the slow stream's head page, so it is granted beyond the budget
+        slow.start();
+        assertThat(slowListener.grantedBytes()).isEqualTo(512 * KB);
+        assertThat(controller.getPeakBytes()).isEqualTo(MB + 512 * KB);
+
+        // prefetching the fast stream waits until it fits within the budget again
+        fast.pagesConsumed(512 * KB);
+        assertThat(fastListener.grantedBytes()).isEqualTo(MB);
+        slow.pagesReceived(512 * KB);
+        slow.pagesConsumed(512 * KB);
+        assertThat(fastListener.grantedBytes()).isEqualTo(MB + 256 * KB);
+
+        // the merge holds the page it took as the slow stream's head, so the next page is prefetch and waits for the budget
+        slow.pageReady(512 * KB);
+        assertThat(slowListener.grantedBytes()).isEqualTo(512 * KB);
+
+        // once the merge is done with that head and finds the stream empty, the next page is admitted beyond the budget
+        slow.headNeeded();
+        assertThat(slowListener.grantedBytes()).isEqualTo(MB);
+    }
+
+    @Test
+    public void testMergePrefetchesLastConsumedStreamFirst()
+    {
+        ExchangeCreditController controller = ExchangeCreditController.createOrdered(MB);
+        RecordingListener winningListener = new RecordingListener();
+        RecordingListener otherListener = new RecordingListener();
+        Stream winning = startStream(controller, winningListener);
+        Stream other = startStream(controller, otherListener);
+
+        // the merge takes a head page from each stream, and each stream buffers one more page, which fills the budget
+        for (Stream stream : ImmutableList.of(winning, other)) {
+            stream.pageReady(512 * KB);
+            stream.pagesReceived(512 * KB);
+            stream.pagesConsumed(512 * KB);
+            stream.pageReady(512 * KB);
+            stream.pagesReceived(512 * KB);
+        }
+
+        // the other stream announces its next page first, and both wait for memory
+        other.pageReady(512 * KB);
+        winning.pageReady(512 * KB);
+        assertThat(otherListener.grantedBytes()).isEqualTo(MB);
+        assertThat(winningListener.grantedBytes()).isEqualTo(MB);
+
+        // the merge takes the winning stream's buffered page, so the memory it frees prefetches that stream ahead of the earlier announcement
+        winning.pagesConsumed(512 * KB);
+        assertThat(winningListener.grantedBytes()).isEqualTo(MB + 512 * KB);
+        assertThat(otherListener.grantedBytes()).isEqualTo(MB);
+    }
+
+    @Test
+    public void testMergePrefetchReachesStreamPassedOver()
+    {
+        ExchangeCreditController controller = ExchangeCreditController.createOrdered(MB);
+        RecordingListener waitingListener = new RecordingListener();
+        Stream first = startStream(controller, new RecordingListener());
+        Stream second = startStream(controller, new RecordingListener());
+        Stream larger = startStream(controller, new RecordingListener());
+        Stream waiting = startStream(controller, waitingListener);
+
+        // the merge takes a head page from each stream, two streams buffer one more page each, which fills the budget,
+        // and the other two announce a page, the first one larger than the budget, which arrives only as a head page
+        for (Stream stream : ImmutableList.of(waiting, larger, second, first)) {
+            stream.pageReady(512 * KB);
+            stream.pagesReceived(512 * KB);
+            stream.pagesConsumed(512 * KB);
+        }
+        for (Stream stream : ImmutableList.of(first, second)) {
+            stream.pageReady(512 * KB);
+            stream.pagesReceived(512 * KB);
+        }
+        larger.pageReady(2 * MB);
+        waiting.pageReady(512 * KB);
+
+        // the merge consumes from the first two streams, and the memory each consumed page frees prefetches that stream
+        for (Stream winning : ImmutableList.of(first, second, first, second)) {
+            winning.pageReady(512 * KB);
+            winning.pagesConsumed(512 * KB);
+            winning.pagesReceived(512 * KB);
+            assertThat(waitingListener.grantedBytes()).isEqualTo(512 * KB);
+        }
+
+        // once as many prefetches as there are streams passed the waiting stream over, it is prefetched first
+        first.pageReady(512 * KB);
+        first.pagesConsumed(512 * KB);
+        assertThat(waitingListener.grantedBytes()).isEqualTo(MB);
+    }
+
+    @Test
+    public void testMergePrefetchContinuesPastStreamWaitingForMemory()
+    {
+        ExchangeCreditController controller = ExchangeCreditController.createOrdered(MB);
+        RecordingListener winningListener = new RecordingListener();
+        RecordingListener waitingListener = new RecordingListener();
+        Stream winning = startStream(controller, winningListener);
+        Stream holding = startStream(controller, new RecordingListener());
+        Stream waiting = startStream(controller, waitingListener);
+
+        // the merge takes a head page from each stream, one stream buffers a page the merge takes much later,
+        // and another announces a page that does not fit in the memory left
+        for (Stream stream : ImmutableList.of(waiting, holding, winning)) {
+            stream.pageReady(256 * KB);
+            stream.pagesReceived(256 * KB);
+            stream.pagesConsumed(256 * KB);
+        }
+        holding.pageReady(512 * KB);
+        holding.pagesReceived(512 * KB);
+        waiting.pageReady(768 * KB);
+
+        // the merge consumes from the winning stream, which is still prefetched in the memory left once the waiting stream is passed over by more prefetches than there are streams
+        for (int i = 0; i < 6; i++) {
+            winning.pageReady(256 * KB);
+            assertThat(winningListener.grantedBytes()).isEqualTo((i + 2) * 256L * KB);
+            winning.pagesReceived(256 * KB);
+            winning.pagesConsumed(256 * KB);
+        }
+        assertThat(waitingListener.grantedBytes()).isEqualTo(256 * KB);
+    }
+
+    @Test
     @Timeout(60)
     public void testSizeNotifyStaysWithinBudgetUnderHighFanIn()
             throws Exception
@@ -266,6 +409,60 @@ public class TestExchangeCreditController
 
         assertCompleted(controller, ledger, upstreams, consumed);
         assertPeakAtMost(controller, ledger, 4 * MB);
+    }
+
+    @Test
+    @Timeout(60)
+    public void testSkewedMergeDoesNotStall()
+            throws Exception
+    {
+        int streamCount = 64;
+        int pageBytes = 64 * KB;
+        // the head pages alone need twice the budget
+        ExchangeCreditController controller = ExchangeCreditController.createOrdered(2 * MB);
+        Ledger ledger = new Ledger();
+        List<BlockingQueue<FakePage>> buffers = new ArrayList<>();
+        List<FakeUpstream> upstreams = new ArrayList<>();
+        // one stream holds the 1,000 smallest keys, and each other stream holds a single larger key
+        for (int i = 0; i < streamCount; i++) {
+            BlockingQueue<FakePage> buffer = new LinkedBlockingQueue<>();
+            buffers.add(buffer);
+            List<FakePage> pages = i == 0 ? pages(0, 1000, pageBytes) : pages(1000 + i, 1, pageBytes);
+            upstreams.add(startUpstream(controller, ledger, pages, buffer::add));
+        }
+
+        // the merge releases a page from the controller when it takes the page as a head, and the ledger counts the head until it is emitted
+        List<FakePage> merged = new ArrayList<>();
+        FakePage[] heads = new FakePage[streamCount];
+        int[] remaining = upstreams.stream().mapToInt(FakeUpstream::pageCount).toArray();
+        while (merged.size() < 1000 + streamCount - 1) {
+            int next = -1;
+            for (int i = 0; i < streamCount; i++) {
+                if (heads[i] == null && remaining[i] > 0) {
+                    Stream stream = upstreams.get(i).stream();
+                    FakePage head = buffers.get(i).poll();
+                    if (head == null) {
+                        stream.headNeeded();
+                        head = poll(ledger, buffers.get(i), "head page of stream " + i);
+                    }
+                    stream.pagesConsumed(head.bytes());
+                    heads[i] = head;
+                }
+                if (heads[i] != null && (next == -1 || heads[i].key() < heads[next].key())) {
+                    next = i;
+                }
+            }
+            FakePage page = heads[next];
+            heads[next] = null;
+            remaining[next]--;
+            ledger.consumed(page.bytes());
+            merged.add(page);
+        }
+
+        assertCompleted(controller, ledger, upstreams, merged);
+        assertThat(merged).isSortedAccordingTo(comparingLong(FakePage::key));
+        assertThat(ledger.peakBytes()).isGreaterThan(2 * MB);
+        assertPeakAtMost(controller, ledger, 2 * MB + streamCount * pageBytes);
     }
 
     @Test
@@ -538,7 +735,7 @@ public class TestExchangeCreditController
         private final Consumer<FakePage> buffer;
         private final CountDownLatch finished = new CountDownLatch(1);
 
-        private volatile Stream stream;
+        private Stream stream;
         // confined to the executor
         private long grantedBytes;
         private long sentBytes;
@@ -556,12 +753,18 @@ public class TestExchangeCreditController
 
         public void start(ExchangeCreditController controller)
         {
+            // created on the consumer's thread, so the consumer can use the stream at once
+            stream = controller.createStream(this);
             run(() -> {
-                stream = controller.createStream(this);
                 // the first page is announced before the stream starts, as a transport may report it
                 send();
                 stream.start();
             });
+        }
+
+        public Stream stream()
+        {
+            return stream;
         }
 
         public int pageCount()

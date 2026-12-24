@@ -237,6 +237,32 @@ final class StreamingPageBufferClient
         creditStream.start();
     }
 
+    /**
+     * The merge took a page of this many bytes from the pages of this client, as its head page
+     * for the source. Only for a client of a merge, whose credit controller is ordered.
+     */
+    public void pagesConsumed(long bytes)
+    {
+        creditStream.pagesConsumed(bytes);
+    }
+
+    /**
+     * The merge is done with its head page for the source, and the client has no page buffered
+     * to replace it. Only for a client of a merge, whose credit controller is ordered.
+     */
+    public void headNeeded()
+    {
+        creditStream.headNeeded();
+    }
+
+    /**
+     * Credit the controller granted the client and that pages have not used yet.
+     */
+    public long getReservedBytes()
+    {
+        return creditStream.getReservedBytes();
+    }
+
     @Override
     public TaskId getRemoteTaskId()
     {
@@ -814,6 +840,10 @@ final class StreamingPageBufferClient
             synchronized (this) {
                 receivedBytes += releasedBytes;
             }
+            // an ordered controller grants the released credit again only once the new producer announces a page, so the
+            // release is charged now; another source granted it before this call returns is charged first, so the merge
+            // counts it twice for that moment
+            creditChanged.run();
             // the current instance of the remote node is up, so retry right away
             backoff.success();
             scheduleConnect();
