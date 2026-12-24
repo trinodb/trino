@@ -297,7 +297,8 @@ public final class DynamicQueryBudget
     /// free. The share is half the limit divided among the drivers. The other
     /// half stays free for the consumers downstream, which fill while the
     /// operator emits, and for the query's other operators, none of which can
-    /// be reclaimed either.
+    /// be reclaimed either. The V2 local execution planner bounds each local
+    /// exchange within the other half of the hard cap.
     public long finalPhaseShareBytes(int liveDrivers)
     {
         checkArgument(liveDrivers > 0, "liveDrivers must be positive: %s", liveDrivers);
