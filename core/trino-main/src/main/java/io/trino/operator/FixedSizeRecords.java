@@ -26,6 +26,7 @@ import static java.lang.Math.addExact;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.checkIndex;
 
 /**
@@ -147,6 +148,26 @@ public final class FixedSizeRecords
             return INSTANCE_SIZE;
         }
         return INSTANCE_SIZE + slabsRetainedSizeInBytes + sizeOfObjectArray(slabs.length);
+    }
+
+    /**
+     * The most memory that appending {@code count} rows, all at once or one at a time, takes in addition to
+     * {@link #retainedSizeInBytes()}, with slab 0 counted before and after it grows.
+     */
+    public long getMaxGrowthSizeInBytes(int count)
+    {
+        long newRowCount = (long) rowCount + count;
+        if (newRowCount <= rowCapacity) {
+            return 0;
+        }
+        long growth = 0;
+        // slab 0 grows by half, so it can get that much more room than the rows need
+        long newFirstSlabRows = min(rowsPerSlab, max(MIN_FIRST_SLAB_ROWS, newRowCount + (newRowCount >> 1)));
+        if (newFirstSlabRows > firstSlabRows) {
+            growth = sizeOfByteArray(toIntExact(newFirstSlabRows * recordSize));
+        }
+        long neededSlabs = (newRowCount + rowsPerSlab - 1) >>> shift;
+        return growth + max(0, neededSlabs - max(slabCount, 1)) * sizeOfByteArray(fullSlabLength);
     }
 
     /**

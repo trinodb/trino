@@ -30,6 +30,7 @@ abstract sealed class HashKeyTable
         permits IntKeyTable, LongKeyTable
 {
     private static final float FILL_RATIO = 0.75f;
+    private static final int MAX_CAPACITY = 1 << 30;
 
     private int capacity;
 
@@ -72,6 +73,25 @@ abstract sealed class HashKeyTable
     public final int getCapacity()
     {
         return capacity;
+    }
+
+    /**
+     * The most memory that adding {@code newGroups} groups takes in addition to the current arrays.
+     */
+    public final long getMaxGrowthSizeInBytes(int newGroups)
+    {
+        if (getAvailableGroups() >= newGroups) {
+            return 0;
+        }
+        int newCapacity = capacity;
+        while (newCapacity < MAX_CAPACITY && calculateMaxFill(newCapacity) - getGroupCount() < newGroups) {
+            newCapacity *= 2;
+        }
+        // the last growth may read arrays that are larger than the current ones, those of half the new capacity
+        int lastCapacity = newCapacity / 2;
+        return getSizeInBytes(newCapacity, calculateMaxFill(newCapacity)) +
+                getSizeInBytes(lastCapacity, calculateMaxFill(lastCapacity)) -
+                getSizeInBytes(capacity, calculateMaxFill(capacity));
     }
 
     @Override

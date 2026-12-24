@@ -32,8 +32,10 @@ import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.operator.AppendOnlyVariableWidthData.getChunkOffset;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static it.unimi.dsi.fastutil.HashCommon.mix;
+import static it.unimi.dsi.fastutil.HashCommon.nextPowerOfTwo;
 import static java.lang.Math.addExact;
 import static java.lang.Math.ceilDiv;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
@@ -47,6 +49,7 @@ public final class FlatHash
     private static final int INSTANCE_SIZE = instanceSize(FlatHash.class);
 
     private static final int MIN_CAPACITY = 16;
+    private static final int MAX_CAPACITY = 1 << 30;
 
     // The directory is split into buckets of 8 slots, and a probe tests a whole bucket at once. Each bucket is 5 longs: one
     // long with a control byte for each slot, slot 0 in the lowest byte, then four longs with two int group ids each, the
@@ -591,6 +594,24 @@ public final class FlatHash
             return tryRehash(requiredCapacity(requiredSize));
         }
         return true;
+    }
+
+    /**
+     * See {@link GroupByHash#getMaxGrowthSizeInBytes}.
+     */
+    public long getMaxGrowthSizeInBytes(int newGroups)
+    {
+        long growth = records.getMaxGrowthSizeInBytes(newGroups);
+        long requiredSize = (long) nextGroupId + newGroups;
+        if (requiredSize < maxFill) {
+            return growth;
+        }
+        int newCapacity = toIntExact(min(MAX_CAPACITY, max(capacity * 2L, nextPowerOfTwo(requiredCapacity(requiredSize)))));
+        // the last rehash may read a directory that is larger than the current one, up to half of the new one
+        return growth +
+                sizeOfLongArray(directoryLength(newCapacity)) +
+                sizeOfLongArray(directoryLength(newCapacity / 2)) -
+                sizeOfLongArray(directoryLength(capacity));
     }
 
     private boolean tryRehash(long requiredCapacity)

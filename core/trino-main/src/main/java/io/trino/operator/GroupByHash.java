@@ -95,6 +95,13 @@ public interface GroupByHash
     long getEstimatedSize();
 
     /**
+     * Returns the most memory that adding {@code newGroups} groups takes in addition to {@link #getEstimatedSize()}. While the
+     * table grows, this is for both the old and the new arrays. What depends on the values of the keys is not included: variable
+     * width data, and the slots for keys in a small range, which are at most 128 KiB.
+     */
+    long getMaxGrowthSizeInBytes(int newGroups);
+
+    /**
      * Returns the part of {@link #getEstimatedSize()} held for the current input dictionary,
      * which would soon be rebuilt after a partial aggregation flush.
      */
