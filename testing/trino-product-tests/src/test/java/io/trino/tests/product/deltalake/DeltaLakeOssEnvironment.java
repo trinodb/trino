@@ -105,6 +105,8 @@ public class DeltaLakeOssEnvironment
                         Map.entry("s3.path-style-access", "true"),
                         Map.entry("s3.region", Floci.FLOCI_REGION),
                         Map.entry("delta.enable-non-concurrent-writes", "true"),
+                        // Small enough for tests to get checkpoints with several sidecar files
+                        Map.entry("delta.checkpoint-sidecar-max-entries", "2"),
                         Map.entry("delta.hive-catalog-name", "hive")))
                 .withCatalog("hive", Map.ofEntries(
                         Map.entry("connector.name", "hive"),

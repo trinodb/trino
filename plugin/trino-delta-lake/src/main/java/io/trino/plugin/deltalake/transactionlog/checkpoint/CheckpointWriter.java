@@ -82,9 +82,13 @@ public class CheckpointWriter
     private static final int TXN_BLOCK_CHANNEL = 2;
     private static final int ADD_BLOCK_CHANNEL = 3;
     private static final int REMOVE_BLOCK_CHANNEL = 4;
-
     // must match channel list above
     private static final int CHANNELS_COUNT = 5;
+
+    // A V2 checkpoint sidecar file only holds add and remove file actions https://github.com/delta-io/delta/blob/master/PROTOCOL.md#sidecar-files
+    private static final int SIDECAR_ADD_BLOCK_CHANNEL = 0;
+    private static final int SIDECAR_REMOVE_BLOCK_CHANNEL = 1;
+    private static final int SIDECAR_CHANNELS_COUNT = 2;
 
     private final TypeManager typeManager;
     private final CheckpointSchemaManager checkpointSchemaManager;
@@ -124,6 +128,24 @@ public class CheckpointWriter
     }
 
     /**
+     * Writes the add and remove file actions of {@code entries} to a V2 checkpoint sidecar file.
+     * The non-file actions belong to the top-level V2 checkpoint file, see https://github.com/delta-io/delta/blob/master/PROTOCOL.md#v2-spec
+     */
+    public void writeSidecar(CheckpointEntries entries, TrinoOutputFile outputFile)
+            throws IOException
+    {
+        try (CheckpointFileWriter writer = createSidecarWriter(entries.metadataEntry(), entries.protocolEntry(), outputFile)) {
+            for (AddFileEntry addFileEntry : entries.addFileEntries()) {
+                writer.writeAddFile(addFileEntry);
+            }
+            for (RemoveFileEntry removeFileEntry : entries.removeFileEntries()) {
+                writer.writeRemoveFile(removeFileEntry);
+            }
+            writer.finish();
+        }
+    }
+
+    /**
      * Opens a checkpoint file and buffers the metadata and protocol entries. Callers stream the remaining entries through the returned writer
      * and call {@link CheckpointFileWriter#finish()} to create the file. Closing the writer before calling finish discards the file.
      * A failed finish may leave a partially written file.
@@ -131,7 +153,17 @@ public class CheckpointWriter
     public CheckpointFileWriter createWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, TrinoOutputFile outputFile)
             throws IOException
     {
-        return new CheckpointFileWriter(metadataEntry, protocolEntry, outputFile);
+        return new CheckpointFileWriter(metadataEntry, protocolEntry, outputFile, false);
+    }
+
+    /**
+     * Opens a V2 checkpoint sidecar file, which only accepts add and remove entries.
+     * The returned writer follows the same contract as the one of {@link #createWriter}.
+     */
+    public CheckpointFileWriter createSidecarWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, TrinoOutputFile outputFile)
+            throws IOException
+    {
+        return new CheckpointFileWriter(metadataEntry, protocolEntry, outputFile, true);
     }
 
     public class CheckpointFileWriter
@@ -141,6 +173,10 @@ public class CheckpointWriter
         private final ProtocolEntry protocolEntry;
         private final boolean writeStatsAsJson;
         private final boolean writeStatsAsStruct;
+        private final boolean sidecar;
+        private final int addChannel;
+        private final int removeChannel;
+        private final int channelCount;
         private final RowType txnEntryType;
         private final RowType addEntryType;
         private final RowType removeEntryType;
@@ -152,11 +188,15 @@ public class CheckpointWriter
         private long entryCount;
         private boolean finished;
 
-        private CheckpointFileWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, TrinoOutputFile outputFile)
+        private CheckpointFileWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, TrinoOutputFile outputFile, boolean sidecar)
                 throws IOException
         {
             this.metadataEntry = requireNonNull(metadataEntry, "metadataEntry is null");
             this.protocolEntry = requireNonNull(protocolEntry, "protocolEntry is null");
+            this.sidecar = sidecar;
+            this.addChannel = sidecar ? SIDECAR_ADD_BLOCK_CHANNEL : ADD_BLOCK_CHANNEL;
+            this.removeChannel = sidecar ? SIDECAR_REMOVE_BLOCK_CHANNEL : REMOVE_BLOCK_CHANNEL;
+            this.channelCount = sidecar ? SIDECAR_CHANNELS_COUNT : CHANNELS_COUNT;
 
             Map<String, String> configuration = metadataEntry.getConfiguration();
             this.writeStatsAsJson = Boolean.parseBoolean(configuration.getOrDefault(DELTA_CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY, "true"));
@@ -176,13 +216,13 @@ public class CheckpointWriter
             this.removeEntryType = checkpointSchemaManager.getRemoveEntryType();
 
             // commitInfo entries are not written to checkpoints
-            List<String> columnNames = ImmutableList.of(
+            List<String> columnNames = sidecar ? ImmutableList.of("add", "remove") : ImmutableList.of(
                     "metaData",
                     "protocol",
                     "txn",
                     "add",
                     "remove");
-            List<Type> columnTypes = ImmutableList.of(
+            List<Type> columnTypes = sidecar ? ImmutableList.of(addEntryType, removeEntryType) : ImmutableList.of(
                     metadataEntryType,
                     protocolEntryType,
                     txnEntryType,
@@ -195,9 +235,11 @@ public class CheckpointWriter
                     .collect(toImmutableList());
 
             this.pageBuilder = new PageBuilder(columnTypes);
-            writeMetadataEntry(pageBuilder, metadataEntryType, metadataEntry);
-            writeProtocolEntry(pageBuilder, protocolEntryType, protocolEntry);
-            entryCount = 2;
+            if (!sidecar) {
+                writeMetadataEntry(pageBuilder, metadataEntryType, metadataEntry);
+                writeProtocolEntry(pageBuilder, protocolEntryType, protocolEntry);
+                entryCount = 2;
+            }
 
             ParquetSchemaConverter schemaConverter = new ParquetSchemaConverter(columnTypes, columnNames, false, false);
             this.outputStream = outputFile.create();
@@ -215,6 +257,7 @@ public class CheckpointWriter
         public void writeTransaction(TransactionEntry transactionEntry)
                 throws IOException
         {
+            checkState(!sidecar, "Transaction entries cannot be written to a sidecar file");
             writeTransactionEntry(pageBuilder, txnEntryType, transactionEntry);
             entryWritten();
         }
@@ -224,6 +267,8 @@ public class CheckpointWriter
         {
             writeAddFileEntry(
                     pageBuilder,
+                    addChannel,
+                    channelCount,
                     addEntryType,
                     addFileEntry,
                     metadataEntry,
@@ -238,7 +283,7 @@ public class CheckpointWriter
         public void writeRemoveFile(RemoveFileEntry removeFileEntry)
                 throws IOException
         {
-            writeRemoveFileEntry(pageBuilder, removeEntryType, removeFileEntry);
+            writeRemoveFileEntry(pageBuilder, removeChannel, channelCount, removeEntryType, removeFileEntry);
             entryWritten();
         }
 
@@ -261,7 +306,7 @@ public class CheckpointWriter
         }
 
         /**
-         * Number of entries written so far, including the metadata and protocol entries.
+         * Number of entries written so far, including the metadata and protocol entries of a checkpoint file.
          */
         public long getEntryCount()
         {
@@ -310,7 +355,7 @@ public class CheckpointWriter
         });
 
         // null for others
-        appendNullOtherBlocks(pageBuilder, METADATA_BLOCK_CHANNEL);
+        appendNullOtherBlocks(pageBuilder, METADATA_BLOCK_CHANNEL, CHANNELS_COUNT);
     }
 
     private void writeProtocolEntry(PageBuilder pageBuilder, RowType entryType, ProtocolEntry protocolEntry)
@@ -335,7 +380,7 @@ public class CheckpointWriter
         });
 
         // null for others
-        appendNullOtherBlocks(pageBuilder, PROTOCOL_BLOCK_CHANNEL);
+        appendNullOtherBlocks(pageBuilder, PROTOCOL_BLOCK_CHANNEL, CHANNELS_COUNT);
     }
 
     private void writeTransactionEntry(PageBuilder pageBuilder, RowType entryType, TransactionEntry transactionEntry)
@@ -348,11 +393,13 @@ public class CheckpointWriter
         });
 
         // null for others
-        appendNullOtherBlocks(pageBuilder, TXN_BLOCK_CHANNEL);
+        appendNullOtherBlocks(pageBuilder, TXN_BLOCK_CHANNEL, CHANNELS_COUNT);
     }
 
     private void writeAddFileEntry(
             PageBuilder pageBuilder,
+            int channel,
+            int channelCount,
             RowType entryType,
             AddFileEntry addFileEntry,
             MetadataEntry metadataEntry,
@@ -363,7 +410,7 @@ public class CheckpointWriter
             boolean writeStatsAsStruct)
     {
         pageBuilder.declarePosition();
-        RowBlockBuilder blockBuilder = (RowBlockBuilder) pageBuilder.getBlockBuilder(ADD_BLOCK_CHANNEL);
+        RowBlockBuilder blockBuilder = (RowBlockBuilder) pageBuilder.getBlockBuilder(channel);
         blockBuilder.buildEntry(fieldBuilders -> {
             int fieldId = 0;
             writeString(fieldBuilders.get(fieldId), entryType, fieldId, "path", addFileEntry.getPath());
@@ -402,7 +449,7 @@ public class CheckpointWriter
         });
 
         // null for others
-        appendNullOtherBlocks(pageBuilder, ADD_BLOCK_CHANNEL);
+        appendNullOtherBlocks(pageBuilder, channel, channelCount);
     }
 
     private void writeJsonStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, MetadataEntry metadataEntry, ProtocolEntry protocolEntry, int fieldId)
@@ -601,10 +648,10 @@ public class CheckpointWriter
                                         })));
     }
 
-    private void writeRemoveFileEntry(PageBuilder pageBuilder, RowType entryType, RemoveFileEntry removeFileEntry)
+    private void writeRemoveFileEntry(PageBuilder pageBuilder, int channel, int channelCount, RowType entryType, RemoveFileEntry removeFileEntry)
     {
         pageBuilder.declarePosition();
-        ((RowBlockBuilder) pageBuilder.getBlockBuilder(REMOVE_BLOCK_CHANNEL)).buildEntry(fieldBuilders -> {
+        ((RowBlockBuilder) pageBuilder.getBlockBuilder(channel)).buildEntry(fieldBuilders -> {
             writeString(fieldBuilders.get(0), entryType, 0, "path", removeFileEntry.path());
             writeStringMap(fieldBuilders.get(1), entryType, 1, "partitionValues", removeFileEntry.partitionValues());
             writeLong(fieldBuilders.get(2), entryType, 2, "deletionTimestamp", removeFileEntry.deletionTimestamp());
@@ -613,12 +660,12 @@ public class CheckpointWriter
         });
 
         // null for others
-        appendNullOtherBlocks(pageBuilder, REMOVE_BLOCK_CHANNEL);
+        appendNullOtherBlocks(pageBuilder, channel, channelCount);
     }
 
-    private void appendNullOtherBlocks(PageBuilder pageBuilder, int handledBlock)
+    private void appendNullOtherBlocks(PageBuilder pageBuilder, int handledBlock, int channelCount)
     {
-        for (int channel = 0; channel < CHANNELS_COUNT; ++channel) {
+        for (int channel = 0; channel < channelCount; ++channel) {
             if (channel == handledBlock) {
                 continue;
             }

@@ -64,6 +64,7 @@ public final class DeltaLakeTableFeatures
             .add(IDENTITY_COLUMNS_FEATURE_NAME)
             .add(TIMESTAMP_NTZ_FEATURE_NAME)
             .add(VACUUM_PROTOCOL_CHECK_FEATURE_NAME)
+            .add(V2_CHECKPOINT_FEATURE_NAME)
             .build();
 
     private DeltaLakeTableFeatures() {}

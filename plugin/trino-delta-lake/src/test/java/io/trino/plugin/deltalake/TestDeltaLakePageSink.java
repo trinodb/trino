@@ -256,6 +256,7 @@ public class TestDeltaLakePageSink
                 Optional.of(false),
                 false,
                 objectStoreLayoutEnabled,
+                false,
                 schemaString,
                 NONE,
                 OptionalInt.empty(),
