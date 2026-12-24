@@ -15,25 +15,26 @@ package io.trino.sql.gen.tile;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.project.SelectedPositions;
+import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static java.util.Objects.requireNonNull;
 
-/// An expression as a sequence of kernels over numbered registers. A program is immutable and shared by all drivers.
+/// One or more expressions as a sequence of kernels over numbered registers. A program is immutable and shared by all drivers.
 ///
-/// The last step writes the result, and no step reads it. Its output register is part of the result block, except for booleans,
-/// which are converted from scratch space.
+/// The register of an output is backed by the array of the result instead of scratch space, except for booleans, which are
+/// converted at the end of each tile. Later steps can read it.
 ///
 /// The row-wise code evaluates some operands only for a part of the rows, for example the second operand of `COALESCE` where
 /// the first one is null, or a branch of `CASE` where its condition is true. A guard is that part of the rows, and is named by
 /// a number. A step is skipped in a tile where no row is in its guard. Otherwise its results are arbitrary outside of the
 /// guard: most kernels evaluate the whole tile, but functions can skip the other rows.
 ///
-/// A program is conditional if its expression contains `CASE`, `COALESCE`, `AND` or `OR`. Tiles are likely to be slower than the
-/// row-wise code for a page with fewer than the minimum number of rows, which is 0 if there are no such pages.
+/// A program is conditional if one of its expressions contains `CASE`, `COALESCE`, `AND` or `OR`. Tiles are likely to be slower
+/// than the row-wise code of one of them for a page with fewer than the minimum number of rows, which is 0 if there are no such
+/// pages.
 public record TileProgram(
         int registerCount,
         int guardCount,
@@ -41,8 +42,7 @@ public record TileProgram(
         List<Constant> constants,
         List<Scratch> scratch,
         List<Step> steps,
-        int output,
-        TileStorage outputStorage,
+        List<Output> outputs,
         boolean conditional,
         int minRows)
 {
@@ -66,9 +66,10 @@ public record TileProgram(
         constants = ImmutableList.copyOf(constants);
         scratch = ImmutableList.copyOf(scratch);
         steps = ImmutableList.copyOf(steps);
-        requireNonNull(outputStorage, "outputStorage is null");
+        outputs = ImmutableList.copyOf(outputs);
         checkArgument(!loads.isEmpty(), "loads is empty");
         checkArgument(!steps.isEmpty(), "steps is empty");
+        checkArgument(!outputs.isEmpty(), "outputs is empty");
     }
 
     /// Returns true if the generated code is likely to evaluate these rows enough faster than tiles to be worth generating.
@@ -106,8 +107,11 @@ public record TileProgram(
     /// The validity is null unless the constant is null.
     record Constant(int register, TileStorage storage, Object values, @Nullable long[] validity) {}
 
-    /// A register for intermediate results, which later steps reuse after the last read.
+    /// A register for intermediate results, which later steps can reuse after the last read.
     record Scratch(int register, TileStorage storage) {}
+
+    /// A register with the result of an expression for every row. Every output has its own register.
+    record Output(int register, TileStorage storage, Type type) {}
 
     sealed interface Step
             permits GuardStep,
