@@ -16,6 +16,7 @@ package io.trino.plugin.snowflake;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import io.airlift.log.Logger;
 import io.trino.plugin.base.aggregation.AggregateFunctionRewriter;
 import io.trino.plugin.base.aggregation.AggregateFunctionRule;
 import io.trino.plugin.base.expression.ConnectorExpressionRewriter;
@@ -28,6 +29,7 @@ import io.trino.plugin.jdbc.ConnectionFactory;
 import io.trino.plugin.jdbc.JdbcColumnHandle;
 import io.trino.plugin.jdbc.JdbcExpression;
 import io.trino.plugin.jdbc.JdbcSortItem;
+import io.trino.plugin.jdbc.JdbcStatisticsConfig;
 import io.trino.plugin.jdbc.JdbcTableHandle;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.LongWriteFunction;
@@ -63,6 +65,8 @@ import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
+import io.trino.spi.statistics.Estimate;
+import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.Chars;
 import io.trino.spi.type.DateTimeEncoding;
@@ -81,6 +85,7 @@ import io.trino.spi.type.VarcharType;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Instant;
@@ -161,17 +166,24 @@ public class SnowflakeClient
     private static final DateTimeFormatter SNOWFLAKE_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("u-MM-dd'T'HH:mm:ss.SSSSSSSSS");
     private static final DateTimeFormatter SNOWFLAKE_TIME_FORMATTER = DateTimeFormatter.ofPattern("HH:mm:ss.SSSSSSSSS");
     private static final TimeZone UTC_TZ = TimeZone.getTimeZone(ZoneId.of("UTC"));
+    private static final Logger log = Logger.get(SnowflakeClient.class);
+
+    private final boolean statisticsEnabled;
+    private final ConnectionFactory connectionFactory;
     private final AggregateFunctionRewriter<JdbcExpression, ?> aggregateFunctionRewriter;
 
     @Inject
     public SnowflakeClient(
             BaseJdbcConfig config,
+            JdbcStatisticsConfig statisticsConfig,
             ConnectionFactory connectionFactory,
             QueryBuilder queryBuilder,
             IdentifierMapping identifierMapping,
             RemoteQueryModifier remoteQueryModifier)
     {
         super("\"", connectionFactory, queryBuilder, config.getJdbcTypesMappedToVarchar(), identifierMapping, remoteQueryModifier, false);
+        this.statisticsEnabled = statisticsConfig.isEnabled();
+        this.connectionFactory = requireNonNull(connectionFactory, "connectionFactory is null");
 
         JdbcTypeHandle bigintTypeHandle = new JdbcTypeHandle(Types.BIGINT, Optional.of("bigint"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         ConnectorExpressionRewriter<ParameterizedExpression> connectorExpressionRewriter = JdbcConnectorExpressionRewriterBuilder.newBuilder()
@@ -375,6 +387,42 @@ public class SnowflakeClient
     public boolean isTopNGuaranteed(ConnectorSession session)
     {
         return true;
+    }
+
+    @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
+    {
+        if (!statisticsEnabled || !handle.isNamedRelation()) {
+            return TableStatistics.empty();
+        }
+        RemoteTableName table = handle.getRequiredNamedRelation().getRemoteTableName();
+        if (table.getCatalogName().isEmpty() || table.getSchemaName().isEmpty()) {
+            return TableStatistics.empty();
+        }
+        // Snowflake keeps the row count in the table metadata, so SHOW TABLES neither scans the table nor needs a running warehouse.
+        // Snowflake exposes no distinct value counts, null counts or value ranges of columns without scanning them.
+        // STARTS WITH matches the name as written, while LIKE would treat _ and % in it as wildcards.
+        String sql = "SHOW TABLES IN SCHEMA %s.%s STARTS WITH %s".formatted(
+                quoted(table.getCatalogName().get()),
+                quoted(table.getSchemaName().get()),
+                snowflakeVarcharLiteral(table.getTableName()));
+        try (Connection connection = connectionFactory.openConnection(session);
+                Statement statement = connection.createStatement();
+                ResultSet resultSet = statement.executeQuery(sql)) {
+            while (resultSet.next()) {
+                if (table.getTableName().equals(resultSet.getString("name"))) {
+                    long rowCount = resultSet.getLong("rows");
+                    if (!resultSet.wasNull()) {
+                        return TableStatistics.builder().setRowCount(Estimate.of(rowCount)).build();
+                    }
+                }
+            }
+        }
+        catch (SQLException e) {
+            // statistics are optional: views are not listed, and the role may not be allowed to list the schema
+            log.debug(e, "Failed fetching statistics for table: %s", handle);
+        }
+        return TableStatistics.empty();
     }
 
     @Override

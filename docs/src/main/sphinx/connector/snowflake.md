@@ -327,6 +327,22 @@ FROM
 The connector includes a number of performance improvements, detailed in the
 following sections.
 
+(snowflake-table-statistics)=
+### Table statistics
+
+The connector reads the row count of a table from the Snowflake table metadata,
+and Trino uses it for [cost based optimizations](/optimizer/cost-based-optimizations),
+such as choosing the smaller side of a join as the build side. Reading the row
+count does not scan the table and does not need a running warehouse. Set
+`statistics.enabled=false` to disable this.
+
+Snowflake does not expose statistics about columns, so the number of rows that a
+filter keeps is unknown to Trino. Views have no row count.
+
+Reading the row count is one statement for each table of a query. Set
+`metadata.cache-ttl`, or `metadata.statistics.cache-ttl` alone, so that the row
+count is read once per table in that time and not for every query.
+
 (snowflake-pushdown)=
 ### Pushdown
 
