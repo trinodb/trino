@@ -15,17 +15,24 @@ package io.trino.sql.gen.tile;
 
 import jakarta.annotation.Nullable;
 
+import static io.trino.spi.block.Bitmap.getBits;
 import static java.util.Objects.requireNonNull;
 
 /// One operand or result of a kernel: consecutive rows of an array, which is part of a block, a constant, or scratch space.
 final class TileRegister
 {
+    private TileStorage storage;
     private Object values;
     private int offset;
     // Null when every row is valid
     @Nullable
     private long[] validity;
     private int validityOffset;
+
+    public TileStorage storage()
+    {
+        return storage;
+    }
 
     public int[] ints()
     {
@@ -55,8 +62,18 @@ final class TileRegister
         return validityOffset;
     }
 
-    public void setValues(Object values, int offset)
+    /// Returns a bit for each of up to 64 rows from `position`, which is set if the row is not null.
+    public long validityBits(int position, int count)
     {
+        if (validity == null) {
+            return -1L >>> (Long.SIZE - count);
+        }
+        return getBits(validity, validityOffset, position, count);
+    }
+
+    public void setValues(TileStorage storage, Object values, int offset)
+    {
+        this.storage = requireNonNull(storage, "storage is null");
         this.values = requireNonNull(values, "values is null");
         this.offset = offset;
     }

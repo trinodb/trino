@@ -70,7 +70,7 @@ interface TileLoader
                 yield (start, length) -> gatherer.gather(positions, offset + start, length);
             }
             case ValueBlock _ -> (start, _) -> {
-                register.setValues(source.values(), source.offset() + offset + start);
+                register.setValues(source.storage(), source.values(), source.offset() + offset + start);
                 register.setValidity(source.validity(), source.offset() + offset + start);
             };
         };
@@ -126,7 +126,7 @@ interface TileLoader
         {
             this.source = source;
             this.values = source.storage().allocate(capacity);
-            register.setValues(values, 0);
+            register.setValues(source.storage(), values, 0);
             if (source.validity() == null) {
                 this.validity = null;
             }

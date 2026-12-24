@@ -31,7 +31,7 @@ final class LongCoalesceKernel
         long[] results = output.longs();
         int resultsOffset = output.offset();
         long[] validity = left.validity();
-        if (validity == null) {
+        if (validity == null || left == right) {
             System.arraycopy(leftValues, leftOffset, results, resultsOffset, length);
             return false;
         }
