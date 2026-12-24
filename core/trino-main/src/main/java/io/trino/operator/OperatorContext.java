@@ -62,12 +62,9 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  */
 public class OperatorContext
 {
-    @VisibleForTesting
-    static final String INPUT_ROWS_DISTRIBUTION_METRIC = "Input rows distribution";
-    @VisibleForTesting
-    static final String CPU_TIME_DISTRIBUTION_METRIC = "CPU time distribution (s)";
-    @VisibleForTesting
-    static final String SCHEDULED_TIME_DISTRIBUTION_METRIC = "Scheduled time distribution (s)";
+    public static final String INPUT_ROWS_DISTRIBUTION_METRIC = "Input rows distribution";
+    public static final String CPU_TIME_DISTRIBUTION_METRIC = "CPU time distribution (s)";
+    public static final String SCHEDULED_TIME_DISTRIBUTION_METRIC = "Scheduled time distribution (s)";
     @VisibleForTesting
     static final String RESOURCE_USAGE_TIME_SERIES_METRIC = "CPU and scheduled time usage over time";
 

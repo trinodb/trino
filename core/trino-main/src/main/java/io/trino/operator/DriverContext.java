@@ -20,6 +20,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.execution.TaskId;
+import io.trino.execution.v2.V2DriverAccounting;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.OperationTimer.OperationTiming;
@@ -76,6 +77,8 @@ public class DriverContext
     private final AtomicReference<Optional<Duration>> blockedTimeout = new AtomicReference<>(Optional.empty());
 
     private final MemoryTrackingContext driverMemoryContext;
+    @Nullable
+    private volatile V2DriverAccounting v2Accounting;
 
     private final DriverYieldSignal yieldSignal;
 
@@ -231,7 +234,19 @@ public class DriverContext
 
     public long getMemoryUsage()
     {
-        return driverMemoryContext.getUserMemory();
+        V2DriverAccounting accounting = v2Accounting;
+        return (accounting != null ? accounting.getMemoryUsage() : 0) + driverMemoryContext.getUserMemory();
+    }
+
+    @Nullable
+    public V2DriverAccounting getV2Accounting()
+    {
+        return v2Accounting;
+    }
+
+    public void setV2Accounting(@Nullable V2DriverAccounting v2Accounting)
+    {
+        this.v2Accounting = v2Accounting;
     }
 
     public long getRevocableMemoryUsage()
@@ -251,6 +266,10 @@ public class DriverContext
 
     public long getInputDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getInputDataSize();
+        }
         OperatorContext inputOperator = getFirst(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getInputDataSize();
@@ -260,6 +279,10 @@ public class DriverContext
 
     public long getInputPositions()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getInputPositions();
+        }
         OperatorContext inputOperator = getFirst(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getInputPositions();
@@ -269,6 +292,10 @@ public class DriverContext
 
     public long getOutputDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getOutputDataSize();
+        }
         OperatorContext inputOperator = getLast(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getOutputDataSize();
@@ -278,6 +305,10 @@ public class DriverContext
 
     public long getOutputPositions()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getOutputPositions();
+        }
         OperatorContext inputOperator = getLast(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getOutputPositions();
@@ -287,6 +318,10 @@ public class DriverContext
 
     public long getWriterInputDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getWriterInputDataSize();
+        }
         // Avoid using stream api for performance reasons
         long writerInputDataSize = 0;
         for (OperatorContext context : operatorContexts) {
@@ -297,6 +332,10 @@ public class DriverContext
 
     public long getPhysicalWrittenDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getPhysicalWrittenDataSize();
+        }
         // Avoid using stream api for performance reasons
         long physicalWrittenBytes = 0;
         for (OperatorContext context : operatorContexts) {
@@ -317,6 +356,10 @@ public class DriverContext
 
     public List<OperatorStats> getOperatorStats()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getOperatorStats();
+        }
         ImmutableList.Builder<OperatorStats> builder = ImmutableList.builderWithExpectedSize(operatorContexts.size());
         for (OperatorContext operatorContext : operatorContexts) {
             builder.add(operatorContext.getOperatorStats());
@@ -550,7 +593,7 @@ public class DriverContext
                 executionEndTime,
                 queuedTime.convertToMostSuccinctTimeUnit(),
                 elapsedTime.convertToMostSuccinctTimeUnit(),
-                succinctBytes(driverMemoryContext.getUserMemory()),
+                succinctBytes(getMemoryUsage()),
                 succinctBytes(driverMemoryContext.getRevocableMemory()),
                 succinctBytes(spilledDataSize),
                 new Duration(totalScheduledTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
