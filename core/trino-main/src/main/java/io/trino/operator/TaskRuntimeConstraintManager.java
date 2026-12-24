@@ -199,8 +199,8 @@ public final class TaskRuntimeConstraintManager
     public synchronized void registerSource(RuntimeConstraintWiringReport.Source source)
     {
         requireNonNull(source, "source is null");
-        ProducerGroupId groupId = RuntimeConstraintHub.dynamicGroupId(source.sourceId());
-        ProducerBindingId bindingId = RuntimeConstraintHub.dynamicBindingId(source.sourceId());
+        ProducerGroupId groupId = RuntimeConstraintHub.dynamicGroupId(source.sourceId(), source.discriminator());
+        ProducerBindingId bindingId = RuntimeConstraintHub.dynamicBindingId(source.sourceId(), source.discriminator());
         RuntimeConstraintProducerGroup group = new RuntimeConstraintProducerGroup(
                 groupId,
                 new PlanFragmentId(Integer.toString(taskId.stageId().id())),

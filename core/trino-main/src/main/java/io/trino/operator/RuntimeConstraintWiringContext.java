@@ -25,6 +25,7 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintDynamicFilter;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintHub;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
@@ -41,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
@@ -341,8 +343,10 @@ public final class RuntimeConstraintWiringContext
         registerSource(new RuntimeConstraintWiringReport.Source(sourceId, constraints, types, completionPolicy, completionPolicy == DistributedCompletionPolicy.EQUIVALENT_REPLICAS, true));
     }
 
-    private void registerSource(RuntimeConstraintWiringReport.Source source)
+    /// Registers a source. A plan node registers further sources beside its own under their discriminators.
+    public void registerSource(RuntimeConstraintWiringReport.Source source)
     {
+        requireNonNull(source, "source is null");
         boolean added;
         synchronized (this) {
             added = sources.add(source);
@@ -369,6 +373,13 @@ public final class RuntimeConstraintWiringContext
     {
         if (manager != null) {
             manager.addContribution(sourceId, payload);
+        }
+    }
+
+    public void addContribution(PlanNodeId sourceId, Optional<String> discriminator, RuntimeConstraintPayload payload)
+    {
+        if (manager != null) {
+            manager.addContribution(RuntimeConstraintHub.dynamicBindingId(sourceId, discriminator), payload);
         }
     }
 

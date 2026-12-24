@@ -29,6 +29,7 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.Coll
 import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload.Lane;
 import org.junit.jupiter.api.Test;
 
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 
@@ -110,6 +111,38 @@ class TestRuntimeConstraintHub
         RuntimeMembershipPayload result = (RuntimeMembershipPayload) hub.get(CONSTRAINT_ID).payload().orElseThrow();
         assertThat(result.scalarDomains()).containsExactly(Domain.multipleValues(BIGINT, ImmutableList.of(11L, 13L)));
         assertThat(hub.isStageSchedulingNeeded(new PlanFragmentId("1"))).isTrue();
+    }
+
+    @Test
+    void testPlanNodeRegistersSourcesUnderDiscriminators()
+    {
+        RuntimeConstraintHub hub = hub(EQUIVALENT_REPLICAS, false);
+        RuntimeConstraintId auxiliaryConstraint = new RuntimeConstraintId("auxiliary");
+        Optional<String> discriminator = Optional.of("auxiliary");
+        hub.registerSource(task(0, 0), new RuntimeConstraintWiringReport.Source(
+                SOURCE_ID,
+                ImmutableList.of(new CollectedConstraint(auxiliaryConstraint, 0)),
+                ImmutableList.of(BIGINT),
+                EQUIVALENT_REPLICAS,
+                true,
+                true,
+                discriminator));
+
+        hub.acceptContributions(task(0, 0), batch(0, 0, payload(11)));
+        hub.acceptContributions(task(0, 0), new RuntimeConstraintContributionBatch(
+                RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                2,
+                0,
+                ImmutableList.of(new RuntimeConstraintContribution(
+                        RuntimeConstraintHub.dynamicGroupId(SOURCE_ID, discriminator),
+                        RuntimeConstraintHub.dynamicBindingId(SOURCE_ID, discriminator),
+                        0,
+                        0,
+                        1,
+                        payload(13)))));
+
+        assertThat(hub.get(CONSTRAINT_ID).payload()).contains(payload(11));
+        assertThat(hub.get(auxiliaryConstraint).payload()).contains(payload(13));
     }
 
     @Test

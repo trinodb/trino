@@ -118,8 +118,8 @@ public final class RuntimeConstraintHub
         List<Completion> completions = new ArrayList<>();
         PlanFragmentId sourceFragmentId = fragmentId(taskId);
         synchronized (this) {
-            ProducerGroupId groupId = dynamicGroupId(source.sourceId());
-            ProducerBindingId bindingId = dynamicBindingId(source.sourceId());
+            ProducerGroupId groupId = dynamicGroupId(source.sourceId(), source.discriminator());
+            ProducerBindingId bindingId = dynamicBindingId(source.sourceId(), source.discriminator());
             GroupContext routedGroup = source.constraintIds().stream()
                     .map(constraintGroups::get)
                     .filter(group -> group != null)
@@ -217,12 +217,32 @@ public final class RuntimeConstraintHub
 
     public static ProducerGroupId dynamicGroupId(PlanNodeId sourceId)
     {
-        return new ProducerGroupId("operator_" + sourceId);
+        return dynamicGroupId(sourceId, Optional.empty());
+    }
+
+    public static ProducerGroupId dynamicGroupId(PlanNodeId sourceId, Optional<String> discriminator)
+    {
+        return new ProducerGroupId(dynamicSourceKey(sourceId, discriminator));
     }
 
     public static ProducerBindingId dynamicBindingId(PlanNodeId sourceId)
     {
-        return new ProducerBindingId("operator_" + sourceId);
+        return dynamicBindingId(sourceId, Optional.empty());
+    }
+
+    public static ProducerBindingId dynamicBindingId(PlanNodeId sourceId, Optional<String> discriminator)
+    {
+        return new ProducerBindingId(dynamicSourceKey(sourceId, discriminator));
+    }
+
+    private static String dynamicSourceKey(PlanNodeId sourceId, Optional<String> discriminator)
+    {
+        requireNonNull(sourceId, "sourceId is null");
+        requireNonNull(discriminator, "discriminator is null");
+        // a discriminator has no underscore, so the keys of a node's sources never collide with each other or with another node's
+        return discriminator
+                .map(value -> "operator:" + value + "_" + sourceId)
+                .orElseGet(() -> "operator_" + sourceId);
     }
 
     public RuntimeConstraintHub forQueryRetry(int queryAttempt)
