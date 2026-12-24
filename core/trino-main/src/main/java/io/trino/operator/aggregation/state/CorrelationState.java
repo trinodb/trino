@@ -39,6 +39,13 @@ public interface CorrelationState
         if (otherState.getCount() == 0) {
             return;
         }
+        if (getCount() == 0) {
+            // copy, because the square of a large mean can overflow
+            setM2X(otherState.getM2X());
+            setM2Y(otherState.getM2Y());
+            CovarianceState.super.merge(otherState);
+            return;
+        }
 
         long na = getCount();
         long nb = otherState.getCount();
