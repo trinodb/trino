@@ -25,6 +25,11 @@ public interface TableInvalidationCallback
         return false;
     }
 
+    default boolean isCachedAcrossTransactions(SchemaTableName schemaTableName)
+    {
+        return false;
+    }
+
     default void invalidate(Location location, SchemaTableName schemaTableName) {}
 
     default void invalidate(Partition partition) {}
