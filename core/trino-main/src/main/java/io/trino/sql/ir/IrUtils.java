@@ -38,6 +38,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Streams.stream;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toList;
@@ -261,6 +262,16 @@ public final class IrUtils
             }
         }
         return result.build();
+    }
+
+    /// Returns the expression without outer casts that keep the representation of its value.
+    public static Expression stripReinterpret(Expression expression)
+    {
+        Expression current = expression;
+        while (current instanceof Cast cast && cast.kind() == REINTERPRET) {
+            current = cast.expression();
+        }
+        return current;
     }
 
     /// Splits a chain of field references into the expression that it starts with and the fields, from the outermost row inward.

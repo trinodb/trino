@@ -26,6 +26,7 @@ import io.trino.sql.gen.tile.TileProgram.GuardCondition;
 import io.trino.sql.gen.tile.TileProgram.GuardStep;
 import io.trino.sql.gen.tile.TileProgram.KernelStep;
 import io.trino.sql.gen.tile.TileProgram.Load;
+import io.trino.sql.gen.tile.TileProgram.Output;
 import io.trino.sql.gen.tile.TileProgram.RemainingRowsStep;
 import io.trino.sql.gen.tile.TileProgram.Scratch;
 import io.trino.sql.gen.tile.TileProgram.SelectStep;
@@ -41,6 +42,7 @@ import io.trino.sql.ir.IrUtils.FieldPath;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 
@@ -48,12 +50,15 @@ import java.math.BigInteger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -90,11 +95,13 @@ import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
 import static io.trino.sql.gen.tile.TileStorage.storageOf;
 import static io.trino.sql.ir.IrUtils.collectFieldPath;
 import static io.trino.sql.ir.IrUtils.preOrder;
+import static io.trino.sql.ir.IrUtils.stripReinterpret;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
 import static java.lang.Double.doubleToLongBits;
 import static java.util.Objects.requireNonNull;
 
-/// Translates an expression to a [TileProgram], if there is a kernel for every operation in it.
+/// Translates expressions to a [TileProgram], if there is a kernel for every operation in them. An operation that occurs more
+/// than once is evaluated once if its result covers the rows that need it.
 public final class TileProgramCompiler
 {
     /// The largest number of nodes in an expression that is evaluated in tiles.
@@ -128,13 +135,24 @@ public final class TileProgramCompiler
     private final List<Step> steps = new ArrayList<>();
     /// The channels that the row-wise code reads for every row. It loads the others when a row needs them.
     private final Set<Integer> eagerChannels;
+    private final Set<Expression> outputs = new HashSet<>();
+    private final Set<Expression> repeated = new HashSet<>();
+    /// The expressions with a use that needs every row. Their other uses share that result, even if they need fewer rows.
+    private final Set<Expression> neededForEveryRow = new HashSet<>();
+    /// The guards for operands that keep their register, so that uses with the same condition can share results.
+    private final Map<GuardKey, Integer> guards = new HashMap<>();
+    /// The registers of outputs and repeated expressions, which are not reused. An output can also be an operation that the
+    /// compiler adds, such as the first two operands of another `COALESCE`.
+    private final Map<GuardedExpression, Integer> retained = new HashMap<>();
+    /// The registers of output blocks. Their offset is not 0.
+    private final Map<Integer, TileStorage> blockRegisters = new HashMap<>();
     private boolean conditional;
     private int minRows;
     private int registerCount;
     private int guardCount = ALL_ROWS + 1;
 
     private TileProgramCompiler(
-            Expression expression,
+            List<Expression> expressions,
             Map<Symbol, Integer> layout,
             FunctionKernelCompiler functionKernelCompiler,
             Function<Cast, ResolvedFunction> coercionResolver)
@@ -142,7 +160,7 @@ public final class TileProgramCompiler
         this.layout = requireNonNull(layout, "layout is null");
         this.functionKernelCompiler = requireNonNull(functionKernelCompiler, "functionKernelCompiler is null");
         this.coercionResolver = requireNonNull(coercionResolver, "coercionResolver is null");
-        InputChannels inputChannels = rewritePageFieldsToInputParameters(expression, layout).inputChannels();
+        InputChannels inputChannels = rewritePageFieldsToInputParameters(new Row(expressions), layout).inputChannels();
         eagerChannels = IntStream.range(0, inputChannels.size())
                 .filter(inputChannels::isEagerlyLoaded)
                 .mapToObj(inputChannels.getInputChannels()::get)
@@ -159,10 +177,20 @@ public final class TileProgramCompiler
             FunctionKernelCompiler functionKernelCompiler,
             Function<Cast, ResolvedFunction> coercionResolver)
     {
-        if (isOverLimit(expression)) {
+        return compileTileProgram(ImmutableList.of(expression), layout, functionKernelCompiler, coercionResolver);
+    }
+
+    /// Compiles one program with an output for each expression. Also returns empty if two of the outputs are the same operation.
+    static Optional<TileProgram> compileTileProgram(
+            List<Expression> expressions,
+            Map<Symbol, Integer> layout,
+            FunctionKernelCompiler functionKernelCompiler,
+            Function<Cast, ResolvedFunction> coercionResolver)
+    {
+        if (expressions.stream().anyMatch(TileProgramCompiler::isOverLimit)) {
             return Optional.empty();
         }
-        return new TileProgramCompiler(expression, layout, functionKernelCompiler, coercionResolver).compile(expression);
+        return new TileProgramCompiler(expressions, layout, functionKernelCompiler, coercionResolver).compile(expressions);
     }
 
     private static boolean isOverLimit(Expression expression)
@@ -186,33 +214,94 @@ public final class TileProgramCompiler
         return true;
     }
 
-    private Optional<TileProgram> compile(Expression expression)
+    private Optional<TileProgram> compile(List<Expression> expressions)
     {
-        Optional<TileStorage> outputStorage = storageOf(expression.type());
-        if (outputStorage.isEmpty()) {
-            return Optional.empty();
-        }
-        Optional<Operation> operation = compileOperation(expression, ALL_ROWS);
-        if (operation.isEmpty() || loads.isEmpty()) {
-            return Optional.empty();
-        }
-        Operation result = operation.orElseThrow();
-        int output;
-        if (outputStorage.orElseThrow() == TileStorage.BOOLEAN) {
-            output = scratchRegister(TileStorage.BOOLEAN);
-        }
-        else {
-            if (needsZeroOffsets(result)) {
-                checkState(outputStorage.orElseThrow() != TileStorage.INT128, "A copied result cannot be stored as INT128");
-                // The rows of a tile do not start at offset 0 of the output block
-                int register = scratchRegister(outputStorage.orElseThrow());
-                addStep(result, register);
-                result = new KernelOperation(new CopyKernel(), register, register, ALL_ROWS, ALL_ROWS);
+        Set<Expression> visited = new HashSet<>();
+        for (Expression expression : expressions) {
+            // TODO: let equal outputs share one result, so that the projections of the group still share their work
+            if (!outputs.add(stripReinterpret(expression))) {
+                return Optional.empty();
             }
-            output = registerCount++;
+            findRepeated(expression, visited);
+            findNeededForEveryRow(expression);
         }
-        addStep(result, output);
-        return Optional.of(new TileProgram(registerCount, guardCount, loads, constants, scratch, steps, output, outputStorage.orElseThrow(), conditional, minRows));
+
+        List<Output> programOutputs = new ArrayList<>();
+        for (Expression expression : expressions) {
+            Expression output = stripReinterpret(expression);
+            if (output instanceof Reference || output instanceof FieldReference || output instanceof Constant) {
+                return Optional.empty();
+            }
+            OptionalInt register = compileOperand(expression, ALL_ROWS);
+            if (register.isEmpty()) {
+                return Optional.empty();
+            }
+            TileStorage storage = storageOf(expression.type()).orElseThrow();
+            programOutputs.add(new Output(outputRegister(register.orElseThrow(), storage), storage, expression.type()));
+        }
+        if (loads.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new TileProgram(registerCount, guardCount, loads, constants, scratch, steps, programOutputs, conditional, minRows));
+    }
+
+    /// Returns the register for the output block. The rows of a tile do not start at offset 0 of the block, so a kernel that needs
+    /// offset 0 writes to scratch space, which is copied.
+    private int outputRegister(int register, TileStorage storage)
+    {
+        if (storage == TileStorage.BOOLEAN || blockRegisters.containsKey(register)) {
+            return register;
+        }
+        checkState(storage != TileStorage.INT128, "A copied result cannot be stored as INT128");
+        int output = registerCount++;
+        blockRegisters.put(output, storage);
+        addStep(copy(register), output);
+        return output;
+    }
+
+    private static KernelOperation copy(int register)
+    {
+        return new KernelOperation(new CopyKernel(), register, register, ALL_ROWS, ALL_ROWS);
+    }
+
+    private void findRepeated(Expression root, Set<Expression> visited)
+    {
+        Expression expression = stripReinterpret(root);
+        if (!visited.add(expression)) {
+            repeated.add(expression);
+            return;
+        }
+        expression.children().forEach(child -> findRepeated(child, visited));
+    }
+
+    /// The result can depend on the order of the projections. This skips an operand that calls a function, unless it already knows that
+    /// every row needs the function. Another use of the operand can then evaluate it a second time, which does not change any value.
+    private void findNeededForEveryRow(Expression root)
+    {
+        Expression expression = stripReinterpret(root);
+        if (!neededForEveryRow.add(expression)) {
+            return;
+        }
+        switch (expression) {
+            case Call call -> {
+                List<Expression> operands = call.arguments().stream()
+                        .filter(argument -> !(argument instanceof Constant constant && constant.value() != null))
+                        .collect(toImmutableList());
+                for (int index = 0; index < operands.size(); index++) {
+                    // Only a null in an earlier operand makes a row skip this one
+                    // TODO: share f(b) between projections such as a + f(b) and x + f(b), which each call it for most rows
+                    if (index == 0 || !isSkippedForNull(operands.get(index))) {
+                        findNeededForEveryRow(operands.get(index));
+                    }
+                }
+            }
+            case Cast cast -> findNeededForEveryRow(cast.expression());
+            case Coalesce coalesce -> findNeededForEveryRow(firstOperand(coalesce));
+            case IsNull isNull -> findNeededForEveryRow(isNull.value());
+            case Logical logical -> findNeededForEveryRow(firstTerm(logical));
+            case Case caseExpression -> findNeededForEveryRow(caseExpression.whenClauses().getFirst().operand());
+            default -> {}
+        }
     }
 
     /// Returns the register with the value of the expression for the rows of the guard.
@@ -235,11 +324,33 @@ public final class TileProgramCompiler
             return compileOperand(cast.expression(), guard);
         }
 
+        if (neededForEveryRow.contains(expression)) {
+            guard = ALL_ROWS;
+        }
+        // A result is only complete for the rows of its guard
+        GuardedExpression guarded = new GuardedExpression(expression, guard);
+        Integer retainedRegister = retained.getOrDefault(new GuardedExpression(expression, ALL_ROWS), retained.get(guarded));
+        if (retainedRegister != null) {
+            return OptionalInt.of(retainedRegister);
+        }
+
         Optional<Operation> operation = compileOperation(expression, guard);
         if (operation.isEmpty()) {
             return OptionalInt.empty();
         }
-        int output = scratchRegister(storage.orElseThrow());
+        boolean isOutput = guard == ALL_ROWS && outputs.contains(expression);
+        int output;
+        // Booleans are converted to the bits of a block at the end of the tile
+        if (isOutput && storage.orElseThrow() != TileStorage.BOOLEAN && !needsZeroOffsets(operation.orElseThrow())) {
+            output = registerCount++;
+            blockRegisters.put(output, storage.orElseThrow());
+        }
+        else {
+            output = scratchRegister(storage.orElseThrow());
+        }
+        if (isOutput || repeated.contains(expression)) {
+            retained.put(guarded, output);
+        }
         addStep(operation.orElseThrow(), output);
         return OptionalInt.of(output);
     }
@@ -443,12 +554,16 @@ public final class TileProgramCompiler
         if (kernel.isEmpty()) {
             return Optional.empty();
         }
+        return compileBinary(kernel.orElseThrow(), firstOperand(coalesce), coalesce.operands().getLast(), guard);
+    }
+
+    private static Expression firstOperand(Coalesce coalesce)
+    {
         List<Expression> operands = coalesce.operands();
-        Expression left = operands.getFirst();
-        if (operands.size() > 2) {
-            left = new Coalesce(operands.subList(0, operands.size() - 1));
+        if (operands.size() == 2) {
+            return operands.getFirst();
         }
-        return compileBinary(kernel.orElseThrow(), left, operands.getLast(), guard);
+        return new Coalesce(operands.subList(0, operands.size() - 1));
     }
 
     /// Three terms are evaluated as `(a AND b) AND c`, and so on.
@@ -456,16 +571,20 @@ public final class TileProgramCompiler
     {
         conditional = true;
         minRows = MIN_CONDITION_ROWS;
-        List<Expression> terms = logical.terms();
-        Expression left = terms.getFirst();
-        if (terms.size() > 2) {
-            left = new Logical(logical.operator(), terms.subList(0, terms.size() - 1));
-        }
         TileKernel kernel = switch (logical.operator()) {
             case AND -> new AndKernel();
             case OR -> new OrKernel();
         };
-        return compileBinary(kernel, left, terms.getLast(), guard);
+        return compileBinary(kernel, firstTerm(logical), logical.terms().getLast(), guard);
+    }
+
+    private static Expression firstTerm(Logical logical)
+    {
+        List<Expression> terms = logical.terms();
+        if (terms.size() == 2) {
+            return terms.getFirst();
+        }
+        return new Logical(logical.operator(), terms.subList(0, terms.size() - 1));
     }
 
     private Optional<Operation> compileCase(Case expression, int guard)
@@ -495,7 +614,8 @@ public final class TileProgramCompiler
         Expression right = expression.defaultValue();
         int rightGuard = guard;
         if (!isAvailable(right)) {
-            rightGuard = leftGuard == guard ? addGuard(guard, condition.orElseThrow(), IS_NOT_TRUE) : addRemainingRowsGuard(guard, leftGuard);
+            GuardKey key = new GuardKey(guard, condition.orElseThrow(), IS_NOT_TRUE);
+            rightGuard = leftGuard == guard ? addGuard(key) : addGuard(key, newGuard -> new RemainingRowsStep(guard, leftGuard, newGuard));
         }
         OptionalInt rightRegister = compileOperand(right, rightGuard);
         if (rightRegister.isEmpty()) {
@@ -529,9 +649,7 @@ public final class TileProgramCompiler
     private int guardRightOperand(NullRule nullRule, int left, Expression right, int guard)
     {
         return switch (nullRule) {
-            // Few rows skip an argument of a call, so it is evaluated for all of them if that is cheap and does not load a column. A
-            // failure in a row that skips it makes the generated projection evaluate the page.
-            case ANY_NULL -> readsLazyColumn(right) || callsFunction(right) ? addGuard(guard, left, IS_NOT_NULL) : guard;
+            case ANY_NULL -> isSkippedForNull(right) ? addGuard(guard, left, IS_NOT_NULL) : guard;
             case BOTH_NULL -> isAvailable(right) ? guard : addGuard(guard, left, IS_NULL);
             case AND -> isAvailable(right) ? guard : addGuard(guard, left, IS_NOT_FALSE);
             case OR -> isAvailable(right) ? guard : addGuard(guard, left, IS_NOT_TRUE);
@@ -539,17 +657,37 @@ public final class TileProgramCompiler
         };
     }
 
-    private int addGuard(int parent, int operand, GuardCondition condition)
+    /// Returns true if an argument of a call is not evaluated for rows where an earlier one is null. Few rows are like that, so
+    /// the argument is evaluated for all of them if that is cheap and does not load a column. A failure in a row that skips it
+    /// makes the generated projection evaluate the page.
+    private boolean isSkippedForNull(Expression argument)
     {
-        int guard = guardCount++;
-        steps.add(new GuardStep(parent, operand, condition, guard));
-        return guard;
+        return readsLazyColumn(argument) || callsFunction(argument);
     }
 
-    private int addRemainingRowsGuard(int parent, int excludedGuard)
+    private int addGuard(int parent, int operand, GuardCondition condition)
     {
+        return addGuard(new GuardKey(parent, operand, condition));
+    }
+
+    private int addGuard(GuardKey key)
+    {
+        return addGuard(key, guard -> new GuardStep(key.parent(), key.operand(), key.condition(), guard));
+    }
+
+    /// @param createStep creates the step that computes the guard with the given number
+    private int addGuard(GuardKey key, IntFunction<Step> createStep)
+    {
+        Integer existing = guards.get(key);
+        if (existing != null) {
+            return existing;
+        }
         int guard = guardCount++;
-        steps.add(new RemainingRowsStep(parent, excludedGuard, guard));
+        steps.add(createStep.apply(guard));
+        // Another result can replace the one in a scratch register
+        if (retained.containsValue(key.operand()) || scratch.stream().noneMatch(register -> register.register() == key.operand())) {
+            guards.put(key, guard);
+        }
         return guard;
     }
 
@@ -599,9 +737,12 @@ public final class TileProgramCompiler
     }
 
     /// Returns true if a part of the expression has no handwritten kernel. Its function can be expensive. Decimals always have
-    /// handwritten kernels.
-    private static boolean callsFunction(Expression expression)
+    /// handwritten kernels. An expression that is evaluated for every row anyway does not count.
+    private boolean callsFunction(Expression expression)
     {
+        if (neededForEveryRow.contains(expression)) {
+            return false;
+        }
         boolean isFunction = switch (expression) {
             case Call call when call.type() instanceof DecimalType -> false;
             case Call call -> !hasKernel(call);
@@ -609,7 +750,7 @@ public final class TileProgramCompiler
             case Cast cast -> cast.kind() == Cast.Kind.CONVERT && castKernel(cast.expression().type(), cast.type()).isEmpty();
             default -> false;
         };
-        return isFunction || expression.children().stream().anyMatch(TileProgramCompiler::callsFunction);
+        return isFunction || expression.children().stream().anyMatch(this::callsFunction);
     }
 
     private static boolean isLongDecimalToInteger(Cast cast)
@@ -877,6 +1018,9 @@ public final class TileProgramCompiler
 
     private void addStep(Operation operation, int output)
     {
+        if (needsZeroOffsets(operation)) {
+            operation = withZeroOffsets(operation);
+        }
         List<Integer> operands = switch (operation) {
             case KernelOperation(TileKernel kernel, int left, int right, int guard, int rightGuard) -> {
                 steps.add(new KernelStep(kernel, left, right, output, guard, rightGuard));
@@ -887,18 +1031,43 @@ public final class TileProgramCompiler
                 yield ImmutableList.of(condition, left, right);
             }
         };
-        if (needsZeroOffsets(operation)) {
-            // Constants and intermediate results already have offset 0
-            loads.replaceAll(load -> operands.contains(load.register()) ? load.withZeroOffset() : load);
-        }
-        // Only this step reads an intermediate result, after the guard steps that test it, so its register is free now. The
-        // output never shares a register with an operand, because the operands are only released after the output has its
-        // register.
+        // Only this step reads an intermediate result that is not retained, after the guard steps that test it, so its register
+        // is free now. The output never shares a register with an operand, because the operands are only released after the
+        // output has its register.
         for (Scratch register : scratch) {
-            if (operands.contains(register.register())) {
+            if (operands.contains(register.register()) && !retained.containsValue(register.register())) {
                 freeScratch.add(register);
             }
         }
+    }
+
+    private Operation withZeroOffsets(Operation operation)
+    {
+        return switch (operation) {
+            case KernelOperation(TileKernel kernel, int left, int right, int guard, int rightGuard) -> {
+                int zeroOffsetLeft = zeroOffsetRegister(left);
+                int zeroOffsetRight = left == right ? zeroOffsetLeft : zeroOffsetRegister(right);
+                yield new KernelOperation(kernel, zeroOffsetLeft, zeroOffsetRight, guard, rightGuard);
+            }
+            // The condition is a boolean, which always has offset 0
+            case SelectOperation(TileSelectKernel kernel, int condition, int left, int right, int guard, int leftGuard, int rightGuard) -> {
+                int zeroOffsetLeft = zeroOffsetRegister(left);
+                int zeroOffsetRight = left == right ? zeroOffsetLeft : zeroOffsetRegister(right);
+                yield new SelectOperation(kernel, condition, zeroOffsetLeft, zeroOffsetRight, guard, leftGuard, rightGuard);
+            }
+        };
+    }
+
+    /// Returns a register with the same rows and offset 0. Constants and scratch registers already have that offset.
+    private int zeroOffsetRegister(int register)
+    {
+        TileStorage blockStorage = blockRegisters.get(register);
+        if (blockStorage != null) {
+            // Another projection reads the result of this one
+            return addIntermediateStep(copy(register), blockStorage);
+        }
+        loads.replaceAll(load -> load.register() == register ? load.withZeroOffset() : load);
+        return register;
     }
 
     private static boolean needsZeroOffsets(Operation operation)
@@ -908,6 +1077,10 @@ public final class TileProgramCompiler
             case SelectOperation _ -> true;
         };
     }
+
+    private record GuardKey(int parent, int operand, GuardCondition condition) {}
+
+    private record GuardedExpression(Expression expression, int guard) {}
 
     /// A step whose operands have registers, but whose output does not have one yet.
     private sealed interface Operation

@@ -44,8 +44,9 @@ interface TileKernel
         return NullRule.ANY_NULL;
     }
 
-    /// Returns true if the kernel ignores the offsets of its registers, so all of them must be 0. Columns are then copied instead
-    /// of read in place, and the last step copies the result, which must not be stored as INT128, to the output block.
+    /// Returns true if the kernel ignores the offsets of its registers, so all of them must be 0. Columns and the results of other
+    /// projections are then copied instead of read in place, and the last step copies the result, which must not be stored as INT128,
+    /// to the output block.
     ///
     /// C2 does not vectorize a loop that writes an array and reads arrays of the same element type at other offsets, because the
     /// arrays could overlap. A kernel without offsets is vectorized in every tile, but that has to save more than the copies cost.

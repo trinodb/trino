@@ -90,6 +90,7 @@ import static io.trino.sql.gen.SqlTypeExpression.constantType;
 import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.ir.IrUtils.collectFieldPath;
 import static io.trino.sql.ir.IrUtils.extractPredicates;
+import static io.trino.sql.ir.IrUtils.stripReinterpret;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.CompilerUtils.accessibleType;
 import static io.trino.util.CompilerUtils.toJavaIdentifierString;
@@ -245,15 +246,6 @@ public final class ExpressionBytecodeCompiler
             return root.map(input -> input.dereference(fieldReference.type(), fieldPath.fields()));
         }
         return Optional.empty();
-    }
-
-    private static Expression stripReinterpret(Expression expression)
-    {
-        Expression current = expression;
-        while (current instanceof Cast cast && cast.kind() == REINTERPRET) {
-            current = cast.expression();
-        }
-        return current;
     }
 
     public void compileToBlock(CodeBlock.Builder block, Expression expression, Type type, Variable wasNull, BytecodeExpression blockBuilder)
