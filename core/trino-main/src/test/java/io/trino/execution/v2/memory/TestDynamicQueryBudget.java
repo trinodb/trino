@@ -539,6 +539,10 @@ final class TestDynamicQueryBudget
         assertThat(budget.budgetBytes()).isEqualTo(Long.MAX_VALUE);
         assertThat(budget.hardCapBytes()).isEqualTo(100);
 
+        // The drivers of a final phase split half the lower of the budget and the hard cap
+        assertThat(budget.finalPhaseShareBytes(1)).isEqualTo(50);
+        assertThat(budget.finalPhaseShareBytes(4)).isEqualTo(12);
+
         assertThat(budget.tryReserve(TASK_1, "op", 80)).isTrue();
         assertThat(budget.tryReserve(TASK_1, "op", 21)).isFalse();
         assertThatThrownBy(() -> budget.reserveOrWait(TASK_1, "op", 21))

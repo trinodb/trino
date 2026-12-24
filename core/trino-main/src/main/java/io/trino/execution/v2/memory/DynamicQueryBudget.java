@@ -54,6 +54,7 @@ import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.ExceededMemoryLimitException.exceededLocalUserMemoryLimit;
 import static io.trino.memory.QueryContext.getAdditionalFailureInfo;
 import static io.trino.operator.Operator.NOT_BLOCKED;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 /// The memory budget of one query on one worker, shared by the query's V2
@@ -286,6 +287,21 @@ public final class DynamicQueryBudget
     public long hardCapBytes()
     {
         return hardCapBytes;
+    }
+
+    /// The most memory the final phase of one of `liveDrivers` drivers of an
+    /// operator may hold: the stretch where it emits from memory it cannot
+    /// give back until it finishes. The drivers of an operator finish
+    /// together, and a local merge of their streams needs all of them at
+    /// once, so each takes a fixed share of the query limit, not what is
+    /// free. The share is half the limit divided among the drivers. The other
+    /// half stays free for the consumers downstream, which fill while the
+    /// operator emits, and for the query's other operators, none of which can
+    /// be reclaimed either.
+    public long finalPhaseShareBytes(int liveDrivers)
+    {
+        checkArgument(liveDrivers > 0, "liveDrivers must be positive: %s", liveDrivers);
+        return min(budgetBytes, hardCapBytes) / (2L * liveDrivers);
     }
 
     /// This query's worker memory pool reservation plus hard-cap charges
