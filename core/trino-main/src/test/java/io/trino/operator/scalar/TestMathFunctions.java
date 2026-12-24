@@ -3791,6 +3791,16 @@ public class TestMathFunctions
         assertThat(assertions.function("width_bucket", Double.toString(Math.nextDown(1e308)), "1E308", "-1E308", "10"))
                 .isEqualTo(1L);
 
+        // finite bounds, but bucketCount * (operand - lower) overflows double to infinity
+        assertThat(assertions.function("width_bucket", "5E307", "0", "1E308", "10"))
+                .isEqualTo(6L);
+
+        assertThat(assertions.function("width_bucket", "5E307", "1E308", "0", "10"))
+                .isEqualTo(5L);
+
+        assertThat(assertions.function("width_bucket", Double.toString(Math.nextDown(1e308)), "0", "1E308", "10"))
+                .isEqualTo(10L);
+
         // failure modes
         assertTrinoExceptionThrownBy(assertions.function("width_bucket", "3.14E0", "0", "4", "0")::evaluate)
                 .hasMessage("bucketCount must be greater than 0");

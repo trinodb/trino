@@ -1557,7 +1557,13 @@ public final class MathFunctions
                 result = Math.min((long) ((double) bucketCount * fraction + 1), bucketCount);
             }
             else {
-                result = (long) ((double) bucketCount * (operand - lower) / range + 1);
+                double scaled = (double) bucketCount * (operand - lower);
+                if (isFinite(scaled)) {
+                    result = (long) (scaled / range + 1);
+                }
+                else {
+                    result = Math.min((long) ((double) bucketCount * ((operand - lower) / range) + 1), bucketCount);
+                }
             }
             if (bound1 > bound2) {
                 result = (bucketCount - result) + 1;
