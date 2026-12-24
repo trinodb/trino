@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.plugin.hive.HiveCompressionOption;
 import io.trino.plugin.hive.HiveTimestampPrecision;
@@ -361,6 +362,19 @@ public final class DeltaLakeSessionProperties
     public static int getParquetWriterPageValueCount(ConnectorSession session)
     {
         return session.getProperty(PARQUET_WRITER_PAGE_VALUE_COUNT, Integer.class);
+    }
+
+    public static ParquetWriterOptions getParquetWriterOptions(ConnectorSession session, boolean useDeltaLengthByteArrayEncoding)
+    {
+        return ParquetWriterOptions.builder()
+                .setMaxBlockSize(getParquetWriterRowGroupSize(session))
+                .setMaxRowGroupRowCount(getParquetWriterRowGroupMaxRowCount(session))
+                .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
+                .setMaxPageSize(getParquetWriterPageSize(session))
+                .setMaxDictionaryPageSize(getParquetWriterDictionaryPageSize(session))
+                .setMaxPageValueCount(getParquetWriterPageValueCount(session))
+                .setUseDeltaLengthByteArrayEncoding(useDeltaLengthByteArrayEncoding)
+                .build();
     }
 
     public static long getTargetMaxFileSize(ConnectorSession session)

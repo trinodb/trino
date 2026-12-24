@@ -78,12 +78,7 @@ import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_FILESYSTEM
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.relativePath;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.toUriFormat;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getCompressionCodec;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterDictionaryPageSize;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterPageSize;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterPageValueCount;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterRowGroupMaxRowCount;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterRowGroupSize;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isParquetWriterPageIndexEnabled;
+import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterOptions;
 import static io.trino.plugin.deltalake.DeltaLakeWriter.readStatistics;
 import static io.trino.plugin.deltalake.delete.DeletionVectors.readDeletionVectors;
 import static io.trino.plugin.deltalake.delete.DeletionVectors.toFileName;
@@ -540,15 +535,7 @@ public class DeltaLakeMergeSink
 
     private ParquetFileWriter createParquetFileWriter(Location path, List<DeltaLakeColumnHandle> dataColumns)
     {
-        ParquetWriterOptions parquetWriterOptions = ParquetWriterOptions.builder()
-                .setMaxBlockSize(getParquetWriterRowGroupSize(session))
-                .setMaxRowGroupRowCount(getParquetWriterRowGroupMaxRowCount(session))
-                .setPageIndexEnabled(isParquetWriterPageIndexEnabled(session))
-                .setMaxPageSize(getParquetWriterPageSize(session))
-                .setMaxDictionaryPageSize(getParquetWriterDictionaryPageSize(session))
-                .setMaxPageValueCount(getParquetWriterPageValueCount(session))
-                .setUseDeltaLengthByteArrayEncoding(useDeltaLengthByteArrayEncoding)
-                .build();
+        ParquetWriterOptions parquetWriterOptions = getParquetWriterOptions(session, useDeltaLengthByteArrayEncoding);
         CompressionCodec compressionCodec = toCompressionCodec(getCompressionCodec(session)).getParquetCompressionCodec()
                 .orElseThrow(); // validated on the session property level
 
