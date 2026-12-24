@@ -457,6 +457,23 @@ class TestRuntimeConstraintHub
     }
 
     @Test
+    void testUndeliverableContributionsDisableTheTasksGroups()
+    {
+        RuntimeConstraintHub hub = hub(UNION_ALL_PARTITIONS, false);
+
+        hub.contributionsUndeliverable(task(0, 0));
+        RuntimeConstraintId lateConstraint = new RuntimeConstraintId("late");
+        hub.registerSource(task(0, 0), new RuntimeConstraintWiringReport.Source(
+                new PlanNodeId("late_join"),
+                ImmutableList.of(new CollectedConstraint(lateConstraint, 0)),
+                ImmutableList.of(BIGINT)));
+
+        // the groups cannot complete without this task's contributions, so they never leave their consumers waiting
+        assertThat(hub.get(CONSTRAINT_ID).state()).isEqualTo(DISABLED);
+        assertThat(hub.get(lateConstraint).state()).isEqualTo(DISABLED);
+    }
+
+    @Test
     void testFailedAttemptReleasesPendingUnregisteredContribution()
     {
         RuntimeConstraintHub hub = new RuntimeConstraintHub(0, Long.MAX_VALUE, true);

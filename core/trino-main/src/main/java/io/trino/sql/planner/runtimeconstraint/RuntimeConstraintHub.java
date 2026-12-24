@@ -65,6 +65,7 @@ public final class RuntimeConstraintHub
     private final Set<ProducerBindingId> overLimitUnregisteredBindings = new HashSet<>();
     private final Map<PlanFragmentId, Set<Integer>> sealedProducerStages = new HashMap<>();
     private final Set<TaskId> failedTasks = new HashSet<>();
+    private final Set<TaskId> undeliverableTasks = new HashSet<>();
     private final Map<TaskId, Long> acceptedContributionSequences = new HashMap<>();
     private final Map<TaskId, Long> successfulTaskFinalSequences = new HashMap<>();
     private final Map<ProducerBindingId, ProducerGroupId> producerBindings;
@@ -175,7 +176,8 @@ public final class RuntimeConstraintHub
             GroupContext group = requireGroup(producerBindings.get(bindingId));
             group.sourceTasks.add(taskId);
             Map<ContributionKey, PendingContribution> pendingForBinding = removePendingUnregisteredContributionsLocked(bindingId);
-            if (overLimitUnregisteredBindings.remove(bindingId) && group.state != FINAL && group.state != DISABLED && group.state != CLOSED) {
+            boolean undeliverable = undeliverableTasks.contains(taskId);
+            if ((overLimitUnregisteredBindings.remove(bindingId) || undeliverable) && group.state != FINAL && group.state != DISABLED && group.state != CLOSED) {
                 disableGroupLocked(group, completions);
             }
             else if (pendingForBinding != null) {
@@ -535,6 +537,24 @@ public final class RuntimeConstraintHub
     }
 
     private record PendingContribution(TaskId taskId, RuntimeConstraintContribution contribution) {}
+
+    /// The task's contributions can no longer be fetched, so no group it produces can complete. Disables those groups,
+    /// including ones whose source the task registers later.
+    public void contributionsUndeliverable(TaskId taskId)
+    {
+        requireNonNull(taskId, "taskId is null");
+        List<Completion> completions = new ArrayList<>();
+        synchronized (this) {
+            if (closed || !undeliverableTasks.add(taskId)) {
+                return;
+            }
+            groups.values().stream()
+                    .filter(group -> group.sourceTasks.contains(taskId))
+                    .filter(group -> group.state != FINAL && group.state != DISABLED && group.state != CLOSED)
+                    .forEach(group -> disableGroupLocked(group, completions));
+        }
+        complete(completions);
+    }
 
     public void taskFinished(TaskId taskId, boolean successful, long finalContributionSequence)
     {
@@ -974,6 +994,7 @@ public final class RuntimeConstraintHub
             overLimitUnregisteredBindings.clear();
             sealedProducerStages.clear();
             failedTasks.clear();
+            undeliverableTasks.clear();
             acceptedContributionSequences.clear();
             successfulTaskFinalSequences.clear();
             initiallyUnblocked.clear();

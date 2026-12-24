@@ -15,6 +15,7 @@ package io.trino.server.remotetask;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
+import io.airlift.http.client.ResponseTooLargeException;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.http.client.testing.TestingResponse;
 import io.airlift.json.JsonCodec;
@@ -228,6 +229,39 @@ class TestRuntimeConstraintFetcher
             fetcher.updateSequenceAndFetchIfNecessary(5);
             assertThat(requests.get()).isEqualTo(1);
             assertThat(failures).hasSize(1);
+            assertThat(contributionsReceived.get()).isEqualTo(0);
+        }
+    }
+
+    @Test
+    void testResponseTooLargeStopsFetchingWithoutFailingTask()
+    {
+        AtomicInteger requests = new AtomicInteger();
+        List<Throwable> failures = new CopyOnWriteArrayList<>();
+        AtomicInteger contributionsReceived = new AtomicInteger();
+        try (var errorExecutor = newSingleThreadScheduledExecutor();
+                var httpExecutor = newDirectExecutorService();
+                var client = new TestingHttpClient(_ -> {
+                    requests.incrementAndGet();
+                    throw new ResponseTooLargeException("Buffering capacity 16777216 exceeded");
+                }, httpExecutor)) {
+            RuntimeConstraintFetcher fetcher = createFetcher(
+                    failures::add,
+                    directExecutor(),
+                    client,
+                    new Duration(10, SECONDS),
+                    errorExecutor,
+                    contributionsReceived::incrementAndGet);
+            fetcher.start();
+            fetcher.updateSequenceAndFetchIfNecessary(1);
+
+            // retrying would fetch the same batch again; its groups are disabled instead and the task continues
+            assertThat(requests.get()).isEqualTo(1);
+            assertThat(failures).isEmpty();
+            assertThat(fetcher.isRunning()).isFalse();
+
+            fetcher.updateSequenceAndFetchIfNecessary(5);
+            assertThat(requests.get()).isEqualTo(1);
             assertThat(contributionsReceived.get()).isEqualTo(0);
         }
     }

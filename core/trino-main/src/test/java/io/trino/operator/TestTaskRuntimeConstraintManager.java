@@ -27,6 +27,7 @@ import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
 import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintHub;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
@@ -339,6 +340,19 @@ public class TestTaskRuntimeConstraintManager
     }
 
     @Test
+    public void testContributionTooLargeToFetchIsUnrestricted()
+    {
+        TaskRuntimeConstraintManager manager = manager(false, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"), () -> {});
+
+        assertThat(manager.addContribution(BINDING_ID, new UnfetchablePayload(singleValue(BIGINT, 43L)))).isTrue();
+
+        // the coordinator receives a contribution it can fetch, so the group completes rather than waiting for it
+        assertThat(manager.acknowledgeContributionsAndGetBatch(0).contributions())
+                .singleElement()
+                .satisfies(contribution -> assertThat(contribution.payload().isUnrestricted()).isTrue());
+    }
+
+    @Test
     public void testCoordinatorFinalIsAcknowledgedAfterLocalSnapshotAdmissionFailure()
     {
         RuntimeMembershipPayload payload = new RuntimeMembershipPayload(ImmutableList.of(singleValue(BIGINT, 41L)), ORDINARY);
@@ -435,4 +449,33 @@ public class TestTaskRuntimeConstraintManager
 
     private record TestingColumnHandle(String name)
             implements ColumnHandle {}
+
+    /// A payload whose transport encoding exceeds any response the coordinator accepts.
+    private record UnfetchablePayload(Domain domain)
+            implements RuntimeConstraintPayload
+    {
+        @Override
+        public RuntimeMembershipPayload membershipProjection()
+        {
+            return new RuntimeMembershipPayload(ImmutableList.of(domain), ORDINARY);
+        }
+
+        @Override
+        public boolean isUnrestricted()
+        {
+            return false;
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return domain.getRetainedSizeInBytes();
+        }
+
+        @Override
+        public long getEstimatedEncodedSizeInBytes()
+        {
+            return Long.MAX_VALUE;
+        }
+    }
 }

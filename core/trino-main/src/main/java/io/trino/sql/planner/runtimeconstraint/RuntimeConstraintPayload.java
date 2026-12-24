@@ -15,8 +15,11 @@ package io.trino.sql.planner.runtimeconstraint;
 
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
+import io.trino.spi.predicate.Domain;
 
 import java.util.Optional;
+
+import static com.google.common.math.LongMath.saturatedMultiply;
 
 /// The value of a runtime constraint.
 ///
@@ -35,6 +38,27 @@ public interface RuntimeConstraintPayload
     boolean isUnrestricted();
 
     long getRetainedSizeInBytes();
+
+    /// An estimate of the payload's size in its JSON transport encoding, which bounds what a worker sends in one response.
+    /// The default assumes the retained bytes travel as base64, which grows binary data by a third.
+    default long getEstimatedEncodedSizeInBytes()
+    {
+        return saturatedMultiply(getRetainedSizeInBytes() / 3, 4);
+    }
+
+    /// A payload admitting every value, which a producer contributes in place of this one when it cannot deliver it. It
+    /// must still combine with the other contributions of its group as this one would. The default is unrestricted
+    /// membership over the lanes of the projection.
+    default RuntimeConstraintPayload toUnrestricted()
+    {
+        RuntimeMembershipPayload membership = membershipProjection();
+        return new RuntimeMembershipPayload(
+                membership.lanes().stream()
+                        .map(lane -> new RuntimeMembershipPayload.Lane(Domain.all(lane.domain().getType()), lane.sawNull()))
+                        .toList(),
+                membership.nullMatchMode(),
+                membership.sawInputRow());
+    }
 
     /// Combines the contributions of two producer partitions. The result admits every value either one admits.
     default RuntimeConstraintPayload union(RuntimeConstraintPayload other)

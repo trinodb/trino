@@ -20,6 +20,7 @@ import io.airlift.concurrent.SetThreadName;
 import io.airlift.http.client.FullJsonResponseHandler.JsonResponse;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.Request;
+import io.airlift.http.client.ResponseTooLargeException;
 import io.airlift.json.JsonCodec;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.SpanBuilder;
@@ -34,6 +35,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static com.google.common.base.Throwables.getCausalChain;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static com.google.common.util.concurrent.Futures.addCallback;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
@@ -214,6 +216,12 @@ class RuntimeConstraintFetcher
         {
             try (SetThreadName _ = new SetThreadName("RuntimeConstraintFetcher-" + taskId)) {
                 updateStats(requestStartNanos);
+                if (getCausalChain(cause).stream().anyMatch(ResponseTooLargeException.class::isInstance)) {
+                    // the worker answers every retry with the same batch, so its contributions are lost but the task is not
+                    stop();
+                    dynamicFilterService.taskRuntimeConstraintContributionsUndeliverable(taskId);
+                    return;
+                }
                 errorTracker.requestFailed(cause);
             }
             catch (Error e) {
