@@ -20,9 +20,11 @@ import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
+import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.List;
@@ -49,6 +51,8 @@ public class FlatGroupByHash
     private final FlatHash flatHash;
     private final InterpretedHashGenerator hashGenerator;
     private final int groupByChannelCount;
+    // pages end with the raw hashes of their keys, carried from the local exchange
+    private final boolean carriedHash;
 
     private final boolean processDictionary;
 
@@ -70,9 +74,22 @@ public class FlatGroupByHash
             FlatHashStrategyCompiler hashStrategyCompiler,
             UpdateMemory checkMemoryReservation)
     {
+        this(hashTypes, cacheHashValue, false, expectedSize, processDictionary, hashStrategyCompiler, checkMemoryReservation);
+    }
+
+    public FlatGroupByHash(
+            List<Type> hashTypes,
+            boolean cacheHashValue,
+            boolean carriedHash,
+            int expectedSize,
+            boolean processDictionary,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            UpdateMemory checkMemoryReservation)
+    {
         this.flatHash = new FlatHash(hashStrategyCompiler.getFlatHashStrategy(hashTypes), cacheHashValue, expectedSize, checkMemoryReservation);
         this.hashGenerator = hashStrategyCompiler.getInterpretedHashGenerator(hashTypes);
         this.groupByChannelCount = hashTypes.size();
+        this.carriedHash = carriedHash;
 
         checkArgument(expectedSize > 0, "expectedSize must be greater than zero");
 
@@ -88,6 +105,7 @@ public class FlatGroupByHash
         this.flatHash = other.flatHash.copy();
         this.hashGenerator = other.hashGenerator;
         groupByChannelCount = other.groupByChannelCount;
+        carriedHash = other.carriedHash;
         processDictionary = other.processDictionary;
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
         currentPageSizeInBytes = other.currentPageSizeInBytes;
@@ -174,7 +192,7 @@ public class FlatGroupByHash
             return new AddLowCardinalityDictionaryPageWork(blocks);
         }
 
-        return new AddNonDictionaryPageWork(blocks);
+        return new AddNonDictionaryPageWork(blocks, carriedHashes(page));
     }
 
     @Override
@@ -198,7 +216,7 @@ public class FlatGroupByHash
             return new GetLowCardinalityDictionaryGroupIdsWork(blocks);
         }
 
-        return new GetNonDictionaryGroupIdsWork(blocks);
+        return new GetNonDictionaryGroupIdsWork(blocks, carriedHashes(page));
     }
 
     @VisibleForTesting
@@ -230,7 +248,7 @@ public class FlatGroupByHash
     private Block[] getBlocksFromPage(Page page)
     {
         Block[] blocks = currentBlocks;
-        checkArgument(page.getChannelCount() == blocks.length);
+        checkArgument(page.getChannelCount() == blocks.length + (carriedHash ? 1 : 0));
         for (int i = 0; i < blocks.length; i++) {
             blocks[i] = page.getBlock(i);
         }
@@ -251,6 +269,30 @@ public class FlatGroupByHash
         // the works share currentBlocks; clear it so the hash does not retain the previous input
         Arrays.fill(currentBlocks, null);
         currentPageSizeInBytes = 0;
+    }
+
+    @Nullable
+    private LongArrayBlock carriedHashes(Page page)
+    {
+        if (!carriedHash) {
+            return null;
+        }
+        // the exchange carries a null where it skipped the hashes
+        Block hashBlock = page.getBlock(groupByChannelCount);
+        if (hashBlock.isNull(0)) {
+            return null;
+        }
+        return (LongArrayBlock) hashBlock;
+    }
+
+    private void computeHashes(Block[] blocks, @Nullable LongArrayBlock carriedHashes, long[] hashes, int offset, int length)
+    {
+        if (carriedHashes == null) {
+            hashGenerator.hashBlocksBatched(blocks, hashes, offset, length);
+        }
+        else {
+            System.arraycopy(carriedHashes.getRawValues(), carriedHashes.getRawValuesOffset() + offset, hashes, 0, length);
+        }
     }
 
     private boolean canProcessDictionary(Block[] blocks)
@@ -306,12 +348,15 @@ public class FlatGroupByHash
             implements Work<Void>
     {
         private final Block[] blocks;
+        @Nullable
+        private final LongArrayBlock carriedHashes;
         private int lastPosition;
         private boolean finished;
 
-        public AddNonDictionaryPageWork(Block[] blocks)
+        public AddNonDictionaryPageWork(Block[] blocks, @Nullable LongArrayBlock carriedHashes)
         {
             this.blocks = blocks;
+            this.carriedHashes = carriedHashes;
         }
 
         @Override
@@ -330,7 +375,7 @@ public class FlatGroupByHash
                     return false;
                 }
 
-                hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
+                computeHashes(blocks, carriedHashes, hashes, lastPosition, batchSize);
                 for (int i = 0; i < batchSize; i++) {
                     flatHash.putIfAbsent(blocks, lastPosition + i, hashes[i]);
                 }
@@ -482,14 +527,17 @@ public class FlatGroupByHash
             implements Work<int[]>
     {
         private final Block[] blocks;
+        @Nullable
+        private final LongArrayBlock carriedHashes;
         private final int[] groupIds;
 
         private boolean finished;
         private int lastPosition;
 
-        public GetNonDictionaryGroupIdsWork(Block[] blocks)
+        public GetNonDictionaryGroupIdsWork(Block[] blocks, @Nullable LongArrayBlock carriedHashes)
         {
             this.blocks = blocks;
+            this.carriedHashes = carriedHashes;
             this.groupIds = new int[blocks[0].getPositionCount()];
         }
 
@@ -509,7 +557,7 @@ public class FlatGroupByHash
                     return false;
                 }
 
-                hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
+                computeHashes(blocks, carriedHashes, hashes, lastPosition, batchSize);
                 for (int i = 0, position = lastPosition; i < batchSize; i++, position++) {
                     groupIds[position] = flatHash.putIfAbsent(blocks, position, hashes[i]);
                 }

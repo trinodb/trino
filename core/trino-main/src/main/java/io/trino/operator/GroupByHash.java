@@ -22,6 +22,7 @@ import io.trino.spi.type.Type;
 
 import java.util.List;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.SystemSessionProperties.isDictionaryAggregationEnabled;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.isStructural;
@@ -37,10 +38,27 @@ public interface GroupByHash
             FlatHashStrategyCompiler hashStrategyCompiler,
             UpdateMemory updateMemory)
     {
+        return createGroupByHash(session, types, spillable, false, expectedSize, hashStrategyCompiler, updateMemory);
+    }
+
+    /**
+     * With {@code carriedHash}, each page ends with a channel of the raw hashes of its keys,
+     * computed by the local exchange the page came through.
+     */
+    static GroupByHash createGroupByHash(
+            Session session,
+            List<Type> types,
+            boolean spillable,
+            boolean carriedHash,
+            int expectedSize,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            UpdateMemory updateMemory)
+    {
         boolean dictionaryAggregationEnabled = isDictionaryAggregationEnabled(session);
         return createGroupByHash(
                 types,
                 shouldCacheHashValue(spillable, types),
+                carriedHash,
                 expectedSize,
                 dictionaryAggregationEnabled,
                 hashStrategyCompiler,
@@ -85,12 +103,27 @@ public interface GroupByHash
             FlatHashStrategyCompiler hashStrategyCompiler,
             UpdateMemory updateMemory)
     {
+        return createGroupByHash(types, cacheHashValue, false, expectedSize, dictionaryAggregationEnabled, hashStrategyCompiler, updateMemory);
+    }
+
+    static GroupByHash createGroupByHash(
+            List<Type> types,
+            boolean cacheHashValue,
+            boolean carriedHash,
+            int expectedSize,
+            boolean dictionaryAggregationEnabled,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            UpdateMemory updateMemory)
+    {
         if (types.size() == 1 && types.get(0).equals(BIGINT)) {
+            // the bigint hash uses a different hash function
+            checkArgument(!carriedHash, "Single bigint group by cannot use a carried hash");
             return new BigintGroupByHash(expectedSize, updateMemory);
         }
         return new FlatGroupByHash(
                 types,
                 cacheHashValue,
+                carriedHash,
                 expectedSize,
                 dictionaryAggregationEnabled,
                 hashStrategyCompiler,

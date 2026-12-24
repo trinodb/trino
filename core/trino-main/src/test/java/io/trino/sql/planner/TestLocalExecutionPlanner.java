@@ -21,6 +21,7 @@ import io.trino.execution.QueryInfo;
 import io.trino.memory.MemoryPool;
 import io.trino.operator.DriverFactory;
 import io.trino.operator.DynamicFilterSourceOperator.DynamicFilterSourceOperatorFactory;
+import io.trino.operator.HashAggregationOperator.HashAggregationOperatorFactory;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.TaskContext;
 import io.trino.operator.exchange.LocalExchange.HashCarry;
@@ -169,9 +170,17 @@ public class TestLocalExecutionPlanner
                 HashCarry.JOIN_BUILD,
                 DynamicFilterSourceOperatorFactory.class,
                 io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory.class);
+        assertHashCarry("SELECT orderpriority, count(*) FROM orders GROUP BY orderpriority", ImmutableMap.of(), HashCarry.AGGREGATION, HashAggregationOperatorFactory.class);
         assertHashCarry(join, ImmutableMap.of(TASK_LOCAL_EXCHANGE_HASH_CARRY_ENABLED, "false"), HashCarry.NONE, DynamicFilterSourceOperatorFactory.class, HashBuilderOperatorFactory.class);
         // the single bigint hash table does not use this hash function
         assertHashCarry("SELECT count(*) FROM orders o JOIN customer c ON o.custkey = c.custkey", ImmutableMap.of(), HashCarry.NONE, DynamicFilterSourceOperatorFactory.class, HashBuilderOperatorFactory.class);
+        assertHashCarry("SELECT custkey, count(*) FROM orders GROUP BY custkey", ImmutableMap.of(), HashCarry.NONE, HashAggregationOperatorFactory.class);
+        // the window needs the rows partitioned on only some of the grouping keys
+        assertHashCarry(
+                "SELECT orderstatus, orderpriority, row_number() OVER (PARTITION BY orderstatus) FROM orders GROUP BY orderstatus, orderpriority",
+                ImmutableMap.of(),
+                HashCarry.NONE,
+                HashAggregationOperatorFactory.class);
 
         // the optimizer partitions a join build on exactly its keys, so a plan builder makes the other exchanges
         Session session = planTester.getDefaultSession();
@@ -235,6 +244,7 @@ public class TestLocalExecutionPlanner
 
         OperatorFactory consumer = pipeline.get(consumerOperators.length);
         boolean carriesHashes = switch (consumer) {
+            case HashAggregationOperatorFactory aggregation -> aggregation.getCarriedHashChannel().isPresent();
             case HashBuilderOperatorFactory builder -> builder.getCarriedHashChannel().isPresent();
             case io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory builder -> builder.getCarriedHashChannel().isPresent();
             default -> throw new IllegalArgumentException("Unexpected consumer: " + consumer);

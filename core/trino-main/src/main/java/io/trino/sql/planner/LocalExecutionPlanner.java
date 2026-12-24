@@ -392,6 +392,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
+import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.JoinType.FULL;
@@ -2016,16 +2017,27 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context)
         {
-            PhysicalOperation source = node.getSource().accept(this, context);
-
             if (node.getGroupingKeys().isEmpty()) {
+                PhysicalOperation source = node.getSource().accept(this, context);
                 return planGlobalAggregation(node, source, context);
+            }
+
+            PhysicalOperation source;
+            OptionalInt carriedHashChannel = OptionalInt.empty();
+            if ((node.getStep() == FINAL || node.getStep() == SINGLE) &&
+                    !node.isStreamable() &&
+                    canCarryLocalExchangeHash(node.getSource(), node.getGroupingKeys())) {
+                source = createLocalExchange((ExchangeNode) node.getSource(), context, HashCarry.AGGREGATION);
+                carriedHashChannel = OptionalInt.of(source.getTypes().size());
+            }
+            else {
+                source = node.getSource().accept(this, context);
             }
 
             boolean spillEnabled = isSpillEnabled(session);
             DataSize unspillMemoryLimit = getAggregationOperatorUnspillMemoryLimit(session);
 
-            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+            return planGroupByAggregation(node, source, carriedHashChannel, spillEnabled, unspillMemoryLimit, context);
         }
 
         @Override
@@ -3467,6 +3479,7 @@ public class LocalExecutionPlanner
                         PARTIAL,
                         Optional.empty(),
                         source,
+                        OptionalInt.empty(),
                         false,
                         false,
                         false,
@@ -3544,6 +3557,7 @@ public class LocalExecutionPlanner
                         FINAL,
                         Optional.empty(),
                         source,
+                        OptionalInt.empty(),
                         false,
                         false,
                         false,
@@ -4152,6 +4166,7 @@ public class LocalExecutionPlanner
         private PhysicalOperation planGroupByAggregation(
                 AggregationNode node,
                 PhysicalOperation source,
+                OptionalInt carriedHashChannel,
                 boolean spillEnabled,
                 DataSize unspillMemoryLimit,
                 LocalExecutionPlanContext context)
@@ -4165,6 +4180,7 @@ public class LocalExecutionPlanner
                     node.getStep(),
                     node.getGroupIdSymbol(),
                     source,
+                    carriedHashChannel,
                     node.hasDefaultOutput(),
                     spillEnabled,
                     node.isStreamable(),
@@ -4185,6 +4201,7 @@ public class LocalExecutionPlanner
                 Step step,
                 Optional<Symbol> groupIdSymbol,
                 PhysicalOperation source,
+                OptionalInt carriedHashChannel,
                 boolean hasDefaultOutput,
                 boolean spillEnabled,
                 boolean isStreamable,
@@ -4247,6 +4264,7 @@ public class LocalExecutionPlanner
                     hasDefaultOutput,
                     aggregatorFactories,
                     groupIdChannel,
+                    carriedHashChannel,
                     expectedGroups,
                     maxPartialAggregationMemorySize,
                     spillEnabled,

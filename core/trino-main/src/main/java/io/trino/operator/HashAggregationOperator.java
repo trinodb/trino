@@ -63,6 +63,7 @@ public class HashAggregationOperator
         private final boolean produceDefaultOutput;
         private final List<AggregatorFactory> aggregatorFactories;
         private final OptionalInt groupIdChannel;
+        private final OptionalInt carriedHashChannel;
 
         private final int expectedGroups;
         private final Optional<DataSize> maxPartialMemory;
@@ -123,6 +124,7 @@ public class HashAggregationOperator
                 boolean produceDefaultOutput,
                 List<AggregatorFactory> aggregatorFactories,
                 OptionalInt groupIdChannel,
+                OptionalInt carriedHashChannel,
                 int expectedGroups,
                 Optional<DataSize> maxPartialMemory,
                 boolean spillEnabled,
@@ -140,6 +142,7 @@ public class HashAggregationOperator
                     produceDefaultOutput,
                     aggregatorFactories,
                     groupIdChannel,
+                    carriedHashChannel,
                     expectedGroups,
                     maxPartialMemory,
                     spillEnabled,
@@ -172,9 +175,53 @@ public class HashAggregationOperator
                 Optional<PartialAggregationController> partialAggregationController,
                 long memorySyncThreshold)
         {
+            this(operatorId,
+                    planNodeId,
+                    groupByTypes,
+                    groupByChannels,
+                    globalAggregationGroupIds,
+                    step,
+                    produceDefaultOutput,
+                    aggregatorFactories,
+                    groupIdChannel,
+                    OptionalInt.empty(),
+                    expectedGroups,
+                    maxPartialMemory,
+                    spillEnabled,
+                    memoryLimitForMerge,
+                    memoryLimitForMergeWithMemory,
+                    spillerFactory,
+                    hashStrategyCompiler,
+                    partialAggregationController,
+                    memorySyncThreshold);
+        }
+
+        private HashAggregationOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                List<? extends Type> groupByTypes,
+                List<Integer> groupByChannels,
+                List<Integer> globalAggregationGroupIds,
+                Step step,
+                boolean produceDefaultOutput,
+                List<AggregatorFactory> aggregatorFactories,
+                OptionalInt groupIdChannel,
+                OptionalInt carriedHashChannel,
+                int expectedGroups,
+                Optional<DataSize> maxPartialMemory,
+                boolean spillEnabled,
+                DataSize memoryLimitForMerge,
+                DataSize memoryLimitForMergeWithMemory,
+                SpillerFactory spillerFactory,
+                FlatHashStrategyCompiler hashStrategyCompiler,
+                Optional<PartialAggregationController> partialAggregationController,
+                long memorySyncThreshold)
+        {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.groupIdChannel = requireNonNull(groupIdChannel, "groupIdChannel is null");
+            this.carriedHashChannel = requireNonNull(carriedHashChannel, "carriedHashChannel is null");
+            checkArgument(carriedHashChannel.isEmpty() || !step.isOutputPartial(), "partial aggregation cannot use a carried hash");
             this.groupByTypes = ImmutableList.copyOf(groupByTypes);
             this.groupByChannels = ImmutableList.copyOf(groupByChannels);
             this.globalAggregationGroupIds = ImmutableList.copyOf(globalAggregationGroupIds);
@@ -192,6 +239,12 @@ public class HashAggregationOperator
             this.memorySyncThreshold = memorySyncThreshold;
         }
 
+        @VisibleForTesting
+        public OptionalInt getCarriedHashChannel()
+        {
+            return carriedHashChannel;
+        }
+
         @Override
         public Operator createOperator(DriverContext driverContext)
         {
@@ -207,6 +260,7 @@ public class HashAggregationOperator
                     produceDefaultOutput,
                     aggregatorFactories,
                     groupIdChannel,
+                    carriedHashChannel,
                     expectedGroups,
                     maxPartialMemory,
                     spillEnabled,
@@ -237,6 +291,7 @@ public class HashAggregationOperator
                     produceDefaultOutput,
                     aggregatorFactories,
                     groupIdChannel,
+                    carriedHashChannel,
                     expectedGroups,
                     maxPartialMemory,
                     spillEnabled,
@@ -258,6 +313,7 @@ public class HashAggregationOperator
     private final boolean produceDefaultOutput;
     private final List<AggregatorFactory> aggregatorFactories;
     private final OptionalInt groupIdChannel;
+    private final OptionalInt carriedHashChannel;
     private final int expectedGroups;
     private final Optional<DataSize> maxPartialMemory;
     private final boolean spillEnabled;
@@ -290,6 +346,7 @@ public class HashAggregationOperator
             boolean produceDefaultOutput,
             List<AggregatorFactory> aggregatorFactories,
             OptionalInt groupIdChannel,
+            OptionalInt carriedHashChannel,
             int expectedGroups,
             Optional<DataSize> maxPartialMemory,
             boolean spillEnabled,
@@ -312,6 +369,7 @@ public class HashAggregationOperator
         this.globalAggregationGroupIds = ImmutableList.copyOf(globalAggregationGroupIds);
         this.aggregatorFactories = ImmutableList.copyOf(aggregatorFactories);
         this.groupIdChannel = requireNonNull(groupIdChannel, "groupIdChannel is null");
+        this.carriedHashChannel = requireNonNull(carriedHashChannel, "carriedHashChannel is null");
         this.step = step;
         this.produceDefaultOutput = produceDefaultOutput;
         this.expectedGroups = expectedGroups;
@@ -408,6 +466,7 @@ public class HashAggregationOperator
                         expectedGroups,
                         groupByTypes,
                         groupByChannels,
+                        carriedHashChannel,
                         false, // spillable
                         operatorContext,
                         maxPartialMemory,
@@ -429,6 +488,7 @@ public class HashAggregationOperator
                         expectedGroups,
                         groupByTypes,
                         groupByChannels,
+                        carriedHashChannel,
                         operatorContext,
                         memoryLimitForMerge,
                         memoryLimitForMergeWithMemory,

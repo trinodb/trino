@@ -41,8 +41,10 @@ import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.operator.GroupByHash.shouldCacheHashValue;
+import static io.trino.operator.InterpretedHashGenerator.createChannelsHashGenerator;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -794,6 +796,79 @@ public class TestGroupByHash
         // Cardinality above Short.MAX_VALUE
         Page lowCardinalityHugeDictionaryPage = new Page(bigintSmallDictionaryBlock, bigintHugeDictionaryBlock);
         assertGroupByHashWork(lowCardinalityHugeDictionaryPage, ImmutableList.of(BIGINT, BIGINT), FlatGroupByHash.GetNonDictionaryGroupIdsWork.class);
+    }
+
+    @Test
+    public void testCarriedHash()
+    {
+        // more rows than a hash batch, with null keys, into hashes that grow as they go
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        int positionCount = 3000;
+        Page page = new Page(
+                createStringsBlock(IntStream.range(0, positionCount)
+                        .mapToObj(position -> position % 7 == 0 ? null : String.valueOf(position % 1000))
+                        .toList()),
+                createLongsBlock(IntStream.range(0, positionCount)
+                        .mapToObj(position -> position % 11 == 0 ? null : (long) (position % 3))
+                        .toList()));
+        Page carriedPage = page.appendColumn(carriedHashes(types, page));
+
+        GroupByHash groupByHash = createFlatGroupByHash(types, false);
+        GroupByHash carriedGroupByHash = createFlatGroupByHash(types, true);
+
+        groupByHash.addPage(page.getRegion(0, 2000)).process();
+        carriedGroupByHash.addPage(carriedPage.getRegion(0, 2000)).process();
+        assertThat(carriedGroupByHash.getGroupCount()).isEqualTo(groupByHash.getGroupCount());
+
+        assertThat(getGroupIds(carriedGroupByHash, carriedPage.getRegion(1000, 2000))).isEqualTo(getGroupIds(groupByHash, page.getRegion(1000, 2000)));
+        assertThat(carriedGroupByHash.getGroupCount()).isEqualTo(groupByHash.getGroupCount());
+    }
+
+    @Test
+    public void testSkippedCarriedHash()
+    {
+        // a page whose hashes the exchange skipped falls back to hashing the keys
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        Page page = new Page(
+                BlockAssertions.createLongDictionaryBlock(0, 2000, 1000),
+                BlockAssertions.createStringDictionaryBlock(0, 2000, 1000));
+        Page skippedPage = page.appendColumn(RunLengthEncodedBlock.create(BIGINT, null, page.getPositionCount()));
+        Page carriedPage = page.appendColumn(carriedHashes(types, page));
+
+        GroupByHash groupByHash = createFlatGroupByHash(types, false);
+        GroupByHash carriedGroupByHash = createFlatGroupByHash(types, true);
+
+        Work<int[]> work = carriedGroupByHash.getGroupIds(skippedPage);
+        assertThat(work).isInstanceOf(FlatGroupByHash.GetNonDictionaryGroupIdsWork.class);
+        work.process();
+        assertThat(work.getResult()).isEqualTo(getGroupIds(groupByHash, page));
+
+        // the same keys with their hashes find the same groups
+        assertThat(getGroupIds(carriedGroupByHash, carriedPage)).isEqualTo(getGroupIds(groupByHash, page));
+        assertThat(carriedGroupByHash.getGroupCount()).isEqualTo(groupByHash.getGroupCount());
+
+        // adding the page without its hashes makes the same groups, which its carried hashes find again
+        GroupByHash addedGroupByHash = createFlatGroupByHash(types, true);
+        Work<?> addWork = addedGroupByHash.addPage(skippedPage);
+        assertThat(addWork).isInstanceOf(FlatGroupByHash.AddNonDictionaryPageWork.class);
+        addWork.process();
+        assertThat(addedGroupByHash.getGroupCount()).isEqualTo(groupByHash.getGroupCount());
+        assertThat(getGroupIds(addedGroupByHash, carriedPage)).isEqualTo(getGroupIds(groupByHash, page));
+        assertThat(addedGroupByHash.getGroupCount()).isEqualTo(groupByHash.getGroupCount());
+    }
+
+    private static GroupByHash createFlatGroupByHash(List<Type> types, boolean carriedHash)
+    {
+        return new FlatGroupByHash(types, false, carriedHash, 1, true, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), NOOP);
+    }
+
+    private static Block carriedHashes(List<Type> types, Page page)
+    {
+        // the hashes the local exchange computes to partition the page
+        long[] hashes = new long[page.getPositionCount()];
+        createChannelsHashGenerator(types, IntStream.range(0, types.size()).toArray(), new NullSafeHashCompiler(new TypeOperators()))
+                .hash(page, 0, page.getPositionCount(), hashes);
+        return new LongArrayBlock(hashes.length, Optional.empty(), hashes);
     }
 
     private static void assertGroupByHashWork(Page page, List<Type> types, Class<?> clazz)

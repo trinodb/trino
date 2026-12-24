@@ -35,6 +35,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -63,6 +64,7 @@ public class SpillableHashAggregationBuilder
     private final int expectedGroups;
     private final List<Type> groupByTypes;
     private final List<Integer> groupByChannels;
+    private final OptionalInt carriedHashChannel;
     private final OperatorContext operatorContext;
     private final LocalMemoryContext localUserMemoryContext;
     private final LocalMemoryContext localRevocableMemoryContext;
@@ -87,6 +89,7 @@ public class SpillableHashAggregationBuilder
             int expectedGroups,
             List<Type> groupByTypes,
             List<Integer> groupByChannels,
+            OptionalInt carriedHashChannel,
             OperatorContext operatorContext,
             DataSize memoryLimitForMerge,
             DataSize memoryLimitForMergeWithMemory,
@@ -100,6 +103,7 @@ public class SpillableHashAggregationBuilder
         this.expectedGroups = expectedGroups;
         this.groupByTypes = groupByTypes;
         this.groupByChannels = groupByChannels;
+        this.carriedHashChannel = requireNonNull(carriedHashChannel, "carriedHashChannel is null");
         this.operatorContext = operatorContext;
         this.localUserMemoryContext = new CoarseGrainLocalMemoryContext(operatorContext.localUserMemoryContext(), memorySyncThreshold);
         this.localRevocableMemoryContext = new CoarseGrainLocalMemoryContext(operatorContext.localRevocableMemoryContext(), memorySyncThreshold);
@@ -345,6 +349,7 @@ public class SpillableHashAggregationBuilder
                 expectedGroups,
                 groupByTypes,
                 groupByChannels,
+                carriedHashChannel,
                 true, // spillable
                 operatorContext,
                 Optional.of(DataSize.succinctBytes(0)),

@@ -42,8 +42,10 @@ import it.unimi.dsi.fastutil.ints.IntIterator;
 import it.unimi.dsi.fastutil.ints.IntIterators;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 
 import static io.trino.operator.GroupByHash.createGroupByHash;
@@ -53,7 +55,8 @@ import static java.util.Objects.requireNonNull;
 public class InMemoryHashAggregationBuilder
         implements HashAggregationBuilder
 {
-    private final int[] groupByChannels;
+    // the group by channels followed by the carried hash channel, if any
+    private final int[] groupByHashChannels;
     private final GroupByHash groupByHash;
     private final List<Type> groupByOutputTypes;
     private final List<GroupedAggregator> groupedAggregators;
@@ -71,6 +74,7 @@ public class InMemoryHashAggregationBuilder
             int expectedGroups,
             List<Type> groupByTypes,
             List<Integer> groupByChannels,
+            OptionalInt carriedHashChannel,
             boolean spillable,
             OperatorContext operatorContext,
             Optional<DataSize> maxPartialMemory,
@@ -83,6 +87,7 @@ public class InMemoryHashAggregationBuilder
                 expectedGroups,
                 groupByTypes,
                 groupByChannels,
+                carriedHashChannel,
                 spillable,
                 operatorContext,
                 maxPartialMemory,
@@ -98,6 +103,7 @@ public class InMemoryHashAggregationBuilder
             int expectedGroups,
             List<Type> groupByTypes,
             List<Integer> groupByChannels,
+            OptionalInt carriedHashChannel,
             boolean spillable,
             OperatorContext operatorContext,
             Optional<DataSize> maxPartialMemory,
@@ -107,12 +113,18 @@ public class InMemoryHashAggregationBuilder
             AggregationMetrics aggregationMetrics)
     {
         this.groupByOutputTypes = ImmutableList.copyOf(groupByTypes);
-        this.groupByChannels = Ints.toArray(groupByChannels);
+        int[] groupByHashChannels = Ints.toArray(groupByChannels);
+        if (carriedHashChannel.isPresent()) {
+            groupByHashChannels = Arrays.copyOf(groupByHashChannels, groupByHashChannels.length + 1);
+            groupByHashChannels[groupByHashChannels.length - 1] = carriedHashChannel.orElseThrow();
+        }
+        this.groupByHashChannels = groupByHashChannels;
 
         this.groupByHash = createGroupByHash(
                 operatorContext.getSession(),
                 groupByTypes,
                 spillable,
+                carriedHashChannel.isPresent(),
                 expectedGroups,
                 hashStrategyCompiler,
                 updateMemory);
@@ -147,7 +159,7 @@ public class InMemoryHashAggregationBuilder
     public Work<?> processPage(Page page)
     {
         if (groupedAggregators.isEmpty()) {
-            return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByChannels)), aggregationMetrics);
+            return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByHashChannels)), aggregationMetrics);
         }
 
         // The previous page's state is still charged while each aggregation reserves its temporary space.
@@ -156,7 +168,7 @@ public class InMemoryHashAggregationBuilder
         }
 
         return new TransformWork<>(
-                new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByChannels)), aggregationMetrics),
+                new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByHashChannels)), aggregationMetrics),
                 groupByIdBlock -> {
                     int groupCount = groupByHash.getGroupCount();
                     for (GroupedAggregator groupedAggregator : groupedAggregators) {
@@ -230,7 +242,7 @@ public class InMemoryHashAggregationBuilder
 
     public int getKeyChannels()
     {
-        return groupByChannels.length;
+        return groupByOutputTypes.size();
     }
 
     public long getGroupCount()
@@ -279,7 +291,7 @@ public class InMemoryHashAggregationBuilder
 
     private WorkProcessor<Page> buildResult(IntIterator groupIds, PageBuilder pageBuilder, boolean appendRawHash, boolean releaseMemoryOnOutput)
     {
-        int rawHashIndex = groupByChannels.length + groupedAggregators.size();
+        int rawHashIndex = groupByOutputTypes.size() + groupedAggregators.size();
         return WorkProcessor.create(() -> {
             if (!groupIds.hasNext()) {
                 return ProcessState.finished();
@@ -295,7 +307,7 @@ public class InMemoryHashAggregationBuilder
                 pageBuilder.declarePosition();
                 for (int i = 0; i < groupedAggregators.size(); i++) {
                     GroupedAggregator groupedAggregator = groupedAggregators.get(i);
-                    BlockBuilder output = pageBuilder.getBlockBuilder(groupByChannels.length + i);
+                    BlockBuilder output = pageBuilder.getBlockBuilder(groupByOutputTypes.size() + i);
                     groupedAggregator.evaluate(groupId, output);
                 }
 
