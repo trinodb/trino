@@ -101,7 +101,8 @@ public class SqlTaskExecutionFactory
                 taskContext,
                 taskSpan,
                 outputBuffer,
-                localExecutionPlan,
+                localExecutionPlan.getDriverFactories(),
+                localExecutionPlan.getPartitionedSourceOrder(),
                 taskExecutor,
                 tracer,
                 taskNotificationExecutor);

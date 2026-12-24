@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.execution.TaskPipeline;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
@@ -30,6 +31,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
 public class DriverFactory
+        implements TaskPipeline
 {
     private final int pipelineId;
     private final boolean inputDriver;
@@ -60,16 +62,19 @@ public class DriverFactory
         this.sourceId = sourceIds.isEmpty() ? Optional.empty() : Optional.of(sourceIds.get(0));
     }
 
+    @Override
     public int getPipelineId()
     {
         return pipelineId;
     }
 
+    @Override
     public boolean isInputDriver()
     {
         return inputDriver;
     }
 
+    @Override
     public boolean isOutputDriver()
     {
         return outputDriver;
@@ -80,11 +85,13 @@ public class DriverFactory
      * A DriverFactory doesn't always have source node.
      * For example, ValuesNode is not a source node.
      */
+    @Override
     public Optional<PlanNodeId> getSourceId()
     {
         return sourceId;
     }
 
+    @Override
     public OptionalInt getDriverInstances()
     {
         return driverInstances;
@@ -138,6 +145,7 @@ public class DriverFactory
         }
     }
 
+    @Override
     public synchronized void noMoreDrivers()
     {
         if (noMoreDrivers) {
@@ -156,6 +164,7 @@ public class DriverFactory
     }
 
     // no need to synchronize when just checking the boolean flag
+    @Override
     @SuppressWarnings("GuardedBy")
     public boolean isNoMoreDrivers()
     {
