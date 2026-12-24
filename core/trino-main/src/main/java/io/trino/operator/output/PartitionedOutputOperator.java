@@ -449,7 +449,7 @@ public class PartitionedOutputOperator
      * Tracks the current and peak memory of the page partitioners of one pool. The peak rises when an allocation takes
      * the memory above it, without a lock, since the partitioners allocate on every page.
      */
-    private static class PeakTrackingMemoryContext
+    public static class PeakTrackingMemoryContext
             implements AggregatedMemoryContext
     {
         private final AggregatedMemoryContext parent;

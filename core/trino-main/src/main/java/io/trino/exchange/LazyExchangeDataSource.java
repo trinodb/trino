@@ -111,6 +111,15 @@ public class LazyExchangeDataSource
     }
 
     @Override
+    public void throwIfFailed()
+    {
+        ExchangeDataSource dataSource = delegate.get();
+        if (dataSource != null) {
+            dataSource.throwIfFailed();
+        }
+    }
+
+    @Override
     public ListenableFuture<Void> isBlocked()
     {
         if (closed.get()) {

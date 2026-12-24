@@ -51,6 +51,12 @@ public class DirectExchangeDataSource
     }
 
     @Override
+    public void throwIfFailed()
+    {
+        directExchangeClient.throwIfFailed();
+    }
+
+    @Override
     public ListenableFuture<Void> isBlocked()
     {
         return directExchangeClient.isBlocked();

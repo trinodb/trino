@@ -45,6 +45,9 @@ public interface PageBufferClient
 
     void scheduleRequest();
 
+    /// Whether every page was received, so the next request only releases the remote buffer.
+    boolean isCompleted();
+
     long getAverageRequestSizeInBytes();
 
     PageBufferClientStatus getStatus();

@@ -148,6 +148,9 @@ public class TestingDirectExchangeBuffer
         return false;
     }
 
+    @Override
+    public void throwIfFailed() {}
+
     public synchronized void setFinished(boolean finished)
     {
         this.finished = finished;

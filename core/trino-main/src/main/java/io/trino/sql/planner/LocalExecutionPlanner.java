@@ -81,7 +81,6 @@ import io.trino.operator.OutputFactory;
 import io.trino.operator.OutputSpoolingOperatorFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesSpatialIndexFactory;
-import io.trino.operator.PartitionFunction;
 import io.trino.operator.RowNumberOperator;
 import io.trino.operator.ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory;
 import io.trino.operator.SetBuilderOperator.SetBuilderOperatorFactory;
@@ -136,10 +135,10 @@ import io.trino.operator.join.NestedLoopJoinPagesSupplier;
 import io.trino.operator.join.nonspilling.HashBuilderOperator;
 import io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory;
 import io.trino.operator.join.spilling.PartitionedLookupSourceFactory;
+import io.trino.operator.output.OutputPartitionFunction;
 import io.trino.operator.output.PartitionArguments;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputFactory;
 import io.trino.operator.output.PositionsAppenderFactory;
-import io.trino.operator.output.SkewedPartitionRebalancer;
 import io.trino.operator.output.TaskOutputOperator.TaskOutputFactory;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
@@ -329,7 +328,6 @@ import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageR
 import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageSize;
 import static io.trino.SystemSessionProperties.getPagePartitioningBufferPoolSize;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
-import static io.trino.SystemSessionProperties.getSkewedPartitionMinDataProcessedRebalanceThreshold;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.SystemSessionProperties.getTaskMaxWriterCount;
 import static io.trino.SystemSessionProperties.getTaskMinWriterCount;
@@ -358,9 +356,7 @@ import static io.trino.operator.TableWriterOperator.STATS_START_CHANNEL;
 import static io.trino.operator.WindowFunctionDefinition.window;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
-import static io.trino.operator.output.SkewedPartitionRebalancer.createPartitionFunction;
 import static io.trino.operator.output.SkewedPartitionRebalancer.getMaxWritersBasedOnMemory;
-import static io.trino.operator.output.SkewedPartitionRebalancer.getTaskCount;
 import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
 import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.operator.window.pattern.PhysicalValuePointer.CLASSIFIER;
@@ -403,7 +399,6 @@ import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.MoreLists.mappedCopy;
 import static io.trino.util.MoreMath.previousPowerOfTwo;
 import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
-import static java.lang.Math.ceil;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -560,31 +555,12 @@ public class LocalExecutionPlanner
         }
 
         PartitionArguments partitionArguments = PartitionArguments.create(partitioningScheme);
-        List<Type> partitionChannelTypes = partitionArguments.types();
-
-        PartitionFunction partitionFunction;
-        Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer = Optional.empty();
-        int taskCount = getTaskCount(partitioningScheme);
-        if (outputSkewedBucketCount.isPresent()) {
-            partitionFunction = createPartitionFunction(taskContext.getSession(), partitionFunctionProvider, partitioningScheme.getPartitioning().getHandle(), outputSkewedBucketCount.orElseThrow(), partitionChannelTypes);
-            int partitionedWriterCount = getPartitionedWriterCountBasedOnMemory(taskContext.getSession());
-            // Keep the task bucket count to 50% of total local writers
-            int taskBucketCount = (int) ceil(0.5 * partitionedWriterCount);
-            skewedPartitionRebalancer = Optional.of(new SkewedPartitionRebalancer(
-                    partitionFunction.partitionCount(),
-                    taskCount,
-                    taskBucketCount,
-                    getWriterScalingMinDataProcessed(taskContext.getSession()).toBytes(),
-                    getSkewedPartitionMinDataProcessedRebalanceThreshold(taskContext.getSession()).toBytes()));
-        }
-        else {
-            partitionFunction = partitionFunctionProvider.getPartitionFunction(
-                    taskContext.getSession(),
-                    partitioningScheme.getPartitioning().getHandle(),
-                    partitionChannelTypes,
-                    partitioningScheme.getBucketToPartition()
-                            .orElseThrow(() -> new IllegalArgumentException("Bucket to partition must be set before a partition function can be created")));
-        }
+        OutputPartitionFunction outputPartitionFunction = OutputPartitionFunction.create(
+                taskContext.getSession(),
+                partitionFunctionProvider,
+                partitioningScheme,
+                outputSkewedBucketCount,
+                partitionArguments.types());
         Optional<Slice> exchangeEncryptionKey = ExchangeEncryptionKey.keyFor(taskContext.getSession(), outputBuffer);
 
         return plan(
@@ -593,7 +569,7 @@ public class LocalExecutionPlanner
                 outputLayout,
                 partitionedSourceOrder,
                 new PartitionedOutputFactory(
-                        partitionFunction,
+                        outputPartitionFunction.partitionFunction(),
                         partitionArguments.channels(),
                         partitionArguments.constants(),
                         partitioningScheme.isReplicateNullsAndAny(),
@@ -604,7 +580,7 @@ public class LocalExecutionPlanner
                         exchangeEncryptionKey,
                         taskContext.newAggregateMemoryContext(),
                         getPagePartitioningBufferPoolSize(taskContext.getSession()),
-                        skewedPartitionRebalancer));
+                        outputPartitionFunction.rebalancer()));
     }
 
     public LocalExecutionPlan plan(
@@ -4032,12 +4008,12 @@ public class LocalExecutionPlanner
         }
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(Session session)
+    public static int getPartitionedWriterCountBasedOnMemory(Session session)
     {
         return getPartitionedWriterCountBasedOnMemory(getTaskMaxWriterCount(session), session);
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
+    private static int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
     {
         return min(partitionedWriterCount, previousPowerOfTwo(getMaxWritersBasedOnMemory(session)));
     }
@@ -4100,7 +4076,7 @@ public class LocalExecutionPlanner
         return new PageChannelSelector(channels);
     }
 
-    private static Page validateSpooledLayoutProcessor(Page page)
+    public static Page validateSpooledLayoutProcessor(Page page)
     {
         verify(page.getPositionCount() > 0, "Expected at least one position in spooled metadata block");
         verify(page.getChannelCount() == 1, "Expected a single output channel when spooling");

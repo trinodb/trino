@@ -47,7 +47,7 @@ public class SpooledMetadataBlockSerde
     private static final JsonCodec<Map<String, List<String>>> HEADERS_CODEC = mapJsonCodec(String.class, listJsonCodec(String.class));
     private static final JsonCodec<DataAttributes> ATTRIBUTES_CODEC = jsonCodec(DataAttributes.class);
 
-    private static final RowType SPOOLING_METADATA_TYPE = RowType.from(List.of(
+    public static final RowType SPOOLING_METADATA_TYPE = RowType.from(List.of(
             new RowType.Field(Optional.empty(), VARCHAR),
             new RowType.Field(Optional.empty(), VARBINARY),
             new RowType.Field(Optional.empty(), VARCHAR),

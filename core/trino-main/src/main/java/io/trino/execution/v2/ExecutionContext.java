@@ -201,6 +201,11 @@ public final class ExecutionContext
         driver.getPipelineContext().setPipelineOperatorMetricsSupplier(stats.operatorId(), metricsSupplier);
     }
 
+    public void setPipelineOperatorInfoSupplier(Supplier<? extends OperatorInfo> infoSupplier)
+    {
+        driver.getPipelineContext().setPipelineOperatorInfoSupplier(stats.operatorId(), infoSupplier);
+    }
+
     public void setInfoSupplier(Supplier<? extends OperatorInfo> infoSupplier)
     {
         stats.setInfoSupplier(infoSupplier);
