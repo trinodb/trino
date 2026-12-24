@@ -13,11 +13,15 @@
  */
 package io.trino.testing;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.Session;
 import io.trino.execution.QueryManager;
+import io.trino.execution.StagesInfo;
 import io.trino.server.BasicQueryInfo;
+import io.trino.spi.metrics.Count;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -28,6 +32,8 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.time.ZonedDateTime;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.regex.Pattern;
 
@@ -39,6 +45,7 @@ import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAS
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.lang.Long.parseLong;
 import static java.lang.String.format;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -247,6 +254,53 @@ public abstract class AbstractDistributedEngineOnlyQueries
                 "Task output distribution: \\{count=.*, p01=.*, p05=.*, p10=.*, p25=.*, p50=.*, p75=.*, p90=.*, p95=.*, p99=.*, max=.*}",
                 "Task input distribution: \\{count=.*, p01=.*, p05=.*, p10=.*, p25=.*, p50=.*, p75=.*, p90=.*, p95=.*, p99=.*, max=.*}",
                 "Trino version: .*");
+    }
+
+    @Test
+    public void testExplainAnalyzeVerboseOutputOperatorMetrics()
+    {
+        // the fragment root has an operator of its own, which used to hide the output operator
+        assertExplainAnalyzeVerboseOutputOperatorMetrics("SELECT orderstatus, count(*) FROM orders GROUP BY orderstatus");
+        // the leaf fragment root, a partial limit over a local merge, has no operator of its own, so the output operator used to print as the root
+        assertExplainAnalyzeVerboseOutputOperatorMetrics("SELECT custkey, orderkey FROM orders ORDER BY custkey LIMIT 1");
+    }
+
+    private void assertExplainAnalyzeVerboseOutputOperatorMetrics(@Language("SQL") String query)
+    {
+        QueryRunner queryRunner = getDistributedQueryRunner();
+        MaterializedResultWithPlan result = queryRunner.executeWithPlan(getSession(), "EXPLAIN ANALYZE VERBOSE " + query);
+        String explain = (String) result.result().getOnlyValue();
+
+        // an "Output metrics:" label is followed by one indented "'name' = value" line per metric
+        String metricLine = "[^'\n]*'[^']+' = .*\n";
+        String serializerInputBytes = "'exchangeSerializerInputBytes' = LongCount\\{total=(\\d+)}";
+        long outputMetricsBytes = sumMatches(Pattern.compile("Output metrics:\n(?:" + metricLine + ")*?[^'\n]*" + serializerInputBytes), explain);
+        long allBytes = sumMatches(Pattern.compile(serializerInputBytes), explain);
+
+        // EXPLAIN ANALYZE covers every stage below the one running it
+        StagesInfo stages = queryRunner.getCoordinator().getQueryManager().getFullQueryInfo(result.queryId()).getStages().orElseThrow();
+        Set<String> outputOperatorTypes = ImmutableSet.of("PartitionedOutputOperator", "TaskOutputOperator");
+        long serializedBytes = stages.getSubStagesDeep(stages.getOutputStageId()).stream()
+                .flatMap(stage -> stage.stageStats().getOperatorSummaries().stream())
+                .filter(operator -> outputOperatorTypes.contains(operator.getOperatorType()))
+                .map(operator -> operator.getMetrics().mergeWith(operator.getPipelineMetrics()).getMetrics().get("exchangeSerializerInputBytes"))
+                .filter(Objects::nonNull)
+                .mapToLong(metric -> ((Count<?>) metric).getTotal())
+                .sum();
+
+        assertThat(outputMetricsBytes)
+                .as(explain)
+                .isPositive()
+                .isEqualTo(allBytes)
+                .isEqualTo(serializedBytes);
+    }
+
+    private static long sumMatches(Pattern pattern, String text)
+    {
+        return pattern.matcher(text)
+                .results()
+                .mapToLong(match -> parseLong(match.group(1)))
+                .sum();
     }
 
     @Test

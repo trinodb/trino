@@ -160,6 +160,7 @@ public class TextRenderer
         printMetrics(output, "connector metrics:", BasicOperatorStats::getConnectorMetrics, nodeStats);
         printConnectorSplitSourceMetrics(output, node);
         printMetrics(output, "metrics:", BasicOperatorStats::getMetrics, nodeStats);
+        printOutputOperatorMetrics(output, nodeStats);
         printDistributions(output, nodeStats);
 
         if (nodeStats instanceof WindowPlanNodeStats windowPlanNodeStats) {
@@ -191,6 +192,14 @@ public class TextRenderer
         }
         Metrics metrics = node.getSplitSourceMetrics();
         printMetrics(output, "splits generation metrics:", metrics.getMetrics());
+    }
+
+    private void printOutputOperatorMetrics(StringBuilder output, PlanNodeStats stats)
+    {
+        if (!verbose) {
+            return;
+        }
+        printMetrics(output, "Output metrics:", stats.getOutputOperatorMetrics().getMetrics());
     }
 
     private void printMetrics(StringBuilder output, String label, Map<String, Metric<?>> metrics)
