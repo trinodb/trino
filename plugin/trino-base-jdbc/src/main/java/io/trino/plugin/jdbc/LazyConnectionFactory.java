@@ -80,6 +80,15 @@ public final class LazyConnectionFactory
         }
 
         @Override
+        public synchronized boolean isClosed()
+                throws SQLException
+        {
+            // Answered without the delegate: asking must not be what opens the connection.
+            // ReusableConnectionFactory asks every time a connection is returned to it.
+            return closed || (connection != null && connection.isClosed());
+        }
+
+        @Override
         public synchronized void close()
                 throws SQLException
         {

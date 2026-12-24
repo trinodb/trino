@@ -18,10 +18,12 @@ import org.h2.Driver;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
+import java.time.Duration;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.lang.String.format;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestLazyConnectionFactory
@@ -36,6 +38,50 @@ public class TestLazyConnectionFactory
         try (LazyConnectionFactory lazyConnectionFactory = new LazyConnectionFactory(failingConnectionFactory);
                 Connection ignored = lazyConnectionFactory.openConnection(SESSION)) {
             // no-op
+        }
+    }
+
+    @Test
+    public void testIsClosedDoesNotCreateConnection()
+            throws Exception
+    {
+        ConnectionFactory failingConnectionFactory = _ -> {
+            throw new AssertionError("Expected no connection creation");
+        };
+        try (LazyConnectionFactory lazyConnectionFactory = new LazyConnectionFactory(failingConnectionFactory)) {
+            Connection connection = lazyConnectionFactory.openConnection(SESSION);
+            assertThat(connection.isClosed()).isFalse();
+            connection.close();
+            assertThat(connection.isClosed()).isTrue();
+        }
+    }
+
+    @Test
+    public void testNoConnectionIsCreatedWhenReturnedForReuse()
+            throws Exception
+    {
+        // what planning does for a query with pushdown: a connection is taken to prepare a query and returned unused
+        ConnectionFactory failingConnectionFactory = _ -> {
+            throw new AssertionError("Expected no connection creation");
+        };
+        try (ReusableConnectionFactory connectionFactory = new ReusableConnectionFactory(new LazyConnectionFactory(failingConnectionFactory), Duration.ofSeconds(5), 10)) {
+            connectionFactory.openConnection(SESSION).close();
+            connectionFactory.openConnection(SESSION).close();
+        }
+    }
+
+    @Test
+    public void testIsClosedFollowsOpenedConnection()
+            throws Exception
+    {
+        String url = format("jdbc:h2:mem:test%s;DB_CLOSE_DELAY=-1", System.nanoTime() + ThreadLocalRandom.current().nextLong());
+        try (DriverConnectionFactory driverConnectionFactory = DriverConnectionFactory.builder(new Driver(), url, new EmptyCredentialProvider()).build();
+                LazyConnectionFactory lazyConnectionFactory = new LazyConnectionFactory(driverConnectionFactory)) {
+            Connection connection = lazyConnectionFactory.openConnection(SESSION);
+            Connection opened = connection.unwrap(Connection.class);
+            assertThat(connection.isClosed()).isFalse();
+            opened.close();
+            assertThat(connection.isClosed()).isTrue();
         }
     }
 
