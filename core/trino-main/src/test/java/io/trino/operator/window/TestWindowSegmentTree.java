@@ -229,7 +229,7 @@ public class TestWindowSegmentTree
     {
         AtomicLong addedRows = new AtomicLong();
         AtomicLong combines = new AtomicLong();
-        WindowFunction function = new AggregateWindowFunction(() -> new CountingAccumulator(addedRows, combines), false);
+        WindowFunction function = new AggregateWindowFunction(() -> new CountingAccumulator(addedRows, combines), false, BIGINT);
         WindowIndex partition = new PagesWindowIndex(createPagesIndex(rows, new Column(BIGINT, row -> (long) row)), 0, rows);
         evaluate(function, BIGINT, partition, createFrames(rows, frames), exclusion);
         return new Work(addedRows.get(), combines.get());

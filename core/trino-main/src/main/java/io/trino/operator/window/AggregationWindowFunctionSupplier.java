@@ -19,6 +19,7 @@ import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowFunctionSupplier;
+import io.trino.spi.type.Type;
 
 import java.util.List;
 import java.util.function.Function;
@@ -32,6 +33,7 @@ public class AggregationWindowFunctionSupplier
 {
     private final Function<List<Supplier<Object>>, WindowAccumulator> windowAccumulatorFactory;
     private final boolean hasRemoveInput;
+    private final Type outputType;
     private final List<Class<?>> lambdaInterfaces;
 
     public AggregationWindowFunctionSupplier(BoundSignature boundSignature, AggregationImplementation aggregationImplementation, FunctionNullability functionNullability)
@@ -40,6 +42,7 @@ public class AggregationWindowFunctionSupplier
         requireNonNull(aggregationImplementation, "aggregationMetadata is null");
         windowAccumulatorFactory = generateWindowAccumulatorClass(boundSignature, aggregationImplementation, functionNullability);
         hasRemoveInput = aggregationImplementation.getWindowAccumulator().isPresent();
+        outputType = boundSignature.getReturnType();
         lambdaInterfaces = aggregationImplementation.getLambdaInterfaces();
     }
 
@@ -52,7 +55,7 @@ public class AggregationWindowFunctionSupplier
     @Override
     public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
     {
-        return new AggregateWindowFunction(() -> windowAccumulatorFactory.apply(lambdaProviders), hasRemoveInput);
+        return new AggregateWindowFunction(() -> windowAccumulatorFactory.apply(lambdaProviders), hasRemoveInput, outputType);
     }
 
     public WindowAccumulator createWindowAccumulator(List<Supplier<Object>> lambdaProviders)

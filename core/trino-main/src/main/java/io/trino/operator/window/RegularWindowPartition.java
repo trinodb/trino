@@ -44,7 +44,7 @@ public final class RegularWindowPartition
     private final int partitionEnd;
 
     private final int[] outputChannels;
-    private final List<WindowFunction> windowFunctions;
+    private final List<MappedWindowFunction> windowFunctions;
 
     private final PagesHashStrategy peerGroupHashStrategy;
 
@@ -62,7 +62,7 @@ public final class RegularWindowPartition
             int partitionStart,
             int partitionEnd,
             int[] outputChannels,
-            List<WindowFunction> windowFunctions,
+            List<MappedWindowFunction> windowFunctions,
             List<FrameInfo> frames,
             PagesHashStrategy peerGroupHashStrategy,
             Map<FrameBoundKey, PagesIndexComparator> frameBoundComparators)
@@ -165,14 +165,29 @@ public final class RegularWindowPartition
 
     private void processRows(int functionIndex, int startPosition, int endPosition, BlockBuilder output)
     {
-        WindowFunction windowFunction = windowFunctions.get(functionIndex);
+        MappedWindowFunction windowFunction = windowFunctions.get(functionIndex);
         Framing framing = framings.get(functionIndex);
-        FrameExclusion frameExclusion = frames.get(functionIndex).getExclusion();
+        FrameInfo frame = frames.get(functionIndex);
+        if (frame.isSharedByPeerGroup()) {
+            Framing.Range range = framing.getRange(startPosition, currentGroupIndex, peerGroupStart, peerGroupEnd);
+            windowFunction.processRows(
+                    output,
+                    endPosition - startPosition,
+                    peerGroupStart - partitionStart,
+                    peerGroupEnd - partitionStart - 1,
+                    range.getStart(),
+                    range.getEnd(),
+                    NO_EXCLUSION.start(),
+                    NO_EXCLUSION.end(),
+                    NO_EXCLUSION.keptRow());
+            return;
+        }
+
         for (int position = startPosition; position < endPosition; position++) {
             Framing.Range range = framing.getRange(position, currentGroupIndex, peerGroupStart, peerGroupEnd);
             int frameStart = range.getStart();
             int frameEnd = range.getEnd();
-            Exclusion exclusion = exclusion(frameExclusion, position - partitionStart, frameStart, frameEnd);
+            Exclusion exclusion = exclusion(frame.getExclusion(), position - partitionStart, frameStart, frameEnd);
             windowFunction.processRow(
                     output,
                     peerGroupStart - partitionStart,

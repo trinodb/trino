@@ -55,7 +55,7 @@ public final class PatternRecognitionPartition
     private final int partitionStart;
     private final int partitionEnd;
     private final int[] outputChannels;
-    private final List<WindowFunction> windowFunctions;
+    private final List<MappedWindowFunction> windowFunctions;
     private final PagesHashStrategy peerGroupHashStrategy;
     private final LocalMemoryContext matcherMemoryContext;
 
@@ -90,7 +90,7 @@ public final class PatternRecognitionPartition
             int partitionStart,
             int partitionEnd,
             int[] outputChannels,
-            List<WindowFunction> windowFunctions,
+            List<MappedWindowFunction> windowFunctions,
             PagesHashStrategy peerGroupHashStrategy,
             AggregatedMemoryContext memoryContext,
             List<MeasureComputation> measures,
