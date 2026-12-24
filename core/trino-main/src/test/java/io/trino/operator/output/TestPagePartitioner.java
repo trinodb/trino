@@ -662,13 +662,15 @@ public class TestPagePartitioner
     public void testDictionaryNotContinuedByNextPageIsReserved()
     {
         int[] ids = new int[] {0, 1, 0, 1};
-        testDictionaryNotContinuedByNextPageIsReserved(VARCHAR, dictionary -> DictionaryBlock.create(4, dictionary, ids));
+        // a VARCHAR dictionary is sealed into a local dictionary of the 2 entries its rows reference
+        testDictionaryNotContinuedByNextPageIsReserved(VARCHAR, dictionary -> DictionaryBlock.create(4, dictionary, ids), 2 * 10_000);
+        // row dictionaries, and those of row fields, are flattened into the 4 rows
         RowType rowType = RowType.anonymous(List.of(VARCHAR));
-        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}));
-        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> DictionaryBlock.create(4, RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}), ids));
+        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}), 4 * 10_000);
+        testDictionaryNotContinuedByNextPageIsReserved(rowType, dictionary -> DictionaryBlock.create(4, RowBlock.fromFieldBlocks(4, new Block[] {DictionaryBlock.create(4, dictionary, ids)}), ids), 4 * 10_000);
     }
 
-    private void testDictionaryNotContinuedByNextPageIsReserved(Type type, Function<Block, Block> blockFactory)
+    private void testDictionaryNotContinuedByNextPageIsReserved(Type type, Function<Block, Block> blockFactory, long minReservedBytes)
     {
         AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         TestOutputBuffer outputBuffer = new TestOutputBuffer();
@@ -685,10 +687,11 @@ public class TestPagePartitioner
             partitioner.partitionPage(firstPage, operatorContext);
             partitioner.partitionPage(secondPage, operatorContext);
             assertThat(outputBuffer.getEnqueued()).isEmpty();
-            // partition 0 no longer shares the dictionary of the page being partitioned, so its rows are reserved at their flattened size
+            // partition 0 no longer shares the dictionary of the page being partitioned, so the entries its rows reference are
+            // reserved, sealed into its local dictionary or flattened
             assertThat(memoryContext.getBytes() - partitioner.getRetainedSizeInBytesWithoutPageBuilders())
                     .as("%s rows of %s", type, firstBlock.getClass().getSimpleName())
-                    .isGreaterThanOrEqualTo(4 * 10_000);
+                    .isGreaterThanOrEqualTo(minReservedBytes);
             // the third page goes entirely to partition 0, and partition 1 still shares its dictionary
             partitioner.partitionPage(thirdPage, operatorContext);
             assertThat(outputBuffer.getEnqueued()).isEmpty();
@@ -1337,7 +1340,9 @@ public class TestPagePartitioner
     private static long scratchRetainedSize(int partitionCount, int partitionPerPositionLength, int partitionedPositionsLength)
     {
         checkArgument(partitionCount <= 16, "counts of more than 16 partitions are kept in a single lane");
-        return sizeOfIntArray(partitionPerPositionLength) + sizeOfIntArray(partitionedPositionsLength) + sizeOfIntArray((partitionCount + 1) * 4) + sizeOfIntArray(partitionCount + 2);
+        return sizeOfIntArray(partitionPerPositionLength) + sizeOfIntArray(partitionedPositionsLength) + sizeOfIntArray((partitionCount + 1) * 4) + sizeOfIntArray(partitionCount + 2) +
+                // no dictionary run has been sealed
+                new DictionarySealScratch().getRetainedSizeInBytes();
     }
 
     private static void processPages(PagePartitioner pagePartitioner, PartitioningMode partitioningMode, Page... pages)

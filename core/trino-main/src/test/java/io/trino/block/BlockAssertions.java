@@ -383,8 +383,9 @@ public final class BlockAssertions
 
     public static ValueBlock createRandomStringBlock(int positionCount, float nullRate, int maxStringLength)
     {
+        Random random = random();
         return createStringsBlock(
-                generateListWithNulls(positionCount, nullRate, () -> generateRandomStringWithLength(maxStringLength)));
+                generateListWithNulls(positionCount, nullRate, () -> generateRandomStringWithLength(random, maxStringLength)));
     }
 
     private static ValueBlock createRandomVarbinariesBlock(int positionCount, float nullRate)
@@ -419,7 +420,8 @@ public final class BlockAssertions
 
     public static ValueBlock createRandomCharsBlock(CharType charType, int positionCount, float nullRate)
     {
-        return createCharsBlock(charType, generateListWithNulls(positionCount, nullRate, () -> generateRandomStringWithLength(charType.getLength())));
+        Random random = random();
+        return createCharsBlock(charType, generateListWithNulls(positionCount, nullRate, () -> generateRandomStringWithLength(random, charType.getLength())));
     }
 
     public static <T> List<T> generateListWithNulls(int positionCount, float nullRate, Supplier<T> valueSupplier)
@@ -988,10 +990,9 @@ public final class BlockAssertions
         return allNumbers.stream().limit(count).collect(toImmutableSet());
     }
 
-    private static String generateRandomStringWithLength(int length)
+    private static String generateRandomStringWithLength(Random random, int length)
     {
         String symbols = "abcdefghijklmnopqrstuvwxyz";
-        Random random = random();
         char[] chars = new char[length];
         for (int i = 0; i < length; i++) {
             chars[i] = symbols.charAt(random.nextInt(symbols.length()));

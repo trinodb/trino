@@ -93,6 +93,7 @@ import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.block.BlockAssertions.createRandomDictionaryBlock;
 import static io.trino.block.BlockAssertions.createRandomLongsBlock;
+import static io.trino.block.BlockAssertions.createRandomStringBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
@@ -254,6 +255,15 @@ public class BenchmarkPartitionedOutputOperator
             ARRAY_VARCHAR(new ArrayType(VarcharType.VARCHAR), 1000),
             // Dictionary array of VARCHAR data channel, flat BIGINT partition channel, input switches to a new dictionary 8 times.
             DICTIONARY_ARRAY_VARCHAR_ROTATING(new ArrayType(VarcharType.VARCHAR), 1000, PageTestUtils::createRandomDictionaryPage, 8),
+            // Dictionary VARCHAR data channel of 40 byte values from 100 entries with a new dictionary every 12 pages, random BIGINT partition channel.
+            DICTIONARY_VARCHAR_SHORT_RUNS(VarcharType.VARCHAR, 1200, (types, positionCount, nullRate) -> {
+                Block dictionary = createRandomStringBlock(100, nullRate, 40);
+                return page(
+                        positionCount,
+                        types.size(),
+                        () -> createRandomDictionaryBlock(dictionary, positionCount),
+                        createRandomLongsBlock(positionCount, 0.0f));
+            }, 100),
             // Dictionary BIGINT data channel with a new dictionary on every page, flat BIGINT partition channel with 4 values per page, so each page reaches at most four partitions.
             DICTIONARY_BIGINT_PARTITION_CHANNEL_CLUSTERED(BigintType.BIGINT, 1000, (types, positionCount, nullRate) -> {
                 return page(

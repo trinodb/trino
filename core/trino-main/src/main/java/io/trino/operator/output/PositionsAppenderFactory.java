@@ -16,6 +16,7 @@ package io.trino.operator.output;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.type.BlockTypeOperators;
@@ -43,7 +44,11 @@ public class PositionsAppenderFactory
         if (type.isComparable()) {
             distinctFromOperator = Optional.of(blockTypeOperators.getIdenticalOperator(type));
         }
-        return new UnnestingPositionsAppender(createPrimitiveAppender(type, expectedPositions, maxPageSizeInBytes), distinctFromOperator);
+        // a local dictionary id takes 4 bytes, so it cannot shrink values that take no more; a dictionary of rows is flattened
+        // rather than sealed, and row field appenders only ever flatten
+        boolean allowLocalDictionary = type.getValueBlockType() != RowBlock.class &&
+                !(type instanceof FixedWidthType fixedWidthType && fixedWidthType.getFixedSize() <= Integer.BYTES);
+        return new UnnestingPositionsAppender(createPrimitiveAppender(type, expectedPositions, maxPageSizeInBytes), distinctFromOperator, allowLocalDictionary);
     }
 
     private PositionsAppender createPrimitiveAppender(Type type, int expectedPositions, long maxPageSizeInBytes)
