@@ -15,6 +15,7 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { metadataCache } from './metadataCache'
 import { PlanStage } from './plan'
+import { metricsOfStatement, RunMetrics } from './profile'
 import {
     Column,
     runStatement,
@@ -49,6 +50,8 @@ export interface HistoryEntry {
     queryId?: string
     rows: number
     error?: string
+    // what the run cost, kept so that runs can be compared later
+    metrics?: RunMetrics
 }
 
 export const DEFAULT_PREFERENCES = {
@@ -433,6 +436,7 @@ export async function executeStatement(tabId: string, sql: string, origin: Posit
             queryId: run.queryId,
             rows: rows.length,
             error: run.error?.message,
+            metrics: run.stats && metricsOfStatement(run.stats),
         })
         if (run.status === 'finished' && METADATA_CHANGE.test(sql)) {
             metadataCache.invalidate()
