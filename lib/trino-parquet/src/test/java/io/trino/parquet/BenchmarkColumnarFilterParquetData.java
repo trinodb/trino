@@ -197,6 +197,7 @@ public class BenchmarkColumnarFilterParquetData
                         columnarEvaluationEnabled,
                         true,
                         true,
+                        false,
                         Optional.of(filterExpression),
                         Optional.empty(),
                         ImmutableList.of(EXTENDED_PRICE),

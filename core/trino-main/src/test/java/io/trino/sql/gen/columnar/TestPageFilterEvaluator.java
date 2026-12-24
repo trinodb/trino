@@ -209,6 +209,7 @@ public class TestPageFilterEvaluator
                         columnarEnabled,
                         true,
                         true,
+                        false,
                         Optional.of(predicate),
                         Optional.of(dynamicPageFilter),
                         ImmutableList.of(VALUE.toSymbolReference()),

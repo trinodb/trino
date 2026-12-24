@@ -13,6 +13,7 @@
  */
 package io.trino.tests;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.plugin.memory.MemoryPlugin;
@@ -23,6 +24,7 @@ import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.SystemSessionProperties.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN;
+import static io.trino.SystemSessionProperties.VECTORIZED_EXPRESSIONS_ENABLED;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -78,6 +80,29 @@ public class TestLocalQueries
                         .row("comment", 1857.0, 25.0, 0.0, null, null, null)
                         .row(null, null, null, null, 25.0, null, null)
                         .build());
+    }
+
+    @Test
+    public void testVectorizedFilters()
+    {
+        Session vectorizedSession = Session.builder(getSession())
+                .setSystemProperty(VECTORIZED_EXPRESSIONS_ENABLED, "true")
+                .build();
+        Session scalarSession = Session.builder(getSession())
+                .setSystemProperty(VECTORIZED_EXPRESSIONS_ENABLED, "false")
+                .build();
+        for (String filter : ImmutableList.of(
+                "linenumber < 3",
+                "linenumber <> 3",
+                "shipdate < DATE '1995-01-01'",
+                "shipdate <> DATE '1995-01-01'",
+                "quantity < 24E0",
+                "comment <> ''")) {
+            String query = "SELECT count(*), checksum(ROW(orderkey, linenumber)) FROM lineitem WHERE " + filter;
+            assertThat(computeActual(vectorizedSession, query).getMaterializedRows())
+                    .as(filter)
+                    .isEqualTo(computeActual(scalarSession, query).getMaterializedRows());
+        }
     }
 
     @Test

@@ -1316,6 +1316,7 @@ public class TestColumnarFilters
                         columnarEvaluationEnabled,
                         filterReorderingEnabled,
                         true,
+                        false,
                         Optional.of(filter),
                         Optional.empty(),
                         ImmutableList.of(new Reference(BIGINT, COL_ROW_NUM)),

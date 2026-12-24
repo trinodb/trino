@@ -112,6 +112,8 @@ public class BenchmarkColumnarFilter
     private Random random;
     @Param({"true", "false"})
     public boolean columnarEvaluationEnabled;
+    @Param("false")
+    public boolean vectorized;
     @Param({"0", "10"})
     public int nullsPercentage;
     @Param
@@ -150,6 +152,16 @@ public class BenchmarkColumnarFilter
                         ComparisonOperator.LESS_THAN,
                         constant(type, CONSTANT),
                         new Reference(type, COL_0));
+            }
+        },
+        COLUMN_LESS_THAN_CONSTANT {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return comparison(
+                        ComparisonOperator.LESS_THAN,
+                        new Reference(type, COL_0),
+                        constant(type, CONSTANT));
             }
         },
         LESS_THAN_TWO_COLUMNS {
@@ -378,6 +390,7 @@ public class BenchmarkColumnarFilter
                         columnarEvaluationEnabled,
                         true,
                         true,
+                        vectorized,
                         Optional.of(filter),
                         Optional.empty(),
                         ImmutableList.of(outputSymbol(referencedSymbols).toSymbolReference()),
@@ -503,9 +516,11 @@ public class BenchmarkColumnarFilter
             for (String dataType : dataTypes) {
                 for (int nullsPercentage : ImmutableList.of(0, 10)) {
                     // MIXED covers value, dictionary, RLE and mixed-shape pages
-                    List<Object> rowWiseValues = createBenchmark(filterProvider, dataType, nullsPercentage, false).outputValues();
-                    List<Object> columnarValues = createBenchmark(filterProvider, dataType, nullsPercentage, true).outputValues();
+                    List<Object> rowWiseValues = createBenchmark(filterProvider, dataType, nullsPercentage, false, false).outputValues();
+                    List<Object> columnarValues = createBenchmark(filterProvider, dataType, nullsPercentage, true, false).outputValues();
+                    List<Object> vectorizedValues = createBenchmark(filterProvider, dataType, nullsPercentage, true, true).outputValues();
                     checkSameValues(columnarValues, rowWiseValues, "%s %s nulls %s".formatted(filterProvider, dataType, nullsPercentage));
+                    checkSameValues(vectorizedValues, rowWiseValues, "%s %s nulls %s vectorized".formatted(filterProvider, dataType, nullsPercentage));
                 }
             }
         }
@@ -531,7 +546,7 @@ public class BenchmarkColumnarFilter
         return dataType;
     }
 
-    private static BenchmarkColumnarFilter createBenchmark(FilterProvider filterProvider, String dataType, int nullsPercentage, boolean columnarEvaluationEnabled)
+    private static BenchmarkColumnarFilter createBenchmark(FilterProvider filterProvider, String dataType, int nullsPercentage, boolean columnarEvaluationEnabled, boolean vectorized)
     {
         BenchmarkColumnarFilter benchmark = new BenchmarkColumnarFilter();
         benchmark.filterProvider = filterProvider;
@@ -539,6 +554,7 @@ public class BenchmarkColumnarFilter
         benchmark.nullsPercentage = nullsPercentage;
         benchmark.pageShape = PageShape.MIXED;
         benchmark.columnarEvaluationEnabled = columnarEvaluationEnabled;
+        benchmark.vectorized = vectorized;
         benchmark.setup();
         benchmark.evaluateFilter();
         return benchmark;

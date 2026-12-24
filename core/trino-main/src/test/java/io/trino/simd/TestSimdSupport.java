@@ -47,6 +47,13 @@ final class TestSimdSupport
     }
 
     @Test
+    void testHardwareWithoutCompress()
+    {
+        assertThat(determineSimdSupport("amd64", 256, Set.of("avx2"))).isEqualTo(SimdSupport.NONE);
+        assertThat(determineSimdSupport("aarch64", 128, Set.of("asimd"))).isEqualTo(SimdSupport.NONE);
+    }
+
+    @Test
     void testGraviton3Detection()
     {
         String osArch = "aarch64";

@@ -77,8 +77,8 @@ public class TestPageProcessorCompiler
                 new Symbol(arrayType, "$col_1"), 1);
         List<Expression> projections = ImmutableList.of(call(resolvedFunction, col0, col1));
 
-        Function<DynamicFilter, PageProcessor> factory1 = compiler.compilePageProcessor(CHAR_VARCHAR_COERCION, true, true, true, Optional.empty(), Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty());
-        Function<DynamicFilter, PageProcessor> factory2 = compiler.compilePageProcessor(CHAR_VARCHAR_COERCION, true, true, true, Optional.empty(), Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty());
+        Function<DynamicFilter, PageProcessor> factory1 = compiler.compilePageProcessor(CHAR_VARCHAR_COERCION, true, true, true, false, Optional.empty(), Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty());
+        Function<DynamicFilter, PageProcessor> factory2 = compiler.compilePageProcessor(CHAR_VARCHAR_COERCION, true, true, true, false, Optional.empty(), Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty());
         assertThat(factory1 != factory2).isTrue();
     }
 
@@ -93,6 +93,7 @@ public class TestPageProcessorCompiler
                         true,
                         true,
                         true,
+                        false,
                         Optional.empty(),
                         Optional.empty(),
                         ImmutableList.of(new Reference(BIGINT, "$col_0"), new Reference(VARCHAR, "$col_1")),
@@ -141,6 +142,7 @@ public class TestPageProcessorCompiler
                         true,
                         true,
                         true,
+                        false,
                         Optional.of(filter),
                         Optional.empty(),
                         ImmutableList.of(col0),
@@ -191,6 +193,7 @@ public class TestPageProcessorCompiler
                         true,
                         true,
                         true,
+                        false,
                         Optional.of(filter),
                         Optional.empty(),
                         ImmutableList.of(col0),
@@ -223,6 +226,7 @@ public class TestPageProcessorCompiler
                         true,
                         true,
                         true,
+                        false,
                         Optional.empty(),
                         Optional.empty(),
                         ImmutableList.of(new Reference(VARCHAR, "$col_0")),
@@ -263,6 +267,7 @@ public class TestPageProcessorCompiler
                         true,
                         true,
                         true,
+                        false,
                         Optional.empty(),
                         Optional.empty(),
                         ImmutableList.of(lessThanRandomExpression),
