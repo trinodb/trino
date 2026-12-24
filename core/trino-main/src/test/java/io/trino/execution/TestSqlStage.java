@@ -350,6 +350,70 @@ public class TestSqlStage
         stage.finish();
     }
 
+    @Test
+    public void testTaskFragmentCarriesStagePartitionCount()
+    {
+        AtomicReference<PlanFragment> taskFragment = new AtomicReference<>();
+        RemoteTaskFactory capturingFactory = new RemoteTaskFactory()
+        {
+            private final RemoteTaskFactory delegate = new MockRemoteTaskFactory(executor, scheduledExecutor);
+
+            @Override
+            public RemoteTask createRemoteTask(
+                    Session session,
+                    Span stageSpan,
+                    TaskId taskId,
+                    InternalNode node,
+                    boolean speculative,
+                    PlanFragment fragment,
+                    Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+                    Multimap<PlanNodeId, Split> initialSplits,
+                    OutputBuffers outputBuffers,
+                    PartitionedSplitCountTracker partitionedSplitCountTracker,
+                    Optional<DataSize> estimatedMemory,
+                    boolean summarizeTaskInfo)
+            {
+                taskFragment.set(fragment);
+                return delegate.createRemoteTask(session, stageSpan, taskId, node, speculative, fragment, tableCredentials, initialSplits, outputBuffers, partitionedSplitCountTracker, estimatedMemory, summarizeTaskInfo);
+            }
+        };
+
+        SqlStage stage = createSqlStage(
+                dummyMetadata(),
+                new StageId(new QueryId("query"), 0),
+                createScanPlanFragment(),
+                ImmutableMap.of(),
+                capturingFactory,
+                TEST_SESSION,
+                true,
+                new NodeTaskMap(new FinalizerService()),
+                TestingInternalNodeManager.createDefault(),
+                executor,
+                noopTracer(),
+                Span.getInvalid(),
+                new SplitSchedulerStats(),
+                (_, _) -> OptionalInt.empty());
+
+        stage.createTask(
+                new InternalNode("node", "node-instance", URI.create("http://node/"), NodeVersion.UNKNOWN, false),
+                0,
+                0,
+                OptionalInt.of(7),
+                Optional.empty(),
+                OptionalInt.empty(),
+                PipelinedOutputBuffers.createInitial(ARBITRARY),
+                ImmutableListMultimap.of(TABLE_SCAN_NODE_ID, SPLIT.split()),
+                ImmutableSet.of(),
+                Optional.empty(),
+                false);
+
+        // only the coordinator knows how many tasks its stage has, so the task learns it from its fragment
+        assertThat(taskFragment.get().getPartitionCount()).hasValue(7);
+        assertThat(stage.getFragment().getPartitionCount()).isEmpty();
+
+        stage.finish();
+    }
+
     private void createTestTask(SqlStage stage, int partition)
     {
         InternalNode node = new InternalNode("node" + partition, "node" + partition + "-instance", URI.create("http://node/" + partition), NodeVersion.UNKNOWN, false);

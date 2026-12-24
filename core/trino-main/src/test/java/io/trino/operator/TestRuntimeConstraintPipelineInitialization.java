@@ -45,12 +45,14 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContribution;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSubscription;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.CollectedConstraint;
 import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload;
 import io.trino.testing.NullOutputOperator.NullOutputOperatorFactory;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -63,6 +65,7 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
 import static io.trino.operator.JoinOperatorType.innerJoin;
 import static io.trino.operator.OperatorFactories.spillingJoin;
+import static io.trino.operator.RuntimeConstraintRequest.ConsumptionScope.PRODUCER_OUTPUT;
 import static io.trino.spi.predicate.Domain.all;
 import static io.trino.spi.predicate.Domain.none;
 import static io.trino.spi.predicate.Domain.singleValue;
@@ -480,14 +483,14 @@ class TestRuntimeConstraintPipelineInitialization
         TestingColumnHandle first = new TestingColumnHandle("first");
         TestingColumnHandle second = new TestingColumnHandle("second");
         OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(second, new TestingColumnHandle("ignored"), first));
-        // the projection outputs scan channels 2 and 0 unconverted
+        // the projection outputs scan channels 2 and 0 as plain references, which the planner gives their own type
         OperatorFactory projection = FilterAndProjectOperator.createOperatorFactory(
                 0,
                 new PlanNodeId("projection"),
                 () -> new PageProcessor(Optional.empty(), ImmutableList.of()),
                 ImmutableList.of(BIGINT, BIGINT),
                 ImmutableList.of(OptionalInt.of(2), OptionalInt.of(0)),
-                ImmutableList.of(Optional.empty(), Optional.empty()),
+                ImmutableList.of(Optional.of(BIGINT), Optional.of(BIGINT)),
                 ImmutableList.of(),
                 DataSize.ofBytes(0),
                 0);
@@ -511,14 +514,14 @@ class TestRuntimeConstraintPipelineInitialization
     void testTupleStopsWhereALaneIsConverted()
     {
         OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(new TestingColumnHandle("first"), new TestingColumnHandle("second")));
-        // the second lane is a cast of its scan column, which a tuple cannot carry
+        // the second lane is a cast of its INTEGER scan column, which a tuple cannot carry
         OperatorFactory projection = FilterAndProjectOperator.createOperatorFactory(
                 0,
                 new PlanNodeId("projection"),
                 () -> new PageProcessor(Optional.empty(), ImmutableList.of()),
                 ImmutableList.of(BIGINT, BIGINT),
                 ImmutableList.of(OptionalInt.of(0), OptionalInt.of(1)),
-                ImmutableList.of(Optional.empty(), Optional.of(BIGINT)),
+                ImmutableList.of(Optional.of(BIGINT), Optional.of(INTEGER)),
                 ImmutableList.of(),
                 DataSize.ofBytes(0),
                 0);
@@ -544,6 +547,59 @@ class TestRuntimeConstraintPipelineInitialization
 
         JsonCodec<RuntimeConstraintRequest> codec = JsonCodec.jsonCodec(RuntimeConstraintRequest.class);
         assertThat(codec.fromJson(codec.toJson(tuple.withSubscription(new RuntimeConstraintId("endpoint"))))).isEqualTo(tuple.withSubscription(new RuntimeConstraintId("endpoint")));
+    }
+
+    @Test
+    void testScanStopsProducerOutputRequestWithoutSubscribing()
+    {
+        TestingColumnHandle column = new TestingColumnHandle("orderkey");
+        OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(new TestingColumnHandle("ignored"), column));
+        RuntimeConstraintRequest request = new RuntimeConstraintRequest(CONSTRAINT_ID, 0).withConsumptionScope(PRODUCER_OUTPUT);
+        DriverFactory driverFactory = new DriverFactory(0, true, false, ImmutableList.of(scan, new ChannelMappingFactory(0, 1), new OriginFactory(request)), OptionalInt.empty());
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(createManager());
+
+        driverFactory.initializeRuntimeConstraints(context);
+
+        // the scope survives routing and transport, and no operator it crosses subscribes to it
+        assertThat(context.getStoppedRequests()).containsExactly(new RuntimeConstraintWiringContext.StoppedRequest("scan", request.withChannel(1)));
+        assertThat(context.getScanBindings()).isEmpty();
+        assertThat(context.getReport().subscriptionInputs()).isEmpty();
+        assertThat(context.getReport().subscriptions()).isEmpty();
+        JsonCodec<RuntimeConstraintRequest> codec = JsonCodec.jsonCodec(RuntimeConstraintRequest.class);
+        assertThat(codec.fromJson(codec.toJson(request))).isEqualTo(request);
+    }
+
+    @Test
+    void testFragmentOutputHandsProducerOutputRequestToItsOutputOperator()
+    {
+        List<RuntimeConstraintRequest> consumed = new ArrayList<>();
+        OperatorFactory outputOperator = new TestingOperatorFactory()
+        {
+            @Override
+            public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+            {
+                consumed.add(request);
+                context.subscribe(request);
+                input.accept(request);
+            }
+        };
+        // the pipeline's channels are in the reverse of the output layout
+        RuntimeConstraintOutputOperatorFactory output = new RuntimeConstraintOutputOperatorFactory(
+                outputOperator,
+                ImmutableList.of(1, 0),
+                new RuntimeConstraintCollectionLimits(10, DataSize.ofBytes(1_024), 10, DataSize.ofBytes(1_024)),
+                new TypeOperators());
+        RuntimeConstraintRequest request = new RuntimeConstraintRequest(CONSTRAINT_ID, 0).withConsumptionScope(PRODUCER_OUTPUT);
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(createManager());
+        ImmutableList.Builder<RuntimeConstraintRequest> upstream = ImmutableList.builder();
+
+        output.propagateRuntimeConstraint(request, upstream::add, context);
+
+        // the output operator gets the request in the output layout and subscribes, but cannot pass it below the output
+        assertThat(consumed).containsExactly(request);
+        assertThat(context.getReport().subscriptionInputs()).extracting(RuntimeConstraintSubscription.Input::constraintId).containsExactly(CONSTRAINT_ID);
+        assertThat(upstream.build()).isEmpty();
+        assertThat(context.getStoppedRequests()).extracting(RuntimeConstraintWiringContext.StoppedRequest::request).containsExactly(request);
     }
 
     @Test

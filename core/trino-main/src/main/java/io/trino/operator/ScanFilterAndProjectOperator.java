@@ -492,8 +492,8 @@ public class ScanFilterAndProjectOperator
                 return;
             }
             if (request.isTuple()) {
-                // a tuple maps as a unit, so every lane must be an unconverted scan column
-                if (request.channels().stream().anyMatch(channel -> inputTypes.get(channel).isPresent() || inputChannels.get(channel).orElseThrow() >= columns.size())) {
+                // a tuple maps as a unit, so every lane must be an unconverted scan column; a plain reference keeps its type
+                if (request.channels().stream().anyMatch(channel -> inputTypes.get(channel).filter(type -> !type.equals(types.get(channel))).isPresent() || inputChannels.get(channel).orElseThrow() >= columns.size())) {
                     context.stop(getOperatorType(), request);
                     return;
                 }

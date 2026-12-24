@@ -22,6 +22,8 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.OptionalLong;
 
 import static java.util.Objects.requireNonNull;
 
@@ -107,14 +109,18 @@ public record RuntimeConstraintWiringReport(
     /// A collection source. `completeWithinTask` states that the task's own contribution covers every row that the
     /// task's consumers of these constraints can match, so they may use it before the distributed result completes. A
     /// partitioned join build qualifies: the task's probe rows are in its build's key partition. Collection relocated to
-    /// a fragment's output does not.
+    /// a fragment's output does not. A plan node may register further sources beside its own, each told apart by a
+    /// `discriminator` of lowercase letters and digits. `maxRetainedBytes` bounds the source's collected value in place of
+    /// the coordinator's default per-constraint budget.
     public record Source(
             PlanNodeId sourceId,
             List<CollectedConstraint> constraints,
             List<Type> types,
             DistributedCompletionPolicy completionPolicy,
             boolean replicated,
-            boolean completeWithinTask)
+            boolean completeWithinTask,
+            Optional<String> discriminator,
+            OptionalLong maxRetainedBytes)
     {
         public Source(PlanNodeId sourceId, List<CollectedConstraint> constraints, List<Type> types)
         {
@@ -131,6 +137,11 @@ public record RuntimeConstraintWiringReport(
             this(sourceId, constraints, types, completionPolicy, replicated, completionPolicy == DistributedCompletionPolicy.EQUIVALENT_REPLICAS);
         }
 
+        public Source(PlanNodeId sourceId, List<CollectedConstraint> constraints, List<Type> types, DistributedCompletionPolicy completionPolicy, boolean replicated, boolean completeWithinTask)
+        {
+            this(sourceId, constraints, types, completionPolicy, replicated, completeWithinTask, Optional.empty(), OptionalLong.empty());
+        }
+
         public Source
         {
             requireNonNull(sourceId, "sourceId is null");
@@ -140,6 +151,14 @@ public record RuntimeConstraintWiringReport(
             int laneCount = types.size();
             if (constraints.stream().anyMatch(constraint -> constraint.collectedLaneIndex() >= laneCount)) {
                 throw new IllegalArgumentException("runtime constraint source lane index is out of bounds");
+            }
+            discriminator = discriminator == null ? Optional.empty() : discriminator;
+            if (discriminator.isPresent() && !discriminator.get().matches("[a-z0-9]+")) {
+                throw new IllegalArgumentException("runtime constraint source discriminator must be lowercase letters and digits: " + discriminator.get());
+            }
+            maxRetainedBytes = maxRetainedBytes == null ? OptionalLong.empty() : maxRetainedBytes;
+            if (maxRetainedBytes.orElse(0) < 0) {
+                throw new IllegalArgumentException("runtime constraint source maxRetainedBytes is negative");
             }
         }
 

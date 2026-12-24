@@ -29,9 +29,16 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.Coll
 import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload.Lane;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -45,6 +52,7 @@ import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProducerGr
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.CLOSED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.PENDING;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestRuntimeConstraintHub
@@ -113,6 +121,39 @@ class TestRuntimeConstraintHub
     }
 
     @Test
+    void testPlanNodeRegistersSourcesUnderDiscriminators()
+    {
+        RuntimeConstraintHub hub = hub(EQUIVALENT_REPLICAS, false);
+        RuntimeConstraintId auxiliaryConstraint = new RuntimeConstraintId("auxiliary");
+        Optional<String> discriminator = Optional.of("auxiliary");
+        hub.registerSource(task(0, 0), new RuntimeConstraintWiringReport.Source(
+                SOURCE_ID,
+                ImmutableList.of(new CollectedConstraint(auxiliaryConstraint, 0)),
+                ImmutableList.of(BIGINT),
+                EQUIVALENT_REPLICAS,
+                true,
+                true,
+                discriminator,
+                OptionalLong.empty()));
+
+        hub.acceptContributions(task(0, 0), batch(0, 0, payload(11)));
+        hub.acceptContributions(task(0, 0), new RuntimeConstraintContributionBatch(
+                RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                2,
+                0,
+                ImmutableList.of(new RuntimeConstraintContribution(
+                        RuntimeConstraintHub.dynamicGroupId(SOURCE_ID, discriminator),
+                        RuntimeConstraintHub.dynamicBindingId(SOURCE_ID, discriminator),
+                        0,
+                        0,
+                        1,
+                        payload(13)))));
+
+        assertThat(hub.get(CONSTRAINT_ID).payload()).contains(payload(11));
+        assertThat(hub.get(auxiliaryConstraint).payload()).contains(payload(13));
+    }
+
+    @Test
     void testCollapsesConsecutiveValuesIntoRange()
     {
         RuntimeConstraintHub hub = hub(UNION_ALL_PARTITIONS, false);
@@ -134,6 +175,48 @@ class TestRuntimeConstraintHub
 
         RuntimeMembershipPayload result = (RuntimeMembershipPayload) hub.get(CONSTRAINT_ID).payload().orElseThrow();
         assertThat(result.scalarDomains()).containsExactly(Domain.none(BIGINT));
+    }
+
+    @Test
+    void testGroupMissingPartitionOfFinishedStageIsDisabled()
+            throws Exception
+    {
+        RuntimeConstraintHub hub = hub(UNION_ALL_PARTITIONS, false);
+        CompletableFuture<RuntimeConstraintSnapshot> update = hub.waitForUpdate(CONSTRAINT_ID, 0);
+        hub.sealProducerStage(new PlanFragmentId("1"), ImmutableSet.of(0, 1));
+
+        hub.taskContributionsFinished(task(1, 0), 0);
+        hub.taskContributionsFinished(task(0, 0), 1);
+        assertThat(update).isNotDone();
+
+        hub.acceptContributions(task(0, 0), batch(0, 0, payload(11)));
+        assertThat(update.get(10, SECONDS).state()).isEqualTo(DISABLED);
+    }
+
+    @Test
+    void testEquivalentReplicaFromLaterFragmentOutlivesFinishedFragment()
+    {
+        RuntimeConstraintHub hub = new RuntimeConstraintHub(0, Long.MAX_VALUE, false, true);
+        register(hub, EQUIVALENT_REPLICAS);
+        hub.registerConsumers(ImmutableList.of(new RuntimeConstraintWiringReport.Binding(
+                new RuntimeConstraintRequest(CONSTRAINT_ID, 0),
+                new TestingColumnHandle("key"))));
+        hub.sealProducerStage(new PlanFragmentId("1"), ImmutableSet.of(0));
+        hub.taskContributionsFinished(task(0, 0), 0);
+
+        TaskId secondFragmentTask = new TaskId(new StageId(QUERY_ID, 2), 0, 0);
+        hub.registerSource(secondFragmentTask, new RuntimeConstraintWiringReport.Source(
+                SOURCE_ID,
+                ImmutableList.of(new CollectedConstraint(CONSTRAINT_ID, 0)),
+                ImmutableList.of(BIGINT),
+                EQUIVALENT_REPLICAS));
+        hub.acceptContributions(secondFragmentTask, batch(0, 0, payload(22)));
+        hub.sealProducerStage(new PlanFragmentId("2"), ImmutableSet.of(0));
+        hub.completeSourceRegistration(
+                ImmutableSet.of(CONSTRAINT_ID),
+                ImmutableSet.of(new PlanFragmentId("1"), new PlanFragmentId("2")));
+
+        assertThat(hub.get(CONSTRAINT_ID).payload()).contains(payload(22));
     }
 
     @Test
@@ -382,6 +465,31 @@ class TestRuntimeConstraintHub
     }
 
     @Test
+    void testSourceBudgetReplacesDefaultLimit()
+    {
+        // the default budget admits nothing, and the source's own budget admits its contribution
+        RuntimeConstraintHub hub = new RuntimeConstraintHub(0, 0);
+        RuntimeMembershipPayload payload = payload(29);
+        hub.acceptContributions(task(0, 0), new RuntimeConstraintContributionBatch(
+                RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                1,
+                0,
+                ImmutableList.of(new RuntimeConstraintContribution(GROUP_ID, BINDING_ID, 0, 0, 1, payload, OptionalLong.of(Long.MAX_VALUE)))));
+
+        hub.registerSource(task(0, 0), new RuntimeConstraintWiringReport.Source(
+                SOURCE_ID,
+                ImmutableList.of(new CollectedConstraint(CONSTRAINT_ID, 0)),
+                ImmutableList.of(BIGINT),
+                EQUIVALENT_REPLICAS,
+                true,
+                true,
+                Optional.empty(),
+                OptionalLong.of(Long.MAX_VALUE)));
+
+        assertThat(hub.get(CONSTRAINT_ID).payload()).contains(payload);
+    }
+
+    @Test
     void testPendingUnregisteredContributionsAreMemoryLimited()
     {
         RuntimeConstraintHub hub = new RuntimeConstraintHub(0, 1024, true);
@@ -397,6 +505,23 @@ class TestRuntimeConstraintHub
     }
 
     @Test
+    void testUndeliverableContributionsDisableTheTasksGroups()
+    {
+        RuntimeConstraintHub hub = hub(UNION_ALL_PARTITIONS, false);
+
+        hub.contributionsUndeliverable(task(0, 0));
+        RuntimeConstraintId lateConstraint = new RuntimeConstraintId("late");
+        hub.registerSource(task(0, 0), new RuntimeConstraintWiringReport.Source(
+                new PlanNodeId("late_join"),
+                ImmutableList.of(new CollectedConstraint(lateConstraint, 0)),
+                ImmutableList.of(BIGINT)));
+
+        // the groups cannot complete without this task's contributions, so they never leave their consumers waiting
+        assertThat(hub.get(CONSTRAINT_ID).state()).isEqualTo(DISABLED);
+        assertThat(hub.get(lateConstraint).state()).isEqualTo(DISABLED);
+    }
+
+    @Test
     void testFailedAttemptReleasesPendingUnregisteredContribution()
     {
         RuntimeConstraintHub hub = new RuntimeConstraintHub(0, Long.MAX_VALUE, true);
@@ -407,6 +532,44 @@ class TestRuntimeConstraintHub
         hub.taskFinished(task(0, 0), false, 1);
 
         assertThat(hub.getRetainedBytes()).isZero();
+    }
+
+    @Test
+    void testFullBloomFiltersFitTheirSourceBudget()
+    {
+        // at a power-of-two partition count, the full slabs of every partition use the whole budget
+        for (int partitionCount : ImmutableList.of(1, 2)) {
+            long budget = partitionCount * 8L * 1024 * 1024;
+            int slabCapacity = SplitBlockBloomFilterBuilder.slabCapacity(budget, partitionCount);
+            OptionalLong sourceBudget = OptionalLong.of(budget + PartitionedBloomPayload.overheadBytes(partitionCount));
+            RuntimeConstraintHub hub = new RuntimeConstraintHub(0, 0);
+            List<RuntimeConstraintPayload> filters = new ArrayList<>();
+            // every partition contributes before the source registers
+            for (int partition = 0; partition < partitionCount; partition++) {
+                PartitionedBloomPayload filter = fullBloomFilter(slabCapacity, partition, partitionCount);
+                assertThat(filter.partitions().getFirst().slabSizeInBytes()).isEqualTo(slabCapacity);
+                filters.add(filter);
+                hub.acceptContributions(task(partition, 0), new RuntimeConstraintContributionBatch(
+                        RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                        1,
+                        0,
+                        ImmutableList.of(new RuntimeConstraintContribution(GROUP_ID, BINDING_ID, partition, 0, 1, filter, sourceBudget))));
+            }
+
+            hub.registerSource(task(0, 0), new RuntimeConstraintWiringReport.Source(
+                    SOURCE_ID,
+                    ImmutableList.of(new CollectedConstraint(CONSTRAINT_ID, 0)),
+                    ImmutableList.of(BIGINT),
+                    UNION_ALL_PARTITIONS,
+                    false,
+                    false,
+                    Optional.empty(),
+                    sourceBudget));
+            hub.sealProducerStage(new PlanFragmentId("1"), IntStream.range(0, partitionCount).boxed().collect(toImmutableSet()));
+
+            // no partition is folded or dropped to make room for the objects holding the slabs
+            assertThat(hub.get(CONSTRAINT_ID).payload()).contains(filters.stream().reduce(RuntimeConstraintPayload::union).orElseThrow());
+        }
     }
 
     @Test
@@ -465,6 +628,15 @@ class TestRuntimeConstraintHub
                         attempt,
                         1,
                         payload)));
+    }
+
+    private static PartitionedBloomPayload fullBloomFilter(int slabCapacity, int partition, int partitionCount)
+    {
+        SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(slabCapacity);
+        // at 10 bits per key, half as many rows as the capacity has bytes need the whole slab
+        long[] hashes = LongStream.range(0, slabCapacity / 2).map(value -> value * 0x9E3779B97F4A7C15L).toArray();
+        builder.insert(hashes, hashes.length);
+        return builder.build(partition, partitionCount, ImmutableList.of(BIGINT));
     }
 
     private static TaskId task(int partition, int attempt)

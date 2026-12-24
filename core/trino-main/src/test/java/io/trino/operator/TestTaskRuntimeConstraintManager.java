@@ -23,10 +23,13 @@ import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
 import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContribution;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintHub;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
@@ -34,6 +37,7 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.CollectedConstraint;
 import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload;
+import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CompletableFuture;
@@ -51,6 +55,7 @@ import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintNullMatchM
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.CLOSED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
+import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder.MAX_SLAB_BYTES;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestTaskRuntimeConstraintManager
@@ -339,6 +344,60 @@ public class TestTaskRuntimeConstraintManager
     }
 
     @Test
+    public void testMemoryAdmissionFailureKeepsBloomPartitionsPassingEveryKey()
+    {
+        TaskRuntimeConstraintManager manager = manager(3, rejectingMemoryContext());
+        // a partition passing every key is already its own unrestricted value, and so is a filter too large to fetch once
+        // it falls back to one
+        PartitionedBloomPayload passAll = new PartitionedBloomPayload(2, ImmutableList.of(BIGINT), ImmutableList.of(PartitionedBloomPayload.Partition.passAll(0)));
+        PartitionedBloomPayload tooLargeToFetch = (PartitionedBloomPayload) fullBloomFilter(0).union(fullBloomFilter(1));
+        // a filter small enough to fetch is refused its memory and falls back to passing every key of its partition
+        SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(PartitionedBloomPayload.BLOCK_BYTES);
+        builder.insert(42);
+        PartitionedBloomPayload fetchable = builder.build(0, 2, ImmutableList.of(BIGINT));
+
+        assertThat(manager.addContribution(new PlanNodeId("join_0"), passAll)).isTrue();
+        assertThat(manager.addContribution(new PlanNodeId("join_1"), tooLargeToFetch)).isTrue();
+        assertThat(manager.addContribution(new PlanNodeId("join_2"), fetchable)).isTrue();
+
+        assertThat(manager.getRetainedBytes()).isZero();
+        assertThat(manager.acknowledgeContributionsAndGetBatch(0).contributions())
+                .extracting(RuntimeConstraintContribution::payload)
+                .containsExactly(passAll, tooLargeToFetch.toUnrestricted(), passAll);
+    }
+
+    @Test
+    public void testContributionTooLargeToFetchIsUnrestricted()
+    {
+        TaskRuntimeConstraintManager manager = manager(false, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"), () -> {});
+
+        assertThat(manager.addContribution(BINDING_ID, new UnfetchablePayload(singleValue(BIGINT, 43L)))).isTrue();
+
+        // the coordinator receives a contribution it can fetch, so the group completes rather than waiting for it
+        assertThat(manager.acknowledgeContributionsAndGetBatch(0).contributions())
+                .singleElement()
+                .satisfies(contribution -> assertThat(contribution.payload().isUnrestricted()).isTrue());
+    }
+
+    @Test
+    public void testBloomFilterTooLargeToFetchPassesEveryKeyOfItsPartitions()
+    {
+        TaskRuntimeConstraintManager manager = manager(false, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"), () -> {});
+        // two full filters encode larger than any response the coordinator accepts
+        PartitionedBloomPayload filters = (PartitionedBloomPayload) fullBloomFilter(0).union(fullBloomFilter(1));
+
+        assertThat(manager.addContribution(BINDING_ID, filters)).isTrue();
+
+        // the partitions still pass every key, rather than the contribution widening to a value of another kind
+        assertThat(manager.acknowledgeContributionsAndGetBatch(0).contributions())
+                .singleElement()
+                .satisfies(contribution -> assertThat(contribution.payload()).isEqualTo(new PartitionedBloomPayload(
+                        3,
+                        ImmutableList.of(BIGINT),
+                        ImmutableList.of(PartitionedBloomPayload.Partition.passAll(0), PartitionedBloomPayload.Partition.passAll(1)))));
+    }
+
+    @Test
     public void testCoordinatorFinalIsAcknowledgedAfterLocalSnapshotAdmissionFailure()
     {
         RuntimeMembershipPayload payload = new RuntimeMembershipPayload(ImmutableList.of(singleValue(BIGINT, 41L)), ORDINARY);
@@ -362,6 +421,20 @@ public class TestTaskRuntimeConstraintManager
     private static TaskId taskId()
     {
         return new TaskId(new StageId(new QueryId("query"), 1), 3, 2);
+    }
+
+    private static PartitionedBloomPayload fullBloomFilter(int partition)
+    {
+        SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(MAX_SLAB_BYTES);
+        long[] hashes = new long[1 << 20];
+        // enough rows that the filter keeps its whole slab
+        for (int chunk = 0; chunk < 4; chunk++) {
+            for (int index = 0; index < hashes.length; index++) {
+                hashes[index] = ((long) chunk << 32 | index) * 0x9E3779B97F4A7C15L;
+            }
+            builder.insert(hashes, hashes.length);
+        }
+        return builder.build(partition, 3, ImmutableList.of(BIGINT));
     }
 
     private static LocalMemoryContext rejectingMemoryContext()
@@ -435,4 +508,33 @@ public class TestTaskRuntimeConstraintManager
 
     private record TestingColumnHandle(String name)
             implements ColumnHandle {}
+
+    /// A payload whose transport encoding exceeds any response the coordinator accepts.
+    private record UnfetchablePayload(Domain domain)
+            implements RuntimeConstraintPayload
+    {
+        @Override
+        public RuntimeMembershipPayload membershipProjection()
+        {
+            return new RuntimeMembershipPayload(ImmutableList.of(domain), ORDINARY);
+        }
+
+        @Override
+        public boolean isUnrestricted()
+        {
+            return false;
+        }
+
+        @Override
+        public long getRetainedSizeInBytes()
+        {
+            return domain.getRetainedSizeInBytes();
+        }
+
+        @Override
+        public long getEstimatedEncodedSizeInBytes()
+        {
+            return Long.MAX_VALUE;
+        }
+    }
 }

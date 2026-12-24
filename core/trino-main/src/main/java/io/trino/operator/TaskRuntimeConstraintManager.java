@@ -41,7 +41,6 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintTransform;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload;
-import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload.Lane;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -49,6 +48,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
@@ -69,7 +69,10 @@ import static java.util.Objects.requireNonNull;
 public final class TaskRuntimeConstraintManager
         implements AutoCloseable
 {
-    private static final long MAX_CONTRIBUTION_BATCH_RETAINED_BYTES = 1 << 20;
+    private static final long MAX_CONTRIBUTION_BATCH_ENCODED_BYTES = 1 << 20;
+    // the coordinator fetches contributions as one JSON response of at most 16 MB, so a larger one could never be delivered;
+    // a kind encoded as base64 reaches 12 MB encoded at about 9 MB retained
+    private static final long MAX_CONTRIBUTION_ENCODED_BYTES = 12 << 20;
     private static final int MAX_CONTRIBUTIONS_PER_BATCH = 128;
 
     private final TaskId taskId;
@@ -199,8 +202,8 @@ public final class TaskRuntimeConstraintManager
     public synchronized void registerSource(RuntimeConstraintWiringReport.Source source)
     {
         requireNonNull(source, "source is null");
-        ProducerGroupId groupId = RuntimeConstraintHub.dynamicGroupId(source.sourceId());
-        ProducerBindingId bindingId = RuntimeConstraintHub.dynamicBindingId(source.sourceId());
+        ProducerGroupId groupId = RuntimeConstraintHub.dynamicGroupId(source.sourceId(), source.discriminator());
+        ProducerBindingId bindingId = RuntimeConstraintHub.dynamicBindingId(source.sourceId(), source.discriminator());
         RuntimeConstraintProducerGroup group = new RuntimeConstraintProducerGroup(
                 groupId,
                 new PlanFragmentId(Integer.toString(taskId.stageId().id())),
@@ -217,7 +220,8 @@ public final class TaskRuntimeConstraintManager
                                 constraint.operator(),
                                 constraint.nullAllowed()))
                         .toList(),
-                source.replicated());
+                source.replicated(),
+                source.maxRetainedBytes());
         RuntimeConstraintProducerGroup previous = localProducerGroups.putIfAbsent(groupId, group);
         if (source.completeWithinTask()) {
             completeWithinTaskGroups.add(groupId);
@@ -354,24 +358,32 @@ public final class TaskRuntimeConstraintManager
             boolean sound = localGroup != null && localGroup.isSoundBeforeCompletion();
             // a sound producer contributes again as its value tightens, so its contributions carry increasing versions
             long version = sound ? ++soundContributionVersion : 1;
+            if (requireNonNull(payload, "payload is null").getEstimatedEncodedSizeInBytes() > MAX_CONTRIBUTION_ENCODED_BYTES) {
+                // a contribution too large to fetch contributes nothing, so its group still completes
+                payload = payload.toUnrestricted();
+            }
+            // the coordinator bounds a contribution by its source's budget even before the source is registered there
+            OptionalLong maxRetainedBytes = localGroup == null ? OptionalLong.empty() : localGroup.maxRetainedBytes();
             RuntimeConstraintContribution contribution = new RuntimeConstraintContribution(
                     groupId,
                     bindingId,
                     taskId.partitionId(),
                     taskId.attemptId(),
                     version,
-                    requireNonNull(payload, "payload is null"));
+                    payload,
+                    maxRetainedBytes);
             changed = contributions.update(contribution, contributionRetainedBytes(payload));
             if (changed) {
                 if (!tryUpdateMemoryReservation()) {
-                    payload = unrestricted(payload);
+                    payload = payload.toUnrestricted();
                     contribution = new RuntimeConstraintContribution(
                             groupId,
                             bindingId,
                             taskId.partitionId(),
                             taskId.attemptId(),
                             version,
-                            payload);
+                            payload,
+                            maxRetainedBytes);
                     contributions.update(contribution, 0);
                     checkState(tryUpdateMemoryReservation(), "failed to reserve memory for disabled runtime constraint contribution");
                 }
@@ -438,8 +450,9 @@ public final class TaskRuntimeConstraintManager
         }
         acknowledgeContributions(acknowledgedSequence);
         Batch<RuntimeConstraintContribution> batch = contributions.getPendingBatch(
-                MAX_CONTRIBUTION_BATCH_RETAINED_BYTES,
-                MAX_CONTRIBUTIONS_PER_BATCH);
+                MAX_CONTRIBUTION_BATCH_ENCODED_BYTES,
+                MAX_CONTRIBUTIONS_PER_BATCH,
+                contribution -> contribution.payload().getEstimatedEncodedSizeInBytes());
         long responseSequence = batch.values().isEmpty()
                 ? min(acknowledgedSequence, contributions.getSequence())
                 : batch.sequence();
@@ -553,21 +566,10 @@ public final class TaskRuntimeConstraintManager
         return memoryContext.getBytes() == bytes || memoryContext.trySetBytes(bytes);
     }
 
-    private static RuntimeConstraintPayload unrestricted(RuntimeConstraintPayload payload)
-    {
-        // the fallback of any payload kind is unrestricted membership over its lanes
-        RuntimeMembershipPayload membership = payload.membershipProjection();
-        return new RuntimeMembershipPayload(
-                membership.lanes().stream()
-                        .map(lane -> new Lane(Domain.all(lane.domain().getType()), lane.sawNull()))
-                        .toList(),
-                membership.nullMatchMode(),
-                membership.sawInputRow());
-    }
-
     private static long contributionRetainedBytes(RuntimeConstraintPayload payload)
     {
-        if (payload.isUnrestricted()) {
+        // a payload that is its own unrestricted value is what the producer falls back to when memory is refused
+        if (payload.isUnrestricted() || payload.equals(payload.toUnrestricted())) {
             return 0;
         }
         return payload.getRetainedSizeInBytes();

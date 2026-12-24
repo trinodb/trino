@@ -19,6 +19,7 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
@@ -31,7 +32,8 @@ public record RuntimeConstraintProducerGroup(
         DistributedCompletionPolicy completionPolicy,
         List<RuntimeConstraintLane> collectedLanes,
         List<RuntimeConstraintDerivation> derivations,
-        boolean replicated)
+        boolean replicated,
+        OptionalLong maxRetainedBytes)
 {
     public RuntimeConstraintProducerGroup(
             ProducerGroupId groupId,
@@ -42,6 +44,18 @@ public record RuntimeConstraintProducerGroup(
             List<RuntimeConstraintDerivation> derivations)
     {
         this(groupId, originFragmentId, originPlanNodeId, completionPolicy, collectedLanes, derivations, completionPolicy == DistributedCompletionPolicy.EQUIVALENT_REPLICAS);
+    }
+
+    public RuntimeConstraintProducerGroup(
+            ProducerGroupId groupId,
+            PlanFragmentId originFragmentId,
+            PlanNodeId originPlanNodeId,
+            DistributedCompletionPolicy completionPolicy,
+            List<RuntimeConstraintLane> collectedLanes,
+            List<RuntimeConstraintDerivation> derivations,
+            boolean replicated)
+    {
+        this(groupId, originFragmentId, originPlanNodeId, completionPolicy, collectedLanes, derivations, replicated, OptionalLong.empty());
     }
 
     public RuntimeConstraintProducerGroup
@@ -63,6 +77,8 @@ public record RuntimeConstraintProducerGroup(
                 "derivation references a missing collected lane");
         checkArgument(derivations.stream().map(derivation -> derivation.kind().isSoundBeforeCompletion()).distinct().count() == 1,
                 "derivations of a producer group must share a lifecycle");
+        maxRetainedBytes = maxRetainedBytes == null ? OptionalLong.empty() : maxRetainedBytes;
+        checkArgument(maxRetainedBytes.orElse(0) >= 0, "maxRetainedBytes is negative");
     }
 
     /// Whether every contribution is sound, so the group's constraints refine before completion.

@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -46,6 +47,11 @@ public final class RuntimeConstraintBatchCollector<K, V>
         K key = requireNonNull(keyFunction.apply(value), "value key is null");
         SequencedValue<V> current = pending.get(key);
         if (current != null && current.value().equals(value)) {
+            // the value is unchanged, but its holder may no longer pay for it, as when its memory is refused
+            if (current.retainedBytes() != valueRetainedBytes) {
+                retainedBytes += valueRetainedBytes - current.retainedBytes();
+                pending.put(key, new SequencedValue<>(current.sequence(), value, valueRetainedBytes));
+            }
             return false;
         }
         long nextSequence = ++sequence;
@@ -76,21 +82,35 @@ public final class RuntimeConstraintBatchCollector<K, V>
 
     public synchronized Batch<V> getPendingBatch(long maxRetainedBytes, int maxValues)
     {
-        checkArgument(maxRetainedBytes >= 0, "maxRetainedBytes is negative");
+        return pendingBatch(maxRetainedBytes, maxValues, SequencedValue::retainedBytes);
+    }
+
+    /// Returns the oldest pending values whose total `size` is at most `maxSize`, or the oldest value alone when it is
+    /// larger.
+    public synchronized Batch<V> getPendingBatch(long maxSize, int maxValues, ToLongFunction<V> size)
+    {
+        requireNonNull(size, "size is null");
+        return pendingBatch(maxSize, maxValues, value -> size.applyAsLong(value.value()));
+    }
+
+    private Batch<V> pendingBatch(long maxSize, int maxValues, ToLongFunction<SequencedValue<V>> size)
+    {
+        checkArgument(maxSize >= 0, "maxSize is negative");
         checkArgument(maxValues > 0, "maxValues must be positive");
         List<SequencedValue<V>> values = pending.values().stream()
                 .sorted((left, right) -> Long.compare(left.sequence(), right.sequence()))
                 .collect(toImmutableList());
         ImmutableList.Builder<V> batch = ImmutableList.builder();
-        long batchRetainedBytes = 0;
+        long batchBytes = 0;
         long batchSequence = 0;
         int batchSize = 0;
         for (SequencedValue<V> value : values) {
-            if (batchSize >= maxValues || (batchSize > 0 && value.retainedBytes() > maxRetainedBytes - batchRetainedBytes)) {
+            long valueBytes = size.applyAsLong(value);
+            if (batchSize >= maxValues || (batchSize > 0 && valueBytes > maxSize - batchBytes)) {
                 break;
             }
             batch.add(value.value());
-            batchRetainedBytes += value.retainedBytes();
+            batchBytes += valueBytes;
             batchSequence = value.sequence();
             batchSize++;
         }

@@ -36,6 +36,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.EQUIVALENT_REPLICAS;
 import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.SINGLE;
+import static io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy.UNION_ALL_PARTITIONS;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProducerGroupState.CLOSED;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProducerGroupState.COLLECTING;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProducerGroupState.DISABLED;
@@ -65,8 +66,13 @@ public final class RuntimeConstraintHub
     private final Set<ProducerBindingId> overLimitUnregisteredBindings = new HashSet<>();
     private final Map<PlanFragmentId, Set<Integer>> sealedProducerStages = new HashMap<>();
     private final Set<TaskId> failedTasks = new HashSet<>();
+    private final Set<TaskId> undeliverableTasks = new HashSet<>();
     private final Map<TaskId, Long> acceptedContributionSequences = new HashMap<>();
     private final Map<TaskId, Long> successfulTaskFinalSequences = new HashMap<>();
+    // without task retries, the final contribution sequence of each finished task until its contributions all arrived
+    private final Map<TaskId, Long> finishedTaskFinalSequences = new HashMap<>();
+    // without task retries, the partitions of each fragment whose task finished and whose contributions all arrived
+    private final Map<PlanFragmentId, Set<Integer>> drainedProducerPartitions = new HashMap<>();
     private final Map<ProducerBindingId, ProducerGroupId> producerBindings;
     private final Map<ProducerGroupId, GroupContext> groups;
     private final Map<RuntimeConstraintId, List<CompletableFuture<RuntimeConstraintSnapshot>>> waiters = new HashMap<>();
@@ -118,8 +124,8 @@ public final class RuntimeConstraintHub
         List<Completion> completions = new ArrayList<>();
         PlanFragmentId sourceFragmentId = fragmentId(taskId);
         synchronized (this) {
-            ProducerGroupId groupId = dynamicGroupId(source.sourceId());
-            ProducerBindingId bindingId = dynamicBindingId(source.sourceId());
+            ProducerGroupId groupId = dynamicGroupId(source.sourceId(), source.discriminator());
+            ProducerBindingId bindingId = dynamicBindingId(source.sourceId(), source.discriminator());
             GroupContext routedGroup = source.constraintIds().stream()
                     .map(constraintGroups::get)
                     .filter(group -> group != null)
@@ -147,7 +153,8 @@ public final class RuntimeConstraintHub
                                         constraint.operator(),
                                         constraint.nullAllowed()))
                                 .toList(),
-                        source.replicated());
+                        source.replicated(),
+                        source.maxRetainedBytes());
                 GroupContext existing = groups.get(groupId);
                 if (existing != null) {
                     checkArgument(existing.spec.equals(spec), "runtime constraint source was registered with a different contract: %s", source.sourceId());
@@ -174,7 +181,8 @@ public final class RuntimeConstraintHub
             GroupContext group = requireGroup(producerBindings.get(bindingId));
             group.sourceTasks.add(taskId);
             Map<ContributionKey, PendingContribution> pendingForBinding = removePendingUnregisteredContributionsLocked(bindingId);
-            if (overLimitUnregisteredBindings.remove(bindingId) && group.state != FINAL && group.state != DISABLED && group.state != CLOSED) {
+            boolean undeliverable = undeliverableTasks.contains(taskId);
+            if ((overLimitUnregisteredBindings.remove(bindingId) || undeliverable) && group.state != FINAL && group.state != DISABLED && group.state != CLOSED) {
                 disableGroupLocked(group, completions);
             }
             else if (pendingForBinding != null) {
@@ -217,12 +225,32 @@ public final class RuntimeConstraintHub
 
     public static ProducerGroupId dynamicGroupId(PlanNodeId sourceId)
     {
-        return new ProducerGroupId("operator_" + sourceId);
+        return dynamicGroupId(sourceId, Optional.empty());
+    }
+
+    public static ProducerGroupId dynamicGroupId(PlanNodeId sourceId, Optional<String> discriminator)
+    {
+        return new ProducerGroupId(dynamicSourceKey(sourceId, discriminator));
     }
 
     public static ProducerBindingId dynamicBindingId(PlanNodeId sourceId)
     {
-        return new ProducerBindingId("operator_" + sourceId);
+        return dynamicBindingId(sourceId, Optional.empty());
+    }
+
+    public static ProducerBindingId dynamicBindingId(PlanNodeId sourceId, Optional<String> discriminator)
+    {
+        return new ProducerBindingId(dynamicSourceKey(sourceId, discriminator));
+    }
+
+    private static String dynamicSourceKey(PlanNodeId sourceId, Optional<String> discriminator)
+    {
+        requireNonNull(sourceId, "sourceId is null");
+        requireNonNull(discriminator, "discriminator is null");
+        // a discriminator has no underscore, so the keys of a node's sources never collide with each other or with another node's
+        return discriminator
+                .map(value -> "operator:" + value + "_" + sourceId)
+                .orElseGet(() -> "operator_" + sourceId);
     }
 
     public RuntimeConstraintHub forQueryRetry(int queryAttempt)
@@ -359,9 +387,7 @@ public final class RuntimeConstraintHub
                 return false;
             }
             checkArgument(batch.formatVersion() == RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION, "unsupported runtime constraint contribution version: %s", batch.formatVersion());
-            if (taskRetriesEnabled) {
-                acceptedContributionSequences.merge(taskId, batch.sequence(), Math::max);
-            }
+            acceptedContributionSequences.merge(taskId, batch.sequence(), Math::max);
             for (RuntimeConstraintContribution contribution : batch.contributions()) {
                 checkArgument(contribution.logicalPartitionId() == taskId.partitionId(), "contribution logical partition does not match task");
                 checkArgument(contribution.taskAttemptId() == taskId.attemptId(), "contribution attempt does not match task");
@@ -381,7 +407,7 @@ public final class RuntimeConstraintHub
                     }
                     long contributionBytes = contribution.payload().getRetainedSizeInBytes();
                     long pendingBytes = pendingUnregisteredContributionBytes.getOrDefault(contribution.bindingId(), 0L);
-                    if (contributionBytes > maxRetainedBytes - pendingBytes) {
+                    if (contributionBytes > contribution.maxRetainedBytes().orElse(maxRetainedBytes) - pendingBytes) {
                         removePendingUnregisteredContributionsLocked(contribution.bindingId());
                         overLimitUnregisteredBindings.add(contribution.bindingId());
                         changed = true;
@@ -401,6 +427,9 @@ public final class RuntimeConstraintHub
                     finishTaskLocked(taskId, completions);
                 }
             }
+            else {
+                drainFinishedTaskLocked(taskId, completions);
+            }
         }
         complete(completions);
         return changed;
@@ -417,7 +446,8 @@ public final class RuntimeConstraintHub
                     contribution.logicalPartitionId(),
                     contribution.taskAttemptId(),
                     contribution.version(),
-                    contribution.payload());
+                    contribution.payload(),
+                    contribution.maxRetainedBytes());
         }
         GroupContext group = requireGroup(contribution.groupId());
         if (group.state == FINAL || group.state == DISABLED || group.state == CLOSED) {
@@ -447,7 +477,7 @@ public final class RuntimeConstraintHub
             return false;
         }
         long contributionBytes = contribution.payload().getRetainedSizeInBytes();
-        if (taskRetriesEnabled && successfulAttempt == null && contributionBytes > maxRetainedBytes - group.pendingContributionBytes) {
+        if (taskRetriesEnabled && successfulAttempt == null && contributionBytes > maxRetainedBytes(group) - group.pendingContributionBytes) {
             disableGroupLocked(group, completions);
             return true;
         }
@@ -485,6 +515,7 @@ public final class RuntimeConstraintHub
                             group.state = SEALED;
                         }
                         evaluateCompletionLocked(group, completions);
+                        disableIfProducersEndedLocked(group, completions);
                     });
         }
         complete(completions);
@@ -513,6 +544,24 @@ public final class RuntimeConstraintHub
     }
 
     private record PendingContribution(TaskId taskId, RuntimeConstraintContribution contribution) {}
+
+    /// The task's contributions can no longer be fetched, so no group it produces can complete. Disables those groups,
+    /// including ones whose source the task registers later.
+    public void contributionsUndeliverable(TaskId taskId)
+    {
+        requireNonNull(taskId, "taskId is null");
+        List<Completion> completions = new ArrayList<>();
+        synchronized (this) {
+            if (closed || !undeliverableTasks.add(taskId)) {
+                return;
+            }
+            groups.values().stream()
+                    .filter(group -> group.sourceTasks.contains(taskId))
+                    .filter(group -> group.state != FINAL && group.state != DISABLED && group.state != CLOSED)
+                    .forEach(group -> disableGroupLocked(group, completions));
+        }
+        complete(completions);
+    }
 
     public void taskFinished(TaskId taskId, boolean successful, long finalContributionSequence)
     {
@@ -543,6 +592,62 @@ public final class RuntimeConstraintHub
             }
         }
         complete(completions);
+    }
+
+    /// A task finished successfully, after making the contributions up to `finalContributionSequence`. Without task
+    /// retries, a task's contributions are committed as they arrive, so once they all arrived its partition can contribute
+    /// nothing more. A partitioned group still missing a partition once every task of its registered producer fragments
+    /// got there can never complete, as no other fragment can supply that partition, so it is disabled, which wakes every
+    /// consumer waiting for it. With task retries, [#taskFinished] commits the contributions of the task.
+    public void taskContributionsFinished(TaskId taskId, long finalContributionSequence)
+    {
+        requireNonNull(taskId, "taskId is null");
+        checkArgument(finalContributionSequence >= 0, "finalContributionSequence is negative");
+        if (taskRetriesEnabled) {
+            return;
+        }
+        List<Completion> completions = new ArrayList<>();
+        synchronized (this) {
+            if (closed || !acceptsTaskAttempt(taskId.attemptId())) {
+                return;
+            }
+            finishedTaskFinalSequences.merge(taskId, finalContributionSequence, Math::max);
+            drainFinishedTaskLocked(taskId, completions);
+        }
+        complete(completions);
+    }
+
+    private void drainFinishedTaskLocked(TaskId taskId, List<Completion> completions)
+    {
+        Long finalSequence = finishedTaskFinalSequences.get(taskId);
+        if (finalSequence == null || acceptedContributionSequences.getOrDefault(taskId, 0L) < finalSequence) {
+            return;
+        }
+        finishedTaskFinalSequences.remove(taskId);
+        PlanFragmentId fragmentId = fragmentId(taskId);
+        drainedProducerPartitions.computeIfAbsent(fragmentId, _ -> new HashSet<>()).add(taskId.partitionId());
+        groups.values().stream()
+                .filter(group -> group.sourceFragments.contains(fragmentId))
+                .forEach(group -> disableIfProducersEndedLocked(group, completions));
+    }
+
+    private void disableIfProducersEndedLocked(GroupContext group, List<Completion> completions)
+    {
+        if (taskRetriesEnabled || group.spec.completionPolicy() != UNION_ALL_PARTITIONS ||
+                group.state == FINAL || group.state == DISABLED || group.state == CLOSED || group.spec.isSoundBeforeCompletion()) {
+            return;
+        }
+        Set<ProducerPartition> expectedProducerPartitions = new HashSet<>();
+        for (PlanFragmentId fragmentId : group.sourceFragments) {
+            Set<Integer> expectedPartitions = group.expectedPartitions.get(fragmentId);
+            if (expectedPartitions == null || !drainedProducerPartitions.getOrDefault(fragmentId, Set.of()).containsAll(expectedPartitions)) {
+                return;
+            }
+            expectedPartitions.forEach(partitionId -> expectedProducerPartitions.add(new ProducerPartition(fragmentId, partitionId)));
+        }
+        if (!group.committedPartitions.containsAll(expectedProducerPartitions)) {
+            disableGroupLocked(group, completions);
+        }
     }
 
     private void finishTaskLocked(TaskId taskId, List<Completion> completions)
@@ -670,7 +775,7 @@ public final class RuntimeConstraintHub
                 return HUB_CLOSED;
             }
             RuntimeConstraintSnapshot current = requireConstraint(constraintId);
-            RuntimeConstraintPayload boundedPayload = disable ? null : payload.bound(maxRetainedBytes);
+            RuntimeConstraintPayload boundedPayload = disable ? null : payload.bound(maxRetainedBytes(constraintGroups.get(constraintId)));
             RuntimeConstraintPublicationState targetState = disable || boundedPayload.isUnrestricted()
                     ? RuntimeConstraintPublicationState.DISABLED
                     : RuntimeConstraintPublicationState.FINAL;
@@ -699,7 +804,7 @@ public final class RuntimeConstraintHub
         }
         RuntimeConstraintPayload previous = group.aggregate;
         // TODO union the partition contributions in one batch at completion, as LegacyDynamicFilterService does, instead of pairwise under the hub lock
-        RuntimeConstraintPayload aggregate = mergePayloads(previous, contribution.payload());
+        RuntimeConstraintPayload aggregate = mergePayloads(group, previous, contribution.payload());
         if (previous != null) {
             retainedBytes -= previous.getRetainedSizeInBytes();
         }
@@ -715,7 +820,7 @@ public final class RuntimeConstraintHub
     private void commitSoundLocked(GroupContext group, ContributionKey key, RuntimeConstraintContribution contribution, List<Completion> completions)
     {
         RuntimeConstraintPayload previous = group.aggregate;
-        RuntimeConstraintPayload aggregate = mergePayloads(previous, contribution.payload());
+        RuntimeConstraintPayload aggregate = mergePayloads(group, previous, contribution.payload());
         if (previous != null) {
             retainedBytes -= previous.getRetainedSizeInBytes();
         }
@@ -726,7 +831,7 @@ public final class RuntimeConstraintHub
         group.committedPartitions.add(new ProducerPartition(key.fragmentId(), key.logicalPartitionId()));
         RuntimeConstraintDeriver.derive(group.spec, ImmutableList.of(aggregate)).forEach((constraintId, derived) -> {
             RuntimeConstraintSnapshot current = snapshots.get(constraintId);
-            RuntimeConstraintPayload bounded = derived.bound(maxRetainedBytes);
+            RuntimeConstraintPayload bounded = derived.bound(maxRetainedBytes(group));
             if (current.state().isTerminal() || bounded.isUnrestricted() || current.payload().map(bounded::equals).orElse(false)) {
                 return;
             }
@@ -807,7 +912,7 @@ public final class RuntimeConstraintHub
             if (snapshots.get(entry.getKey()).state() != PENDING) {
                 continue;
             }
-            RuntimeConstraintPayload derived = entry.getValue().bound(maxRetainedBytes);
+            RuntimeConstraintPayload derived = entry.getValue().bound(maxRetainedBytes(group));
             RuntimeConstraintPublicationState state = derived.isUnrestricted()
                     ? RuntimeConstraintPublicationState.DISABLED
                     : RuntimeConstraintPublicationState.FINAL;
@@ -910,9 +1015,18 @@ public final class RuntimeConstraintHub
         }
     }
 
-    private RuntimeConstraintPayload mergePayloads(RuntimeConstraintPayload current, RuntimeConstraintPayload update)
+    private RuntimeConstraintPayload mergePayloads(GroupContext group, RuntimeConstraintPayload current, RuntimeConstraintPayload update)
     {
-        return (current == null ? update : current.union(update)).bound(maxRetainedBytes);
+        return (current == null ? update : current.union(update)).bound(maxRetainedBytes(group));
+    }
+
+    /// The group's own budget, or the default for a group without one or a constraint without a group.
+    private long maxRetainedBytes(GroupContext group)
+    {
+        if (group == null) {
+            return maxRetainedBytes;
+        }
+        return group.spec.maxRetainedBytes().orElse(maxRetainedBytes);
     }
 
     private void removeContributionLocked(ContributionKey key)
@@ -943,8 +1057,11 @@ public final class RuntimeConstraintHub
             overLimitUnregisteredBindings.clear();
             sealedProducerStages.clear();
             failedTasks.clear();
+            undeliverableTasks.clear();
             acceptedContributionSequences.clear();
             successfulTaskFinalSequences.clear();
+            finishedTaskFinalSequences.clear();
+            drainedProducerPartitions.clear();
             initiallyUnblocked.clear();
             groups.values().forEach(group -> {
                 group.pendingContributionBytes = 0;

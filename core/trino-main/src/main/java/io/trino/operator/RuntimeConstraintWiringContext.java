@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
+import io.trino.execution.TaskId;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.spi.connector.ColumnHandle;
@@ -25,6 +26,7 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.DistributedCompletionPolicy;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintDynamicFilter;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintHub;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
@@ -41,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
@@ -118,7 +121,8 @@ public final class RuntimeConstraintWiringContext
 
     public RuntimeConstraintRequest enterOperator(String owner, RuntimeConstraintRequest request)
     {
-        if (!request.isConstraint() || subscriptions == null || !enabled) {
+        // a producer-output request subscribes only where it is consumed, so the operators it crosses never receive it
+        if (!request.isConstraint() || request.isProducerOutputScoped() || subscriptions == null || !enabled) {
             return request;
         }
         request = startSubscription(owner, request);
@@ -142,18 +146,23 @@ public final class RuntimeConstraintWiringContext
         if (request.subscriptionId().isPresent()) {
             return request;
         }
-        RuntimeConstraintRequest normalized = transform(owner, request, RuntimeConstraintTransform.comparison(request.operator(), request.nullAllowed()));
+        RuntimeConstraintRequest normalized = addSubscription(owner, request, RuntimeConstraintTransform.comparison(request.operator(), request.nullAllowed()));
         if (request.targetType().isPresent()) {
-            normalized = transform(owner, normalized, RuntimeConstraintTransform.cast(request.targetType().orElseThrow()));
+            normalized = addSubscription(owner, normalized, RuntimeConstraintTransform.cast(request.targetType().orElseThrow()));
         }
         return normalized;
     }
 
     public RuntimeConstraintRequest transform(String owner, RuntimeConstraintRequest request, RuntimeConstraintTransform transformation)
     {
-        if (!request.isConstraint() || subscriptions == null || !enabled) {
+        if (!request.isConstraint() || request.isProducerOutputScoped() || subscriptions == null || !enabled) {
             return request;
         }
+        return addSubscription(owner, request, transformation);
+    }
+
+    private RuntimeConstraintRequest addSubscription(String owner, RuntimeConstraintRequest request, RuntimeConstraintTransform transformation)
+    {
         RuntimeConstraintSubscription node = RuntimeConstraintSubscription.create(request.subscription(), request.constraintId(), manager.taskId().stageId().id() + ":" + owner, transformation);
         synchronized (this) {
             subscriptionNodes.putIfAbsent(node.id(), node);
@@ -170,15 +179,32 @@ public final class RuntimeConstraintWiringContext
         return mapped;
     }
 
-    /// Subscribe at this physical boundary; consumers receive the value after all downstream transformations.
+    /// Subscribe at this physical boundary; consumers receive the value after all downstream transformations. A
+    /// producer-output request starts its subscription here, as only a fragment's output operator consumes it.
     public CompletableFuture<RuntimeConstraintSnapshot> subscribe(RuntimeConstraintRequest request)
     {
-        return requireNonNull(subscriptions, "subscriptions are not enabled").waitForUpdate(request.subscription(), 0);
+        requireNonNull(subscriptions, "subscriptions are not enabled");
+        if (request.isProducerOutputScoped() && request.subscriptionId().isEmpty() && enabled) {
+            request = startSubscription("fragment output", request);
+        }
+        return subscriptions.waitForUpdate(request.subscription(), 0);
     }
 
     public boolean isEnabled()
     {
         return enabled;
+    }
+
+    /// The session of the task being wired; absent for a context without one.
+    public Optional<Session> session()
+    {
+        return Optional.ofNullable(session);
+    }
+
+    /// The task being wired; absent for a context without a task manager.
+    public Optional<TaskId> taskId()
+    {
+        return Optional.ofNullable(manager).map(TaskRuntimeConstraintManager::taskId);
     }
 
     public boolean isTaskRetry()
@@ -197,7 +223,7 @@ public final class RuntimeConstraintWiringContext
         checkArgument(columns.size() == request.channels().size(), "scan binding must have a column for every lane");
         ColumnHandle column = columns.getFirst();
         List<ColumnHandle> additionalColumns = columns.subList(1, columns.size());
-        if (!request.isConstraint()) {
+        if (!request.isConstraint() || request.isProducerOutputScoped()) {
             stop("scan", request);
             return;
         }
@@ -330,8 +356,10 @@ public final class RuntimeConstraintWiringContext
         registerSource(new RuntimeConstraintWiringReport.Source(sourceId, constraints, types, completionPolicy, completionPolicy == DistributedCompletionPolicy.EQUIVALENT_REPLICAS, true));
     }
 
-    private void registerSource(RuntimeConstraintWiringReport.Source source)
+    /// Registers a source. A plan node registers further sources beside its own under their discriminators.
+    public void registerSource(RuntimeConstraintWiringReport.Source source)
     {
+        requireNonNull(source, "source is null");
         boolean added;
         synchronized (this) {
             added = sources.add(source);
@@ -358,6 +386,13 @@ public final class RuntimeConstraintWiringContext
     {
         if (manager != null) {
             manager.addContribution(sourceId, payload);
+        }
+    }
+
+    public void addContribution(PlanNodeId sourceId, Optional<String> discriminator, RuntimeConstraintPayload payload)
+    {
+        if (manager != null) {
+            manager.addContribution(RuntimeConstraintHub.dynamicBindingId(sourceId, discriminator), payload);
         }
     }
 

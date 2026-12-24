@@ -15,6 +15,8 @@ package io.trino.sql.planner.runtimeconstraint;
 
 import com.google.errorprone.annotations.Immutable;
 
+import java.util.OptionalLong;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
@@ -25,8 +27,22 @@ public record RuntimeConstraintContribution(
         int logicalPartitionId,
         int taskAttemptId,
         long version,
-        RuntimeConstraintPayload payload)
+        RuntimeConstraintPayload payload,
+        OptionalLong maxRetainedBytes)
 {
+    public RuntimeConstraintContribution(
+            ProducerGroupId groupId,
+            ProducerBindingId bindingId,
+            int logicalPartitionId,
+            int taskAttemptId,
+            long version,
+            RuntimeConstraintPayload payload)
+    {
+        this(groupId, bindingId, logicalPartitionId, taskAttemptId, version, payload, OptionalLong.empty());
+    }
+
+    /// `maxRetainedBytes` is the budget of the contribution's source, which bounds the contribution before the source is
+    /// registered with the coordinator.
     public RuntimeConstraintContribution
     {
         requireNonNull(groupId, "groupId is null");
@@ -35,5 +51,7 @@ public record RuntimeConstraintContribution(
         checkArgument(taskAttemptId >= 0, "taskAttemptId is negative");
         checkArgument(version > 0, "version must be positive");
         requireNonNull(payload, "payload is null");
+        maxRetainedBytes = maxRetainedBytes == null ? OptionalLong.empty() : maxRetainedBytes;
+        checkArgument(maxRetainedBytes.orElse(0) >= 0, "maxRetainedBytes is negative");
     }
 }

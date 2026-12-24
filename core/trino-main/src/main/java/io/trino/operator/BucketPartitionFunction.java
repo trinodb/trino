@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import io.trino.spi.Page;
 import io.trino.spi.connector.BucketFunction;
+import io.trino.sql.planner.HashBucketFunction;
 
 import java.util.stream.IntStream;
 
@@ -57,6 +58,32 @@ public class BucketPartitionFunction
         checkArgument(length <= partitions.length, "Length exceeds partitions length: %s > %s", length, partitions.length);
 
         bucketFunction.getBuckets(functionArguments, positionOffset, length, partitions);
+        for (int i = 0; i < length; i++) {
+            int bucket = partitions[i];
+            partitions[i] = bucketToPartition[bucket];
+        }
+    }
+
+    /// Whether each partition derives from a raw row hash, which `getPartitions` can return with it.
+    public boolean hasRawHashes()
+    {
+        return bucketFunction instanceof HashBucketFunction;
+    }
+
+    /// Computes the partitions, and leaves in `rawHashes` the raw hash of each position, so a caller that also tests the
+    /// hashes does not compute them again.
+    public void getPartitions(Page functionArguments, int positionOffset, int length, int[] partitions, long[] rawHashes)
+    {
+        if (!(bucketFunction instanceof HashBucketFunction hashBucketFunction)) {
+            throw new IllegalStateException("bucket function does not hash rows: " + bucketFunction);
+        }
+        checkArgument(positionOffset >= 0, "Invalid positionOffset: %s", positionOffset);
+        checkArgument(length >= 0, "Invalid length: %s", length);
+        checkArgument(positionOffset + length <= functionArguments.getPositionCount(), "End position exceeds page position count: %s > %s", positionOffset + length, functionArguments.getPositionCount());
+        checkArgument(length <= partitions.length, "Length exceeds partitions length: %s > %s", length, partitions.length);
+        checkArgument(length <= rawHashes.length, "Length exceeds raw hashes length: %s > %s", length, rawHashes.length);
+
+        hashBucketFunction.getBuckets(functionArguments, positionOffset, length, partitions, rawHashes);
         for (int i = 0; i < length; i++) {
             int bucket = partitions[i];
             partitions[i] = bucketToPartition[bucket];
