@@ -16,6 +16,7 @@ package io.trino.plugin.redshift;
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.operator.OperatorInfo;
+import io.trino.operator.OperatorStats;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
@@ -95,7 +96,7 @@ final class TestRedshiftUnload
                     List<String> unloadedPaths =
                             queryStats.getOperatorSummaries()
                                     .stream()
-                                    .filter(summary -> summary.getOperatorType().startsWith("TableScanOperator"))
+                                    .filter(TestRedshiftUnload::isTableScan)
                                     .map(operatorStat -> operatorStat.getConnectorMetrics().getMetrics())
                                     .flatMap(metrics -> metrics.keySet().stream())
                                     .filter(key -> key.startsWith("s3://"))
@@ -126,7 +127,7 @@ final class TestRedshiftUnload
                 queryStats -> {
                     OperatorInfo operatorInfo = queryStats.getOperatorSummaries()
                             .stream()
-                            .filter(summary -> summary.getOperatorType().startsWith("TableScanOperator"))
+                            .filter(TestRedshiftUnload::isTableScan)
                             .collect(onlyElement())
                             .getInfo();
                     assertThat(operatorInfo).isNull();
@@ -143,7 +144,7 @@ final class TestRedshiftUnload
                 queryStats -> {
                     OperatorInfo operatorInfo = queryStats.getOperatorSummaries()
                             .stream()
-                            .filter(summary -> summary.getOperatorType().startsWith("TableScanOperator"))
+                            .filter(TestRedshiftUnload::isTableScan)
                             .collect(onlyElement())
                             .getInfo();
                     assertThat(operatorInfo).isNull();
@@ -191,7 +192,7 @@ final class TestRedshiftUnload
                 queryStats -> {
                     OperatorInfo operatorInfo = queryStats.getOperatorSummaries()
                             .stream()
-                            .filter(summary -> summary.getOperatorType().startsWith("TableScanOperator"))
+                            .filter(TestRedshiftUnload::isTableScan)
                             .collect(onlyElement())
                             .getInfo();
                     assertThat(operatorInfo).isNull();
@@ -256,6 +257,12 @@ final class TestRedshiftUnload
     private static boolean requiresDelimiting(String identifierName)
     {
         return !identifierName.matches("[a-zA-Z][a-zA-Z0-9_]*");
+    }
+
+    private static boolean isTableScan(OperatorStats summary)
+    {
+        // with runtime constraint propagation, a table scan runs as a ScanFilterAndProjectOperator
+        return summary.getOperatorType().startsWith("TableScanOperator") || summary.getOperatorType().startsWith("ScanFilterAndProjectOperator");
     }
 
     private static SqlExecutor onRemoteDatabase()
