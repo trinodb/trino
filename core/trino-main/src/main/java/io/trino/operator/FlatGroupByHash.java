@@ -50,6 +50,7 @@ public class FlatGroupByHash
     private final InterpretedHashGenerator hashGenerator;
     private final int groupByChannelCount;
 
+    private final boolean borrowedInput;
     private final boolean processDictionary;
 
     private DictionaryLookBack dictionaryLookBack;
@@ -80,7 +81,8 @@ public class FlatGroupByHash
         this.currentBlocks = new Block[totalChannels];
         this.currentBlockBuilders = new BlockBuilder[totalChannels];
 
-        this.processDictionary = processDictionary && hashTypes.size() == 1;
+        this.borrowedInput = checkMemoryReservation.isInputBorrowed();
+        this.processDictionary = !borrowedInput && processDictionary && hashTypes.size() == 1;
     }
 
     public FlatGroupByHash(FlatGroupByHash other)
@@ -88,6 +90,7 @@ public class FlatGroupByHash
         this.flatHash = other.flatHash.copy();
         this.hashGenerator = other.hashGenerator;
         groupByChannelCount = other.groupByChannelCount;
+        borrowedInput = other.borrowedInput;
         processDictionary = other.processDictionary;
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
         currentPageSizeInBytes = other.currentPageSizeInBytes;
@@ -161,7 +164,7 @@ public class FlatGroupByHash
             return new CompletedWork<>(new int[0]);
         }
 
-        currentPageSizeInBytes = page.getRetainedSizeInBytes();
+        currentPageSizeInBytes = borrowedInput ? 0 : page.getRetainedSizeInBytes();
         Block[] blocks = getBlocksFromPage(page);
 
         if (isRunLengthEncoded(blocks)) {
@@ -184,8 +187,9 @@ public class FlatGroupByHash
             return new CompletedWork<>(new int[0]);
         }
 
-        // the page and the group ids it returns are reserved until the caller takes the group ids
-        currentPageSizeInBytes = page.getRetainedSizeInBytes() + sizeOfIntArray(page.getPositionCount());
+        // the page and the group ids it returns are reserved until the caller takes the group ids;
+        // the caller charges a borrowed page, but the work owns its group ids
+        currentPageSizeInBytes = (borrowedInput ? 0 : page.getRetainedSizeInBytes()) + sizeOfIntArray(page.getPositionCount());
         Block[] blocks = getBlocksFromPage(page);
 
         if (isRunLengthEncoded(blocks)) {
@@ -409,6 +413,10 @@ public class FlatGroupByHash
         {
             this.blocks = blocks;
             this.combinationIdToPosition = calculateCombinationIdToPositionMapping(blocks);
+            if (borrowedInput) {
+                // The caller owns the dictionaries. The work owns its map until it completes.
+                currentPageSizeInBytes += sizeOf(combinationIdToPosition);
+            }
         }
 
         @Override
@@ -553,6 +561,10 @@ public class FlatGroupByHash
             int maxCardinality = calculatePositionToCombinationIdMapping(blocks, positionToCombinationId);
 
             combinationIdToGroupId = new int[maxCardinality];
+            if (borrowedInput) {
+                // The caller owns the dictionaries. The work owns the maps, as well as the group ids, until handover.
+                currentPageSizeInBytes += sizeOf(positionToCombinationId) + sizeOf(combinationIdToGroupId);
+            }
             Arrays.fill(combinationIdToGroupId, -1);
             groupIds = new int[positionCount];
         }
