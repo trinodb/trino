@@ -38,6 +38,8 @@ import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static java.lang.Math.addExact;
+import static java.lang.Math.ceilDiv;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.checkFromIndexSize;
@@ -139,6 +141,36 @@ public class LongGroupByHash
                 getDictionaryLookBackSizeInBytes() +
                 preallocatedMemoryInBytes +
                 borrowedWorkSizeInBytes;
+    }
+
+    @Override
+    public long getMaxGrowthSizeInBytes(int newGroups)
+    {
+        return switch (table) {
+            case HashKeyTable hashTable -> hashTable.getMaxGrowthSizeInBytes(newGroups);
+            case DenseKeyTable denseTable -> getMaxReplacementSizeInBytes(denseTable, newGroups);
+        };
+    }
+
+    /**
+     * The memory for the hash table that replaces the dense table when a key does not fit in a small range. That is more than the
+     * dense table takes for the keys of as many groups.
+     */
+    private long getMaxReplacementSizeInBytes(DenseKeyTable denseTable, int newGroups)
+    {
+        int groupCount = denseTable.getGroupCount();
+        int size = max(expectedSize, addExact(groupCount, newGroups));
+        long sizeInBytes = getHashTableSizeInBytes(size);
+        if (size > max(expectedSize, groupCount + BATCH_SIZE)) {
+            // the new table has room for one batch, so it grows for the next ones, and the last growth reads arrays of half the size
+            sizeInBytes += getHashTableSizeInBytes(ceilDiv(size, 2));
+        }
+        return sizeInBytes;
+    }
+
+    private long getHashTableSizeInBytes(int size)
+    {
+        return is64BitType(type) ? LongKeyTable.getInitialSizeInBytes(size) : IntKeyTable.getInitialSizeInBytes(size);
     }
 
     @Override

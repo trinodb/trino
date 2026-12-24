@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
+import io.trino.Session;
 import io.trino.array.IntBigArray;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.AggregationMetrics;
@@ -48,6 +49,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import it.unimi.dsi.fastutil.ints.AbstractIntIterator;
 import it.unimi.dsi.fastutil.ints.IntIterator;
+import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -55,10 +57,15 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.function.LongToIntFunction;
 import java.util.stream.IntStream;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkElementIndex;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterators.limit;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.SystemSessionProperties.isFlatAggregationStateEnabled;
 import static io.trino.SystemSessionProperties.isFusedAggregationUpdateEnabled;
 import static io.trino.operator.GroupByHash.createGroupByHash;
@@ -98,6 +105,7 @@ public class InMemoryHashAggregationBuilder
     private final boolean partial;
     private final OptionalLong maxPartialMemory;
     private final UpdateMemory updateMemory;
+    @Nullable
     private final LocalMemoryContext compactionMemory;
     private final AggregationMetrics aggregationMetrics;
 
@@ -148,11 +156,81 @@ public class InMemoryHashAggregationBuilder
             UpdateMemory updateMemory,
             AggregationMetrics aggregationMetrics)
     {
+        this(aggregatorFactories,
+                step,
+                expectedGroups,
+                groupByTypes,
+                groupByChannels,
+                spillable,
+                operatorContext.getSession(),
+                maxPartialMemory,
+                unspillIntermediateChannelOffset,
+                hashStrategyCompiler,
+                fusedAggregationCompiler,
+                updateMemory,
+                aggregationMetrics,
+                isFlatAggregationStateEnabled(operatorContext.getSession()),
+                operatorContext.newLocalUserMemoryContext(InMemoryHashAggregationBuilder.class.getSimpleName()));
+    }
+
+    /**
+     * A builder without an operator context does not compact its aggregation states between pages.
+     * TODO Let the caller supply the memory for compaction, so a state that keeps a view of one value does not hold its whole page
+     */
+    public InMemoryHashAggregationBuilder(
+            List<AggregatorFactory> aggregatorFactories,
+            Step step,
+            int expectedGroups,
+            List<Type> groupByTypes,
+            List<Integer> groupByChannels,
+            boolean spillable,
+            Session session,
+            Optional<DataSize> maxPartialMemory,
+            Optional<Integer> unspillIntermediateChannelOffset,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            UpdateMemory updateMemory,
+            AggregationMetrics aggregationMetrics)
+    {
+        this(aggregatorFactories,
+                step,
+                expectedGroups,
+                groupByTypes,
+                groupByChannels,
+                spillable,
+                session,
+                maxPartialMemory,
+                unspillIntermediateChannelOffset,
+                hashStrategyCompiler,
+                null,
+                updateMemory,
+                aggregationMetrics,
+                // TODO(#33039): V2 does not use flat aggregation state yet; its memory accounting tests assume per-aggregation state
+                false,
+                null);
+    }
+
+    private InMemoryHashAggregationBuilder(
+            List<AggregatorFactory> aggregatorFactories,
+            Step step,
+            int expectedGroups,
+            List<Type> groupByTypes,
+            List<Integer> groupByChannels,
+            boolean spillable,
+            Session session,
+            Optional<DataSize> maxPartialMemory,
+            Optional<Integer> unspillIntermediateChannelOffset,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            @Nullable FusedAggregationCompiler fusedAggregationCompiler,
+            UpdateMemory updateMemory,
+            AggregationMetrics aggregationMetrics,
+            boolean flatAggregationStateEnabled,
+            @Nullable LocalMemoryContext compactionMemory)
+    {
         this.groupByOutputTypes = ImmutableList.copyOf(groupByTypes);
         this.groupByChannels = Ints.toArray(groupByChannels);
 
         this.groupByHash = createGroupByHash(
-                operatorContext.getSession(),
+                session,
                 groupByTypes,
                 spillable,
                 expectedGroups,
@@ -165,8 +243,8 @@ public class InMemoryHashAggregationBuilder
         // wrapper each function with an aggregator
         requireNonNull(aggregatorFactories, "aggregatorFactories is null");
         // raw input only: unspilled and intermediate input is combined, which the update does not fuse
-        boolean fuseUpdates = step.isInputRaw() && unspillIntermediateChannelOffset.isEmpty() && isFusedAggregationUpdateEnabled(operatorContext.getSession());
-        FlatStates flatStates = createFlatStates(aggregatorFactories, isFlatAggregationStateEnabled(operatorContext.getSession()), fuseUpdates);
+        boolean fuseUpdates = flatAggregationStateEnabled && step.isInputRaw() && unspillIntermediateChannelOffset.isEmpty() && isFusedAggregationUpdateEnabled(session);
+        FlatStates flatStates = createFlatStates(aggregatorFactories, flatAggregationStateEnabled, fuseUpdates);
         this.stateRows = flatStates.rows();
         ImmutableList.Builder<GroupedAggregator> builder = ImmutableList.builderWithExpectedSize(aggregatorFactories.size());
         ImmutableList.Builder<GroupedAggregator> flatStateAggregators = ImmutableList.builder();
@@ -203,7 +281,7 @@ public class InMemoryHashAggregationBuilder
             this.fusedUpdate = Optional.empty();
         }
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
-        compactionMemory = operatorContext.newLocalUserMemoryContext(InMemoryHashAggregationBuilder.class.getSimpleName());
+        this.compactionMemory = compactionMemory;
     }
 
     /**
@@ -341,7 +419,9 @@ public class InMemoryHashAggregationBuilder
     @Override
     public void close()
     {
-        compactionMemory.close();
+        if (compactionMemory != null) {
+            compactionMemory.close();
+        }
     }
 
     @Override
@@ -351,9 +431,11 @@ public class InMemoryHashAggregationBuilder
             return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByChannels)), aggregationMetrics);
         }
 
-        // The previous page's state is still charged while each aggregation reserves its temporary space.
-        for (GroupedAggregator aggregator : groupedAggregators) {
-            aggregator.compactIfNecessary(compactionMemory);
+        if (compactionMemory != null) {
+            // The previous page's state is still charged while each aggregation reserves its temporary space.
+            for (GroupedAggregator aggregator : groupedAggregators) {
+                aggregator.compactIfNecessary(compactionMemory);
+            }
         }
 
         return new TransformWork<>(
@@ -473,6 +555,16 @@ public class InMemoryHashAggregationBuilder
         return getGroupCount() * Integer.BYTES;
     }
 
+    /**
+     * Bucketed spill orders group IDs into buckets in two O(N) counting-sort
+     * passes using a byte bucket tag and int group-ID array (~5 B/group).
+     */
+    public long getGroupIdsBucketingSize()
+    {
+        int groupCount = groupByHash.getGroupCount();
+        return sizeOfByteArray(groupCount) + sizeOfIntArray(groupCount);
+    }
+
     public void setSpillOutput()
     {
         for (GroupedAggregator groupedAggregator : groupedAggregators) {
@@ -493,6 +585,16 @@ public class InMemoryHashAggregationBuilder
     @Override
     public WorkProcessor<Page> buildResult()
     {
+        return buildResult(false);
+    }
+
+    public WorkProcessor<Page> buildResultWithSizedBigintTail()
+    {
+        return buildResult(true);
+    }
+
+    private WorkProcessor<Page> buildResult(boolean sizeBigintTail)
+    {
         groupByHash.startReleasingOutput();
         for (GroupedAggregator groupedAggregator : groupedAggregators) {
             groupedAggregator.prepareFinal(updateMemory);
@@ -504,12 +606,131 @@ public class InMemoryHashAggregationBuilder
         // Only incrementally release memory while producing output for final aggregations, since partial aggregations
         // have a fixed memory limit and can be expected to fully flush and release their output quickly
         boolean releaseMemoryOnOutput = !partial;
-        return WorkProcessor.create(new ConsecutiveGroupsResult(new PageBuilder(buildTypes()), releaseMemoryOnOutput));
+        return WorkProcessor.create(new ConsecutiveGroupsResult(new PageBuilder(buildTypes()), releaseMemoryOnOutput, sizeBigintTail));
     }
 
     public WorkProcessor<Page> buildSpillResult()
     {
-        return buildHashSortedResult(hashSortedGroupIds(), new PageBuilder(buildSpillTypes()));
+        return buildOrderedResult(hashSortedGroupIds(), new PageBuilder(buildSpillTypes()), true);
+    }
+
+    /**
+     * Partition group IDs into {@code bucketCount} buckets in two O(N) counting-sort
+     * passes using {@code bucketSelector} over each group's raw hash, so callers can
+     * emit each bucket's pages contiguously into one run.
+     */
+    public BucketedSpillResult buildBucketedSpillResult(int bucketCount, LongToIntFunction bucketSelector)
+    {
+        checkArgument(bucketCount > 0 && bucketCount <= Byte.MAX_VALUE, "bucketCount out of range: %s", bucketCount);
+        requireNonNull(bucketSelector, "bucketSelector is null");
+
+        int groupCount = groupByHash.getGroupCount();
+        byte[] buckets = new byte[groupCount];
+        int[] offsets = new int[bucketCount + 1];
+        boolean[] bucketAllSameHash = new boolean[bucketCount];
+        long[] bucketSingleHash = new long[bucketCount];
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            long rawHash = groupByHash.getRawHash(groupId);
+            int bucket = bucketSelector.applyAsInt(rawHash);
+            checkElementIndex(bucket, bucketCount, "bucket");
+            buckets[groupId] = (byte) bucket;
+            int count = offsets[bucket + 1]++;
+            if (count == 0) {
+                bucketAllSameHash[bucket] = true;
+                bucketSingleHash[bucket] = rawHash;
+            }
+            else if (bucketAllSameHash[bucket] && bucketSingleHash[bucket] != rawHash) {
+                bucketAllSameHash[bucket] = false;
+            }
+        }
+        for (int bucket = 1; bucket < offsets.length; bucket++) {
+            offsets[bucket] += offsets[bucket - 1];
+        }
+        int[] bucketStarts = offsets.clone();
+        int[] order = new int[groupCount];
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            order[offsets[buckets[groupId]]++] = groupId;
+        }
+        return new BucketedSpillResult(bucketCount, bucketStarts, order, bucketAllSameHash, bucketSingleHash);
+    }
+
+    public final class BucketedSpillResult
+    {
+        private final int bucketCount;
+        private final int[] bucketStarts;
+        private final int[] order;
+        private final boolean[] bucketAllSameHash;
+        private final long[] bucketSingleHash;
+        private final PageBuilder pageBuilder;
+
+        private BucketedSpillResult(
+                int bucketCount,
+                int[] bucketStarts,
+                int[] order,
+                boolean[] bucketAllSameHash,
+                long[] bucketSingleHash)
+        {
+            this.bucketCount = bucketCount;
+            this.bucketStarts = bucketStarts;
+            this.order = order;
+            this.bucketAllSameHash = bucketAllSameHash;
+            this.bucketSingleHash = bucketSingleHash;
+            this.pageBuilder = new PageBuilder(spillTypes());
+        }
+
+        /**
+         * The grouping keys and states. Unlike {@link #buildSpillTypes()} there is no raw hash,
+         * because the pages are already grouped by bucket.
+         */
+        public List<Type> spillTypes()
+        {
+            return ImmutableList.<Type>builder()
+                    .addAll(groupByOutputTypes)
+                    .addAll(groupedAggregators.stream().map(GroupedAggregator::getSpillType).iterator())
+                    .build();
+        }
+
+        public int bucketRowCount(int bucket)
+        {
+            checkElementIndex(bucket, bucketCount, "bucket");
+            return bucketStarts[bucket + 1] - bucketStarts[bucket];
+        }
+
+        public boolean isBucketAllSameHash(int bucket)
+        {
+            checkElementIndex(bucket, bucketCount, "bucket");
+            return bucketAllSameHash[bucket];
+        }
+
+        public long bucketSingleHash(int bucket)
+        {
+            checkElementIndex(bucket, bucketCount, "bucket");
+            return bucketSingleHash[bucket];
+        }
+
+        public WorkProcessor<Page> bucketPages(int bucket)
+        {
+            checkElementIndex(bucket, bucketCount, "bucket");
+            int start = bucketStarts[bucket];
+            int end = bucketStarts[bucket + 1];
+            IntIterator groupIds = new AbstractIntIterator()
+            {
+                private int index = start;
+
+                @Override
+                public boolean hasNext()
+                {
+                    return index < end;
+                }
+
+                @Override
+                public int nextInt()
+                {
+                    return order[index++];
+                }
+            };
+            return buildOrderedResult(groupIds, pageBuilder, false);
+        }
     }
 
     public List<Type> buildSpillTypes()
@@ -558,10 +779,17 @@ public class InMemoryHashAggregationBuilder
         return groupedAggregators;
     }
 
-    @VisibleForTesting
     public int getCapacity()
     {
         return groupByHash.getCapacity();
+    }
+
+    /**
+     * See {@link GroupByHash#getMaxGrowthSizeInBytes}. The states of the aggregations are not included.
+     */
+    public long getMaxHashGrowthSizeInBytes(int newGroups)
+    {
+        return groupByHash.getMaxGrowthSizeInBytes(newGroups);
     }
 
     /**
@@ -573,20 +801,23 @@ public class InMemoryHashAggregationBuilder
     private class ConsecutiveGroupsResult
             implements WorkProcessor.Process<Page>
     {
-        private final PageBuilder pageBuilder;
         private final boolean releaseMemoryOnOutput;
+        // whether to size the builder of the last page for the groups left, when every column is a bigint
+        private final boolean sizeTail;
         private final int groupCount = groupByHash.getGroupCount();
         private final int[] variableWidthAggregatorIndexes;
         private final int[] fixedWidthAggregatorIndexes;
         // if both the keys and any results vary in size, each key is written with the results of its group
         private final boolean writeKeysWithResults;
 
+        private PageBuilder pageBuilder;
         private int nextGroupId;
 
-        public ConsecutiveGroupsResult(PageBuilder pageBuilder, boolean releaseMemoryOnOutput)
+        public ConsecutiveGroupsResult(PageBuilder pageBuilder, boolean releaseMemoryOnOutput, boolean sizeBigintTail)
         {
             this.pageBuilder = requireNonNull(pageBuilder, "pageBuilder is null");
             this.releaseMemoryOnOutput = releaseMemoryOnOutput;
+            this.sizeTail = sizeBigintTail && buildTypes().stream().allMatch(BIGINT::equals);
             this.variableWidthAggregatorIndexes = IntStream.range(0, groupedAggregators.size())
                     .filter(i -> groupedAggregators.get(i).getType().isFlatVariableWidth())
                     .toArray();
@@ -603,6 +834,11 @@ public class InMemoryHashAggregationBuilder
                 return ProcessState.finished();
             }
 
+            // BIGINT charges the same number of bytes even for nulls. A shorter
+            // remainder therefore fits on the last page without changing any split.
+            if (sizeTail && groupCount - nextGroupId < pageBuilder.getPositionCount()) {
+                pageBuilder = new PageBuilder(groupCount - nextGroupId, buildTypes());
+            }
             pageBuilder.reset();
 
             while (!pageBuilder.isFull() && nextGroupId < groupCount) {
@@ -664,7 +900,7 @@ public class InMemoryHashAggregationBuilder
         return clamp((DEFAULT_MAX_PAGE_SIZE_IN_BYTES - sizeInBytes) / 2 / averageGroupBytes, 1, MAX_OUTPUT_RANGE_GROUPS);
     }
 
-    private WorkProcessor<Page> buildHashSortedResult(IntIterator groupIds, PageBuilder pageBuilder)
+    private WorkProcessor<Page> buildOrderedResult(IntIterator groupIds, PageBuilder pageBuilder, boolean appendRawHash)
     {
         BlockBuilder[] aggregationOutputs = new BlockBuilder[groupedAggregators.size()];
         int rawHashIndex = groupByChannels.length + groupedAggregators.size();
@@ -677,7 +913,7 @@ public class InMemoryHashAggregationBuilder
             for (int i = 0; i < aggregationOutputs.length; i++) {
                 aggregationOutputs[i] = pageBuilder.getBlockBuilder(groupByChannels.length + i);
             }
-            BlockBuilder rawHashOutput = pageBuilder.getBlockBuilder(rawHashIndex);
+            BlockBuilder rawHashOutput = appendRawHash ? pageBuilder.getBlockBuilder(rawHashIndex) : null;
 
             while (!pageBuilder.isFull() && groupIds.hasNext()) {
                 int groupId = groupIds.nextInt();
@@ -689,7 +925,9 @@ public class InMemoryHashAggregationBuilder
                     groupedAggregators.get(i).evaluate(groupId, aggregationOutputs[i]);
                 }
 
-                BIGINT.writeLong(rawHashOutput, groupByHash.getRawHash(groupId));
+                if (appendRawHash) {
+                    BIGINT.writeLong(rawHashOutput, groupByHash.getRawHash(groupId));
+                }
             }
 
             return ProcessState.ofResult(pageBuilder.build());

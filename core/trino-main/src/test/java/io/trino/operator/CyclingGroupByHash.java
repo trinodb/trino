@@ -97,6 +97,12 @@ public class CyclingGroupByHash
     }
 
     @Override
+    public long getMaxGrowthSizeInBytes(int newGroups)
+    {
+        return 0;
+    }
+
+    @Override
     public int getCapacity()
     {
         return totalGroupCount;

@@ -140,6 +140,12 @@ public class FlatGroupByHash
     }
 
     @Override
+    public long getMaxGrowthSizeInBytes(int newGroups)
+    {
+        return flatHash.getMaxGrowthSizeInBytes(newGroups);
+    }
+
+    @Override
     public long getDictionaryLookBackSizeInBytes()
     {
         if (dictionaryLookBack != null) {
