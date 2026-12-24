@@ -14,9 +14,12 @@
 package io.trino.operator.window;
 
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.WindowAccumulator;
-import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
+import io.trino.spi.type.FixedWidthType;
+import io.trino.spi.type.Type;
+import jakarta.annotation.Nullable;
 
 import java.util.function.Supplier;
 
@@ -25,11 +28,12 @@ import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 public class AggregateWindowFunction
-        implements WindowFunction
+        implements SharedFrameWindowFunction
 {
     private final Supplier<WindowAccumulator> accumulatorFactory;
     private final boolean hasRemoveInput;
     private final WindowSegmentTree segmentTree;
+    private final Type outputType;
 
     private WindowIndex windowIndex;
     private WindowAccumulator accumulator;
@@ -56,10 +60,20 @@ public class AggregateWindowFunction
     // the number of rows of the partition that were processed
     private int processedRows;
 
-    public AggregateWindowFunction(Supplier<WindowAccumulator> accumulatorFactory, boolean hasRemoveInput)
+    // Set after the first row of a partition. Before that, the accumulator already holds an empty frame, but no row has used it.
+    private boolean hasPreviousRow;
+
+    // The result of the current accumulator, if more than one row has used it. It is backed by the result builder.
+    @Nullable
+    private ValueBlock result;
+    @Nullable
+    private BlockBuilder resultBuilder;
+
+    public AggregateWindowFunction(Supplier<WindowAccumulator> accumulatorFactory, boolean hasRemoveInput, Type outputType)
     {
         this.accumulatorFactory = requireNonNull(accumulatorFactory, "accumulatorFactory is null");
         this.hasRemoveInput = hasRemoveInput;
+        this.outputType = requireNonNull(outputType, "outputType is null");
         segmentTree = new WindowSegmentTree(accumulatorFactory);
     }
 
@@ -70,20 +84,66 @@ public class AggregateWindowFunction
         segmentTree.reset(windowIndex);
         hasBuiltFrame = false;
         processedRows = 0;
+        hasPreviousRow = false;
+        result = null;
+        if (!(outputType instanceof FixedWidthType)) {
+            // do not keep the memory of a large result
+            resultBuilder = null;
+        }
         resetAccumulator();
     }
 
     @Override
     public void processRow(BlockBuilder output, int peerGroupStart, int peerGroupEnd, int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
     {
-        updateAccumulator(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
-        accumulator.output(output);
+        processRows(output, 1, peerGroupStart, peerGroupEnd, frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+    }
 
-        processedRows++;
+    @Override
+    public void processRows(BlockBuilder output, int rowCount, int peerGroupStart, int peerGroupEnd, int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
+    {
+        boolean hasSameFrame = hasPreviousRow && excludedStart > excludedEnd && accumulatorHasFrame(frameStart, frameEnd);
+        if (!hasSameFrame) {
+            result = null;
+            updateAccumulator(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+        }
+        hasPreviousRow = true;
+
+        if (rowCount == 1 && !hasSameFrame) {
+            // the next row can have a different frame, so do not keep the result
+            accumulator.output(output);
+        }
+        else if (rowCount == 1) {
+            output.append(getResult(), 0);
+        }
+        else {
+            output.appendRepeated(getResult(), 0, rowCount);
+        }
+
+        processedRows += rowCount;
         if (processedRows == windowIndex.size()) {
             // this was the last row, so do not keep the memory of this partition while the next one is loaded
             segmentTree.clear();
         }
+    }
+
+    // Returns true if the accumulator holds all rows of the frame. An empty frame has a start and end of -1.
+    private boolean accumulatorHasFrame(int frameStart, int frameEnd)
+    {
+        return frameStart == currentStart && frameEnd == currentEnd && holeStart > holeEnd && !accumulatorHasExcludedFrame;
+    }
+
+    private ValueBlock getResult()
+    {
+        if (result == null) {
+            if (resultBuilder == null) {
+                resultBuilder = outputType.createBlockBuilder(null, 1);
+            }
+            resultBuilder.resetTo(0);
+            accumulator.output(resultBuilder);
+            result = resultBuilder.buildValueBlock();
+        }
+        return result;
     }
 
     private void updateAccumulator(int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)

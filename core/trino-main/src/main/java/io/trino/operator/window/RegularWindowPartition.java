@@ -173,12 +173,27 @@ public final class RegularWindowPartition
     {
         WindowFunction windowFunction = windowFunctions.get(functionIndex);
         Framing framing = framings.get(functionIndex);
-        FrameExclusion frameExclusion = frames.get(functionIndex).getExclusion();
+        FrameInfo frame = frames.get(functionIndex);
+        if (frame.isSharedByPeerGroup() && windowFunction instanceof SharedFrameWindowFunction sharedFrameFunction) {
+            Framing.Range range = framing.getRange(startPosition, currentGroupIndex, peerGroupStart, peerGroupEnd);
+            sharedFrameFunction.processRows(
+                    output,
+                    endPosition - startPosition,
+                    peerGroupStart - partitionStart,
+                    peerGroupEnd - partitionStart - 1,
+                    range.getStart(),
+                    range.getEnd(),
+                    NO_EXCLUSION.start(),
+                    NO_EXCLUSION.end(),
+                    NO_EXCLUSION.keptRow());
+            return;
+        }
+
         for (int position = startPosition; position < endPosition; position++) {
             Framing.Range range = framing.getRange(position, currentGroupIndex, peerGroupStart, peerGroupEnd);
             int frameStart = range.getStart();
             int frameEnd = range.getEnd();
-            Exclusion exclusion = exclusion(frameExclusion, position - partitionStart, frameStart, frameEnd);
+            Exclusion exclusion = exclusion(frame.getExclusion(), position - partitionStart, frameStart, frameEnd);
             windowFunction.processRow(
                     output,
                     peerGroupStart - partitionStart,
