@@ -80,7 +80,7 @@ public final class MapTransformValuesFunction
         extends SqlScalarFunction
 {
     public static final MapTransformValuesFunction MAP_TRANSFORM_VALUES_FUNCTION = new MapTransformValuesFunction();
-    private static final MethodHandle STATE_FACTORY = methodHandle(MapTransformKeysFunction.class, "createState", MapType.class);
+    private static final MethodHandle STATE_FACTORY = methodHandle(MapTransformValuesFunction.class, "createState", MapType.class);
 
     private MapTransformValuesFunction()
     {
