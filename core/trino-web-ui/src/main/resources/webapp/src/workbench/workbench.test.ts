@@ -292,6 +292,34 @@ describe('statement client', () => {
         expect(requests[0].headers).toMatchObject({ 'X-Trino-Workbench': 'true', 'X-Trino-Schema': 'tiny' })
     })
 
+    test('repeats a result request that got no response, but not the submission', async () => {
+        let failures = 2
+        const requests: string[] = []
+        const fetchFn = (async (url: string, init: { method?: string }) => {
+            requests.push(`${init.method} ${url}`)
+            if (init.method === 'POST') return json({ id: 'q1', nextUri: 'http://h/v1/statement/executing/q1/s/1' })
+            if (failures-- > 0) throw new TypeError('connection reset')
+            return json({ id: 'q1', data: [[1]] })
+        }) as unknown as typeof fetch
+        const rows: unknown[][] = []
+        for await (const page of runStatement('SELECT 1', {}, { fetchFn, retryDelayMillis: 0 })) {
+            rows.push(...(page.data ?? []))
+        }
+        expect(rows).toEqual([[1]])
+        expect(requests).toHaveLength(4)
+
+        const refused = (async () => {
+            throw new TypeError('connection refused')
+        }) as unknown as typeof fetch
+        let attempts = 0
+        const counting = ((...args: Parameters<typeof fetch>) => (attempts++, refused(...args))) as typeof fetch
+        const run = async () => {
+            for await (const page of runStatement('SELECT 1', {}, { fetchFn: counting, retryDelayMillis: 0 })) void page
+        }
+        expect(run()).rejects.toThrow('connection refused')
+        expect(attempts).toBe(1)
+    })
+
     test('cancels the query when iteration stops early', async () => {
         const requests: string[] = []
         const fetchFn = (async (url: string, init: { method?: string; headers?: unknown }) => {
