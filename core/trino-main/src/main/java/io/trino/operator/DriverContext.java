@@ -469,6 +469,11 @@ public class DriverContext
         accumulator.writerInputDataSize += writerInputDataSize;
         accumulator.physicalWrittenDataSize += physicalWrittenDataSize;
 
+        if (v2Accounting != null) {
+            // a V2 driver records its operator stats in its V2 accounting rather than in operator contexts
+            accumulateV2SummarizedStats(accumulator, inputPipeline, outputPipeline, unfinished);
+        }
+
         if (firstOperator != null) {
             long inputBlockedWallNanos = 0;
             if (inputPipeline) {
@@ -500,6 +505,37 @@ public class DriverContext
             return fullyBlocked ? SummarizedDriverState.BLOCKED : SummarizedDriverState.RUNNING;
         }
         return fullyBlocked ? SummarizedDriverState.FINISHED_BLOCKED : SummarizedDriverState.FINISHED_RUNNING;
+    }
+
+    // TODO: add the V2OperatorStats counters to the accumulator directly, instead of building a DriverStats
+    private void accumulateV2SummarizedStats(TaskStatsAccumulator accumulator, boolean inputPipeline, boolean outputPipeline, boolean unfinished)
+    {
+        DriverStats driverStats = getDriverStats();
+        accumulator.spilledDataSize += driverStats.getSpilledDataSize().toBytes();
+        accumulator.writerInputDataSize += getWriterInputDataSize();
+        accumulator.physicalWrittenDataSize += driverStats.getPhysicalWrittenDataSize().toBytes();
+        if (unfinished) {
+            accumulator.addBlockedReasons(driverStats.getBlockedReasons());
+        }
+
+        if (inputPipeline) {
+            accumulator.physicalInputDataSize += driverStats.getPhysicalInputDataSize().toBytes();
+            accumulator.physicalInputPositions += driverStats.getPhysicalInputPositions();
+            accumulator.physicalInputReadTime += driverStats.getPhysicalInputReadTime().roundTo(NANOSECONDS);
+
+            accumulator.internalNetworkInputDataSize += driverStats.getInternalNetworkInputDataSize().toBytes();
+            accumulator.internalNetworkInputPositions += driverStats.getInternalNetworkInputPositions();
+
+            accumulator.processedInputDataSize += driverStats.getProcessedInputDataSize().toBytes();
+            accumulator.processedInputPositions += driverStats.getProcessedInputPositions();
+            accumulator.inputBlockedTime += driverStats.getInputBlockedTime().roundTo(NANOSECONDS);
+        }
+
+        if (outputPipeline) {
+            accumulator.outputDataSize += driverStats.getOutputDataSize().toBytes();
+            accumulator.outputPositions += driverStats.getOutputPositions();
+            accumulator.outputBlockedTime += driverStats.getOutputBlockedTime().roundTo(NANOSECONDS);
+        }
     }
 
     public DriverStats getDriverStats()
