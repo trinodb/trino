@@ -1192,7 +1192,7 @@ public final class SystemSessionProperties
                         true),
                 booleanProperty(
                         ALLOW_UNSAFE_PUSHDOWN,
-                        "Allow pushing down expressions that may fail for some inputs",
+                        "Allow pushing down expressions that may fail for some inputs below joins, and pruning through CAST(varchar AS date)",
                         optimizerConfig.isUnsafePushdownAllowed(),
                         true),
                 booleanProperty(

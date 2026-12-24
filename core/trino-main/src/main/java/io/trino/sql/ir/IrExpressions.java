@@ -37,6 +37,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.type.CoercionFailures;
 import io.trino.type.TypeCoercion;
 import jakarta.annotation.Nullable;
 
@@ -533,9 +534,10 @@ public final class IrExpressions
             return false;
         }
 
+        // An implicit coercion widens its input, but some cannot represent every input value
         TypeCoercion coercions = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
         if (coercions.canCoerce(cast.expression().type(), cast.type())) {
-            return false;
+            return CoercionFailures.mayFail(cast.expression().type(), cast.type());
         }
 
         return !cast.type().equals(VARCHAR);
@@ -548,7 +550,7 @@ public final class IrExpressions
             return false;
         }
         List<Expression> arguments = call.arguments();
-        if (isModulsOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor)) {
+        if (isModulsOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor) && !canOverflowDivision(function, divisor)) {
             return false;
         }
         return true;
@@ -557,6 +559,18 @@ public final class IrExpressions
     private static boolean isModulsOrDivide(ResolvedFunction function)
     {
         return (function.name().equals(builtinFunctionName(MODULO)) || function.name().equals(builtinFunctionName(DIVIDE))) && function.signature().getArity() == 2;
+    }
+
+    /// Dividing the minimum value of an integral type by -1 overflows that type
+    private static boolean canOverflowDivision(ResolvedFunction function, Constant divisor)
+    {
+        if (!function.name().equals(builtinFunctionName(DIVIDE)) || divisor.value() == null) {
+            return false;
+        }
+        return switch (divisor.type()) {
+            case TinyintType _, SmallintType _, IntegerType _, BigintType _ -> (long) divisor.value() == -1;
+            default -> false;
+        };
     }
 
     private static boolean canCauseDivisionByZeroError(Constant divisor)

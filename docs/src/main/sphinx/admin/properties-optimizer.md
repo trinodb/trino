@@ -7,8 +7,10 @@
 - **Session property:** `function_preimages_enabled`
 
 Use function preimages to translate predicates and dynamic filters on functions and casts of a column,
-such as `year(date_column) = 2025`, into ranges on the column itself. Set to `false` to use the previous
-implementation.
+such as `year(date_column) = 2025`, into ranges on the column itself. A function or cast that can fail
+on some values, such as `date_trunc` or a cast from `DATE` to `TIMESTAMP`, is kept in the predicate,
+which still prunes with a range that includes the values on which it fails. Set to `false` to use the
+previous implementation, which follows the same rule.
 
 ## `optimizer.dictionary-aggregation`
 

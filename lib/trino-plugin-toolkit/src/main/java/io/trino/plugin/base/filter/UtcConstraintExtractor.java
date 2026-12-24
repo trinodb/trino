@@ -35,6 +35,7 @@ import io.trino.spi.type.Type;
 
 import java.time.Instant;
 import java.time.LocalTime;
+import java.time.Year;
 import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.Map;
@@ -64,7 +65,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.MAX_SHORT_PRECISION;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
-import static java.lang.Math.toIntExact;
+import static java.lang.Math.multiplyExact;
 import static java.math.RoundingMode.UNNECESSARY;
 import static java.time.DayOfWeek.MONDAY;
 import static java.time.ZoneOffset.UTC;
@@ -80,6 +81,8 @@ import static java.util.Objects.requireNonNull;
  */
 public final class UtcConstraintExtractor
 {
+    private static final FunctionName DATE_TRUNC_FUNCTION_NAME = new FunctionName("date_trunc");
+
     private UtcConstraintExtractor() {}
 
     public static ExtractionResult extractTupleDomain(Constraint constraint)
@@ -96,9 +99,22 @@ public final class UtcConstraintExtractor
                 if (result.isNone()) {
                     return new ExtractionResult(TupleDomain.none(), Constant.TRUE);
                 }
+                // The domain of a comparison through date_trunc keeps the values on which truncation fails, so it
+                // only prunes, and the comparison must remain to raise the failure
+                if (containsDateTrunc(conjunct)) {
+                    remainingExpressions.add(conjunct);
+                }
             }
         }
         return new ExtractionResult(result, and(remainingExpressions.build()));
+    }
+
+    private static boolean containsDateTrunc(ConnectorExpression expression)
+    {
+        if (expression instanceof Call call && call.getFunctionName().equals(DATE_TRUNC_FUNCTION_NAME)) {
+            return true;
+        }
+        return expression.getChildren().stream().anyMatch(UtcConstraintExtractor::containsDateTrunc);
     }
 
     private static Optional<TupleDomain<ColumnHandle>> toTupleDomain(ConnectorExpression expression, Map<String, ColumnHandle> assignments)
@@ -188,7 +204,7 @@ public final class UtcConstraintExtractor
             }
 
             if (firstArgument instanceof Call firstAsCall &&
-                    firstAsCall.getFunctionName().equals(new FunctionName("date_trunc")) && firstAsCall.getArguments().size() == 2 &&
+                    firstAsCall.getFunctionName().equals(DATE_TRUNC_FUNCTION_NAME) && firstAsCall.getArguments().size() == 2 &&
                     firstAsCall.getArguments().get(0) instanceof Constant unit &&
                     secondArgument instanceof Constant constant &&
                     // if type do no match, this cannot be a comparison function
@@ -273,42 +289,44 @@ public final class UtcConstraintExtractor
         // Verify no overflow. Date values must be in integer range.
         verify(date <= Integer.MAX_VALUE, "Date value out of range: %s", date);
 
-        Object startOfDate;
-        Object startOfNextDate;
-        int precision = ((TimestampWithTimeZoneType) columnType).getPrecision();
-        if (precision <= MAX_SHORT_PRECISION) {
-            startOfDate = packDateTimeWithZone(date * MILLISECONDS_PER_DAY, UTC_KEY);
-            startOfNextDate = packDateTimeWithZone((date + 1) * MILLISECONDS_PER_DAY, UTC_KEY);
-        }
-        else {
-            startOfDate = LongTimestampWithTimeZone.fromEpochMillisAndFraction(date * MILLISECONDS_PER_DAY, 0, UTC_KEY);
-            startOfNextDate = LongTimestampWithTimeZone.fromEpochMillisAndFraction((date + 1) * MILLISECONDS_PER_DAY, 0, UTC_KEY);
-        }
-
-        return createDomain(functionName, columnType, startOfDate, startOfNextDate);
+        // A date beyond the instants the type can represent is left to the comparison, which matches no value
+        long secondsPerDay = MILLISECONDS_PER_DAY / MILLISECONDS_PER_SECOND;
+        return representableBounds(columnType, date * secondsPerDay, (date + 1) * secondsPerDay)
+                .flatMap(bounds -> createDomain(functionName, columnType, bounds.get(0), bounds.get(1)));
     }
 
     private static Optional<Domain> unwrapYearInTimestampTzComparison(FunctionName functionName, Type type, Constant constant)
     {
         checkArgument(constant.getValue() != null, "Unexpected constant: %s", constant);
 
-        int year = toIntExact((Long) constant.getValue());
-        ZonedDateTime periodStart = ZonedDateTime.of(year, 1, 1, 0, 0, 0, 0, UTC);
+        // A year whose bounds the type cannot represent is left to the comparison, which year() evaluates
+        long value = (Long) constant.getValue();
+        if (value < Year.MIN_VALUE || value >= Year.MAX_VALUE) {
+            return Optional.empty();
+        }
+        ZonedDateTime periodStart = ZonedDateTime.of((int) value, 1, 1, 0, 0, 0, 0, UTC);
         ZonedDateTime periodEnd = periodStart.plusYears(1);
+        return representableBounds(type, periodStart.toEpochSecond(), periodEnd.toEpochSecond())
+                .flatMap(bounds -> createDomain(functionName, type, bounds.get(0), bounds.get(1)));
+    }
 
-        Object start;
-        Object end;
-        int precision = ((TimestampWithTimeZoneType) type).getPrecision();
-        if (precision <= MAX_SHORT_PRECISION) {
-            start = packDateTimeWithZone(periodStart.toEpochSecond() * MILLISECONDS_PER_SECOND, UTC_KEY);
-            end = packDateTimeWithZone(periodEnd.toEpochSecond() * MILLISECONDS_PER_SECOND, UTC_KEY);
+    /// The start and end instants, in seconds, as values of the type, or empty if the type cannot represent them
+    private static Optional<List<Object>> representableBounds(Type type, long startEpochSecond, long endEpochSecond)
+    {
+        try {
+            int precision = ((TimestampWithTimeZoneType) type).getPrecision();
+            if (precision <= MAX_SHORT_PRECISION) {
+                return Optional.of(ImmutableList.of(
+                        packDateTimeWithZone(multiplyExact(startEpochSecond, MILLISECONDS_PER_SECOND), UTC_KEY),
+                        packDateTimeWithZone(multiplyExact(endEpochSecond, MILLISECONDS_PER_SECOND), UTC_KEY)));
+            }
+            return Optional.of(ImmutableList.of(
+                    LongTimestampWithTimeZone.fromEpochSecondsAndFraction(startEpochSecond, 0, UTC_KEY),
+                    LongTimestampWithTimeZone.fromEpochSecondsAndFraction(endEpochSecond, 0, UTC_KEY)));
         }
-        else {
-            start = LongTimestampWithTimeZone.fromEpochSecondsAndFraction(periodStart.toEpochSecond(), 0, UTC_KEY);
-            end = LongTimestampWithTimeZone.fromEpochSecondsAndFraction(periodEnd.toEpochSecond(), 0, UTC_KEY);
+        catch (ArithmeticException | IllegalArgumentException _) {
+            return Optional.empty();
         }
-
-        return createDomain(functionName, type, start, end);
     }
 
     private static Optional<Domain> createDomain(FunctionName functionName, Type type, Object startOfDate, Object startOfNextDate)
@@ -366,11 +384,27 @@ public final class UtcConstraintExtractor
         if (sourceVariable.getType() instanceof TimestampWithTimeZoneType type) {
             verify(constant.getType().equals(type), "This method should not be invoked when type mismatch (i.e. surely not a comparison)");
 
+            // Truncation fails when the start of the unit falls below the minimum of the type. A domain on the column
+            // could prune such a value before the failure, so values that close to the minimum must stay in the domain.
             return unwrapDateTruncInComparison(((Slice) unit.getValue()).toStringUtf8(), functionName, constant)
+                    .map(domain -> domain.union(Domain.create(ValueSet.ofRanges(Range.lessThan(type, truncationSafeMinimum(type))), false)))
                     .map(domain -> TupleDomain.withColumnDomains(ImmutableMap.of(column, domain)));
         }
 
         return Optional.empty();
+    }
+
+    /// The smallest value whose truncation to any supported unit succeeds: the start of the second year of the type,
+    /// since the start of every unit containing a later value is in range
+    private static Object truncationSafeMinimum(TimestampWithTimeZoneType type)
+    {
+        // The packed representation keeps 52 bits of milliseconds, as does the long one, which shares its range
+        ZonedDateTime minimum = Instant.ofEpochMilli(Long.MIN_VALUE >> 12).atZone(UTC);
+        long epochMillis = ZonedDateTime.of(minimum.getYear() + 1, 1, 1, 0, 0, 0, 0, UTC).toEpochSecond() * MILLISECONDS_PER_SECOND;
+        if (type.getPrecision() <= MAX_SHORT_PRECISION) {
+            return packDateTimeWithZone(epochMillis, UTC_KEY);
+        }
+        return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 0, UTC_KEY);
     }
 
     private static Optional<Domain> unwrapDateTruncInComparison(String unit, FunctionName functionName, Constant constant)
