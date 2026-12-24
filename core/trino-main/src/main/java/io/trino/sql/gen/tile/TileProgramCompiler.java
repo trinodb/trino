@@ -279,6 +279,14 @@ public final class TileProgramCompiler
                 return Optional.of(new IntegerSubtractKernel());
             }
         }
+        if (left.equals(BIGINT) && right.equals(BIGINT) && result.equals(BIGINT)) {
+            if (name.equals(builtinFunctionName(ADD))) {
+                return Optional.of(new BigintAddKernel());
+            }
+            if (name.equals(builtinFunctionName(SUBTRACT))) {
+                return Optional.of(new BigintSubtractKernel());
+            }
+        }
         if (left instanceof DecimalType leftDecimal && leftDecimal.isShort() &&
                 right instanceof DecimalType rightDecimal && rightDecimal.isShort() &&
                 result instanceof DecimalType resultDecimal) {

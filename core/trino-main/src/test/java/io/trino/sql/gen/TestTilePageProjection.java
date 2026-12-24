@@ -77,6 +77,7 @@ final class TestTilePageProjection
     private static final Reference X = new Reference(INTEGER, "x");
     private static final Reference WIDE = new Reference(createDecimalType(12, 2), "wide");
     private static final Reference SMALL = new Reference(createDecimalType(7, 2), "small");
+    private static final Reference LEFT = new Reference(BIGINT, "left");
     private static final Reference RIGHT = new Reference(BIGINT, "right");
 
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
@@ -115,6 +116,26 @@ final class TestTilePageProjection
                 input(X, NO_NULLS, position -> 7L * position),
                 input(A, position -> position % 7 == 3, position -> position),
                 input(B, position -> position % 11 == 5, position -> -position));
+    }
+
+    @Test
+    void testBigintOperations()
+    {
+        Input boundaries = input(LEFT, position -> position % 7 == 3, position -> switch (position % 5) {
+            case 0 -> Long.MIN_VALUE;
+            case 1 -> Long.MAX_VALUE;
+            default -> position - 1000;
+        });
+        // -1 - MIN_VALUE is MAX_VALUE
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, bigint(-1), LEFT), boundaries);
+        TILES.assertEquivalent(TILES.operator(ADD, LEFT, bigint(0)), boundaries);
+
+        // The sum reaches MIN_VALUE, and the difference MAX_VALUE, and neither overflows for any pair of rows
+        long half = 1L << 62;
+        Input left = input(LEFT, position -> position % 7 == 3, position -> position % 3 == 1 ? -half : half - 1 - position);
+        Input right = input(RIGHT, position -> position % 11 == 5, position -> position % 2 == 0 ? -half : position);
+        TILES.assertEquivalent(TILES.operator(ADD, LEFT, RIGHT), left, right);
+        TILES.assertEquivalent(TILES.operator(SUBTRACT, LEFT, RIGHT), left, right);
     }
 
     @Test
@@ -330,6 +351,16 @@ final class TestTilePageProjection
         TILES.assertSameFailure(TILES.operator(SUBTRACT, A, integer(Integer.MIN_VALUE)), a);
         TILES.assertEquivalentForValidPositions(sum, overflows, NUMERIC_VALUE_OUT_OF_RANGE, a, b);
 
+        Input bigints = input(LEFT, NO_NULLS, position -> switch (position) {
+            case 1500 -> Long.MAX_VALUE;
+            case 2100 -> Long.MIN_VALUE;
+            default -> position;
+        });
+        TILES.assertSameFailure(TILES.operator(ADD, LEFT, bigint(1)), bigints);
+        TILES.assertSameFailure(TILES.operator(ADD, LEFT, bigint(-1)), bigints);
+        TILES.assertSameFailure(TILES.operator(SUBTRACT, LEFT, bigint(1)), bigints);
+        TILES.assertSameFailure(TILES.operator(SUBTRACT, LEFT, bigint(-1)), bigints);
+
         // The outer addition fails for an earlier row than the inner addition
         TILES.assertSameFailure(
                 TILES.operator(ADD, sum, X),
@@ -417,6 +448,12 @@ final class TestTilePageProjection
                 block(INTEGER, POSITIONS, isNull, position -> 3L * position),
                 block(INTEGER, POSITIONS, isNull, position -> position),
                 block(INTEGER, POSITIONS, NO_NULLS, position -> 2L * position));
+
+        // The results have the sign of the operands, or of only one of them
+        Block left = block(BIGINT, POSITIONS, NO_NULLS, position -> position - 1000);
+        Block right = block(BIGINT, POSITIONS, NO_NULLS, _ -> 500);
+        assertProjection(TILES.operator(ADD, LEFT, RIGHT), block(BIGINT, POSITIONS, NO_NULLS, position -> position - 500), left, right);
+        assertProjection(TILES.operator(SUBTRACT, LEFT, RIGHT), block(BIGINT, POSITIONS, NO_NULLS, position -> position - 1500), left, right);
     }
 
     /// An exchange leaves arbitrary values under nulls, and other rows do not need every operand. When only such rows fail, the
@@ -444,6 +481,13 @@ final class TestTilePageProjection
                 block(createDecimalType(4, 0), POSITIONS, isNull, position -> position),
                 exchanged,
                 block(INTEGER, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 1 : Integer.MAX_VALUE - position));
+
+        // The sum overflows only where the first argument is not null
+        assertProjection(
+                new Coalesce(LEFT, TILES.operator(ADD, RIGHT, bigint(1))),
+                block(BIGINT, POSITIONS, NO_NULLS, position -> isNull.test(position) ? position + 1L : -position),
+                block(BIGINT, POSITIONS, isNull, position -> -position),
+                block(BIGINT, POSITIONS, NO_NULLS, position -> isNull.test(position) ? position : Long.MAX_VALUE));
 
         // The results have no nulls, so their blocks have no bitmap
         Block zeroForNull = block(BIGINT, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 0 : Integer.MAX_VALUE);
@@ -488,8 +532,8 @@ final class TestTilePageProjection
         }
     }
 
-    /// Asserts the result for the columns `a`, `b` and `x`, or `wide` and `small`. The projection must load exactly the columns
-    /// that are not null, and must not replay the page.
+    /// Asserts the result for the columns `a`, `b` and `x`, or `left` and `right`, or `wide` and `small`. The projection must load
+    /// exactly the columns that are not null, and must not replay the page.
     private static void assertProjection(Expression expression, Block expected, Block... blocks)
     {
         PageProjection projection = tileProjection(expression, () -> {
@@ -510,6 +554,8 @@ final class TestTilePageProjection
                 Symbol.from(A), 0,
                 Symbol.from(B), 1,
                 Symbol.from(X), 2,
+                Symbol.from(LEFT), 0,
+                Symbol.from(RIGHT), 1,
                 Symbol.from(WIDE), 0,
                 Symbol.from(SMALL), 1);
         return new TilePageProjection(expression, compileTileProgram(expression, layout).orElseThrow(), new InputChannels(0, 1, 2), generatedProjection);
@@ -518,6 +564,11 @@ final class TestTilePageProjection
     private static Constant integer(int value)
     {
         return new Constant(INTEGER, (long) value);
+    }
+
+    private static Constant bigint(long value)
+    {
+        return new Constant(BIGINT, value);
     }
 
     private static Input input(Reference reference, IntPredicate isNull, IntToLongFunction value)
