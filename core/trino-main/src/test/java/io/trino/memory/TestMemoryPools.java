@@ -31,6 +31,7 @@ import io.trino.operator.TableScanOperator;
 import io.trino.operator.TaskContext;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
+import io.trino.spi.memory.MemoryAllocation;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.PageConsumerOperator.PageConsumerOutputFactory;
@@ -38,12 +39,16 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.lang.ref.Reference;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -371,6 +376,73 @@ class TestMemoryPools
         assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(0L);
         assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(0L);
         assertThat(testPool.getTaskRevocableMemoryReservation(q2task1)).isEqualTo(9L);
+    }
+
+    @Test
+    void testUntaggedReservationsAndPullTagProvider()
+    {
+        QueryId queryId = new QueryId("untagged_query");
+        TaskId taskId = new TaskId(new StageId(queryId, 0), 0, 0);
+        MemoryPool pool = new MemoryPool(DataSize.ofBytes(100));
+        AtomicLong listenerNotified = new AtomicLong();
+        pool.addListener(MemoryPoolListener.onMemoryReserved(p -> listenerNotified.set(p.getReservedBytes())));
+
+        assertThat(pool.tryReserve(taskId, 40)).isTrue();
+        assertThat(listenerNotified.get()).isEqualTo(40L);
+        assertThat(pool.getReservedBytes()).isEqualTo(40L);
+        assertThat(pool.getQueryMemoryReservation(queryId)).isEqualTo(40L);
+        assertThat(pool.getTaskMemoryReservation(taskId)).isEqualTo(40L);
+        // Untagged path must not populate internal tag maps.
+        assertThat(pool.getTaggedMemoryAllocations(queryId)).isEmpty();
+        assertThat(pool.getTaggedMemoryAllocations()).isEmpty();
+        assertThat(pool.getInfo().getQueryMemoryAllocations()).doesNotContainKey(queryId);
+
+        assertThat(pool.tryReserve(taskId, 61)).isFalse();
+        ListenableFuture<Void> blocked = pool.reserve(taskId, 60);
+        assertThat(blocked.isDone()).isFalse();
+        assertThat(pool.getReservedBytes()).isEqualTo(100L);
+
+        // Pull tag provider runs outside MemoryPool monitor and merges with stock tags.
+        AtomicBoolean lockHeldInProvider = new AtomicBoolean(true);
+        AtomicReference<Map<String, Long>> firstTags = new AtomicReference<>(ImmutableMap.of("HashJoin", 70L, "Shared", 30L));
+        AtomicReference<Map<String, Long>> secondTags = new AtomicReference<>(ImmutableMap.of("Shared", 10L));
+        Supplier<Map<String, Long>> firstProvider = () -> {
+            lockHeldInProvider.set(Thread.holdsLock(pool));
+            return firstTags.get();
+        };
+        Supplier<Map<String, Long>> secondProvider = secondTags::get;
+        pool.registerTagProvider(queryId, firstProvider);
+        pool.registerTagProvider(queryId, secondProvider);
+        assertThat(pool.getTaggedMemoryAllocations(queryId))
+                .isEqualTo(ImmutableMap.of("HashJoin", 70L, "Shared", 40L));
+        assertThat(lockHeldInProvider.get()).isFalse();
+        assertThat(pool.getTaggedMemoryAllocations())
+                .isEqualTo(ImmutableMap.of(queryId, ImmutableMap.of("HashJoin", 70L, "Shared", 40L)));
+        assertThat(pool.getInfo().getQueryMemoryAllocations().get(queryId))
+                .containsExactlyInAnyOrder(new MemoryAllocation("HashJoin", 70L), new MemoryAllocation("Shared", 40L));
+
+        // Mixed tagged + pull tags merge by sum.
+        pool.free(taskId, 10);
+        assertThat(blocked.isDone()).isTrue();
+        assertThat(pool.reserve(taskId, "Shared", 5).isDone()).isTrue();
+        assertThat(pool.getTaggedMemoryAllocations(queryId))
+                .isEqualTo(ImmutableMap.of("HashJoin", 70L, "Shared", 45L));
+        secondTags.set(ImmutableMap.of());
+        assertThat(pool.getTaggedMemoryAllocations(queryId))
+                .isEqualTo(ImmutableMap.of("HashJoin", 70L, "Shared", 35L));
+        pool.free(taskId, "Shared", 5);
+        firstTags.set(ImmutableMap.of());
+
+        assertThat(pool.getTaggedMemoryAllocations(queryId)).isEmpty();
+        assertThat(pool.getInfo().getQueryMemoryAllocations().getOrDefault(queryId, ImmutableList.of())).isEmpty();
+        pool.free(taskId, 90);
+        assertThat(pool.getInfo().getQueryMemoryAllocations()).doesNotContainKey(queryId);
+        assertThat(pool.getReservedBytes()).isZero();
+        assertThat(pool.getQueryMemoryReservation(queryId)).isZero();
+        assertThat(pool.getTaskMemoryReservation(taskId)).isZero();
+        // The pool holds providers weakly; keep them registered until the last assertion.
+        Reference.reachabilityFence(firstProvider);
+        Reference.reachabilityFence(secondProvider);
     }
 
     private static long runDriverUntilBlocked(Driver driver, Predicate<OperatorContext> reason)
