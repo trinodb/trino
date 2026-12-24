@@ -124,6 +124,9 @@ public class SqlTask
     private final AtomicReference<String> traceToken = new AtomicReference<>();
     private final AtomicReference<Set<CatalogHandle>> catalogs = new AtomicReference<>();
     private final AtomicBoolean catalogsLoaded = new AtomicBoolean(false);
+    private final Object outputBufferCleanupLock = new Object();
+    @GuardedBy("outputBufferCleanupLock")
+    private boolean outputBufferCleanedUp;
 
     public static SqlTask createSqlTask(
             TaskId taskId,
@@ -189,12 +192,13 @@ public class SqlTask
         requireNonNull(onDone, "onDone is null");
         requireNonNull(failedTasks, "failedTasks is null");
 
-        AtomicBoolean outputBufferCleanedUp = new AtomicBoolean();
         taskStateMachine.addStateChangeListener(newState -> {
             taskSpan.get().addEvent("task_state", Attributes.of(
                     TrinoAttributes.EVENT_STATE, newState.toString()));
 
             if (newState.isTerminatingOrDone()) {
+                // Runs buffer and exchange sink code inline, so it stays off taskHolderLock and ahead of the final task info, and ahead of termination when no execution exists
+                cleanupOutputBuffer(newState);
                 if (newState.isTerminating()) {
                     // This section must be synchronized to lock out any threads that might be attempting to create a SqlTaskExecution
                     synchronized (taskHolderLock) {
@@ -223,7 +227,7 @@ public class SqlTask
                             finished = true;
                         }
                     }
-                    // Successfully set the final task info, cleanup the output buffer and call the completion handler
+                    // Final task info is set; call the completion handler
                     if (finished) {
                         try {
                             onDone.accept(this);
@@ -231,16 +235,6 @@ public class SqlTask
                         catch (Exception e) {
                             log.warn(e, "Error running task cleanup callback %s", SqlTask.this.taskId);
                         }
-                    }
-                }
-                // make sure buffers are cleaned up
-                if (outputBufferCleanedUp.compareAndSet(false, true)) {
-                    switch (newState) {
-                        // don't close buffers for a failed query
-                        // closed buffers signal to upstream tasks that everything finished cleanly
-                        case FAILED, FAILING, ABORTED, ABORTING -> outputBuffer.abort();
-                        case FINISHED, CANCELED, CANCELING -> outputBuffer.destroy();
-                        default -> throw new IllegalStateException(format("Invalid state for output buffer destruction: %s", newState));
                     }
                 }
             }
@@ -254,6 +248,28 @@ public class SqlTask
                 taskSpan.get().end();
             }
         });
+    }
+
+    private void cleanupOutputBuffer(TaskState newState)
+    {
+        synchronized (outputBufferCleanupLock) {
+            if (outputBufferCleanedUp) {
+                return;
+            }
+            outputBufferCleanedUp = true;
+            try {
+                switch (newState) {
+                    // don't close buffers for a failed query
+                    // closed buffers signal to upstream tasks that everything finished cleanly
+                    case FAILED, FAILING, ABORTED, ABORTING -> outputBuffer.abort();
+                    case FINISHED, CANCELED, CANCELING -> outputBuffer.destroy();
+                    default -> throw new IllegalStateException(format("Invalid state for output buffer destruction: %s", newState));
+                }
+            }
+            catch (Throwable e) {
+                log.warn(e, "Error cleaning up output buffer for task %s", taskId);
+            }
+        }
     }
 
     public SqlTaskIoTotals getIoTotals()
