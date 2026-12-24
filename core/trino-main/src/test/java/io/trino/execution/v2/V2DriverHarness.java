@@ -30,6 +30,7 @@ import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.Split;
 import io.trino.operator.DriverContext;
 import io.trino.operator.DriverYieldScanner;
@@ -41,16 +42,21 @@ import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -60,6 +66,7 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.SplitRunner.BlockedReason.OUTPUT;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.SPILL_AT_BUDGET;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -299,6 +306,14 @@ public final class V2DriverHarness
         return new GatedSink(id);
     }
 
+    /// Streams of `streams` drivers that one consumer merges on the BIGINT
+    /// `keyChannel`. Each stream buffers up to `capacity` pages charged to its
+    /// driver's query, as an output buffer or local exchange does.
+    public static MergedStreams mergedStreams(int id, int streams, int capacity, int keyChannel)
+    {
+        return new MergedStreams(id, streams, capacity, keyChannel);
+    }
+
     public static OperatorFactory operator(int id, Function<ExecutionContext, Operator> factory)
     {
         return new OperatorFactory(id, new PlanNodeId("node_" + id), "test", factory);
@@ -375,6 +390,216 @@ public final class V2DriverHarness
         scheduler.close();
         executor.shutdownNow();
         assertReservation(0);
+    }
+
+    /// One consumer reads every stream at once, as a local merge does: it
+    /// takes the head with the smallest key only while every unfinished
+    /// stream has one, so a stream that produces nothing stalls the rest.
+    /// A driver waits while its buffer is full, and its pages stay charged
+    /// until the consumer takes them.
+    public static final class MergedStreams
+            implements AutoCloseable
+    {
+        private final int id;
+        private final int capacity;
+        private final int keyChannel;
+        private final List<Stream> streams;
+        private final AtomicInteger bound = new AtomicInteger();
+        private final Thread consumer;
+
+        private MergedStreams(int id, int streams, int capacity, int keyChannel)
+        {
+            this.id = id;
+            this.capacity = capacity;
+            this.keyChannel = keyChannel;
+            this.streams = IntStream.range(0, streams).mapToObj(_ -> new Stream()).collect(toImmutableList());
+            consumer = Thread.ofPlatform().daemon().name("test-merged-streams").start(this::consume);
+        }
+
+        public EndpointFactory<Sink> factory()
+        {
+            return new EndpointFactory<>(id, SINK_ID, "merged", context -> {
+                Stream stream = streams.get(bound.getAndIncrement());
+                LocalMemoryContext memory = context.newLocalMemoryContext("BufferedPages");
+                return new Sink()
+                {
+                    @Override
+                    public boolean emit(Batch batch)
+                    {
+                        Page stable = batch.stablePage();
+                        if (stable != null) {
+                            return offer(stable);
+                        }
+                        return context.emitCopy(this::offer, batch);
+                    }
+
+                    private boolean offer(Page page)
+                    {
+                        ListenableFuture<Void> space = stream.add(page);
+                        charge();
+                        while (!space.isDone()) {
+                            context.await(space, OUTPUT);
+                            charge();
+                            space = stream.space();
+                        }
+                        return true;
+                    }
+
+                    @Override
+                    public void finish()
+                    {
+                        while (true) {
+                            ListenableFuture<Void> drained = stream.drained();
+                            charge();
+                            if (drained.isDone()) {
+                                return;
+                            }
+                            context.await(drained, OUTPUT);
+                        }
+                    }
+
+                    private void charge()
+                    {
+                        memory.setBytes(stream.bytes());
+                        context.waitForMemory();
+                    }
+
+                    @Override
+                    public void close()
+                    {
+                        stream.finish();
+                        memory.close();
+                    }
+                };
+            });
+        }
+
+        /// The pages the consumer took from the stream of the `index`-th driver to bind.
+        public List<Page> taken(int index)
+        {
+            synchronized (this) {
+                return ImmutableList.copyOf(streams.get(index).taken);
+            }
+        }
+
+        private void consume()
+        {
+            while (true) {
+                List<SettableFuture<Void>> wake = new ArrayList<>();
+                synchronized (this) {
+                    Stream next = null;
+                    boolean waiting = false;
+                    for (Stream stream : streams) {
+                        if (stream.pages.isEmpty()) {
+                            waiting |= !stream.finished;
+                            continue;
+                        }
+                        if (next == null || key(stream.pages.peek()) < key(next.pages.peek())) {
+                            next = stream;
+                        }
+                    }
+                    if (waiting) {
+                        try {
+                            wait();
+                        }
+                        catch (InterruptedException _) {
+                            return;
+                        }
+                        continue;
+                    }
+                    if (next == null) {
+                        return;
+                    }
+                    next.take(wake);
+                }
+                wake.forEach(future -> future.set(null));
+            }
+        }
+
+        private long key(Page page)
+        {
+            return BIGINT.getLong(page.getBlock(keyChannel), 0);
+        }
+
+        @Override
+        public void close()
+                throws InterruptedException
+        {
+            consumer.interrupt();
+            consumer.join();
+        }
+
+        private final class Stream
+        {
+            private final ArrayDeque<Page> pages = new ArrayDeque<>();
+            private final List<Page> taken = new ArrayList<>();
+            private long bytes;
+            private boolean finished;
+            private SettableFuture<Void> space = SettableFuture.create();
+            private SettableFuture<Void> drained = SettableFuture.create();
+
+            private ListenableFuture<Void> add(Page page)
+            {
+                synchronized (MergedStreams.this) {
+                    pages.add(page);
+                    bytes += page.getRetainedSizeInBytes();
+                    MergedStreams.this.notifyAll();
+                    return space();
+                }
+            }
+
+            private ListenableFuture<Void> space()
+            {
+                synchronized (MergedStreams.this) {
+                    if (pages.size() < capacity) {
+                        return immediateVoidFuture();
+                    }
+                    if (space.isDone()) {
+                        space = SettableFuture.create();
+                    }
+                    return space;
+                }
+            }
+
+            private ListenableFuture<Void> drained()
+            {
+                synchronized (MergedStreams.this) {
+                    if (pages.isEmpty()) {
+                        return immediateVoidFuture();
+                    }
+                    if (drained.isDone()) {
+                        drained = SettableFuture.create();
+                    }
+                    return drained;
+                }
+            }
+
+            private long bytes()
+            {
+                synchronized (MergedStreams.this) {
+                    return bytes;
+                }
+            }
+
+            private void take(List<SettableFuture<Void>> wake)
+            {
+                Page page = pages.poll();
+                bytes -= page.getRetainedSizeInBytes();
+                taken.add(page);
+                wake.add(space);
+                if (pages.isEmpty()) {
+                    wake.add(drained);
+                }
+            }
+
+            private void finish()
+            {
+                synchronized (MergedStreams.this) {
+                    finished = true;
+                    MergedStreams.this.notifyAll();
+                }
+            }
+        }
     }
 
     public static final class GatedSink

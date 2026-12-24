@@ -18,6 +18,7 @@ import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import io.trino.array.LongBigArray;
 import io.trino.operator.RowReferencePageManager.LoadCursor;
+import io.trino.operator.RowReferencePageManager.PageDetacher;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
@@ -28,6 +29,7 @@ import java.util.Iterator;
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -86,13 +88,29 @@ public class GroupedTopNRowNumberBuilder
     @Override
     public Work<?> processPage(Page page)
     {
+        return processPage(page, null);
+    }
+
+    /**
+     * Process a page that the caller reuses once the work completes. Rows that remain in the heap are copied through
+     * the detacher before then, and a page without any is never copied.
+     */
+    public Work<?> processBorrowedPage(Page page, PageDetacher detacher)
+    {
+        // A group by hash can remember a dictionary across pages
+        checkState(groupByChannels.length == 0, "Grouped pages cannot be borrowed");
+        return processPage(page, requireNonNull(detacher, "detacher is null"));
+    }
+
+    private Work<?> processPage(Page page, @Nullable PageDetacher detacher)
+    {
         if (groupByHash == null) {
             throw new IllegalStateException("already producing output");
         }
         return new TransformWork<>(
                 groupByHash.getGroupIds(page.getColumns(groupByChannels)),
                 groupIds -> {
-                    processPage(page, groupByHash.getGroupCount(), groupIds);
+                    processPage(page, groupByHash.getGroupCount(), groupIds, detacher);
                     return null;
                 });
     }
@@ -119,7 +137,7 @@ public class GroupedTopNRowNumberBuilder
                 + groupedTopNRowNumberAccumulator.sizeOf();
     }
 
-    private void processPage(Page newPage, int groupCount, int[] groupIds)
+    private void processPage(Page newPage, int groupCount, int[] groupIds, @Nullable PageDetacher detacher)
     {
         long[] prefixes = prefixBuffer.fill(newPage, groupedTopNRowNumberAccumulator::disableSortKeyPrefixes);
 
@@ -128,7 +146,7 @@ public class GroupedTopNRowNumberBuilder
             return;
         }
 
-        try (LoadCursor loadCursor = pageManager.add(newPage, firstPositionToAdd)) {
+        try (LoadCursor loadCursor = detacher == null ? pageManager.add(newPage, firstPositionToAdd) : pageManager.addBorrowed(newPage, firstPositionToAdd, detacher)) {
             for (int position = firstPositionToAdd; position < newPage.getPositionCount(); position++) {
                 int groupId = groupIds[position];
                 loadCursor.advance();
