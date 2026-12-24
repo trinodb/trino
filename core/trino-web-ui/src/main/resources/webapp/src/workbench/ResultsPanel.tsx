@@ -38,6 +38,7 @@ import KeyboardArrowUpIcon from '@mui/icons-material/KeyboardArrowUp'
 import TableRowsOutlinedIcon from '@mui/icons-material/TableRowsOutlined'
 import { formatCount, formatDataSize, formatDuration } from '../utils/utils'
 import { PlanView } from './PlanView'
+import { ProfilePanel } from './ProfileView'
 import { rowsText } from './sql'
 import { StatementStats } from './statementClient'
 import { ResultGrid } from './ResultGrid'
@@ -50,7 +51,7 @@ const STATUS_COLOR: Record<RunStatus, 'info' | 'success' | 'error' | 'warning'> 
     canceled: 'warning',
 }
 
-export type ResultsTab = 'results' | 'statistics' | 'errors' | 'plan'
+export type ResultsTab = 'results' | 'statistics' | 'errors' | 'plan' | 'profile'
 
 interface ResultsPanelProps {
     run?: Run
@@ -408,6 +409,7 @@ export const ResultsPanel = ({
                         ['statistics', 'Statistics'],
                         ['errors', issues ? `Errors (${issues})` : 'Errors'],
                         ['plan', 'Execution plan'],
+                        ['profile', 'Profile'],
                     ].map(([value, label]) => (
                         <Tab
                             key={value}
@@ -480,13 +482,17 @@ export const ResultsPanel = ({
             )}
             {mode !== 'collapsed' && (
                 <Box sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-                    {tab === 'results'
-                        ? results()
-                        : tab === 'statistics'
-                          ? statistics()
-                          : tab === 'errors'
-                            ? errors()
-                            : planTab()}
+                    {tab === 'results' ? (
+                        results()
+                    ) : tab === 'statistics' ? (
+                        statistics()
+                    ) : tab === 'errors' ? (
+                        errors()
+                    ) : tab === 'profile' ? (
+                        <ProfilePanel run={run} />
+                    ) : (
+                        planTab()
+                    )}
                 </Box>
             )}
         </Box>
