@@ -480,14 +480,14 @@ class TestRuntimeConstraintPipelineInitialization
         TestingColumnHandle first = new TestingColumnHandle("first");
         TestingColumnHandle second = new TestingColumnHandle("second");
         OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(second, new TestingColumnHandle("ignored"), first));
-        // the projection outputs scan channels 2 and 0 unconverted
+        // the projection outputs scan channels 2 and 0 as plain references, which the planner gives their own type
         OperatorFactory projection = FilterAndProjectOperator.createOperatorFactory(
                 0,
                 new PlanNodeId("projection"),
                 () -> new PageProcessor(Optional.empty(), ImmutableList.of()),
                 ImmutableList.of(BIGINT, BIGINT),
                 ImmutableList.of(OptionalInt.of(2), OptionalInt.of(0)),
-                ImmutableList.of(Optional.empty(), Optional.empty()),
+                ImmutableList.of(Optional.of(BIGINT), Optional.of(BIGINT)),
                 ImmutableList.of(),
                 DataSize.ofBytes(0),
                 0);
@@ -511,14 +511,14 @@ class TestRuntimeConstraintPipelineInitialization
     void testTupleStopsWhereALaneIsConverted()
     {
         OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(new TestingColumnHandle("first"), new TestingColumnHandle("second")));
-        // the second lane is a cast of its scan column, which a tuple cannot carry
+        // the second lane is a cast of its INTEGER scan column, which a tuple cannot carry
         OperatorFactory projection = FilterAndProjectOperator.createOperatorFactory(
                 0,
                 new PlanNodeId("projection"),
                 () -> new PageProcessor(Optional.empty(), ImmutableList.of()),
                 ImmutableList.of(BIGINT, BIGINT),
                 ImmutableList.of(OptionalInt.of(0), OptionalInt.of(1)),
-                ImmutableList.of(Optional.empty(), Optional.of(BIGINT)),
+                ImmutableList.of(Optional.of(BIGINT), Optional.of(INTEGER)),
                 ImmutableList.of(),
                 DataSize.ofBytes(0),
                 0);
