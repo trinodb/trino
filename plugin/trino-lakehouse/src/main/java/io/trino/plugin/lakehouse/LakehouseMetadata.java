@@ -312,6 +312,12 @@ public class LakehouseMetadata
     }
 
     @Override
+    public boolean mayListUnresolvedRelation(ConnectorSession session, SchemaTableName name)
+    {
+        return hiveMetadata.mayListUnresolvedRelation(session, name);
+    }
+
+    @Override
     public Map<SchemaTableName, RelationType> getRelationTypes(ConnectorSession session, Optional<String> schemaName)
     {
         return hiveMetadata.getRelationTypes(session, schemaName);

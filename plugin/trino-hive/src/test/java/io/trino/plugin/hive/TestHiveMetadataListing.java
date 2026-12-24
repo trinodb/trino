@@ -263,6 +263,9 @@ public class TestHiveMetadataListing
             if (schemaTableName.equals(FAILING_GENERAL_VIEW.getSchemaTableName())) {
                 throw new RuntimeException("General error");
             }
+            if (schemaTableName.equals(CORRECT_TABLE.getSchemaTableName())) {
+                return Optional.of(CORRECT_TABLE);
+            }
             if (schemaTableName.equals(FAILING_SERDE_INFO_TABLE.getSchemaTableName())) {
                 throw new TrinoException(HIVE_UNSUPPORTED_FORMAT, "Table SerdeInfo is null for table failing_table");
             }
