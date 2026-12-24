@@ -15,6 +15,7 @@ package io.trino.tests;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.execution.QueryStats;
 import io.trino.operator.OperatorStats;
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
@@ -48,6 +50,8 @@ public class TestPackedExchangeQueries
     // NONE and LZ4 compress values inside the packed block encodings, LZ4 also compresses what they leave, and ZSTD
     // compresses the page
     private static final List<String> COMPRESSION_CODECS = ImmutableList.of("NONE", "LZ4", "ZSTD");
+    // The V2 sink reports its own name
+    private static final Set<String> TASK_OUTPUT_TYPES = ImmutableSet.of("TaskOutputOperator", "TaskOutputSink");
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -121,7 +125,7 @@ public class TestPackedExchangeQueries
                     packedExchangeSession(true, compressionCodec),
                     "SELECT orderkey, comment FROM orders",
                     stats -> assertThat(stats.getOperatorSummaries())
-                            .filteredOn(operator -> operator.getOperatorType().equals("TaskOutputOperator"))
+                            .filteredOn(operator -> TASK_OUTPUT_TYPES.contains(operator.getOperatorType()))
                             .map(OperatorStats::getMetrics)
                             .map(metrics -> metrics.getMetrics().get("exchangeSerializerPackedBlocks"))
                             .filteredOn(Objects::nonNull)
@@ -229,7 +233,7 @@ public class TestPackedExchangeQueries
     private static long serializerMetric(QueryStats stats, String metric)
     {
         return stats.getOperatorSummaries().stream()
-                .filter(operator -> operator.getOperatorType().equals("TaskOutputOperator"))
+                .filter(operator -> TASK_OUTPUT_TYPES.contains(operator.getOperatorType()))
                 .map(operator -> operator.getMetrics().getMetrics().get(metric))
                 .filter(Objects::nonNull)
                 .mapToLong(count -> ((Count<?>) count).getTotal())
