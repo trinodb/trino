@@ -405,6 +405,59 @@ public class TestRowReferencePageManager
         assertThat(extractString(pageManager, id1)).isEqualTo("y".repeat(100_000));
     }
 
+    @Test
+    public void testBorrowedPages()
+    {
+        RowReferencePageManager pageManager = new RowReferencePageManager();
+        Page borrowed = createBigIntSingleBlockPage(0, 100);
+        List<Integer> copies = new ArrayList<>();
+        RowReferencePageManager.PageDetacher detacher = positions -> {
+            copies.add(positions.length);
+            return borrowed.copyPositions(positions, 0, positions.length);
+        };
+
+        // A page whose rows were all evicted is dropped without a copy
+        try (RowReferencePageManager.LoadCursor cursor = pageManager.addBorrowed(borrowed, 0, detacher)) {
+            assertThat(cursor.advance()).isTrue();
+            pageManager.dereference(cursor.allocateRowId());
+        }
+        assertThat(copies).isEmpty();
+        assertThat(pageManager.getPageBytes()).isZero();
+
+        // Only the referenced rows are copied, and they are read from the copy
+        long id3;
+        long id50;
+        try (RowReferencePageManager.LoadCursor cursor = pageManager.addBorrowed(borrowed, 3, detacher)) {
+            assertThat(cursor.advance()).isTrue();
+            id3 = cursor.allocateRowId();
+            for (int position = 4; position <= 50; position++) {
+                assertThat(cursor.advance()).isTrue();
+            }
+            id50 = cursor.allocateRowId();
+            while (cursor.advance()) {
+                // Skip the remaining rows
+            }
+        }
+        assertThat(copies).containsExactly(2);
+        assertThat(pageManager.getPage(id3)).isNotSameAs(borrowed);
+        assertThat(extractValue(pageManager, id3)).isEqualTo(3L);
+        assertThat(extractValue(pageManager, id50)).isEqualTo(50L);
+
+        // A borrowed page is copied even when every row is referenced
+        long id0;
+        try (RowReferencePageManager.LoadCursor cursor = pageManager.addBorrowed(borrowed, 0, detacher)) {
+            assertThat(cursor.advance()).isTrue();
+            id0 = cursor.allocateRowId();
+            while (cursor.advance()) {
+                cursor.allocateRowId();
+            }
+        }
+        assertThat(copies).containsExactly(2, 100);
+        assertThat(pageManager.getPage(id0)).isNotSameAs(borrowed);
+        assertThat(extractValue(pageManager, id0)).isEqualTo(0L);
+        assertThat(pageManager.getCompactionCandidateCount()).isZero();
+    }
+
     private static String extractString(RowReferencePageManager pageManager, long rowId)
     {
         Page page = pageManager.getPage(rowId);
