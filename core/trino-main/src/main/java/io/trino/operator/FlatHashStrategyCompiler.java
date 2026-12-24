@@ -18,19 +18,16 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.operator.scalar.CombineHashFunction;
@@ -39,46 +36,27 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
-import io.trino.sql.gen.Binding;
-import io.trino.sql.gen.CallSiteBinder;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodHandles;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
+import java.util.function.BiFunction;
+import java.util.function.Predicate;
 
-import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.Iterables.getOnlyElement;
-import static com.google.common.collect.MoreCollectors.onlyElement;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantBoolean;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantLong;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantTrue;
-import static io.airlift.bytecode.expression.BytecodeExpressions.greaterThan;
-import static io.airlift.bytecode.expression.BytecodeExpressions.inlineIf;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
-import static io.airlift.bytecode.expression.BytecodeExpressions.not;
-import static io.airlift.bytecode.expression.BytecodeExpressions.notEqual;
-import static io.airlift.bytecode.expression.BytecodeExpressions.subtract;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.BytecodeExpressions.constantTrue;
+import static io.airlift.classfile.BytecodeExpressions.inlineIf;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.HashGenerator.INITIAL_HASH_VALUE;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
@@ -89,24 +67,22 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.TypeUtils.NULL_HASH_CODE;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.sql.gen.BytecodeUtils.loadConstant;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public final class FlatHashStrategyCompiler
 {
-    @VisibleForTesting
-    static final int COLUMNS_PER_CHUNK = 500;
-
     private final LoadingCache<List<Type>, FlatHashStrategy> flatHashStrategies;
     private final NullSafeHashCompiler nullSafeHashCompiler;
 
     @Inject
     public FlatHashStrategyCompiler(TypeOperators typeOperators, NullSafeHashCompiler nullSafeHashCompiler)
     {
+        requireNonNull(typeOperators, "typeOperators is null");
         this.nullSafeHashCompiler = requireNonNull(nullSafeHashCompiler, "nullSafeHashCompiler is null");
         this.flatHashStrategies = buildNonEvictableCache(
                 CacheBuilder.newBuilder()
@@ -140,6 +116,9 @@ public final class FlatHashStrategyCompiler
     @VisibleForTesting
     public static FlatHashStrategy compileFlatHashStrategy(List<Type> types, TypeOperators typeOperators)
     {
+        requireNonNull(types, "types is null");
+        requireNonNull(typeOperators, "typeOperators is null");
+
         List<KeyField> keyFields = new ArrayList<>();
         int fixedOffset = 0;
         for (int i = 0; i < types.size(); i++) {
@@ -156,67 +135,38 @@ public final class FlatHashStrategyCompiler
                     typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL))));
             fixedOffset += 1 + type.getFlatFixedSize();
         }
+        List<FieldRun> fieldRuns = partitionIntoRuns(keyFields);
 
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        List<ChunkClass> chunkClasses = new ArrayList<>();
-        int chunkNumber = 0;
-        // generate a separate class for each chunk of 500 types to avoid hitting the JVM method size and constant pool limits
-        boolean singleChunkClass = keyFields.size() <= COLUMNS_PER_CHUNK;
-        for (List<KeyField> chunk : Lists.partition(keyFields, COLUMNS_PER_CHUNK)) {
-            chunkClasses.add(compileFlatHashStrategyChunk(callSiteBinder, chunk, chunkNumber, singleChunkClass));
-            chunkNumber++;
-        }
-
-        // The chunk classes are hidden and cannot be referenced by name from the strategy
-        // class, so their entry points are invoked through bound method handles. The chunk
-        // classes only need the bindings created so far, so sharing the binder is safe.
-        List<ChunkBindings> chunkBindings = new ArrayList<>();
-        for (ChunkClass chunkClass : chunkClasses) {
-            Class<?> definedChunk = defineHiddenClass(chunkClass.definition(), Object.class, callSiteBinder.getClassData());
-            chunkBindings.add(new ChunkBindings(
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.getTotalVariableWidth()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.readFlatChunk()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.writeFlatChunk()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.identicalMethodChunk()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.hashBlockChunk()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.hashFlatChunk())));
-        }
-
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("FlatHashStrategy"),
-                type(Object.class),
-                type(FlatHashStrategy.class));
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("FlatHashStrategy"))
+                .access(PUBLIC, FINAL)
+                .addInterface(FlatHashStrategy.class);
 
         // the 'types' field is not used, but it makes debugging easier
         // this is an instance field because a static field doesn't seem to show up in the IntelliJ debugger
-        FieldDefinition typesField = definition.declareField(a(PRIVATE, FINAL), "types", type(List.class, Type.class));
-        MethodDefinition constructor = definition.declareConstructor(a(PUBLIC));
-        constructor
-                .getBody()
-                .append(constructor.getThis())
-                .invokeConstructor(Object.class)
-                .append(constructor.getThis().setField(typesField, loadConstant(callSiteBinder, ImmutableList.copyOf(types), List.class)))
+        FieldDefinition typesField = definition.field("types", List.class).access(PRIVATE, FINAL).build();
+        MethodDefinition constructor = definition.constructor().access(PUBLIC);
+        constructor.body()
+                .invokeSuperConstructor()
+                .append(constructor.thisVariable().setField(typesField, boundConstant(ImmutableList.copyOf(types), List.class)))
                 .ret();
 
         boolean anyVariableWidth = types.stream().anyMatch(Type::isFlatVariableWidth);
-        definition.declareMethod(a(PUBLIC), "isAnyVariableWidth", type(boolean.class)).getBody()
-                .append(constantBoolean(anyVariableWidth).ret());
+        definition.method("isAnyVariableWidth", boolean.class).access(PUBLIC).body()
+                .ret(constantBoolean(anyVariableWidth));
 
-        definition.declareMethod(a(PUBLIC), "getTotalFlatFixedLength", type(int.class)).getBody()
-                .append(constantInt(fixedOffset).ret());
+        definition.method("getTotalFlatFixedLength", int.class).access(PUBLIC).body()
+                .ret(constantInt(fixedOffset));
 
-        generateGetTotalVariableWidth(definition, chunkBindings);
-
-        generateReadFlat(definition, chunkBindings);
-        generateWriteFlat(definition, chunkBindings);
-        generateIdenticalMethod(definition, chunkBindings);
-        generateHashBlock(definition, chunkBindings);
-        generateHashFlat(definition, chunkBindings, singleChunkClass);
+        generateGetTotalVariableWidth(definition, fieldRuns, anyVariableWidth);
+        generateReadFlat(definition, fieldRuns);
+        generateWriteFlat(definition, fieldRuns);
+        generateIdenticalMethod(definition, fieldRuns);
+        generateHashBlock(definition, fieldRuns);
+        generateHashFlat(definition, fieldRuns);
 
         try {
-            return defineHiddenClass(definition, FlatHashStrategy.class, callSiteBinder.getClassData())
-                    .getConstructor()
+            return defineHiddenClass(definition.build(), FlatHashStrategy.class)
+                    .getDeclaredConstructor()
                     .newInstance();
         }
         catch (ReflectiveOperationException e) {
@@ -224,331 +174,139 @@ public final class FlatHashStrategyCompiler
         }
     }
 
-    private static ChunkClass compileFlatHashStrategyChunk(CallSiteBinder callSiteBinder, List<KeyField> keyFields, int chunkNumber, boolean singleChunkClass)
+    private static void generateGetTotalVariableWidth(ClassDefinition definition, List<FieldRun> fieldRuns, boolean anyVariableWidth)
     {
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("FlatHashStrategyChunk$" + chunkNumber),
-                type(Object.class),
-                type(FlatHashStrategy.class));
-
-        definition.declareDefaultConstructor(a(PRIVATE));
-
-        MethodDefinition getTotalVariableWidthChunk = generateGetTotalVariableWidthChunk(definition, keyFields, callSiteBinder);
-        MethodDefinition readFlatChunk = generateReadFlatChunk(definition, keyFields, callSiteBinder);
-        MethodDefinition writeFlatChunk = generateWriteFlatChunk(definition, keyFields, callSiteBinder);
-        MethodDefinition identicalChunkMethod = generateIdenticalChunkMethod(definition, keyFields, callSiteBinder);
-        MethodDefinition hashBlockChunk = generateHashBlockChunk(definition, keyFields, callSiteBinder);
-        MethodDefinition hashFlatChunk;
-        if (singleChunkClass) {
-            hashFlatChunk = generateHashFlatSingleChunk(definition, keyFields, callSiteBinder);
-        }
-        else {
-            hashFlatChunk = generateHashFlatMultiChunk(definition, keyFields, callSiteBinder);
+        Parameter blocks = arg("blocks", Block[].class);
+        Parameter position = arg("position", int.class);
+        MethodDefinition method = definition.method("getTotalVariableWidth", int.class, blocks, position)
+                .access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        if (!anyVariableWidth) {
+            body.ret(constantInt(0));
+            return;
         }
 
-        return new ChunkClass(
-                definition,
-                getTotalVariableWidthChunk,
-                readFlatChunk,
-                writeFlatChunk,
-                identicalChunkMethod,
-                hashBlockChunk,
-                hashFlatChunk);
+        Variable variableWidth = body.declare("variableWidth", constantLong(0));
+        emitChannelRuns(
+                body,
+                fieldRuns,
+                run -> run.first().type().isFlatVariableWidth(),
+                (keyField, channel) -> totalVariableWidthField(keyField.type(), blocks.getElement(channel), position, variableWidth));
+        body.ret(invokeStatic(Math.class, "toIntExact", int.class, variableWidth));
     }
 
-    private static void generateGetTotalVariableWidth(ClassDefinition definition, List<ChunkBindings> chunkBindings)
+    private static CodeBlock totalVariableWidthField(Type type, BytecodeExpression inputBlock, Parameter position, Variable variableWidth)
     {
-        Parameter blocks = arg("blocks", type(Block[].class));
-        Parameter position = arg("position", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC),
-                "getTotalVariableWidth",
-                type(int.class),
-                blocks,
-                position);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        Scope scope = methodDefinition.getScope();
-        Variable variableWidth = scope.declareVariable("variableWidth", body, constantLong(0));
-        for (ChunkBindings chunk : chunkBindings) {
-            body.append(variableWidth.set(add(variableWidth, invoke(chunk.getTotalVariableWidth(), "getTotalVariableWidth", blocks, position))));
-        }
-        body.append(invokeStatic(Math.class, "toIntExact", int.class, variableWidth).ret());
+        CodeBlock.Builder field = blockBuilder();
+        Variable block = field.declare("block", inputBlock);
+        field.append(IfStatement.builder()
+                .condition(block.invoke("isNull", boolean.class, position).not())
+                .then(block(variableWidth.set(variableWidth.add(
+                        boundConstant(type, Type.class).invoke("getFlatVariableWidthSize", int.class, block, position).cast(long.class)))))
+                .build());
+        return field.build();
     }
 
-    private static MethodDefinition generateGetTotalVariableWidthChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
+    private static void generateReadFlat(ClassDefinition definition, List<FieldRun> fieldRuns)
     {
-        Parameter blocks = arg("blocks", type(Block[].class));
-        Parameter position = arg("position", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "getTotalVariableWidth",
-                type(long.class),
-                blocks,
-                position);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        Scope scope = methodDefinition.getScope();
-        Variable variableWidth = scope.declareVariable("variableWidth", body, constantLong(0));
-
-        for (FieldRun run : partitionIntoRuns(keyFields)) {
-            Type type = run.first().type();
-            if (!type.isFlatVariableWidth()) {
-                continue;
-            }
-            if (run.size() < LOOP_THRESHOLD) {
-                for (KeyField keyField : run.fields()) {
-                    body.append(totalVariableWidthField(callSiteBinder, type, blocks.getElement(keyField.index()), position, variableWidth));
-                }
-            }
-            else {
-                Variable channel = scope.getOrCreateTempVariable(int.class);
-                body.append(new ForLoop()
-                        .initialize(channel.set(constantInt(run.first().index())))
-                        .condition(lessThan(channel, constantInt(run.first().index() + run.size())))
-                        .update(channel.increment())
-                        .body(totalVariableWidthField(callSiteBinder, type, blocks.getElement(channel), position, variableWidth)));
-                scope.releaseTempVariableForReuse(channel);
-            }
-        }
-        body.append(variableWidth.ret());
-        return methodDefinition;
-    }
-
-    private static BytecodeNode totalVariableWidthField(CallSiteBinder callSiteBinder, Type type, BytecodeExpression block, Parameter position, Variable variableWidth)
-    {
-        return new IfStatement()
-                .condition(not(block.invoke("isNull", boolean.class, position)))
-                .ifTrue(variableWidth.set(add(
-                        variableWidth,
-                        constantType(callSiteBinder, type).invoke("getFlatVariableWidthSize", int.class, block, position).cast(long.class))));
-    }
-
-    private static void generateReadFlat(ClassDefinition definition, List<ChunkBindings> chunkBindings)
-    {
-        Parameter fixedChunk = arg("fixedChunk", type(byte[].class));
-        Parameter fixedOffset = arg("fixedOffset", type(int.class));
-        Parameter variableChunk = arg("variableChunk", type(byte[].class));
-        Parameter variableOffset = arg("variableOffset", type(int.class));
-        Parameter blockBuilders = arg("blockBuilders", type(BlockBuilder[].class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC),
-                "readFlat",
-                type(void.class),
-                fixedChunk,
+        Parameter fixedChunk = arg("fixedChunk", byte[].class);
+        Parameter fixedOffset = arg("fixedOffset", int.class);
+        Parameter variableChunk = arg("variableChunk", byte[].class);
+        Parameter variableOffset = arg("variableOffset", int.class);
+        Parameter blockBuilders = arg("blockBuilders", BlockBuilder[].class);
+        MethodDefinition method = definition.method("readFlat", void.class, fixedChunk, fixedOffset, variableChunk, variableOffset, blockBuilders)
+                .access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable currentVariableOffset = body.declare("currentVariableOffset", variableOffset);
+        emitOffsetRuns(
+                body,
+                fieldRuns,
                 fixedOffset,
-                variableChunk,
-                variableOffset,
-                blockBuilders);
-        BytecodeBlock body = methodDefinition.getBody();
-        for (ChunkBindings chunk : chunkBindings) {
-            body.append(variableOffset.set(invoke(chunk.readFlatChunk(), "readFlat", fixedChunk, fixedOffset, variableChunk, variableOffset, blockBuilders)));
-        }
+                (keyField, channel, fieldFixedOffset, fieldIsNullOffset) -> readFlatField(
+                        keyField,
+                        fieldFixedOffset,
+                        fieldIsNullOffset,
+                        blockBuilders.getElement(channel),
+                        fixedChunk,
+                        variableChunk,
+                        currentVariableOffset));
         body.ret();
     }
 
-    private static MethodDefinition generateReadFlatChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
-    {
-        Parameter fixedChunk = arg("fixedChunk", type(byte[].class));
-        Parameter fixedOffset = arg("fixedOffset", type(int.class));
-        Parameter variableChunk = arg("variableChunk", type(byte[].class));
-        Parameter variableOffset = arg("variableOffset", type(int.class));
-        Parameter blockBuilders = arg("blockBuilders", type(BlockBuilder[].class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "readFlat",
-                type(int.class),
-                fixedChunk,
-                fixedOffset,
-                variableChunk,
-                variableOffset,
-                blockBuilders);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        Scope scope = methodDefinition.getScope();
-        for (FieldRun run : partitionIntoRuns(keyFields)) {
-            if (run.size() < LOOP_THRESHOLD) {
-                for (KeyField keyField : run.fields()) {
-                    body.append(readFlatField(
-                            callSiteBinder,
-                            keyField,
-                            add(fixedOffset, constantInt(keyField.fieldFixedOffset())),
-                            add(fixedOffset, constantInt(keyField.fieldIsNullOffset())),
-                            blockBuilders.getElement(keyField.index()),
-                            fixedChunk,
-                            variableChunk,
-                            variableOffset));
-                }
-            }
-            else {
-                Variable channel = scope.getOrCreateTempVariable(int.class);
-                Variable fieldOffset = scope.getOrCreateTempVariable(int.class);
-                body.append(new ForLoop()
-                        .initialize(new BytecodeBlock()
-                                .append(channel.set(constantInt(run.first().index())))
-                                .append(fieldOffset.set(add(fixedOffset, constantInt(run.first().fieldFixedOffset())))))
-                        .condition(lessThan(channel, constantInt(run.first().index() + run.size())))
-                        .update(new BytecodeBlock()
-                                .append(channel.increment())
-                                .append(fieldOffset.set(add(fieldOffset, constantInt(run.fixedOffsetStride())))))
-                        .body(readFlatField(
-                                callSiteBinder,
-                                run.first(),
-                                fieldOffset,
-                                add(fieldOffset, constantInt(run.isNullOffsetDelta())),
-                                blockBuilders.getElement(channel),
-                                fixedChunk,
-                                variableChunk,
-                                variableOffset)));
-                scope.releaseTempVariableForReuse(fieldOffset);
-                scope.releaseTempVariableForReuse(channel);
-            }
-        }
-        body.append(variableOffset.ret());
-        return methodDefinition;
-    }
-
-    private static BytecodeNode readFlatField(
-            CallSiteBinder callSiteBinder,
+    private static CodeBlock readFlatField(
             KeyField keyField,
             BytecodeExpression fieldFixedOffset,
             BytecodeExpression fieldIsNullOffset,
             BytecodeExpression blockBuilder,
             Parameter fixedChunk,
             Parameter variableChunk,
-            Parameter variableOffset)
+            Variable variableOffset)
     {
-        BytecodeBlock readNonNull = new BytecodeBlock()
-                .append(invoke(
-                        callSiteBinder.bind(keyField.readFlatMethod()),
-                        "readFlat",
+        CodeBlock.Builder readNonNull = blockBuilder()
+                .append(boundMethodHandle(keyField.readFlatMethod()).invoke(
                         fixedChunk,
                         fieldFixedOffset,
                         variableChunk,
                         variableOffset,
                         blockBuilder));
         if (keyField.type().isFlatVariableWidth()) {
-            // variableOffset += type.getFlatVariableWidthLength(fixedChunk, fieldFixedOffset);
-            readNonNull.append(variableOffset.set(add(
-                    variableOffset,
-                    constantType(callSiteBinder, keyField.type()).invoke(
+            readNonNull.append(variableOffset.set(variableOffset.add(
+                    boundConstant(keyField.type(), Type.class).invoke(
                             "getFlatVariableWidthLength",
                             int.class,
                             fixedChunk,
                             fieldFixedOffset))));
         }
-        return new IfStatement()
-                .condition(notEqual(fixedChunk.getElement(fieldIsNullOffset).cast(int.class), constantInt(0)))
-                .ifTrue(blockBuilder.invoke("appendNull", BlockBuilder.class).pop())
-                .ifFalse(readNonNull);
+        return block(IfStatement.builder()
+                .condition(fixedChunk.getElement(fieldIsNullOffset).cast(int.class).notEqual(constantInt(0)))
+                .then(block(blockBuilder.invoke("appendNull", BlockBuilder.class)))
+                .otherwise(readNonNull.build())
+                .build());
     }
 
-    private static void generateWriteFlat(ClassDefinition definition, List<ChunkBindings> chunkBindings)
+    private static void generateWriteFlat(ClassDefinition definition, List<FieldRun> fieldRuns)
     {
-        Parameter blocks = arg("blocks", type(Block[].class));
-        Parameter position = arg("position", type(int.class));
-        Parameter fixedChunk = arg("fixedChunk", type(byte[].class));
-        Parameter fixedOffset = arg("fixedOffset", type(int.class));
-        Parameter variableChunk = arg("variableChunk", type(byte[].class));
-        Parameter variableOffset = arg("variableOffset", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC),
-                "writeFlat",
-                type(void.class),
-                blocks,
-                position,
-                fixedChunk,
+        Parameter blocks = arg("blocks", Block[].class);
+        Parameter position = arg("position", int.class);
+        Parameter fixedChunk = arg("fixedChunk", byte[].class);
+        Parameter fixedOffset = arg("fixedOffset", int.class);
+        Parameter variableChunk = arg("variableChunk", byte[].class);
+        Parameter variableOffset = arg("variableOffset", int.class);
+        MethodDefinition method = definition.method("writeFlat", void.class, blocks, position, fixedChunk, fixedOffset, variableChunk, variableOffset)
+                .access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable currentVariableOffset = body.declare("currentVariableOffset", variableOffset);
+        emitOffsetRuns(
+                body,
+                fieldRuns,
                 fixedOffset,
-                variableChunk,
-                variableOffset);
-        BytecodeBlock body = methodDefinition.getBody();
-        for (ChunkBindings chunk : chunkBindings) {
-            body.append(variableOffset.set(invoke(chunk.writeFlatChunk(), "writeFlat", blocks, position, fixedChunk, fixedOffset, variableChunk, variableOffset)));
-        }
+                (keyField, channel, fieldFixedOffset, fieldIsNullOffset) -> writeFlatField(
+                        keyField,
+                        fieldFixedOffset,
+                        fieldIsNullOffset,
+                        blocks.getElement(channel),
+                        position,
+                        fixedChunk,
+                        variableChunk,
+                        currentVariableOffset));
         body.ret();
     }
 
-    private static MethodDefinition generateWriteFlatChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
-    {
-        Parameter blocks = arg("blocks", type(Block[].class));
-        Parameter position = arg("position", type(int.class));
-        Parameter fixedChunk = arg("fixedChunk", type(byte[].class));
-        Parameter fixedOffset = arg("fixedOffset", type(int.class));
-        Parameter variableChunk = arg("variableChunk", type(byte[].class));
-        Parameter variableOffset = arg("variableOffset", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "writeFlat",
-                type(int.class),
-                blocks,
-                position,
-                fixedChunk,
-                fixedOffset,
-                variableChunk,
-                variableOffset);
-        BytecodeBlock body = methodDefinition.getBody();
-        Scope scope = methodDefinition.getScope();
-        for (FieldRun run : partitionIntoRuns(keyFields)) {
-            if (run.size() < LOOP_THRESHOLD) {
-                for (KeyField keyField : run.fields()) {
-                    body.append(writeFlatField(
-                            callSiteBinder,
-                            keyField,
-                            add(fixedOffset, constantInt(keyField.fieldFixedOffset())),
-                            add(fixedOffset, constantInt(keyField.fieldIsNullOffset())),
-                            blocks.getElement(keyField.index()),
-                            position,
-                            fixedChunk,
-                            variableChunk,
-                            variableOffset));
-                }
-            }
-            else {
-                Variable channel = scope.getOrCreateTempVariable(int.class);
-                Variable fieldOffset = scope.getOrCreateTempVariable(int.class);
-                body.append(new ForLoop()
-                        .initialize(new BytecodeBlock()
-                                .append(channel.set(constantInt(run.first().index())))
-                                .append(fieldOffset.set(add(fixedOffset, constantInt(run.first().fieldFixedOffset())))))
-                        .condition(lessThan(channel, constantInt(run.first().index() + run.size())))
-                        .update(new BytecodeBlock()
-                                .append(channel.increment())
-                                .append(fieldOffset.set(add(fieldOffset, constantInt(run.fixedOffsetStride())))))
-                        .body(writeFlatField(
-                                callSiteBinder,
-                                run.first(),
-                                fieldOffset,
-                                add(fieldOffset, constantInt(run.isNullOffsetDelta())),
-                                blocks.getElement(channel),
-                                position,
-                                fixedChunk,
-                                variableChunk,
-                                variableOffset)));
-                scope.releaseTempVariableForReuse(fieldOffset);
-                scope.releaseTempVariableForReuse(channel);
-            }
-        }
-        body.append(variableOffset.ret());
-        return methodDefinition;
-    }
-
-    private static BytecodeNode writeFlatField(
-            CallSiteBinder callSiteBinder,
+    private static CodeBlock writeFlatField(
             KeyField keyField,
             BytecodeExpression fieldFixedOffset,
             BytecodeExpression fieldIsNullOffset,
-            BytecodeExpression block,
+            BytecodeExpression inputBlock,
             Parameter position,
             Parameter fixedChunk,
             Parameter variableChunk,
-            Parameter variableOffset)
+            Variable variableOffset)
     {
-        BytecodeBlock writeNonNullFlat = new BytecodeBlock()
+        CodeBlock.Builder field = blockBuilder();
+        Variable block = field.declare("block", inputBlock);
+        CodeBlock.Builder writeNonNullFlat = blockBuilder()
                 .append(fixedChunk.setElement(fieldIsNullOffset, constantInt(0).cast(byte.class)))
-                .append(invoke(
-                        callSiteBinder.bind(keyField.writeFlatMethod()),
-                        "writeFlat",
+                .append(boundMethodHandle(keyField.writeFlatMethod()).invoke(
                         block,
                         position,
                         fixedChunk,
@@ -556,618 +314,267 @@ public final class FlatHashStrategyCompiler
                         variableChunk,
                         variableOffset));
         if (keyField.type().isFlatVariableWidth()) {
-            // variableOffset += type.getFlatVariableWidthLength(fixedChunk, fieldFixedOffset);
-            writeNonNullFlat.append(variableOffset.set(add(variableOffset, constantType(callSiteBinder, keyField.type()).invoke(
+            writeNonNullFlat.append(variableOffset.set(variableOffset.add(boundConstant(keyField.type(), Type.class).invoke(
                     "getFlatVariableWidthLength",
                     int.class,
                     fixedChunk,
                     fieldFixedOffset))));
         }
-        return new IfStatement()
+        field.append(IfStatement.builder()
                 .condition(block.invoke("isNull", boolean.class, position))
-                .ifTrue(fixedChunk.setElement(fieldIsNullOffset, constantInt(1).cast(byte.class)))
-                .ifFalse(writeNonNullFlat);
+                .then(block(fixedChunk.setElement(fieldIsNullOffset, constantInt(1).cast(byte.class))))
+                .otherwise(writeNonNullFlat.build())
+                .build());
+        return field.build();
     }
 
-    private static void generateIdenticalMethod(ClassDefinition definition, List<ChunkBindings> chunkBindings)
+    private static void generateIdenticalMethod(ClassDefinition definition, List<FieldRun> fieldRuns)
     {
-        Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
-        Parameter leftFixedOffset = arg("leftFixedOffset", type(int.class));
-        Parameter leftVariableChunk = arg("leftVariableChunk", type(byte[].class));
-        Parameter leftVariableChunkOffset = arg("leftVariableChunkOffset", type(int.class));
-        Parameter rightBlocks = arg("rightBlocks", type(Block[].class));
-        Parameter rightPosition = arg("rightPosition", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC),
-                "valueIdentical",
-                type(boolean.class),
-                leftFixedChunk,
+        Parameter leftFixedChunk = arg("leftFixedChunk", byte[].class);
+        Parameter leftFixedOffset = arg("leftFixedOffset", int.class);
+        Parameter leftVariableChunk = arg("leftVariableChunk", byte[].class);
+        Parameter leftVariableChunkOffset = arg("leftVariableChunkOffset", int.class);
+        Parameter rightBlocks = arg("rightBlocks", Block[].class);
+        Parameter rightPosition = arg("rightPosition", int.class);
+        MethodDefinition method = definition.method("valueIdentical", boolean.class, leftFixedChunk, leftFixedOffset, leftVariableChunk, leftVariableChunkOffset, rightBlocks, rightPosition)
+                .access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable currentVariableChunkOffset = body.declare(
+                "currentVariableChunkOffset",
+                invokeStatic(FlatHashStrategyCompiler.class, "checkVariableWidthOffsetArgument", int.class, leftVariableChunkOffset));
+        emitOffsetRuns(
+                body,
+                fieldRuns,
                 leftFixedOffset,
-                leftVariableChunk,
-                leftVariableChunkOffset,
-                rightBlocks,
-                rightPosition);
-        BytecodeBlock body = methodDefinition.getBody();
-        // leftVariableChunkOffset = FlatHashStrategyCompiler.checkVariableWidthOffsetArgument(leftVariableChunkOffset)
-        body.append(leftVariableChunkOffset.set(invokeStatic(FlatHashStrategyCompiler.class, "checkVariableWidthOffsetArgument", int.class, leftVariableChunkOffset)));
-        for (ChunkBindings chunk : chunkBindings) {
-            // leftVariableChunkOffset = Chunk.valueIdentical(leftFixedChunk, leftFixedOffset, leftVariableChunk, leftVariableChunkOffset, rightBlocks, rightPosition);
-            body.append(leftVariableChunkOffset.set(invoke(chunk.identicalMethodChunk(), "valueIdentical", leftFixedChunk, leftFixedOffset, leftVariableChunk, leftVariableChunkOffset, rightBlocks, rightPosition)));
-            // if (leftVariableChunkOffset < 0) {
-            //    return false;
-            // }
-            body.append(new IfStatement()
-                    .condition(lessThan(leftVariableChunkOffset, constantInt(0)))
-                    .ifTrue(constantFalse().ret()));
-        }
-        body.append(constantTrue().ret());
+                (keyField, channel, fieldFixedOffset, fieldIsNullOffset) -> identicalField(
+                        keyField,
+                        fieldFixedOffset,
+                        fieldIsNullOffset,
+                        rightBlocks.getElement(channel),
+                        leftFixedChunk,
+                        leftVariableChunk,
+                        currentVariableChunkOffset,
+                        rightPosition));
+        body.ret(constantTrue());
     }
 
-    private static MethodDefinition generateIdenticalChunkMethod(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
-    {
-        Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
-        Parameter leftFixedOffset = arg("leftFixedOffset", type(int.class));
-        Parameter leftVariableChunk = arg("leftVariableChunk", type(byte[].class));
-        Parameter leftVariableChunkOffset = arg("leftVariableChunkOffset", type(int.class));
-        Parameter rightBlocks = arg("rightBlocks", type(Block[].class));
-        Parameter rightPosition = arg("rightPosition", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "valueIdentical",
-                type(int.class),
-                leftFixedChunk,
-                leftFixedOffset,
-                leftVariableChunk,
-                leftVariableChunkOffset,
-                rightBlocks,
-                rightPosition);
-        BytecodeBlock body = methodDefinition.getBody();
-        // leftVariableChunkOffset = FlatHashStrategyCompiler.checkVariableWidthOffsetArgument(leftVariableChunkOffset)
-        body.append(leftVariableChunkOffset.set(invokeStatic(FlatHashStrategyCompiler.class, "checkVariableWidthOffsetArgument", int.class, leftVariableChunkOffset)));
-
-        // identical methods are generated once per type and take the field offsets as
-        // arguments, so runs of same-typed fields share a single helper
-        Map<Type, MethodDefinition> identicalMethods = new HashMap<>();
-        Scope scope = methodDefinition.getScope();
-        for (FieldRun run : partitionIntoRuns(keyFields)) {
-            KeyField first = run.first();
-            MethodDefinition identicalMethod = identicalMethods.computeIfAbsent(first.type(), _ -> {
-                if (first.type().isFlatVariableWidth()) {
-                    return generateVariableWidthIdenticalMethod(definition, first, callSiteBinder, identicalMethods.size());
-                }
-                return generateFixedWidthIdenticalMethod(definition, first, callSiteBinder, identicalMethods.size());
-            });
-            if (run.size() < LOOP_THRESHOLD) {
-                for (KeyField keyField : run.fields()) {
-                    body.append(identicalField(
-                            keyField,
-                            identicalMethod,
-                            add(leftFixedOffset, constantInt(keyField.fieldFixedOffset())),
-                            add(leftFixedOffset, constantInt(keyField.fieldIsNullOffset())),
-                            rightBlocks.getElement(keyField.index()),
-                            leftFixedChunk,
-                            leftVariableChunk,
-                            leftVariableChunkOffset,
-                            rightPosition));
-                }
-            }
-            else {
-                Variable channel = scope.getOrCreateTempVariable(int.class);
-                Variable fieldOffset = scope.getOrCreateTempVariable(int.class);
-                body.append(new ForLoop()
-                        .initialize(new BytecodeBlock()
-                                .append(channel.set(constantInt(first.index())))
-                                .append(fieldOffset.set(add(leftFixedOffset, constantInt(first.fieldFixedOffset())))))
-                        .condition(lessThan(channel, constantInt(first.index() + run.size())))
-                        .update(new BytecodeBlock()
-                                .append(channel.increment())
-                                .append(fieldOffset.set(add(fieldOffset, constantInt(run.fixedOffsetStride())))))
-                        .body(identicalField(
-                                first,
-                                identicalMethod,
-                                fieldOffset,
-                                add(fieldOffset, constantInt(run.isNullOffsetDelta())),
-                                rightBlocks.getElement(channel),
-                                leftFixedChunk,
-                                leftVariableChunk,
-                                leftVariableChunkOffset,
-                                rightPosition)));
-                scope.releaseTempVariableForReuse(fieldOffset);
-                scope.releaseTempVariableForReuse(channel);
-            }
-        }
-        body.append(leftVariableChunkOffset.ret());
-        return methodDefinition;
-    }
-
-    private static BytecodeNode identicalField(
+    private static CodeBlock identicalField(
             KeyField keyField,
-            MethodDefinition identicalMethod,
             BytecodeExpression fieldFixedOffset,
             BytecodeExpression fieldIsNullOffset,
-            BytecodeExpression rightBlock,
+            BytecodeExpression inputBlock,
             Parameter leftFixedChunk,
             Parameter leftVariableChunk,
-            Parameter leftVariableChunkOffset,
+            Variable variableChunkOffset,
             Parameter rightPosition)
     {
-        // variable width identical methods take leftVariableChunk and leftVariableChunkOffset arguments, while
-        // fixed width types omit those arguments entirely. Variable width methods return -1 for false, otherwise
-        // they return the current variableWidthOffset which will be >= 0
-        if (keyField.type().isFlatVariableWidth()) {
-            return new BytecodeBlock()
-                    // leftVariableChunkOffset = identicalMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset, rightBlock, rightPosition)
-                    .append(leftVariableChunkOffset.set(invokeStatic(identicalMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset, rightBlock, rightPosition)))
-                    // if (leftVariableChunkOffset < 0) {
-                    //    return -1;
-                    // }
-                    .append(new IfStatement()
-                            .condition(lessThan(leftVariableChunkOffset, constantInt(0)))
-                            .ifTrue(constantInt(-1).ret()));
-        }
-        // if (!identicalMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, rightBlock, rightPosition)) {
-        //   return -1;
-        // }
-        return new IfStatement()
-                .condition(invokeStatic(identicalMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, rightBlock, rightPosition))
-                .ifFalse(constantInt(-1).ret());
-    }
+        CodeBlock.Builder identical = blockBuilder();
+        Variable rightBlock = identical.declare("rightBlock", inputBlock);
+        Variable leftIsNull = identical.declare("leftIsNull", leftFixedChunk.getElement(fieldIsNullOffset).cast(int.class).notEqual(constantInt(0)));
+        Variable rightIsNull = identical.declare("rightIsNull", rightBlock.invoke("isNull", boolean.class, rightPosition));
 
-    private static MethodDefinition generateFixedWidthIdenticalMethod(ClassDefinition definition, KeyField keyField, CallSiteBinder callSiteBinder, int typeId)
-    {
-        checkArgument(!keyField.type().isFlatVariableWidth(), "type is not fixed width");
-
-        Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
-        Parameter fieldFixedOffset = arg("fieldFixedOffset", type(int.class));
-        Parameter fieldIsNullOffset = arg("fieldIsNullOffset", type(int.class));
-        Parameter rightBlock = arg("rightBlock", type(Block.class));
-        Parameter rightPosition = arg("rightPosition", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "valueIdenticalType" + typeId,
-                type(boolean.class),
-                leftFixedChunk,
-                fieldFixedOffset,
-                fieldIsNullOffset,
-                rightBlock,
-                rightPosition);
-        BytecodeBlock body = methodDefinition.getBody();
-        Scope scope = methodDefinition.getScope();
-
-        Variable leftIsNull = scope.declareVariable("leftIsNull", body, notEqual(leftFixedChunk.getElement(fieldIsNullOffset).cast(int.class), constantInt(0)));
-        Variable rightIsNull = scope.declareVariable("rightIsNull", body, rightBlock.invoke("isNull", boolean.class, rightPosition));
-
-        // if (leftIsNull) {
-        //     return rightIsNull;
-        // }
-        body.append(new IfStatement()
-                .condition(leftIsNull)
-                .ifTrue(rightIsNull.ret()));
-
-        // if (rightIsNull) {
-        //     return false;
-        // }
-        body.append(new IfStatement()
-                .condition(rightIsNull)
-                .ifTrue(constantFalse().ret()));
-
-        body.append(invoke(
-                callSiteBinder.bind(keyField.identicalFlatBlockMethod()),
-                "identical",
-                leftFixedChunk,
-                fieldFixedOffset,
-                constantNull(byte[].class),
-                constantInt(0),
-                rightBlock,
-                rightPosition)
-                .ret());
-        return methodDefinition;
-    }
-
-    private static MethodDefinition generateVariableWidthIdenticalMethod(ClassDefinition definition, KeyField keyField, CallSiteBinder callSiteBinder, int typeId)
-    {
-        checkArgument(keyField.type().isFlatVariableWidth(), "type is not variable width");
-
-        Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
-        Parameter fieldFixedOffset = arg("fieldFixedOffset", type(int.class));
-        Parameter fieldIsNullOffset = arg("fieldIsNullOffset", type(int.class));
-        Parameter leftVariableChunk = arg("leftVariableChunk", type(byte[].class));
-        Parameter leftVariableChunkOffset = arg("leftVariableChunkOffset", type(int.class));
-        Parameter rightBlock = arg("rightBlock", type(Block.class));
-        Parameter rightPosition = arg("rightPosition", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "valueIdenticalType" + typeId,
-                type(int.class),
-                leftFixedChunk,
-                fieldFixedOffset,
-                fieldIsNullOffset,
-                leftVariableChunk,
-                leftVariableChunkOffset,
-                rightBlock,
-                rightPosition);
-        BytecodeBlock body = methodDefinition.getBody();
-        Scope scope = methodDefinition.getScope();
-
-        Variable leftIsNull = scope.declareVariable("leftIsNull", body, notEqual(leftFixedChunk.getElement(fieldIsNullOffset).cast(int.class), constantInt(0)));
-        Variable rightIsNull = scope.declareVariable("rightIsNull", body, rightBlock.invoke("isNull", boolean.class, rightPosition));
-
-        // if (leftIsNull) {
-        //    return rightIsNull ? leftVariableChunkOffset : -1;
-        // }
-        body.append(new IfStatement()
-                .condition(leftIsNull)
-                .ifTrue(inlineIf(rightIsNull, leftVariableChunkOffset, constantInt(-1)).ret()));
-
-        // if (rightIsNull) {
-        //     return -1;
-        // }
-        body.append(new IfStatement()
-                .condition(rightIsNull)
-                .ifTrue(constantInt(-1).ret()));
-
-        // if (identical(leftFixedChunk, fieldFixedOffset, leftVariableChunk, leftVariableOffset, rightBlock, rightPosition)) {
-        //   return leftVariableOffset + type.getFlatVariableWidthLength(leftFixedChunk, fieldFixedOffset);
-        // }
-        // else {
-        //   return -1;
-        // }
-        body.append(new IfStatement().condition(invoke(
-                        callSiteBinder.bind(keyField.identicalFlatBlockMethod()),
-                        "identical",
-                        leftFixedChunk,
-                        fieldFixedOffset,
-                        leftVariableChunk,
-                        leftVariableChunkOffset,
-                        rightBlock,
-                        rightPosition))
-                .ifTrue(add(leftVariableChunkOffset, constantType(callSiteBinder, keyField.type()).invoke(
-                        "getFlatVariableWidthLength",
-                        int.class,
-                        leftFixedChunk,
-                        fieldFixedOffset)).ret())
-                .ifFalse(constantInt(-1).ret()));
-        return methodDefinition;
-    }
-
-    private static void generateHashBlock(ClassDefinition definition, List<ChunkBindings> chunkBindings)
-    {
-        Parameter blocks = arg("blocks", type(Block[].class));
-        Parameter position = arg("position", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC),
-                "hash",
-                type(long.class),
-                blocks,
-                position);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        Scope scope = methodDefinition.getScope();
-        Variable result = scope.declareVariable("result", body, constantLong(INITIAL_HASH_VALUE));
-        for (ChunkBindings chunk : chunkBindings) {
-            body.append(result.set(invoke(chunk.hashBlockChunk(), "hashBlocks", blocks, position, result)));
-        }
-        body.append(result.ret());
-    }
-
-    private static MethodDefinition generateHashBlockChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
-    {
-        Parameter blocks = arg("blocks", type(Block[].class));
-        Parameter position = arg("position", type(int.class));
-        Parameter seed = arg("seed", type(long.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "hashBlocks",
-                type(long.class),
-                blocks,
-                position,
-                seed);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        Scope scope = methodDefinition.getScope();
-        Variable result = scope.declareVariable("result", body, seed);
-        Variable hash = scope.declareVariable(long.class, "hash");
-        Variable block = scope.declareVariable(Block.class, "block");
-
-        for (FieldRun run : partitionIntoRuns(keyFields)) {
-            if (run.size() < LOOP_THRESHOLD) {
-                for (KeyField keyField : run.fields()) {
-                    body.append(hashBlockField(callSiteBinder, keyField, blocks.getElement(keyField.index()), position, block, hash, result));
-                }
-            }
-            else {
-                Variable channel = scope.getOrCreateTempVariable(int.class);
-                body.append(new ForLoop()
-                        .initialize(channel.set(constantInt(run.first().index())))
-                        .condition(lessThan(channel, constantInt(run.first().index() + run.size())))
-                        .update(channel.increment())
-                        .body(hashBlockField(callSiteBinder, run.first(), blocks.getElement(channel), position, block, hash, result)));
-                scope.releaseTempVariableForReuse(channel);
-            }
-        }
-        body.append(result.ret());
-        return methodDefinition;
-    }
-
-    private static BytecodeNode hashBlockField(
-            CallSiteBinder callSiteBinder,
-            KeyField keyField,
-            BytecodeExpression blockElement,
-            Parameter position,
-            Variable block,
-            Variable hash,
-            Variable result)
-    {
-        return new BytecodeBlock()
-                .append(block.set(blockElement))
-                .append(new IfStatement()
-                        .condition(block.invoke("isNull", boolean.class, position))
-                        .ifTrue(hash.set(constantLong(NULL_HASH_CODE)))
-                        .ifFalse(hash.set(invoke(
-                                callSiteBinder.bind(keyField.hashBlockMethod()),
-                                "hash",
-                                block,
-                                position))))
-                .append(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, hash)));
-    }
-
-    private static void generateHashFlat(ClassDefinition definition, List<ChunkBindings> chunkBindings, boolean singleChunkClass)
-    {
-        Parameter fixedChunk = arg("fixedChunk", type(byte[].class));
-        Parameter fixedOffset = arg("fixedOffset", type(int.class));
-        Parameter variableChunk = arg("variableChunk", type(byte[].class));
-        Parameter variableChunkOffset = arg("variableChunkOffset", type(int.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC),
-                "hash",
-                type(long.class),
-                fixedChunk,
-                fixedOffset,
-                variableChunk,
-                variableChunkOffset);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        if (singleChunkClass) {
-            ChunkBindings chunk = getOnlyElement(chunkBindings);
-            // single chunk implementation takes variableChunkOffset directly
-            body.append(invoke(chunk.hashFlatChunk(), "hashFlat", fixedChunk, fixedOffset, variableChunk, variableChunkOffset, constantLong(INITIAL_HASH_VALUE)).ret());
-        }
-        else {
-            // multi chunk implementation must pass variableChunkOffset as a MutableVariableWidthOffset to propagate the
-            // value between chunk class method calls
-            Scope scope = methodDefinition.getScope();
-            Variable result = scope.declareVariable("result", body, constantLong(INITIAL_HASH_VALUE));
-            Variable mutableVariableWidthOffset = scope.declareVariable("mutableOffset", body, newInstance(MutableVariableWidthOffset.class, variableChunkOffset));
-            for (ChunkBindings chunk : chunkBindings) {
-                body.append(result.set(invoke(chunk.hashFlatChunk(), "hashFlat", fixedChunk, fixedOffset, variableChunk, mutableVariableWidthOffset, result)));
-            }
-            body.append(result.ret());
-        }
-    }
-
-    private static MethodDefinition generateHashFlatSingleChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
-    {
-        Parameter fixedChunk = arg("fixedChunk", type(byte[].class));
-        Parameter fixedOffset = arg("fixedOffset", type(int.class));
-        Parameter variableChunk = arg("variableChunk", type(byte[].class));
-        Parameter variableChunkOffset = arg("variableChunkOffset", type(int.class));
-        Parameter seed = arg("seed", type(long.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "hashFlat",
-                type(long.class),
-                fixedChunk,
-                fixedOffset,
-                variableChunk,
-                variableChunkOffset,
-                seed);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        Scope scope = methodDefinition.getScope();
-        Variable result = scope.declareVariable("result", body, seed);
-        Variable hash = scope.declareVariable(long.class, "hash");
-
-        for (FieldRun run : partitionIntoRuns(keyFields)) {
-            if (run.size() < LOOP_THRESHOLD) {
-                for (KeyField keyField : run.fields()) {
-                    body.append(hashFlatSingleField(
-                            callSiteBinder,
-                            keyField,
-                            add(fixedOffset, constantInt(keyField.fieldFixedOffset())),
-                            add(fixedOffset, constantInt(keyField.fieldIsNullOffset())),
-                            fixedChunk,
-                            variableChunk,
-                            variableChunkOffset,
-                            hash,
-                            result));
-                }
-            }
-            else {
-                Variable fieldOffset = scope.getOrCreateTempVariable(int.class);
-                Variable remaining = scope.getOrCreateTempVariable(int.class);
-                body.append(new ForLoop()
-                        .initialize(new BytecodeBlock()
-                                .append(remaining.set(constantInt(run.size())))
-                                .append(fieldOffset.set(add(fixedOffset, constantInt(run.first().fieldFixedOffset())))))
-                        .condition(greaterThan(remaining, constantInt(0)))
-                        .update(new BytecodeBlock()
-                                .append(remaining.set(subtract(remaining, constantInt(1))))
-                                .append(fieldOffset.set(add(fieldOffset, constantInt(run.fixedOffsetStride())))))
-                        .body(hashFlatSingleField(
-                                callSiteBinder,
-                                run.first(),
-                                fieldOffset,
-                                add(fieldOffset, constantInt(run.isNullOffsetDelta())),
-                                fixedChunk,
-                                variableChunk,
+        CodeBlock.Builder compareNonNull = blockBuilder();
+        compareNonNull.append(IfStatement.builder()
+                .condition(boundMethodHandle(keyField.identicalFlatBlockMethod()).invoke(
+                                leftFixedChunk,
+                                fieldFixedOffset,
+                                leftVariableChunk,
                                 variableChunkOffset,
-                                hash,
-                                result)));
-                scope.releaseTempVariableForReuse(remaining);
-                scope.releaseTempVariableForReuse(fieldOffset);
-            }
+                                rightBlock,
+                                rightPosition)
+                        .not())
+                .then(block(constantFalse().ret()))
+                .build());
+        if (keyField.type().isFlatVariableWidth()) {
+            compareNonNull.append(variableChunkOffset.set(variableChunkOffset.add(boundConstant(keyField.type(), Type.class).invoke(
+                    "getFlatVariableWidthLength",
+                    int.class,
+                    leftFixedChunk,
+                    fieldFixedOffset))));
         }
-        body.append(result.ret());
-        return methodDefinition;
+
+        identical.append(IfStatement.builder()
+                .condition(leftIsNull)
+                .then(block(IfStatement.builder()
+                        .condition(rightIsNull.not())
+                        .then(block(constantFalse().ret()))
+                        .build()))
+                .otherwise(block(IfStatement.builder()
+                        .condition(rightIsNull)
+                        .then(block(constantFalse().ret()))
+                        .otherwise(compareNonNull.build())
+                        .build()))
+                .build());
+
+        return identical.build();
     }
 
-    private static BytecodeNode hashFlatSingleField(
-            CallSiteBinder callSiteBinder,
+    private static void generateHashBlock(ClassDefinition definition, List<FieldRun> fieldRuns)
+    {
+        Parameter blocks = arg("blocks", Block[].class);
+        Parameter position = arg("position", int.class);
+        MethodDefinition method = definition.method("hash", long.class, blocks, position)
+                .access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+
+        Variable result = body.declare("result", constantLong(INITIAL_HASH_VALUE));
+        emitChannelRuns(
+                body,
+                fieldRuns,
+                _ -> true,
+                (keyField, channel) -> hashBlockField(keyField, blocks.getElement(channel), position, result));
+        body.ret(result);
+    }
+
+    private static CodeBlock hashBlockField(KeyField keyField, BytecodeExpression inputBlock, Parameter position, Variable result)
+    {
+        CodeBlock.Builder field = blockBuilder();
+        Variable block = field.declare("block", inputBlock);
+        Variable hash = field.declare("hash", inlineIf(
+                block.invoke("isNull", boolean.class, position),
+                constantLong(NULL_HASH_CODE),
+                boundMethodHandle(keyField.hashBlockMethod()).invoke(block, position)));
+        field.append(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, hash)));
+        return field.build();
+    }
+
+    private static void generateHashFlat(ClassDefinition definition, List<FieldRun> fieldRuns)
+    {
+        Parameter fixedChunk = arg("fixedChunk", byte[].class);
+        Parameter fixedOffset = arg("fixedOffset", int.class);
+        Parameter variableChunk = arg("variableChunk", byte[].class);
+        Parameter variableChunkOffset = arg("variableChunkOffset", int.class);
+        MethodDefinition method = definition.method("hash", long.class, fixedChunk, fixedOffset, variableChunk, variableChunkOffset)
+                .access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+
+        Variable result = body.declare("result", constantLong(INITIAL_HASH_VALUE));
+        Variable currentVariableChunkOffset = body.declare("currentVariableChunkOffset", variableChunkOffset);
+        emitOffsetRuns(
+                body,
+                fieldRuns,
+                fixedOffset,
+                (keyField, _, fieldFixedOffset, fieldIsNullOffset) -> hashFlatField(
+                        keyField,
+                        fieldFixedOffset,
+                        fieldIsNullOffset,
+                        fixedChunk,
+                        variableChunk,
+                        currentVariableChunkOffset,
+                        result));
+        body.ret(result);
+    }
+
+    private static CodeBlock hashFlatField(
             KeyField keyField,
             BytecodeExpression fieldFixedOffset,
             BytecodeExpression fieldIsNullOffset,
             Parameter fixedChunk,
             Parameter variableChunk,
-            Parameter variableChunkOffset,
-            Variable hash,
+            Variable variableChunkOffset,
             Variable result)
     {
-        BytecodeBlock hashNonNull = new BytecodeBlock().append(hash.set(invoke(
-                callSiteBinder.bind(keyField.hashFlatMethod()),
-                "hash",
+        CodeBlock.Builder field = blockBuilder();
+        Variable hash = field.declare(long.class, "hash");
+        CodeBlock.Builder hashNonNull = blockBuilder().append(hash.set(boundMethodHandle(keyField.hashFlatMethod()).invoke(
                 fixedChunk,
                 fieldFixedOffset,
                 variableChunk,
                 variableChunkOffset)));
         if (keyField.type().isFlatVariableWidth()) {
-            // variableChunkOffset += type.getFlatVariableWidthLength(fixedChunk, fieldFixedOffset);
-            hashNonNull.append(
-                    variableChunkOffset.set(add(variableChunkOffset, constantType(callSiteBinder, keyField.type()).invoke(
-                            "getFlatVariableWidthLength",
-                            int.class,
-                            fixedChunk,
-                            fieldFixedOffset))));
+            hashNonNull.append(variableChunkOffset.set(variableChunkOffset.add(boundConstant(keyField.type(), Type.class).invoke(
+                    "getFlatVariableWidthLength",
+                    int.class,
+                    fixedChunk,
+                    fieldFixedOffset))));
         }
-        return new BytecodeBlock()
-                .append(new IfStatement()
-                        .condition(notEqual(fixedChunk.getElement(fieldIsNullOffset).cast(int.class), constantInt(0)))
-                        .ifTrue(hash.set(constantLong(NULL_HASH_CODE)))
-                        .ifFalse(hashNonNull))
-                .append(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, hash)));
+        field.append(IfStatement.builder()
+                .condition(fixedChunk.getElement(fieldIsNullOffset).cast(int.class).notEqual(constantInt(0)))
+                .then(block(hash.set(constantLong(NULL_HASH_CODE))))
+                .otherwise(hashNonNull.build())
+                .build());
+        field.append(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, hash)));
+        return field.build();
     }
 
-    private static MethodDefinition generateHashFlatMultiChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
+    private static void emitChannelRuns(
+            CodeBlock.Builder body,
+            List<FieldRun> fieldRuns,
+            Predicate<FieldRun> include,
+            BiFunction<KeyField, BytecodeExpression, CodeBlock> emitter)
     {
-        Parameter fixedChunk = arg("fixedChunk", type(byte[].class));
-        Parameter fixedOffset = arg("fixedOffset", type(int.class));
-        Parameter variableChunk = arg("variableChunk", type(byte[].class));
-        Parameter mutableVariableChunkOffset = arg("mutableVariableChunkOffset", type(MutableVariableWidthOffset.class));
-        Parameter seed = arg("seed", type(long.class));
-        MethodDefinition methodDefinition = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "hashFlat",
-                type(long.class),
-                fixedChunk,
-                fixedOffset,
-                variableChunk,
-                mutableVariableChunkOffset,
-                seed);
-        BytecodeBlock body = methodDefinition.getBody();
-
-        Scope scope = methodDefinition.getScope();
-        Variable result = scope.declareVariable("result", body, seed);
-        Variable hash = scope.declareVariable(long.class, "hash");
-
-        for (FieldRun run : partitionIntoRuns(keyFields)) {
+        for (FieldRun run : fieldRuns) {
+            if (!include.test(run)) {
+                continue;
+            }
             if (run.size() < LOOP_THRESHOLD) {
                 for (KeyField keyField : run.fields()) {
-                    body.append(hashFlatMultiField(
-                            callSiteBinder,
-                            keyField,
-                            add(fixedOffset, constantInt(keyField.fieldFixedOffset())),
-                            add(fixedOffset, constantInt(keyField.fieldIsNullOffset())),
-                            fixedChunk,
-                            variableChunk,
-                            mutableVariableChunkOffset,
-                            hash,
-                            result));
+                    body.append(emitter.apply(keyField, constantInt(keyField.index())));
                 }
             }
             else {
-                Variable fieldOffset = scope.getOrCreateTempVariable(int.class);
-                Variable remaining = scope.getOrCreateTempVariable(int.class);
-                body.append(new ForLoop()
-                        .initialize(new BytecodeBlock()
-                                .append(remaining.set(constantInt(run.size())))
-                                .append(fieldOffset.set(add(fixedOffset, constantInt(run.first().fieldFixedOffset())))))
-                        .condition(greaterThan(remaining, constantInt(0)))
-                        .update(new BytecodeBlock()
-                                .append(remaining.set(subtract(remaining, constantInt(1))))
-                                .append(fieldOffset.set(add(fieldOffset, constantInt(run.fixedOffsetStride())))))
-                        .body(hashFlatMultiField(
-                                callSiteBinder,
-                                run.first(),
-                                fieldOffset,
-                                add(fieldOffset, constantInt(run.isNullOffsetDelta())),
-                                fixedChunk,
-                                variableChunk,
-                                mutableVariableChunkOffset,
-                                hash,
-                                result)));
-                scope.releaseTempVariableForReuse(remaining);
-                scope.releaseTempVariableForReuse(fieldOffset);
+                CodeBlock.Builder loopScope = blockBuilder();
+                Variable channel = loopScope.declare(int.class, "channel");
+                loopScope.append(ForLoop.builder()
+                        .initialize(channel.set(constantInt(run.first().index())))
+                        .condition(channel.lessThan(constantInt(run.first().index() + run.size())))
+                        .update(channel.increment())
+                        .body(emitter.apply(run.first(), channel))
+                        .build());
+                body.append(loopScope.build());
             }
         }
-        body.append(result.ret());
-        return methodDefinition;
     }
 
-    private static BytecodeNode hashFlatMultiField(
-            CallSiteBinder callSiteBinder,
-            KeyField keyField,
-            BytecodeExpression fieldFixedOffset,
-            BytecodeExpression fieldIsNullOffset,
-            Parameter fixedChunk,
-            Parameter variableChunk,
-            Parameter mutableVariableChunkOffset,
-            Variable hash,
-            Variable result)
+    private static void emitOffsetRuns(
+            CodeBlock.Builder body,
+            List<FieldRun> fieldRuns,
+            Parameter fixedOffset,
+            OffsetFieldEmitter emitter)
     {
-        BytecodeExpression variableWidthOffset;
-        if (keyField.type().isFlatVariableWidth()) {
-            // mutableVariableChunkOffset.getAndAdd(type.getFlatVariableWidthLength(fixedChunk, fieldFixedOffset))
-            variableWidthOffset = mutableVariableChunkOffset.invoke(
-                    "getAndAdd",
-                    int.class,
-                    constantType(callSiteBinder, keyField.type()).invoke(
-                            "getFlatVariableWidthLength",
-                            int.class,
-                            fixedChunk,
-                            fieldFixedOffset));
+        for (FieldRun run : fieldRuns) {
+            if (run.size() < LOOP_THRESHOLD) {
+                for (KeyField keyField : run.fields()) {
+                    body.append(emitter.emit(
+                            keyField,
+                            constantInt(keyField.index()),
+                            fixedOffset.add(constantInt(keyField.fieldFixedOffset())),
+                            fixedOffset.add(constantInt(keyField.fieldIsNullOffset()))));
+                }
+            }
+            else {
+                CodeBlock.Builder loopScope = blockBuilder();
+                Variable channel = loopScope.declare(int.class, "channel");
+                Variable fieldOffset = loopScope.declare(int.class, "fieldOffset");
+                loopScope.append(ForLoop.builder()
+                        .initialize(blockBuilder()
+                                .append(channel.set(constantInt(run.first().index())))
+                                .append(fieldOffset.set(fixedOffset.add(constantInt(run.first().fieldFixedOffset()))))
+                                .build())
+                        .condition(channel.lessThan(constantInt(run.first().index() + run.size())))
+                        .update(blockBuilder()
+                                .append(channel.increment())
+                                .append(fieldOffset.set(fieldOffset.add(constantInt(run.fixedOffsetStride()))))
+                                .build())
+                        .body(emitter.emit(
+                                run.first(),
+                                channel,
+                                fieldOffset,
+                                fieldOffset.add(constantInt(run.isNullOffsetDelta()))))
+                        .build());
+                body.append(loopScope.build());
+            }
         }
-        else {
-            variableWidthOffset = constantInt(0);
-        }
-        return new BytecodeBlock()
-                .append(new IfStatement()
-                        .condition(notEqual(fixedChunk.getElement(fieldIsNullOffset).cast(int.class), constantInt(0)))
-                        .ifTrue(hash.set(constantLong(NULL_HASH_CODE)))
-                        .ifFalse(hash.set(invoke(
-                                callSiteBinder.bind(keyField.hashFlatMethod()),
-                                "hash",
-                                fixedChunk,
-                                fieldFixedOffset,
-                                variableChunk,
-                                variableWidthOffset))))
-                .append(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, hash)));
     }
 
-    @UsedByGeneratedCode
-    public static final class MutableVariableWidthOffset
+    @FunctionalInterface
+    private interface OffsetFieldEmitter
     {
-        private int offset;
-
-        public MutableVariableWidthOffset(int offset)
-        {
-            this.offset = offset;
-        }
-
-        public int getAndAdd(int length)
-        {
-            int offset = this.offset;
-            this.offset += length;
-            return offset;
-        }
+        CodeBlock emit(
+                KeyField keyField,
+                BytecodeExpression channel,
+                BytecodeExpression fieldFixedOffset,
+                BytecodeExpression fieldIsNullOffset);
     }
 
     @UsedByGeneratedCode
@@ -1181,8 +588,8 @@ public final class FlatHashStrategyCompiler
 
     /**
      * Consecutive fields with the same type, consecutive channels, and uniform offset
-     * strides. Long runs are generated as loops over incremented offsets, so the chunk
-     * bytecode scales with the number of runs instead of the number of fields.
+     * strides. Long runs are generated as loops over incremented offsets, so generated
+     * code scales with the number of runs instead of the number of fields.
      */
     private record FieldRun(List<KeyField> fields)
     {
@@ -1252,36 +659,4 @@ public final class FlatHashStrategyCompiler
             MethodHandle identicalFlatBlockMethod,
             MethodHandle hashFlatMethod,
             MethodHandle hashBlockMethod) {}
-
-    private record ChunkClass(
-            ClassDefinition definition,
-            MethodDefinition getTotalVariableWidth,
-            MethodDefinition readFlatChunk,
-            MethodDefinition writeFlatChunk,
-            MethodDefinition identicalMethodChunk,
-            MethodDefinition hashBlockChunk,
-            MethodDefinition hashFlatChunk) {}
-
-    private record ChunkBindings(
-            Binding getTotalVariableWidth,
-            Binding readFlatChunk,
-            Binding writeFlatChunk,
-            Binding identicalMethodChunk,
-            Binding hashBlockChunk,
-            Binding hashFlatChunk) {}
-
-    private static Binding bindChunkMethod(CallSiteBinder callSiteBinder, Class<?> chunkClass, MethodDefinition method)
-    {
-        Method chunkMethod = Arrays.stream(chunkClass.getMethods())
-                .filter(candidate -> Modifier.isStatic(candidate.getModifiers()))
-                .filter(candidate -> candidate.getName().equals(method.getName()))
-                .filter(candidate -> candidate.getParameterCount() == method.getParameterTypes().size())
-                .collect(onlyElement());
-        try {
-            return callSiteBinder.bind(MethodHandles.lookup().unreflect(chunkMethod));
-        }
-        catch (IllegalAccessException e) {
-            throw new RuntimeException(e);
-        }
-    }
 }
