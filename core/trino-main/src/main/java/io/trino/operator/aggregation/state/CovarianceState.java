@@ -15,6 +15,8 @@ package io.trino.operator.aggregation.state;
 
 import io.trino.spi.function.AccumulatorState;
 
+import static io.trino.operator.aggregation.state.Means.mergeMeans;
+
 public interface CovarianceState
         extends AccumulatorState
 {
@@ -48,21 +50,31 @@ public interface CovarianceState
 
     default void merge(CovarianceState otherState)
     {
-        if (otherState.getCount() == 0) {
+        long na = getCount();
+        long nb = otherState.getCount();
+        if (nb == 0) {
+            return;
+        }
+        if (na == 0) {
+            // copy, because the product of large means can overflow
+            setCount(nb);
+            setMeanX(otherState.getMeanX());
+            setMeanY(otherState.getMeanY());
+            setC2(otherState.getC2());
             return;
         }
 
-        long na = getCount();
-        long nb = otherState.getCount();
         long n = na + nb;
         setCount(n);
         double meanX = getMeanX();
         double meanY = getMeanY();
-        double deltaX = otherState.getMeanX() - meanX;
-        double deltaY = otherState.getMeanY() - meanY;
+        double otherMeanX = otherState.getMeanX();
+        double otherMeanY = otherState.getMeanY();
+        double deltaX = otherMeanX - meanX;
+        double deltaY = otherMeanY - meanY;
         setC2(getC2() + otherState.getC2() + deltaX * deltaY * na * nb / (double) n);
-        setMeanX(meanX + deltaX * nb / (double) n);
-        setMeanY(meanY + deltaY * nb / (double) n);
+        setMeanX(mergeMeans(meanX, na, otherMeanX, nb));
+        setMeanY(mergeMeans(meanY, na, otherMeanY, nb));
     }
 
     default double getCovarianceSample()
