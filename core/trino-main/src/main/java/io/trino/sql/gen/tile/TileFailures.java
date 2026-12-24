@@ -13,10 +13,7 @@
  */
 package io.trino.sql.gen.tile;
 
-import io.trino.sql.gen.tile.TileProgram.KernelStep;
-
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.sql.gen.tile.TileKernel.NullRule.ANY_NULL;
 
 /// Decides whether a failure that a kernel reports is one of a row that needs the result.
@@ -30,22 +27,19 @@ final class TileFailures
     /// Runs a kernel that has reported a failure again, with the operands of a needed row in place of those of every row that
     /// does not count. This works for any kernel that computes each row only from its operands. The output has the correct
     /// results for the needed rows if this returns false.
-    public static boolean isNeededRowFailed(KernelStep step, TileRegister left, TileRegister right, TileRegister output, TileGuards guards, int length)
+    public static boolean isNeededRowFailed(TileKernel kernel, TileRegister left, TileRegister right, TileRegister output, TileGuards guards, int guard, int length)
     {
         // The operands that run again have no nulls, and a null operand must not hide a failure
-        checkArgument(step.kernel().nullRule() == ANY_NULL, "Unsupported null rule: %s", step.kernel().nullRule());
+        checkArgument(kernel.nullRule() == ANY_NULL, "Unsupported null rule: %s", kernel.nullRule());
 
-        long[] needed = new long[wordsForBits(length)];
+        long[] needed = guards.neededValidRows(guard, left, right, length);
         int neededCount = 0;
         int neededRow = -1;
-        for (int position = 0; position < length; position += Long.SIZE) {
-            int count = Math.min(Long.SIZE, length - position);
-            long bits = guards.neededBits(step.guard(), position, count) & left.validityBits(position, count) & right.validityBits(position, count);
-            if (neededRow < 0 && bits != 0) {
-                neededRow = position + Long.numberOfTrailingZeros(bits);
+        for (int word = 0; word < needed.length; word++) {
+            if (neededRow < 0 && needed[word] != 0) {
+                neededRow = word * Long.SIZE + Long.numberOfTrailingZeros(needed[word]);
             }
-            needed[position / Long.SIZE] = bits;
-            neededCount += Long.bitCount(bits);
+            neededCount += Long.bitCount(needed[word]);
         }
         if (neededCount == 0) {
             return false;
@@ -57,7 +51,7 @@ final class TileFailures
         TileRegister neededLeft = replaceOtherRows(left, needed, neededRow, length);
         // The operands of a unary kernel are the same register
         TileRegister neededRight = left == right ? neededLeft : replaceOtherRows(right, needed, neededRow, length);
-        return step.kernel().evaluate(neededLeft, neededRight, output, length);
+        return kernel.evaluate(neededLeft, neededRight, output, length);
     }
 
     private static TileRegister replaceOtherRows(TileRegister operand, long[] needed, int neededRow, int length)

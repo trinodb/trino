@@ -18,18 +18,25 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
+import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.IntegerType;
+import io.trino.spi.type.RealType;
+import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimeWithTimeZoneType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
+import io.trino.type.IntervalDayTimeType;
+import io.trino.type.IntervalYearMonthType;
 
 import java.util.Arrays;
 import java.util.Optional;
 
 import static io.trino.spi.block.Bitmap.wordsForBits;
-import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.spi.type.DateType.DATE;
-import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.lang.Math.toIntExact;
 
 /// The array layout of the values of a type in a tile, which is the layout of its value block for every type but boolean.
@@ -46,19 +53,17 @@ enum TileStorage
 
     public static Optional<TileStorage> storageOf(Type type)
     {
-        if (type.equals(INTEGER) || type.equals(DATE)) {
-            return Optional.of(INT);
-        }
-        if (type.equals(BIGINT)) {
-            return Optional.of(LONG);
-        }
-        if (type.equals(BooleanType.BOOLEAN)) {
-            return Optional.of(BOOLEAN);
-        }
-        if (type instanceof DecimalType decimalType) {
-            return Optional.of(decimalType.isShort() ? LONG : INT128);
-        }
-        return Optional.empty();
+        return switch (type) {
+            case BooleanType _ -> Optional.of(BOOLEAN);
+            case IntegerType _, RealType _, DateType _, IntervalYearMonthType _ -> Optional.of(INT);
+            case BigintType _, TimeType _ -> Optional.of(LONG);
+            case TimestampType timestampType when timestampType.isShort() -> Optional.of(LONG);
+            case TimestampWithTimeZoneType timestampType when timestampType.isShort() -> Optional.of(LONG);
+            case TimeWithTimeZoneType timeType when timeType.isShort() -> Optional.of(LONG);
+            case IntervalDayTimeType intervalType when intervalType.isShort() -> Optional.of(LONG);
+            case DecimalType decimalType -> Optional.of(decimalType.isShort() ? LONG : INT128);
+            default -> Optional.empty();
+        };
     }
 
     public int elementsPerValue()

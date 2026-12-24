@@ -13,6 +13,8 @@
  */
 package io.trino.sql.gen.tile;
 
+import static io.trino.sql.gen.tile.TileFailures.isNeededRowFailed;
+
 /// One operation of a [TileProgram]. Every kernel is its own class with its own loop, so kernels do not share a JIT profile.
 interface TileKernel
 {
@@ -23,6 +25,14 @@ interface TileKernel
     /// The operands of a unary kernel are the same register. The output never overlaps an operand, so a kernel can read its
     /// operands again after it has written results.
     boolean evaluate(TileRegister left, TileRegister right, TileRegister output, int length);
+
+    /// Computes at least the rows of the guard without a null operand, and returns true if one of those rows may have failed.
+    ///
+    /// Most kernels are cheapest when they compute every row, and check afterward whether a failure counts.
+    default boolean evaluateNeeded(TileRegister left, TileRegister right, TileRegister output, TileGuards guards, int guard, int length)
+    {
+        return evaluate(left, right, output, length) && isNeededRowFailed(this, left, right, output, guards, guard, length);
+    }
 
     /// Decides which rows of the output are null. The caller applies this, so kernels only write values.
     default NullRule nullRule()

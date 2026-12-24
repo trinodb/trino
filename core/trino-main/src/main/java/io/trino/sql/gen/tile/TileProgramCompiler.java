@@ -15,6 +15,7 @@ package io.trino.sql.gen.tile;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.project.InputChannels;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.DecimalType;
@@ -25,6 +26,7 @@ import io.trino.sql.gen.tile.TileProgram.GuardCondition;
 import io.trino.sql.gen.tile.TileProgram.GuardStep;
 import io.trino.sql.gen.tile.TileProgram.KernelStep;
 import io.trino.sql.gen.tile.TileProgram.Load;
+import io.trino.sql.gen.tile.TileProgram.RemainingRowsStep;
 import io.trino.sql.gen.tile.TileProgram.Scratch;
 import io.trino.sql.gen.tile.TileProgram.SelectStep;
 import io.trino.sql.gen.tile.TileProgram.Step;
@@ -49,9 +51,12 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
@@ -109,6 +114,8 @@ public final class TileProgramCompiler
     public static final int MIN_CONDITION_ROWS = TILE_SIZE;
 
     private final Map<Symbol, Integer> layout;
+    private final FunctionKernelCompiler functionKernelCompiler;
+    private final Function<Cast, ResolvedFunction> coercionResolver;
     private final List<Load> loads = new ArrayList<>();
     private final List<TileProgram.Constant> constants = new ArrayList<>();
     private final List<Scratch> scratch = new ArrayList<>();
@@ -121,9 +128,15 @@ public final class TileProgramCompiler
     private int registerCount;
     private int guardCount = ALL_ROWS + 1;
 
-    private TileProgramCompiler(Expression expression, Map<Symbol, Integer> layout)
+    private TileProgramCompiler(
+            Expression expression,
+            Map<Symbol, Integer> layout,
+            FunctionKernelCompiler functionKernelCompiler,
+            Function<Cast, ResolvedFunction> coercionResolver)
     {
         this.layout = requireNonNull(layout, "layout is null");
+        this.functionKernelCompiler = requireNonNull(functionKernelCompiler, "functionKernelCompiler is null");
+        this.coercionResolver = requireNonNull(coercionResolver, "coercionResolver is null");
         InputChannels inputChannels = rewritePageFieldsToInputParameters(expression, layout).inputChannels();
         eagerChannels = IntStream.range(0, inputChannels.size())
                 .filter(inputChannels::isEagerlyLoaded)
@@ -133,12 +146,18 @@ public final class TileProgramCompiler
 
     /// Returns empty if the expression is over a limit, or if any part of it is not supported, because a program evaluates the
     /// whole expression.
-    public static Optional<TileProgram> compileTileProgram(Expression expression, Map<Symbol, Integer> layout)
+    ///
+    /// @param coercionResolver returns the function that evaluates a cast
+    public static Optional<TileProgram> compileTileProgram(
+            Expression expression,
+            Map<Symbol, Integer> layout,
+            FunctionKernelCompiler functionKernelCompiler,
+            Function<Cast, ResolvedFunction> coercionResolver)
     {
         if (isOverLimit(expression)) {
             return Optional.empty();
         }
-        return new TileProgramCompiler(expression, layout).compile(expression);
+        return new TileProgramCompiler(expression, layout, functionKernelCompiler, coercionResolver).compile(expression);
     }
 
     private static boolean isOverLimit(Expression expression)
@@ -232,10 +251,27 @@ public final class TileProgramCompiler
             case IsNull isNull -> compileUnary(new IsNullKernel(), isNull.value(), guard);
             case Logical logical -> compileLogical(logical, guard);
             case Case caseExpression -> compileCase(caseExpression, guard);
+            case Call call -> compileFunction(call.function(), call.arguments(), guard);
             case Cast cast when cast.kind() == Cast.Kind.CONVERT -> compileCast(cast, guard);
             case Coalesce coalesce -> compileCoalesce(coalesce, guard);
             default -> Optional.empty();
         };
+    }
+
+    /// Compiles a function without a kernel of its own to a generated loop that calls it.
+    private Optional<Operation> compileFunction(ResolvedFunction function, List<Expression> arguments, int guard)
+    {
+        if (!functionKernelCompiler.isSupported(function, arguments)) {
+            return Optional.empty();
+        }
+        TileKernel kernel = functionKernelCompiler.createKernel(function, arguments, arguments.stream().anyMatch(this::mergesSkippedRows));
+        List<Expression> operands = arguments.stream()
+                .filter(argument -> !(argument instanceof Constant))
+                .collect(toImmutableList());
+        if (operands.size() == 1) {
+            return compileUnary(kernel, operands.getFirst(), guard);
+        }
+        return compileOperation(kernel, operands.getFirst(), operands.getLast(), guard);
     }
 
     private Optional<Operation> compileCall(Call call, int guard)
@@ -269,7 +305,7 @@ public final class TileProgramCompiler
             kernel = comparisonKernel(name, left.type(), right.type());
         }
         if (kernel.isEmpty()) {
-            return Optional.empty();
+            return compileFunction(call.function(), call.arguments(), guard);
         }
         return compileOperation(kernel.orElseThrow(), left, right, guard);
     }
@@ -440,7 +476,10 @@ public final class TileProgramCompiler
         }
 
         Expression right = expression.defaultValue();
-        int rightGuard = isAvailable(right) ? guard : addGuard(guard, condition.orElseThrow(), IS_NOT_TRUE);
+        int rightGuard = guard;
+        if (!isAvailable(right)) {
+            rightGuard = leftGuard == guard ? addGuard(guard, condition.orElseThrow(), IS_NOT_TRUE) : addRemainingRowsGuard(guard, leftGuard);
+        }
         OptionalInt rightRegister = compileOperand(right, rightGuard);
         if (rightRegister.isEmpty()) {
             return Optional.empty();
@@ -473,9 +512,9 @@ public final class TileProgramCompiler
     private int guardRightOperand(NullRule nullRule, int left, Expression right, int guard)
     {
         return switch (nullRule) {
-            // Few rows skip an argument of a call, so it is evaluated for all of them if that does not load a column. A failure
-            // in a row that skips it makes the generated projection evaluate the page.
-            case ANY_NULL -> readsLazyColumn(right) ? addGuard(guard, left, IS_NOT_NULL) : guard;
+            // Few rows skip an argument of a call, so it is evaluated for all of them if that is cheap and does not load a column. A
+            // failure in a row that skips it makes the generated projection evaluate the page.
+            case ANY_NULL -> readsLazyColumn(right) || callsFunction(right) ? addGuard(guard, left, IS_NOT_NULL) : guard;
             case BOTH_NULL -> isAvailable(right) ? guard : addGuard(guard, left, IS_NULL);
             case AND -> isAvailable(right) ? guard : addGuard(guard, left, IS_NOT_FALSE);
             case OR -> isAvailable(right) ? guard : addGuard(guard, left, IS_NOT_TRUE);
@@ -490,6 +529,13 @@ public final class TileProgramCompiler
         return guard;
     }
 
+    private int addRemainingRowsGuard(int parent, int excludedGuard)
+    {
+        int guard = guardCount++;
+        steps.add(new RemainingRowsStep(parent, excludedGuard, guard));
+        return guard;
+    }
+
     /// Returns true if reading the operand takes no step and does not load a column early.
     private boolean isAvailable(Expression operand)
     {
@@ -501,6 +547,19 @@ public final class TileProgramCompiler
         };
     }
 
+    /// Returns true if the expression merges values that are only computed for some rows. If its result is not needed for a row, the row
+    /// can have an arbitrary value then, and does not look null.
+    private boolean mergesSkippedRows(Expression expression)
+    {
+        Stream<Expression> skippedOperands = switch (expression) {
+            case Coalesce coalesce -> coalesce.operands().stream().skip(1);
+            case Case caseExpression -> Stream.concat(caseExpression.whenClauses().stream().map(WhenClause::result), Stream.of(caseExpression.defaultValue()));
+            case Logical logical -> logical.terms().stream().skip(1);
+            default -> Stream.empty();
+        };
+        return !skippedOperands.allMatch(this::isAvailable) || expression.children().stream().anyMatch(this::mergesSkippedRows);
+    }
+
     private boolean readsLazyColumn(Expression expression)
     {
         if (expression instanceof Reference reference) {
@@ -509,9 +568,37 @@ public final class TileProgramCompiler
         return expression.children().stream().anyMatch(this::readsLazyColumn);
     }
 
+    /// Returns true if a part of the expression has no handwritten kernel. Its function can be expensive. Decimals always have
+    /// handwritten kernels.
+    private static boolean callsFunction(Expression expression)
+    {
+        boolean isFunction = switch (expression) {
+            case Call call when call.type() instanceof DecimalType -> false;
+            case Call call -> !hasKernel(call);
+            case Cast cast when cast.type() instanceof DecimalType || isLongDecimalToInteger(cast) -> false;
+            case Cast cast -> cast.kind() == Cast.Kind.CONVERT && castKernel(cast.expression().type(), cast.type()).isEmpty();
+            default -> false;
+        };
+        return isFunction || expression.children().stream().anyMatch(TileProgramCompiler::callsFunction);
+    }
+
     private static boolean isLongDecimalToInteger(Cast cast)
     {
         return cast.expression().type() instanceof DecimalType source && !source.isShort() && cast.type().equals(INTEGER);
+    }
+
+    private static boolean hasKernel(Call call)
+    {
+        CatalogSchemaFunctionName name = call.function().name();
+        if (name.equals(builtinFunctionName(NOT_FUNCTION_NAME))) {
+            return true;
+        }
+        if (call.arguments().size() != 2) {
+            return false;
+        }
+        Type left = call.arguments().getFirst().type();
+        Type right = call.arguments().getLast().type();
+        return arithmeticKernel(name, left, right, call.type()).isPresent() || comparisonKernel(name, left, right).isPresent();
     }
 
     private Optional<Operation> compileCast(Cast cast, int guard)
@@ -527,7 +614,7 @@ public final class TileProgramCompiler
 
         Optional<TileKernel> kernel = castKernel(cast.expression().type(), cast.type());
         if (kernel.isEmpty()) {
-            return Optional.empty();
+            return compileFunction(coercionResolver.apply(cast), ImmutableList.of(cast.expression()), guard);
         }
         return compileUnary(kernel.orElseThrow(), cast.expression(), guard);
     }

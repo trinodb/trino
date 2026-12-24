@@ -25,6 +25,7 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.sql.gen.tile.TileKernel.NullRule;
 import io.trino.sql.gen.tile.TileProgram.GuardStep;
 import io.trino.sql.gen.tile.TileProgram.KernelStep;
+import io.trino.sql.gen.tile.TileProgram.RemainingRowsStep;
 import io.trino.sql.gen.tile.TileProgram.SelectStep;
 import io.trino.sql.gen.tile.TileProgram.Step;
 import io.trino.sql.ir.Expression;
@@ -40,7 +41,6 @@ import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
-import static io.trino.sql.gen.tile.TileFailures.isNeededRowFailed;
 import static io.trino.sql.gen.tile.TileKernel.NullRule.ANY_NULL;
 import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
 import static java.util.Objects.requireNonNull;
@@ -50,8 +50,8 @@ import static java.util.Objects.requireNonNull;
 /// Kernels do not raise errors. When a row that needs the result of a kernel has failed, the output is discarded, and the
 /// generated projection evaluates the same positions. It either raises the error of the first row that fails, or returns the
 /// correct block, because it did not evaluate the failure: a call stops at a null argument, while tiles only skip a later
-/// argument if it reads a column that may not have to be loaded. The second case can repeat for every page. After
-/// [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated projection.
+/// argument if it calls a function, or reads a column that may not have to be loaded. The second case can repeat for every
+/// page. After [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated projection.
 ///
 /// The generated projection also evaluates the pages that [TileProgram#prefersGeneratedCode] selects. These are not replays.
 ///
@@ -67,6 +67,7 @@ public final class TilePageProjection
     private final InputChannels inputChannels;
     private final Supplier<PageProjection> generatedProjectionSupplier;
     private final boolean alwaysTryTiles;
+    private final TileHistory history = new TileHistory();
 
     @Nullable
     private PageProjection generatedProjection;
@@ -153,7 +154,7 @@ public final class TilePageProjection
         int capacity = Math.min(TILE_SIZE, positionCount);
 
         TileRegisters registers = new TileRegisters(program, page, selectedPositions, capacity);
-        TileGuards guards = new TileGuards(program.guardCount(), capacity);
+        TileGuards guards = new TileGuards(program.guardCount(), capacity, history);
         List<Step> steps = program.steps();
         // A result can share the bitmap of its operand, which outlives the register of the operand. Bitmaps therefore belong
         // to the step that computes them, and are not reused by later steps.
@@ -177,6 +178,14 @@ public final class TilePageProjection
                         }
                         else {
                             guards.evaluate(step, registers.read(step.operand()), length);
+                        }
+                    }
+                    case RemainingRowsStep step -> {
+                        if (guards.isEmpty(step.parent())) {
+                            guards.setEmpty(step.guard());
+                        }
+                        else {
+                            guards.evaluate(step, length);
                         }
                     }
                     case KernelStep step -> {
@@ -244,7 +253,7 @@ public final class TilePageProjection
         }
 
         TileRegister right = registers.read(step.right());
-        if (step.kernel().evaluate(left, right, result, length) && isNeededRowFailed(step, left, right, result, guards, length)) {
+        if (step.kernel().evaluateNeeded(left, right, result, guards, step.guard(), length)) {
             return false;
         }
 
