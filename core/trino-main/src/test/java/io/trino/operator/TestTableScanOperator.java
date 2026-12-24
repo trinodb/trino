@@ -14,22 +14,36 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.units.DataSize;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.connector.TestingColumnHandle;
 import io.trino.execution.TestingPageSourceProvider;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.metadata.Split;
+import io.trino.operator.ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
+import io.trino.operator.project.InputPageProjection;
+import io.trino.operator.project.PageProcessor;
+import io.trino.plugin.base.metrics.LongCount;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.EmptyPageSource;
+import io.trino.spi.connector.SourcePage;
+import io.trino.spi.metrics.Metrics;
 import io.trino.split.PageSourceManager;
 import io.trino.split.PageSourceProvider;
+import io.trino.split.PageSourceProviderFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingSplit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 
@@ -42,6 +56,7 @@ import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -60,6 +75,116 @@ public class TestTableScanOperator
         executor = null;
         scheduledExecutor.shutdownNow();
         scheduledExecutor = null;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testFinishedSourceInput(boolean fused)
+            throws Exception
+    {
+        var metrics = new Metrics(ImmutableMap.of("reads", new LongCount(1)));
+        var source = new EmptyPageSource()
+        {
+            private int samples;
+            private int closes;
+
+            @Override
+            public SourcePage getNextSourcePage()
+            {
+                throw new AssertionError("Polled a finished source");
+            }
+
+            @Override
+            public long getCompletedBytes()
+            {
+                samples++;
+                return 123;
+            }
+
+            @Override
+            public OptionalLong getCompletedPositions()
+            {
+                return OptionalLong.of(17);
+            }
+
+            @Override
+            public long getReadTimeNanos()
+            {
+                return 43;
+            }
+
+            @Override
+            public Metrics getMetrics()
+            {
+                return metrics;
+            }
+
+            @Override
+            public void close()
+            {
+                closes++;
+            }
+        };
+        PageSourceProviderFactory provider = (_, _) -> (_, _, _, _, _, _, _) -> source;
+        var id = new PlanNodeId("scan");
+        SourceOperatorFactory factory;
+        if (fused) {
+            factory = new ScanFilterAndProjectOperatorFactory(
+                    0,
+                    id,
+                    id,
+                    provider,
+                    _ -> new PageProcessor(Optional.empty(), ImmutableList.of(new InputPageProjection(0))),
+                    TEST_TABLE_HANDLE,
+                    Optional.empty(),
+                    ImmutableList.of(new TestingColumnHandle("col0")),
+                    DynamicFilter.EMPTY,
+                    ImmutableList.of(BIGINT),
+                    DataSize.ofBytes(0),
+                    0,
+                    OptionalLong.empty(),
+                    newSimpleAggregatedMemoryContext());
+        }
+        else {
+            factory = new TableScanOperatorFactory(
+                    0,
+                    id,
+                    id,
+                    provider,
+                    TEST_TABLE_HANDLE,
+                    Optional.empty(),
+                    ImmutableList.of(new TestingColumnHandle("col0")),
+                    ImmutableList.of(BIGINT),
+                    newSimpleAggregatedMemoryContext());
+        }
+        DriverContext driver = newDriverContext();
+        try (SourceOperator operator = factory.createOperator(driver)) {
+            factory.noMoreOperators();
+            operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            operator.noMoreSplits();
+            assertThat(source.samples).isZero();
+            // the operator samples the finished source once, when it is asked for output
+            assertThat(operator.getOutput()).isNull();
+            assertThat(source.samples).isOne();
+            assertThat(operator.isFinished()).isTrue();
+            assertThat(source.closes).isZero();
+            assertFinishedInput(driver.getDriverStats(), metrics);
+            assertThat(source.samples).isOne();
+        }
+        assertThat(source.closes).isOne();
+        // a fused scan samples once more when it closes the source
+        assertThat(source.samples).isEqualTo(fused ? 2 : 1);
+        assertFinishedInput(driver.getDriverStats(), metrics);
+    }
+
+    private static void assertFinishedInput(DriverStats stats, Metrics metrics)
+    {
+        assertThat(stats.getPhysicalInputDataSize().toBytes()).isEqualTo(123);
+        assertThat(stats.getPhysicalInputPositions()).isEqualTo(17);
+        assertThat(stats.getPhysicalInputReadTime().roundTo(NANOSECONDS)).isEqualTo(43);
+        assertThat(stats.getOperatorStats()).extracting(OperatorStats::getConnectorMetrics).containsExactly(metrics);
+        assertThat(stats.getProcessedInputDataSize().toBytes()).isZero();
+        assertThat(stats.getProcessedInputPositions()).isZero();
     }
 
     @Test

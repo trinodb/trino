@@ -131,7 +131,9 @@ public class TestOrcReaderPositions
                 assertThat(reader.getReaderPosition()).isEqualTo(0);
 
                 // second stripe
+                assertThat(reader.hasReadLastPage()).isFalse();
                 Page page = reader.nextPage().getPage();
+                assertThat(reader.hasReadLastPage()).isFalse();
                 assertThat(page.getPositionCount()).isEqualTo(20);
                 assertThat(reader.getReaderPosition()).isEqualTo(0);
                 assertThat(reader.getFilePosition()).isEqualTo(20);
@@ -143,8 +145,10 @@ public class TestOrcReaderPositions
                 assertThat(reader.getReaderPosition()).isEqualTo(20);
                 assertThat(reader.getFilePosition()).isEqualTo(60);
                 assertCurrentBatch(page, 3);
+                assertThat(reader.hasReadLastPage()).isTrue();
 
                 assertThat(reader.nextPage()).isNull();
+                assertThat(reader.hasReadLastPage()).isFalse();
                 assertThat(reader.getReaderPosition()).isEqualTo(40);
                 assertThat(reader.getFilePosition()).isEqualTo(100);
             }
@@ -191,6 +195,7 @@ public class TestOrcReaderPositions
                     assertThat(reader.getFilePosition()).isEqualTo(position);
                     assertThat(reader.getReaderPosition()).isEqualTo(position);
                     position += page.getPositionCount();
+                    assertThat(reader.hasReadLastPage()).isEqualTo(position == 70_000);
                 }
 
                 assertThat(position).isEqualTo(70_000);
