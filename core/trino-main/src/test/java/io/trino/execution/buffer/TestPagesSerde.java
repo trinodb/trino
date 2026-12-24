@@ -173,14 +173,16 @@ public class TestPagesSerde
     {
         Optional<SecretKey> encryptionKey = encryptionEnabled ? Optional.of(createRandomAesEncryptionKey()) : Optional.empty();
         for (CompressionCodec compressionCodec : CompressionCodec.values()) {
-            PagesSerdeFactory pagesSerdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, blockSizeInBytes);
-            PageSerializer serializer = pagesSerdeFactory.createSerializer(encryptionKey);
-            PageDeserializer deserializer = pagesSerdeFactory.createDeserializer(encryptionKey);
+            for (boolean packedBlockEncodings : ImmutableList.of(false, true)) {
+                PagesSerdeFactory pagesSerdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, packedBlockEncodings, blockSizeInBytes);
+                PageSerializer serializer = pagesSerdeFactory.createSerializer(encryptionKey);
+                PageDeserializer deserializer = pagesSerdeFactory.createDeserializer(encryptionKey);
 
-            for (Page page : pages) {
-                Slice serialized = serializer.serialize(page);
-                Page deserialized = deserializer.deserialize(serialized);
-                assertPageEquals(types, deserialized, page);
+                for (Page page : pages) {
+                    Slice serialized = serializer.serialize(page);
+                    Page deserialized = deserializer.deserialize(serialized);
+                    assertPageEquals(types, deserialized, page);
+                }
             }
         }
     }

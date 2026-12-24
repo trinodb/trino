@@ -1,0 +1,116 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.execution.buffer;
+
+import io.airlift.slice.Slice;
+import io.airlift.slice.SliceInput;
+import io.airlift.slice.SliceOutput;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockEncoding;
+import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.type.Type;
+
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
+
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.Slices.utf8Slice;
+import static java.util.Objects.requireNonNull;
+
+/// The block encoding serde of one exchange page serializer, which writes the packed block encodings in place of the
+/// default ones for the block classes that have one.
+///
+/// It runs the write loop itself, so every encoding, including the default container encodings that write their
+/// children through the serde, receives this serde and through it the state of the serializer. Reading goes to the
+/// serde it wraps, which resolves the names of both the packed and the default encodings.
+public final class PackedBlockEncodingSerde
+        implements BlockEncodingSerde
+{
+    private static final int INSTANCE_SIZE = instanceSize(PackedBlockEncodingSerde.class);
+    // a hash map entry, the named encoding and its name
+    private static final int ENCODING_ENTRY_RETAINED_SIZE = 32 + instanceSize(NamedBlockEncoding.class) + instanceSize(Slice.class) + 32;
+
+    private final BlockEncodingSerde blockEncodingSerde;
+    private final Function<Class<? extends Block>, BlockEncoding> blockToEncoding;
+    private final Map<Class<? extends Block>, NamedBlockEncoding> encodingsByBlockClass = new HashMap<>();
+
+    /// Creates a serde that reads and handles types through `blockEncodingSerde`, and writes each block with the
+    /// encoding `blockToEncoding` returns for its class.
+    public PackedBlockEncodingSerde(BlockEncodingSerde blockEncodingSerde, Function<Class<? extends Block>, BlockEncoding> blockToEncoding)
+    {
+        this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
+        this.blockToEncoding = requireNonNull(blockToEncoding, "blockToEncoding is null");
+    }
+
+    @Override
+    public Block readBlock(SliceInput input)
+    {
+        return blockEncodingSerde.readBlock(input);
+    }
+
+    @Override
+    public void writeBlock(SliceOutput output, Block block)
+    {
+        while (true) {
+            NamedBlockEncoding namedBlockEncoding = encodingsByBlockClass.get(block.getClass());
+            if (namedBlockEncoding == null) {
+                BlockEncoding blockEncoding = blockToEncoding.apply(block.getClass());
+                namedBlockEncoding = new NamedBlockEncoding(blockEncoding, utf8Slice(blockEncoding.getName()));
+                encodingsByBlockClass.put(block.getClass(), namedBlockEncoding);
+            }
+            BlockEncoding blockEncoding = namedBlockEncoding.blockEncoding();
+
+            // see if a replacement block should be written instead
+            Optional<Block> replacementBlock = blockEncoding.replacementBlockForWrite(block);
+            if (replacementBlock.isPresent()) {
+                block = replacementBlock.get();
+                continue;
+            }
+
+            Slice encodedName = namedBlockEncoding.encodedName();
+            output.writeInt(encodedName.length());
+            output.writeBytes(encodedName);
+
+            blockEncoding.writeBlock(this, output, block);
+            return;
+        }
+    }
+
+    @Override
+    public long estimatedWriteSize(Block block)
+    {
+        return blockEncodingSerde.estimatedWriteSize(block);
+    }
+
+    @Override
+    public Type readType(SliceInput sliceInput)
+    {
+        return blockEncodingSerde.readType(sliceInput);
+    }
+
+    @Override
+    public void writeType(SliceOutput sliceOutput, Type type)
+    {
+        blockEncodingSerde.writeType(sliceOutput, type);
+    }
+
+    long getRetainedSizeInBytes()
+    {
+        return INSTANCE_SIZE + (long) encodingsByBlockClass.size() * ENCODING_ENTRY_RETAINED_SIZE;
+    }
+
+    private record NamedBlockEncoding(BlockEncoding blockEncoding, Slice encodedName) {}
+}

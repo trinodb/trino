@@ -65,6 +65,7 @@ public class CompressingEncryptingPageSerializer
     private long outputBytes;
 
     private final BlockEncodingSerde blockEncodingSerde;
+    private final Optional<PackedBlockEncodingSerde> packedBlockEncodingSerde;
     private final SerializedPageOutput output;
 
     public CompressingEncryptingPageSerializer(
@@ -74,6 +75,9 @@ public class CompressingEncryptingPageSerializer
             int blockSizeInBytes)
     {
         this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
+        this.packedBlockEncodingSerde = Optional.of(blockEncodingSerde)
+                .filter(PackedBlockEncodingSerde.class::isInstance)
+                .map(PackedBlockEncodingSerde.class::cast);
         requireNonNull(encryptionKey, "encryptionKey is null");
         encryptionKey.ifPresent(secretKey -> checkArgument(is256BitSecretKeySpec(secretKey), "encryptionKey is expected to be an instance of SecretKeySpec containing a 256bit key"));
         output = new SerializedPageOutput(
@@ -96,7 +100,7 @@ public class CompressingEncryptingPageSerializer
     @Override
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + output.getRetainedSize();
+        return INSTANCE_SIZE + output.getRetainedSize() + sizeOf(packedBlockEncodingSerde, PackedBlockEncodingSerde::getRetainedSizeInBytes);
     }
 
     @Override

@@ -20,6 +20,7 @@ import io.airlift.compress.v3.lz4.Lz4Compressor;
 import io.airlift.compress.v3.lz4.Lz4Decompressor;
 import io.airlift.compress.v3.zstd.ZstdCompressor;
 import io.airlift.compress.v3.zstd.ZstdDecompressor;
+import io.trino.metadata.InternalBlockEncodingSerde;
 import io.trino.spi.block.BlockEncodingSerde;
 
 import javax.crypto.SecretKey;
@@ -35,27 +36,42 @@ public class PagesSerdeFactory
     private static final int SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES = 64 * 1024;
     private final BlockEncodingSerde blockEncodingSerde;
     private final CompressionCodec compressionCodec;
+    private final boolean packedBlockEncodings;
     private final int blockSizeInBytes;
 
     // created via PagesSerdes.create*
     PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec)
     {
-        this(blockEncodingSerde, compressionCodec, SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
+        this(blockEncodingSerde, compressionCodec, false, SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
     }
 
     @VisibleForTesting
     PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec, int blockSizeInBytes)
     {
+        this(blockEncodingSerde, compressionCodec, false, blockSizeInBytes);
+    }
+
+    @VisibleForTesting
+    PagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec, boolean packedBlockEncodings, int blockSizeInBytes)
+    {
         this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
         this.compressionCodec = requireNonNull(compressionCodec, "compressionCodec is null");
+        // only the engine serde knows the packed block encodings
+        checkArgument(!packedBlockEncodings || blockEncodingSerde instanceof InternalBlockEncodingSerde, "packed block encodings need an InternalBlockEncodingSerde: %s", blockEncodingSerde);
+        this.packedBlockEncodings = packedBlockEncodings;
         checkArgument(blockSizeInBytes >= Long.BYTES, "blockSizeInBytes must be at least %s: %s", Long.BYTES, blockSizeInBytes);
         this.blockSizeInBytes = blockSizeInBytes;
     }
 
+    /// Creates a serializer, which writes the packed block encodings in place of the default ones when they are enabled.
     public PageSerializer createSerializer(Optional<SecretKey> encryptionKey)
     {
+        BlockEncodingSerde writeBlockEncodingSerde = blockEncodingSerde;
+        if (packedBlockEncodings) {
+            writeBlockEncodingSerde = ((InternalBlockEncodingSerde) blockEncodingSerde).createPackedWriteSerde();
+        }
         return new CompressingEncryptingPageSerializer(
-                blockEncodingSerde,
+                writeBlockEncodingSerde,
                 createCompressor(compressionCodec),
                 encryptionKey,
                 blockSizeInBytes);

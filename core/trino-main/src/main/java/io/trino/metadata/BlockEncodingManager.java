@@ -54,6 +54,8 @@ public final class BlockEncodingManager
     private final Map<String, BlockEncoding> blockEncodingsByName = new ConcurrentHashMap<>();
     // for serialization
     private final Map<Class<? extends Block>, BlockEncoding> blockEncodingNamesByClass = new ConcurrentHashMap<>();
+    // for serialization of exchange pages with packed block encodings
+    private final Map<Class<? extends Block>, BlockEncoding> packedBlockEncodingsByClass = new ConcurrentHashMap<>();
 
     @Inject
     public BlockEncodingManager(BlockEncodingSimdSupport blockEncodingSimdSupport)
@@ -89,6 +91,17 @@ public final class BlockEncodingManager
         BlockEncoding blockEncoding = blockEncodingNamesByClass.get(clazz);
         checkArgument(blockEncoding != null, "Unknown block encoding for block: %s", clazz.getName());
         return blockEncoding;
+    }
+
+    /// Returns the packed block encoding for exchange pages of the block class, or the default encoding if the class has
+    /// no packed encoding.
+    public BlockEncoding getPackedBlockEncodingByBlockClass(Class<? extends Block> clazz)
+    {
+        BlockEncoding blockEncoding = packedBlockEncodingsByClass.get(clazz);
+        if (blockEncoding != null) {
+            return blockEncoding;
+        }
+        return getBlockEncodingByBlockClass(clazz);
     }
 
     public void addBlockEncoding(BlockEncoding blockEncoding)
