@@ -147,7 +147,8 @@ public final class RuntimeConstraintHub
                                         constraint.operator(),
                                         constraint.nullAllowed()))
                                 .toList(),
-                        source.replicated());
+                        source.replicated(),
+                        source.maxRetainedBytes());
                 GroupContext existing = groups.get(groupId);
                 if (existing != null) {
                     checkArgument(existing.spec.equals(spec), "runtime constraint source was registered with a different contract: %s", source.sourceId());
@@ -401,7 +402,7 @@ public final class RuntimeConstraintHub
                     }
                     long contributionBytes = contribution.payload().getRetainedSizeInBytes();
                     long pendingBytes = pendingUnregisteredContributionBytes.getOrDefault(contribution.bindingId(), 0L);
-                    if (contributionBytes > maxRetainedBytes - pendingBytes) {
+                    if (contributionBytes > contribution.maxRetainedBytes().orElse(maxRetainedBytes) - pendingBytes) {
                         removePendingUnregisteredContributionsLocked(contribution.bindingId());
                         overLimitUnregisteredBindings.add(contribution.bindingId());
                         changed = true;
@@ -437,7 +438,8 @@ public final class RuntimeConstraintHub
                     contribution.logicalPartitionId(),
                     contribution.taskAttemptId(),
                     contribution.version(),
-                    contribution.payload());
+                    contribution.payload(),
+                    contribution.maxRetainedBytes());
         }
         GroupContext group = requireGroup(contribution.groupId());
         if (group.state == FINAL || group.state == DISABLED || group.state == CLOSED) {
@@ -467,7 +469,7 @@ public final class RuntimeConstraintHub
             return false;
         }
         long contributionBytes = contribution.payload().getRetainedSizeInBytes();
-        if (taskRetriesEnabled && successfulAttempt == null && contributionBytes > maxRetainedBytes - group.pendingContributionBytes) {
+        if (taskRetriesEnabled && successfulAttempt == null && contributionBytes > maxRetainedBytes(group) - group.pendingContributionBytes) {
             disableGroupLocked(group, completions);
             return true;
         }
@@ -690,7 +692,7 @@ public final class RuntimeConstraintHub
                 return HUB_CLOSED;
             }
             RuntimeConstraintSnapshot current = requireConstraint(constraintId);
-            RuntimeConstraintPayload boundedPayload = disable ? null : payload.bound(maxRetainedBytes);
+            RuntimeConstraintPayload boundedPayload = disable ? null : payload.bound(maxRetainedBytes(constraintGroups.get(constraintId)));
             RuntimeConstraintPublicationState targetState = disable || boundedPayload.isUnrestricted()
                     ? RuntimeConstraintPublicationState.DISABLED
                     : RuntimeConstraintPublicationState.FINAL;
@@ -719,7 +721,7 @@ public final class RuntimeConstraintHub
         }
         RuntimeConstraintPayload previous = group.aggregate;
         // TODO union the partition contributions in one batch at completion, as LegacyDynamicFilterService does, instead of pairwise under the hub lock
-        RuntimeConstraintPayload aggregate = mergePayloads(previous, contribution.payload());
+        RuntimeConstraintPayload aggregate = mergePayloads(group, previous, contribution.payload());
         if (previous != null) {
             retainedBytes -= previous.getRetainedSizeInBytes();
         }
@@ -735,7 +737,7 @@ public final class RuntimeConstraintHub
     private void commitSoundLocked(GroupContext group, ContributionKey key, RuntimeConstraintContribution contribution, List<Completion> completions)
     {
         RuntimeConstraintPayload previous = group.aggregate;
-        RuntimeConstraintPayload aggregate = mergePayloads(previous, contribution.payload());
+        RuntimeConstraintPayload aggregate = mergePayloads(group, previous, contribution.payload());
         if (previous != null) {
             retainedBytes -= previous.getRetainedSizeInBytes();
         }
@@ -746,7 +748,7 @@ public final class RuntimeConstraintHub
         group.committedPartitions.add(new ProducerPartition(key.fragmentId(), key.logicalPartitionId()));
         RuntimeConstraintDeriver.derive(group.spec, ImmutableList.of(aggregate)).forEach((constraintId, derived) -> {
             RuntimeConstraintSnapshot current = snapshots.get(constraintId);
-            RuntimeConstraintPayload bounded = derived.bound(maxRetainedBytes);
+            RuntimeConstraintPayload bounded = derived.bound(maxRetainedBytes(group));
             if (current.state().isTerminal() || bounded.isUnrestricted() || current.payload().map(bounded::equals).orElse(false)) {
                 return;
             }
@@ -827,7 +829,7 @@ public final class RuntimeConstraintHub
             if (snapshots.get(entry.getKey()).state() != PENDING) {
                 continue;
             }
-            RuntimeConstraintPayload derived = entry.getValue().bound(maxRetainedBytes);
+            RuntimeConstraintPayload derived = entry.getValue().bound(maxRetainedBytes(group));
             RuntimeConstraintPublicationState state = derived.isUnrestricted()
                     ? RuntimeConstraintPublicationState.DISABLED
                     : RuntimeConstraintPublicationState.FINAL;
@@ -930,9 +932,18 @@ public final class RuntimeConstraintHub
         }
     }
 
-    private RuntimeConstraintPayload mergePayloads(RuntimeConstraintPayload current, RuntimeConstraintPayload update)
+    private RuntimeConstraintPayload mergePayloads(GroupContext group, RuntimeConstraintPayload current, RuntimeConstraintPayload update)
     {
-        return (current == null ? update : current.union(update)).bound(maxRetainedBytes);
+        return (current == null ? update : current.union(update)).bound(maxRetainedBytes(group));
+    }
+
+    /// The group's own budget, or the default for a group without one or a constraint without a group.
+    private long maxRetainedBytes(GroupContext group)
+    {
+        if (group == null) {
+            return maxRetainedBytes;
+        }
+        return group.spec.maxRetainedBytes().orElse(maxRetainedBytes);
     }
 
     private void removeContributionLocked(ContributionKey key)

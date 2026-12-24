@@ -30,6 +30,7 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeMembershipPayload.Lane;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 
@@ -126,7 +127,8 @@ class TestRuntimeConstraintHub
                 EQUIVALENT_REPLICAS,
                 true,
                 true,
-                discriminator));
+                discriminator,
+                OptionalLong.empty()));
 
         hub.acceptContributions(task(0, 0), batch(0, 0, payload(11)));
         hub.acceptContributions(task(0, 0), new RuntimeConstraintContributionBatch(
@@ -412,6 +414,31 @@ class TestRuntimeConstraintHub
 
         assertThat(hub.get(CONSTRAINT_ID).state()).isEqualTo(DISABLED);
         assertThat(hub.getRetainedBytes()).isZero();
+    }
+
+    @Test
+    void testSourceBudgetReplacesDefaultLimit()
+    {
+        // the default budget admits nothing, and the source's own budget admits its contribution
+        RuntimeConstraintHub hub = new RuntimeConstraintHub(0, 0);
+        RuntimeMembershipPayload payload = payload(29);
+        hub.acceptContributions(task(0, 0), new RuntimeConstraintContributionBatch(
+                RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                1,
+                0,
+                ImmutableList.of(new RuntimeConstraintContribution(GROUP_ID, BINDING_ID, 0, 0, 1, payload, OptionalLong.of(Long.MAX_VALUE)))));
+
+        hub.registerSource(task(0, 0), new RuntimeConstraintWiringReport.Source(
+                SOURCE_ID,
+                ImmutableList.of(new CollectedConstraint(CONSTRAINT_ID, 0)),
+                ImmutableList.of(BIGINT),
+                EQUIVALENT_REPLICAS,
+                true,
+                true,
+                Optional.empty(),
+                OptionalLong.of(Long.MAX_VALUE)));
+
+        assertThat(hub.get(CONSTRAINT_ID).payload()).contains(payload);
     }
 
     @Test

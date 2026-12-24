@@ -49,6 +49,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
@@ -217,7 +218,8 @@ public final class TaskRuntimeConstraintManager
                                 constraint.operator(),
                                 constraint.nullAllowed()))
                         .toList(),
-                source.replicated());
+                source.replicated(),
+                source.maxRetainedBytes());
         RuntimeConstraintProducerGroup previous = localProducerGroups.putIfAbsent(groupId, group);
         if (source.completeWithinTask()) {
             completeWithinTaskGroups.add(groupId);
@@ -354,13 +356,16 @@ public final class TaskRuntimeConstraintManager
             boolean sound = localGroup != null && localGroup.isSoundBeforeCompletion();
             // a sound producer contributes again as its value tightens, so its contributions carry increasing versions
             long version = sound ? ++soundContributionVersion : 1;
+            // the coordinator bounds a contribution by its source's budget even before the source is registered there
+            OptionalLong maxRetainedBytes = localGroup == null ? OptionalLong.empty() : localGroup.maxRetainedBytes();
             RuntimeConstraintContribution contribution = new RuntimeConstraintContribution(
                     groupId,
                     bindingId,
                     taskId.partitionId(),
                     taskId.attemptId(),
                     version,
-                    requireNonNull(payload, "payload is null"));
+                    requireNonNull(payload, "payload is null"),
+                    maxRetainedBytes);
             changed = contributions.update(contribution, contributionRetainedBytes(payload));
             if (changed) {
                 if (!tryUpdateMemoryReservation()) {
@@ -371,7 +376,8 @@ public final class TaskRuntimeConstraintManager
                             taskId.partitionId(),
                             taskId.attemptId(),
                             version,
-                            payload);
+                            payload,
+                            maxRetainedBytes);
                     contributions.update(contribution, 0);
                     checkState(tryUpdateMemoryReservation(), "failed to reserve memory for disabled runtime constraint contribution");
                 }
