@@ -188,7 +188,7 @@ public class HashSemiJoinOperator
         }
     }
 
-    private static Page probe(Page inputPage, int probeJoinChannel, ChannelSet channelSet)
+    public static Page probe(Page inputPage, int probeJoinChannel, ChannelSet channelSet)
     {
         // create the block builder for the new boolean column
         // we know the exact size required for the block
