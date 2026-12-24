@@ -13,6 +13,7 @@
  */
 package io.trino.operator.output;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -25,6 +26,7 @@ import jakarta.annotation.Nullable;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -40,6 +42,13 @@ import static java.util.Objects.requireNonNull;
 public final class UnnestingPositionsAppender
 {
     private static final int INSTANCE_SIZE = instanceSize(UnnestingPositionsAppender.class);
+    // the scratch that seals a run is indexed by source id, so runs of larger dictionaries are flattened instead
+    private static final int MAX_SEALED_DICTIONARY_SIZE = 1 << 16;
+    // a page's local dictionary falls back to flat when it saves less than a tenth of the flattened size; while the page
+    // fills, only once it holds enough rows, or a quarter of the page, to judge
+    private static final double LOCAL_DICTIONARY_MAX_SIZE_RATIO = 0.9;
+    private static final int LOCAL_DICTIONARY_MIN_FALLBACK_ROWS = 256;
+    private static final int LOCAL_DICTIONARY_MIN_FALLBACK_PAGE_DIVISOR = 4;
 
     // The initial state will transition to either the DICTIONARY or RLE state, and from there to the DIRECT state if necessary.
     private enum State
@@ -50,6 +59,7 @@ public final class UnnestingPositionsAppender
     private final PositionsAppender delegate;
     @Nullable
     private final BlockPositionIsIdentical identicalOperator;
+    private final boolean allowLocalDictionary;
 
     private State state = State.UNINITIALIZED;
 
@@ -60,14 +70,23 @@ public final class UnnestingPositionsAppender
     @Nullable
     private DictionaryIdsBuilder dictionaryIdsBuilder;
 
+    // In the DICTIONARY state, the runs of earlier dictionaries can be sealed into a local dictionary whose entries the
+    // delegate holds. The first sealedRows ids are local ids into those entries, and the rest are the open run's ids into
+    // its dictionary, which is non-null while a run is open.
+    private int sealedRows;
+    private int localEntryCount;
+    private long sealedFlattenedSizeInBytes;
+
     @Nullable
     private ValueBlock rleValue;
     private int rlePositionCount;
 
-    public UnnestingPositionsAppender(PositionsAppender delegate, Optional<BlockPositionIsIdentical> identicalOperator)
+    public UnnestingPositionsAppender(PositionsAppender delegate, Optional<BlockPositionIsIdentical> identicalOperator, boolean allowLocalDictionary)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.identicalOperator = identicalOperator.orElse(null);
+        checkArgument(!allowLocalDictionary || !(delegate instanceof RowPositionsAppender), "Row values cannot use a local dictionary");
+        this.allowLocalDictionary = allowLocalDictionary;
     }
 
     public void appendRange(Block source, int offset, int length)
@@ -82,11 +101,11 @@ public final class UnnestingPositionsAppender
             }
             case DictionaryBlock dictionaryBlock -> {
                 ValueBlock dictionary = dictionaryBlock.getDictionary();
-                if (state == State.UNINITIALIZED) {
-                    startDictionary(dictionary);
+                if (state == State.DICTIONARY && this.dictionary == dictionary) {
                     dictionaryIdsBuilder.appendRange(dictionaryBlock, offset, length);
                 }
-                else if (state == State.DICTIONARY && this.dictionary == dictionary) {
+                else if (opensDictionaryRun(dictionary)) {
+                    startDictionary(dictionary);
                     dictionaryIdsBuilder.appendRange(dictionaryBlock, offset, length);
                 }
                 else {
@@ -117,11 +136,11 @@ public final class UnnestingPositionsAppender
             }
             case DictionaryBlock dictionaryBlock -> {
                 ValueBlock dictionary = dictionaryBlock.getDictionary();
-                if (state == State.UNINITIALIZED) {
-                    startDictionary(dictionary);
+                if (state == State.DICTIONARY && this.dictionary == dictionary) {
                     dictionaryIdsBuilder.appendPositions(positions, offset, length, dictionaryBlock);
                 }
-                else if (state == State.DICTIONARY && this.dictionary == dictionary) {
+                else if (opensDictionaryRun(dictionary)) {
+                    startDictionary(dictionary);
                     dictionaryIdsBuilder.appendPositions(positions, offset, length, dictionaryBlock);
                 }
                 else {
@@ -175,9 +194,15 @@ public final class UnnestingPositionsAppender
 
     public void append(int position, Block source)
     {
-        if (state == State.DICTIONARY && source instanceof DictionaryBlock dictionaryBlock && dictionaryBlock.getDictionary() == dictionary) {
-            dictionaryIdsBuilder.append(dictionaryBlock.getId(position));
-            return;
+        if (state == State.DICTIONARY && source instanceof DictionaryBlock dictionaryBlock) {
+            if (hasSealedRowsOnly() && isSealable(dictionaryBlock.getDictionary())) {
+                // a run was sealed, so open the next one
+                startDictionary(dictionaryBlock.getDictionary());
+            }
+            if (dictionaryBlock.getDictionary() == dictionary) {
+                dictionaryIdsBuilder.append(dictionaryBlock.getId(position));
+                return;
+            }
         }
         if (state != State.DIRECT) {
             transitionToDirect();
@@ -190,11 +215,35 @@ public final class UnnestingPositionsAppender
         }
     }
 
+    /**
+     * True when appending a dictionary block of {@code dictionary} that does not continue the open run opens a new run.
+     * After a seal, only a dictionary that can be sealed too opens one, so every run beside sealed rows can be sealed.
+     */
+    private boolean opensDictionaryRun(ValueBlock dictionary)
+    {
+        return state == State.UNINITIALIZED || (hasSealedRowsOnly() && isSealable(dictionary));
+    }
+
+    /**
+     * True when earlier dictionary runs were sealed and no run is open.
+     */
+    private boolean hasSealedRowsOnly()
+    {
+        return state == State.DICTIONARY && dictionary == null;
+    }
+
+    private static boolean isSealable(ValueBlock dictionary)
+    {
+        return dictionary.getPositionCount() <= MAX_SEALED_DICTIONARY_SIZE;
+    }
+
     private void startDictionary(ValueBlock dictionary)
     {
         state = State.DICTIONARY;
         this.dictionary = dictionary;
-        dictionaryIdsBuilder = new DictionaryIdsBuilder(initialDictionaryEntryCount);
+        if (dictionaryIdsBuilder == null) {
+            dictionaryIdsBuilder = new DictionaryIdsBuilder(initialDictionaryEntryCount);
+        }
         // computed once per dictionary because the flattened size is estimated on every fullness check
         this.averageDictionaryEntrySizeInBytes = dictionary.getSizeInBytes() / (double) dictionary.getPositionCount();
     }
@@ -203,7 +252,19 @@ public final class UnnestingPositionsAppender
     {
         if (state == State.DICTIONARY) {
             int[] dictionaryIds = dictionaryIdsBuilder.getDictionaryIds();
-            delegate.append(dictionaryIds, 0, dictionaryIdsBuilder.size(), dictionary);
+            if (sealedRows > 0) {
+                // the delegate holds the local dictionary entries, so replace them with the sealed rows
+                Block entries = delegate.build();
+                if (entries instanceof RunLengthEncodedBlock rleEntries) {
+                    delegate.appendRle(rleEntries.getValue(), sealedRows);
+                }
+                else {
+                    delegate.append(dictionaryIds, 0, sealedRows, (ValueBlock) entries);
+                }
+            }
+            if (dictionary != null) {
+                delegate.append(dictionaryIds, sealedRows, dictionaryIdsBuilder.size() - sealedRows, dictionary);
+            }
             resetDictionary();
         }
         else if (state == State.RLE) {
@@ -217,7 +278,7 @@ public final class UnnestingPositionsAppender
     public Block build()
     {
         Block result = switch (state) {
-            case DICTIONARY -> DictionaryBlock.create(dictionaryIdsBuilder.size(), dictionary, dictionaryIdsBuilder.getDictionaryIds());
+            case DICTIONARY -> buildDictionary();
             case RLE -> RunLengthEncodedBlock.create(rleValue, rlePositionCount);
             case UNINITIALIZED, DIRECT -> delegate.build();
         };
@@ -225,6 +286,15 @@ public final class UnnestingPositionsAppender
         reset();
 
         return result;
+    }
+
+    private Block buildDictionary()
+    {
+        if (sealedRows == 0) {
+            return DictionaryBlock.create(dictionaryIdsBuilder.size(), dictionary, dictionaryIdsBuilder.getDictionaryIds());
+        }
+        checkState(dictionary == null, "open dictionary run must be sealed before building");
+        return DictionaryBlock.create(sealedRows, delegate.build(), dictionaryIdsBuilder.getDictionaryIds());
     }
 
     public void reset()
@@ -239,17 +309,21 @@ public final class UnnestingPositionsAppender
     private void resetDictionary()
     {
         if (dictionaryIdsBuilder != null) {
+            // the ids cover the sealed rows and the open run
             initialDictionaryEntryCount = max(initialDictionaryEntryCount, calculateBlockResetSize(dictionaryIdsBuilder.size()));
             dictionaryIdsBuilder = null;
             dictionary = null;
             averageDictionaryEntrySizeInBytes = 0;
+            sealedRows = 0;
+            localEntryCount = 0;
+            sealedFlattenedSizeInBytes = 0;
         }
     }
 
     public long getRetainedSizeInBytes()
     {
         // the dictionary is excluded because the input page holds the current one; stale ones, including those of row fields,
-        // are flattened or flushed before each page, and all of them before release
+        // are sealed, flattened or flushed before each page, and all of them before release
         return INSTANCE_SIZE +
                 delegate.getRetainedSizeInBytes() +
                 (dictionaryIdsBuilder != null ? dictionaryIdsBuilder.getRetainedSizeInBytes() : 0) +
@@ -270,9 +344,9 @@ public final class UnnestingPositionsAppender
         long directSizeInBytes = switch (state) {
             case UNINITIALIZED, DIRECT -> sizeInBytes;
             case RLE -> rleValue.getSizeInBytes() * rlePositionCount;
-            // estimate the flattened size from the average dictionary entry size; the stale dictionary check before each page
-            // sums the referenced entries instead when this estimate fits in a page
-            case DICTIONARY -> (long) (averageDictionaryEntrySizeInBytes * dictionaryIdsBuilder.size());
+            // the sealed rows count at their exact flattened size, and the open run at the average dictionary entry size; the
+            // stale dictionary check before each page sums the entries the open run references when this estimate fits in a page
+            case DICTIONARY -> sealedFlattenedSizeInBytes + (long) (averageDictionaryEntrySizeInBytes * (dictionaryIdsBuilder.size() - sealedRows));
         };
         accumulator.accumulate(sizeInBytes, directSizeInBytes);
     }
@@ -282,7 +356,7 @@ public final class UnnestingPositionsAppender
      */
     public void flattenPendingDictionary()
     {
-        if (state == State.DICTIONARY && dictionary != null) {
+        if (state == State.DICTIONARY) {
             transitionToDirect();
         }
         if (state == State.DIRECT && delegate instanceof RowPositionsAppender rowAppender) {
@@ -292,12 +366,21 @@ public final class UnnestingPositionsAppender
 
     /**
      * True when appending positions from {@code source} flattens a buffered dictionary into the delegate, either this
-     * appender's own or one buffered by a row field appender.
+     * appender's own or one buffered by a row field appender. When no run is open, a dictionary that can be sealed opens
+     * one, and any other flattens the sealed rows.
      */
     public boolean appendFlattensDictionary(Block source)
     {
         return switch (state) {
-            case DICTIONARY -> !(source instanceof DictionaryBlock dictionaryBlock) || dictionaryBlock.getDictionary() != dictionary;
+            case DICTIONARY -> {
+                if (!(source instanceof DictionaryBlock dictionaryBlock)) {
+                    yield true;
+                }
+                if (dictionary == null) {
+                    yield !isSealable(dictionaryBlock.getDictionary());
+                }
+                yield dictionaryBlock.getDictionary() != dictionary;
+            }
             case DIRECT -> delegate instanceof RowPositionsAppender rowAppender && rowAppender.appendFlattensDictionary(source);
             case UNINITIALIZED, RLE -> false;
         };
@@ -310,7 +393,11 @@ public final class UnnestingPositionsAppender
     public long computeFlattenedSizeInBytes(Block source, long maxSizeInBytes)
     {
         if (state == State.DICTIONARY && appendFlattensDictionary(source)) {
-            return computeFlattenedDictionarySizeInBytes(maxSizeInBytes);
+            long sizeInBytes = sealedFlattenedSizeInBytes;
+            if (dictionary != null && sizeInBytes < maxSizeInBytes) {
+                sizeInBytes += computeFlattenedDictionarySizeInBytes(maxSizeInBytes - sizeInBytes);
+            }
+            return sizeInBytes;
         }
         if (state == State.DIRECT && delegate instanceof RowPositionsAppender rowAppender) {
             return rowAppender.computeFlattenedSizeInBytes(source, maxSizeInBytes);
@@ -319,18 +406,18 @@ public final class UnnestingPositionsAppender
     }
 
     /**
-     * Returns the average entry estimate when it reaches {@code maxSizeInBytes}, otherwise sums the size of each dictionary
-     * entry the buffered ids reference, stopping once the sum reaches {@code maxSizeInBytes}.
+     * Returns the average entry estimate of the open run when it reaches {@code maxSizeInBytes}, otherwise sums the size of
+     * each dictionary entry the run references, stopping once the sum reaches {@code maxSizeInBytes}.
      */
     private long computeFlattenedDictionarySizeInBytes(long maxSizeInBytes)
     {
-        long averageSizeInBytes = (long) (averageDictionaryEntrySizeInBytes * dictionaryIdsBuilder.size());
+        long averageSizeInBytes = (long) (averageDictionaryEntrySizeInBytes * (dictionaryIdsBuilder.size() - sealedRows));
         if (averageSizeInBytes >= maxSizeInBytes) {
             return averageSizeInBytes;
         }
         int[] dictionaryIds = dictionaryIdsBuilder.getDictionaryIds();
         long sizeInBytes = 0;
-        for (int i = 0; i < dictionaryIdsBuilder.size() && sizeInBytes < maxSizeInBytes; i++) {
+        for (int i = sealedRows; i < dictionaryIdsBuilder.size() && sizeInBytes < maxSizeInBytes; i++) {
             sizeInBytes += dictionary.getRegionSizeInBytes(dictionaryIds[i], 1);
         }
         return sizeInBytes;
@@ -351,15 +438,108 @@ public final class UnnestingPositionsAppender
     }
 
     /**
-     * True when the buffered dictionary, or one buffered by a row field appender, has repeated ids, so flushing preserves
-     * its encoding.
+     * Seals the open dictionary run into the local dictionary when {@code source} is a dictionary that does not continue
+     * it, so the column stays dictionary encoded and no longer references the run's dictionary. The run is flattened
+     * instead when this appender does not allow a local dictionary, when the run's dictionary or that of {@code source}
+     * is too large to seal, or when the local dictionary saves too little over flat rows. Otherwise, flattens the
+     * dictionaries that appending positions from {@code source} would flatten, as {@link #flattenStaleDictionaries} does.
+     */
+    void sealStaleDictionaries(Block source, DictionarySealScratch scratch, long maxPageSizeInBytes)
+    {
+        if (allowLocalDictionary &&
+                state == State.DICTIONARY &&
+                dictionary != null &&
+                isSealable(dictionary) &&
+                source instanceof DictionaryBlock dictionaryBlock &&
+                dictionaryBlock.getDictionary() != dictionary &&
+                isSealable(dictionaryBlock.getDictionary())) {
+            sealDictionary(scratch, maxPageSizeInBytes);
+            return;
+        }
+        flattenStaleDictionaries(source);
+    }
+
+    /**
+     * Finishes the local dictionary before the page is built or released: seals the open dictionary run when earlier runs
+     * were sealed, then flattens the local dictionary when it does not save a tenth of the flattened size, since no later
+     * run can share its entries.
+     */
+    void finishLocalDictionary(DictionarySealScratch scratch, long maxPageSizeInBytes)
+    {
+        if (state != State.DICTIONARY || sealedRows == 0) {
+            return;
+        }
+        if (dictionary != null) {
+            sealDictionary(scratch, maxPageSizeInBytes);
+            if (state != State.DICTIONARY) {
+                return;
+            }
+        }
+        long sealedSizeInBytes = delegate.getSizeInBytes() + Integer.BYTES * (long) sealedRows;
+        if (sealedSizeInBytes > LOCAL_DICTIONARY_MAX_SIZE_RATIO * sealedFlattenedSizeInBytes) {
+            transitionToDirect();
+        }
+    }
+
+    /**
+     * Appends the entries the open run references to the local dictionary in first reference order, and replaces the id of
+     * each row of the run with its local id. The column is flattened instead until the page is built when the local
+     * dictionary saves too little over flat rows.
+     */
+    private void sealDictionary(DictionarySealScratch scratch, long maxPageSizeInBytes)
+    {
+        checkState(isSealable(dictionary), "open dictionary run must be sealable");
+
+        int[] dictionaryIds = dictionaryIdsBuilder.getDictionaryIds();
+        int rows = dictionaryIdsBuilder.size();
+        scratch.assignLocalIds(dictionary, dictionaryIds, sealedRows, rows - sealedRows, localEntryCount);
+
+        // decide before copying any entry, so a fallback flattens the run straight from its dictionary
+        long sealedSizeInBytes = delegate.getSizeInBytes() + scratch.newEntriesSizeInBytes() + Integer.BYTES * (long) rows;
+        long flattenedSizeInBytes = sealedFlattenedSizeInBytes + scratch.flattenedSizeInBytes();
+        if (sealedSizeInBytes > LOCAL_DICTIONARY_MAX_SIZE_RATIO * flattenedSizeInBytes &&
+                (rows >= LOCAL_DICTIONARY_MIN_FALLBACK_ROWS || sealedSizeInBytes >= maxPageSizeInBytes / LOCAL_DICTIONARY_MIN_FALLBACK_PAGE_DIVISOR)) {
+            // restore the run's ids into its dictionary
+            int[] newEntries = scratch.newEntries();
+            for (int i = sealedRows; i < rows; i++) {
+                dictionaryIds[i] = newEntries[dictionaryIds[i] - localEntryCount];
+            }
+            transitionToDirect();
+            return;
+        }
+
+        delegate.append(scratch.newEntries(), 0, scratch.newEntryCount(), dictionary);
+        sealedRows = rows;
+        localEntryCount += scratch.newEntryCount();
+        sealedFlattenedSizeInBytes = flattenedSizeInBytes;
+        dictionary = null;
+        averageDictionaryEntrySizeInBytes = 0;
+    }
+
+    /**
+     * True when the open dictionary run reads from {@code dictionary}.
+     */
+    @VisibleForTesting
+    boolean retainsDictionary(Block dictionary)
+    {
+        return this.dictionary == dictionary;
+    }
+
+    /**
+     * True when the buffered dictionary, or one buffered by a row field appender, has repeated ids, or when this appender
+     * has a local dictionary, so flushing preserves its encoding. The local dictionary must be finished by
+     * {@link #finishLocalDictionary} first, which keeps it only when it saves a tenth of the flattened size.
      */
     public boolean shouldForceFlushBeforeRelease()
     {
+        if (state == State.DICTIONARY && sealedRows > 0) {
+            checkState(dictionary == null, "open dictionary run must be sealed before release");
+            return true;
+        }
         if (state == State.DICTIONARY && dictionary != null) {
             IntOpenHashSet uniqueIdsSet = new IntOpenHashSet();
             int[] dictionaryIds = dictionaryIdsBuilder.getDictionaryIds();
-            for (int i = 0; i < dictionaryIdsBuilder.size(); i++) {
+            for (int i = sealedRows; i < dictionaryIdsBuilder.size(); i++) {
                 // At least one position is referenced multiple times, preserve the dictionary encoding and force the current page to flush
                 if (!uniqueIdsSet.add(dictionaryIds[i])) {
                     return true;

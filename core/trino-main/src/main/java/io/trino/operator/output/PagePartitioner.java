@@ -90,6 +90,10 @@ public class PagePartitioner
     // The partitioned positions start with those sent to every partition, followed by those of each partition in turn.
     private int[] partitionPerPosition = IntArrays.EMPTY_ARRAY;
     private int[] partitionedPositions = IntArrays.EMPTY_ARRAY;
+    // Scratch for sealing the dictionary runs of each partition into its local dictionaries, passed to the page builders
+    // rather than kept by them, because merging pooled partitioners swaps page builders.
+    @Nullable
+    private DictionarySealScratch sealScratch = new DictionarySealScratch();
 
     @Nullable
     private PageSerializer serializer;
@@ -173,7 +177,7 @@ public class PagePartitioner
         }
 
         int outputPositionCount = replicatesAnyRow && !hasAnyRowBeenReplicated ? page.getPositionCount() + positionsAppenders.length - 1 : page.getPositionCount();
-        long outputSizeInBytes = flushOrFlattenStaleDictionaries(page);
+        long outputSizeInBytes = flushOrSealStaleDictionaries(page);
         if (positionsAppenders.length == 1) {
             // single output partition, skip partition calculation
             checkState(partitionFunction.partitionCount() == 1, "partitionFunction must be single partition");
@@ -246,7 +250,7 @@ public class PagePartitioner
             if (positionsAppender == null) {
                 continue;
             }
-            Optional<Page> flushedPage = positionsAppender.flushOrFlattenBeforeRelease();
+            Optional<Page> flushedPage = positionsAppender.flushOrFlattenBeforeRelease(sealScratch);
             if (flushedPage.isPresent()) {
                 Page page = flushedPage.get();
                 outputSizeInBytes += page.getSizeInBytes();
@@ -287,11 +291,11 @@ public class PagePartitioner
                 positionsAppenders[partition] = sourcePageBuilder;
                 source.positionsAppenders[partition] = targetPageBuilder;
                 if (targetPageBuilder != null && !targetPageBuilder.isEmpty()) {
-                    sourcePageBuilder.appendToOutputPartition(targetPageBuilder.build());
+                    sourcePageBuilder.appendToOutputPartition(targetPageBuilder.build(sealScratch));
                 }
             }
             else {
-                targetPageBuilder.appendToOutputPartition(sourcePageBuilder.build());
+                targetPageBuilder.appendToOutputPartition(sourcePageBuilder.build(sealScratch));
             }
         }
         // the source releases the moved rows before the target reserves them
@@ -517,7 +521,7 @@ public class PagePartitioner
         if (partitionPageBuilder == null || partitionPageBuilder.isEmpty()) {
             return 0;
         }
-        Page pagePartition = partitionPageBuilder.build();
+        Page pagePartition = partitionPageBuilder.build(sealScratch);
         enqueuePage(pagePartition, partition);
         return adjustFlushedOutputSizeWithEagerlyReportedBytes(pagePartition.getSizeInBytes());
     }
@@ -612,15 +616,16 @@ public class PagePartitioner
             serializer = null;
             partitionPerPosition = IntArrays.EMPTY_ARRAY;
             partitionedPositions = IntArrays.EMPTY_ARRAY;
+            sealScratch = null;
             memoryContext.close();
         }
     }
 
     /**
-     * Flushes or flattens each output partition before {@code page} is appended, so an output partition that receives no rows
-     * from it does not keep an earlier dictionary alive outside its memory reservation.
+     * For each output partition, flushes it or seals or flattens its stale dictionaries before {@code page} is appended, so an
+     * output partition that receives no rows from it does not keep an earlier dictionary alive outside its memory reservation.
      */
-    private long flushOrFlattenStaleDictionaries(Page page)
+    private long flushOrSealStaleDictionaries(Page page)
     {
         long outputSizeInBytes = 0;
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
@@ -628,7 +633,7 @@ public class PagePartitioner
             if (partitionPageBuilder == null) {
                 continue;
             }
-            Optional<Page> flushedPage = partitionPageBuilder.flushOrFlattenStaleDictionaries(page);
+            Optional<Page> flushedPage = partitionPageBuilder.flushOrSealStaleDictionaries(page, sealScratch);
             if (flushedPage.isPresent()) {
                 Page pagePartition = flushedPage.get();
                 enqueuePage(pagePartition, partition);
@@ -670,7 +675,7 @@ public class PagePartitioner
     @VisibleForTesting
     long getRetainedSizeInBytesWithoutPageBuilders()
     {
-        return sizeOf(partitionPerPosition) + sizeOf(partitionedPositions) + sizeOf(partitionCounts) + sizeOf(partitionOffsets) + serializer.getRetainedSizeInBytes();
+        return sizeOf(partitionPerPosition) + sizeOf(partitionedPositions) + sizeOf(partitionCounts) + sizeOf(partitionOffsets) + sealScratch.getRetainedSizeInBytes() + serializer.getRetainedSizeInBytes();
     }
 
     public Metrics getMetrics()
