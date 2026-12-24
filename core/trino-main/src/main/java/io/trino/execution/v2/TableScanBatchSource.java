@@ -14,6 +14,7 @@
 package io.trino.execution.v2;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.execution.v2.OperatorMemory.Allocation;
 import io.trino.execution.v2.OperatorMemory.Charge;
 import io.trino.execution.v2.TableScanReader.Scan;
@@ -37,6 +38,7 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.SystemSessionProperties.isSourcePagesValidationEnabled;
 import static io.trino.operator.PageValidations.validateOutputBlockType;
@@ -65,8 +67,38 @@ public final class TableScanBatchSource
             DynamicFilter dynamicFilter,
             AggregatedMemoryContext pageSourceProviderMemoryContext)
     {
+        return createOperatorFactory(
+                operatorId,
+                planNodeId,
+                pageSourceProviderFactory,
+                table,
+                tableCredentials,
+                columns,
+                columnTypes,
+                dynamicFilter,
+                pageSourceProviderMemoryContext,
+                immediateVoidFuture());
+    }
+
+    /**
+     * Like a stock probe waiting for its build, a probe scan whose dynamic
+     * filters are built in the same task waits for {@code localBuildReady}
+     * before it reads the predicate or opens the connector.
+     */
+    public static EndpointFactory<Source> createOperatorFactory(
+            int operatorId,
+            PlanNodeId planNodeId,
+            PageSourceProviderFactory pageSourceProviderFactory,
+            TableHandle table,
+            Optional<ConnectorTableCredentials> tableCredentials,
+            List<ColumnHandle> columns,
+            List<Type> columnTypes,
+            DynamicFilter dynamicFilter,
+            AggregatedMemoryContext pageSourceProviderMemoryContext,
+            ListenableFuture<?> localBuildReady)
+    {
         checkArgument(columns.size() == columnTypes.size(), "columns and columnTypes do not match");
-        Scan scan = Scan.bind(pageSourceProviderFactory, table, tableCredentials, columns, dynamicFilter, pageSourceProviderMemoryContext);
+        Scan scan = Scan.bind(pageSourceProviderFactory, table, tableCredentials, columns, dynamicFilter, pageSourceProviderMemoryContext, localBuildReady);
         List<Type> types = ImmutableList.copyOf(columnTypes);
         return new EndpointFactory<>(operatorId, planNodeId, TableScanBatchSource.class.getSimpleName(), context -> new TableScanBatchSource(context, scan, types), scan::release);
     }

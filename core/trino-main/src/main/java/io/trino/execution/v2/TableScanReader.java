@@ -44,6 +44,7 @@ import java.util.function.Supplier;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.getCausalChain;
+import static io.trino.execution.SplitRunner.BlockedReason.OPERATOR;
 import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
 import static io.trino.operator.Operator.NOT_BLOCKED;
 import static java.util.Objects.requireNonNull;
@@ -66,7 +67,8 @@ final class TableScanReader
             TableHandle table,
             Optional<ConnectorTableCredentials> tableCredentials,
             List<ColumnHandle> columns,
-            DynamicFilter dynamicFilter)
+            DynamicFilter dynamicFilter,
+            ListenableFuture<?> localBuildReady)
     {
         Scan
         {
@@ -75,6 +77,7 @@ final class TableScanReader
             requireNonNull(tableCredentials, "tableCredentials is null");
             columns = ImmutableList.copyOf(columns);
             requireNonNull(dynamicFilter, "dynamicFilter is null");
+            requireNonNull(localBuildReady, "localBuildReady is null");
         }
 
         static Scan bind(
@@ -83,10 +86,11 @@ final class TableScanReader
                 Optional<ConnectorTableCredentials> tableCredentials,
                 List<ColumnHandle> columns,
                 DynamicFilter dynamicFilter,
-                AggregatedMemoryContext pageSourceProviderMemoryContext)
+                AggregatedMemoryContext pageSourceProviderMemoryContext,
+                ListenableFuture<?> localBuildReady)
         {
             PageSourceProvider pageSourceProvider = pageSourceProviderFactory.createPageSourceProvider(table.catalogHandle(), pageSourceProviderMemoryContext);
-            return new Scan(pageSourceProvider, table, tableCredentials, columns, dynamicFilter);
+            return new Scan(pageSourceProvider, table, tableCredentials, columns, dynamicFilter, localBuildReady);
         }
 
         void release()
@@ -128,6 +132,13 @@ final class TableScanReader
         checkArgument(scanSplit.getCatalogHandle().equals(scan.table().catalogHandle()), "Split %s is not for table %s", scanSplit, scan.table());
         started = true;
         this.split = scanSplit;
+
+        // The placeholder empty split of a scan without splits reads nothing, so its
+        // probe can finish before the build and stop it early, as in stock
+        if (!(scanSplit.getConnectorSplit() instanceof EmptySplit)) {
+            // also when done, so a failed or cancelled build fails the scan
+            context.await(scan.localBuildReady(), OPERATOR);
+        }
     }
 
     boolean isOpen()

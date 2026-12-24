@@ -176,6 +176,17 @@ public final class OperatorMemory
     }
 
     /**
+     * Join the drivers that can each reclaim the same memory, until {@link #close()}.
+     */
+    ReclaimGroup.Member joinReclaimers(ReclaimGroup group)
+    {
+        checkOpen();
+        ReclaimGroup.Member member = group.join();
+        registrations.add(member);
+        return member;
+    }
+
+    /**
      * Run a spill that releases memory from this operator while keeping the
      * query budget aware that memory is being freed. On normal return, ends
      * the spill mark immediately after {@code action} releases memory; on

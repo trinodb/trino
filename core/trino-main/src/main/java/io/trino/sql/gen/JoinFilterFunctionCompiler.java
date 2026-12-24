@@ -63,6 +63,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.BytecodeExpressions.constantFalse;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.Parameter.arg;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
@@ -73,6 +74,7 @@ import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.HOURS;
 
 public class JoinFilterFunctionCompiler
 {
@@ -80,6 +82,7 @@ public class JoinFilterFunctionCompiler
     private final Metadata metadata;
     private final TypeManager typeManager;
     private final NonEvictableCache<JoinFilterCacheKey, JoinFilterFunctionFactory> joinFilterFunctionFactories;
+    private final NonEvictableCache<JoinFilterCacheKey, DirectJoinFilterFunctionFactory> directJoinFilterFunctionFactories;
     // Structurally identical filters with different literals share one compiled template
     private final ClassTemplateCache<InternalJoinFilterFunction> filterTemplates;
 
@@ -93,6 +96,10 @@ public class JoinFilterFunctionCompiler
                 CacheBuilder.newBuilder()
                         .recordStats()
                         .maximumSize(1000));
+        this.directJoinFilterFunctionFactories = buildNonEvictableCache(
+                CacheBuilder.newBuilder()
+                        .maximumSize(1000)
+                        .expireAfterAccess(1, HOURS));
         this.filterTemplates = new ClassTemplateCache<>(InternalJoinFilterFunction.class, 1000);
     }
 
@@ -128,6 +135,38 @@ public class JoinFilterFunctionCompiler
     {
         Class<? extends InternalJoinFilterFunction> internalJoinFilterFunction = compileInternalJoinFilterFunction(canonicalFilter, layout, leftBlocksSize, charVarcharCoercion);
         return new IsolatedJoinFilterFunctionFactory(internalJoinFilterFunction);
+    }
+
+    /**
+     * Compiles a filter that reads the left and right pages passed to each call. The filter from
+     * {@link #compileJoinFilterFunction} instead reads its left row from the pages of a build index.
+     */
+    public DirectJoinFilterFunctionFactory compileDirectJoinFilterFunction(Expression filter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
+    {
+        Expression canonicalFilter = canonicalizeReferences(filter, layout);
+        return uncheckedCacheGet(
+                directJoinFilterFunctionFactories,
+                new JoinFilterCacheKey(canonicalFilter, leftBlocksSize, charVarcharCoercion),
+                () -> directJoinFilterFunctionFactory(compileInternalJoinFilterFunction(canonicalFilter, layout, leftBlocksSize, charVarcharCoercion)));
+    }
+
+    private static DirectJoinFilterFunctionFactory directJoinFilterFunctionFactory(Class<? extends InternalJoinFilterFunction> internalJoinFilterFunction)
+    {
+        Constructor<? extends InternalJoinFilterFunction> constructor;
+        try {
+            constructor = internalJoinFilterFunction.getConstructor(ConnectorSession.class);
+        }
+        catch (NoSuchMethodException e) {
+            throw new RuntimeException(e);
+        }
+        return session -> {
+            try {
+                return constructor.newInstance(session);
+            }
+            catch (ReflectiveOperationException e) {
+                throw new RuntimeException(e);
+            }
+        };
     }
 
     private Class<? extends InternalJoinFilterFunction> compileInternalJoinFilterFunction(Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
@@ -262,6 +301,12 @@ public class JoinFilterFunctionCompiler
     public interface JoinFilterFunctionFactory
     {
         JoinFilterFunction create(ConnectorSession session, LongArrayList addresses, List<Page> pages);
+    }
+
+    @FunctionalInterface
+    public interface DirectJoinFilterFunctionFactory
+    {
+        InternalJoinFilterFunction create(ConnectorSession session);
     }
 
     private static BiFunction<Reference, Variable, BytecodeExpression> fieldReferenceCompiler(
