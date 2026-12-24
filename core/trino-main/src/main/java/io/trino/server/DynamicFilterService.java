@@ -87,6 +87,7 @@ public class DynamicFilterService
     private final FunctionManager functionManager;
     private final TypeManager typeManager;
     private final DataSize maxSizePerFilter;
+    private final DataSize maxBloomFilterSizePerQuery;
     private final Predicate<PlanNode> additionalOrigins;
     private final Map<QueryId, RuntimeConstraintState> runtimeConstraintStates = new ConcurrentHashMap<>();
     private final Map<QueryId, Set<PlanNodeId>> discoveryScans = new ConcurrentHashMap<>();
@@ -108,6 +109,7 @@ public class DynamicFilterService
         this.functionManager = requireNonNull(functionManager, "functionManager is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.maxSizePerFilter = requireNonNull(dynamicFilterConfig, "dynamicFilterConfig is null").getMaxSizePerFilter();
+        this.maxBloomFilterSizePerQuery = dynamicFilterConfig.getBloomFilterMaxTotalSizePerQuery();
     }
 
     public void registerQuery(Session session, PlanNode queryPlan, SubPlan fragmentedPlan)
@@ -133,6 +135,7 @@ public class DynamicFilterService
         RuntimeConstraintState state = RuntimeConstraintState.create(
                 fragmentedPlan,
                 maxSizePerFilter.toBytes(),
+                maxBloomFilterSizePerQuery.toBytes(),
                 getRetryPolicy(session) == RetryPolicy.TASK,
                 new RuntimeConstraintTransform.Context(metadata, functionManager, typeManager, session));
         RuntimeConstraintState existing = runtimeConstraintStates.putIfAbsent(session.getQueryId(), state);
@@ -170,13 +173,16 @@ public class DynamicFilterService
         ImmutableList.Builder<DynamicFilterDomainStats> domainStatistics = ImmutableList.builder();
         int completed = 0;
         for (RuntimeConstraintHub.ConstraintStatistics constraint : statistics) {
-            if (constraint.summary().isEmpty()) {
+            // a kind that summarizes itself, such as a Bloom filter, says more than its membership projection
+            Optional<String> summary = constraint.payloadSummary()
+                    .or(() -> constraint.summary().map(domain -> domain.toString(2)));
+            if (summary.isEmpty()) {
                 continue;
             }
             completed++;
             domainStatistics.add(new DynamicFilterDomainStats(
                     new DynamicFilterId(constraint.constraintId().toString()),
-                    constraint.summary().orElseThrow().toString(2),
+                    summary.orElseThrow(),
                     constraint.collectionDuration()));
         }
         return new DynamicFiltersStats(
@@ -542,9 +548,10 @@ public class DynamicFilterService
             long maxSubscriptionBytes)
             implements AutoCloseable
     {
-        private static RuntimeConstraintState create(SubPlan fragmentedPlan, long maxRetainedBytes, boolean taskRetriesEnabled, RuntimeConstraintTransform.Context context)
+        private static RuntimeConstraintState create(SubPlan fragmentedPlan, long maxRetainedBytes, long maxBloomFilterRetainedBytes, boolean taskRetriesEnabled, RuntimeConstraintTransform.Context context)
         {
-            RuntimeConstraintHub hub = new RuntimeConstraintHub(0, maxRetainedBytes, taskRetriesEnabled, true);
+            // Bloom filter sources are the sources that declare their own budget, so the hub bounds their total
+            RuntimeConstraintHub hub = new RuntimeConstraintHub(0, maxRetainedBytes, maxBloomFilterRetainedBytes, taskRetriesEnabled, true);
             return create(fragmentedPlan, hub, maxRetainedBytes, context);
         }
 

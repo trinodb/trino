@@ -427,6 +427,43 @@ class TestRuntimeConstraintPipelineInitialization
     }
 
     @Test
+    void testLateSemiJoinDemandRequestsNoBloomFilter()
+    {
+        // a filter on the semi join's output in a fragment above it reaches the semi join after its build completed its wiring
+        PlanNodeId semiJoinId = new PlanNodeId("semi_join");
+        TypeOperators typeOperators = new TypeOperators();
+        SetBuilderOperatorFactory setBuilder = new SetBuilderOperatorFactory(
+                0,
+                semiJoinId,
+                BIGINT,
+                0,
+                10,
+                new JoinCompiler(typeOperators),
+                typeOperators,
+                new RuntimeConstraintCollectionLimits(10, DataSize.ofBytes(1_024), 10, DataSize.ofBytes(1_024)),
+                UNION_ALL_PARTITIONS,
+                Optional.of(new BloomFilterBuildSource(semiJoinId, ImmutableList.of(BIGINT), ImmutableList.of(0), 2, 1_024, 1, new NullSafeHashCompiler(typeOperators))));
+        OperatorFactory semiJoin = HashSemiJoinOperator.createOperatorFactory(1, semiJoinId, setBuilder.getSetProvider(), ImmutableList.of(BIGINT), 0, true);
+        OperatorFactory scan = new ScanFactory(new PlanNodeId("scan"), ImmutableList.of(new TestingColumnHandle("partkey")));
+        DriverFactory buildDriver = new DriverFactory(0, false, false, ImmutableList.of(setBuilder), OptionalInt.of(1));
+        DriverFactory probeDriver = new DriverFactory(1, true, true, ImmutableList.of(scan, semiJoin), OptionalInt.empty());
+        TaskRuntimeConstraintManager manager = createManager();
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(manager);
+        buildDriver.initializeRuntimeConstraints(context);
+        probeDriver.initializeRuntimeConstraints(context);
+        context.finish();
+        context.registerOutput(ImmutableList.of(probeDriver));
+
+        manager.addRuntimeConstraintWiringRequests(ImmutableList.of(RuntimeConstraintRequest.requireTrue(1)));
+
+        // the build registered no Bloom filter source, so the semi join requests no filter the probe side would wait for
+        assertThat(context.getReport().sources()).isEmpty();
+        assertThat(context.getStoppedRequests())
+                .extracting(RuntimeConstraintWiringContext.StoppedRequest::request)
+                .noneMatch(RuntimeConstraintRequest::isProducerOutputScoped);
+    }
+
+    @Test
     void testFilterDerivesRequiredTrueDemandFromConjunct()
     {
         Symbol semiJoinOutput = new Symbol(BOOLEAN, "semi_join_output");

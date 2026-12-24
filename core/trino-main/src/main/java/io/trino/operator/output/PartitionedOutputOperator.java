@@ -15,6 +15,7 @@ package io.trino.operator.output;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
@@ -22,21 +23,28 @@ import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.DriverContext;
+import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.Operator;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.OperatorInfo;
 import io.trino.operator.OutputFactory;
 import io.trino.operator.PartitionFunction;
+import io.trino.operator.RuntimeConstraintRequest;
+import io.trino.operator.RuntimeConstraintWiringContext;
+import io.trino.operator.output.BloomWaitPolicy.BloomWait;
 import io.trino.spi.Mergeable;
 import io.trino.spi.Page;
+import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -62,6 +70,7 @@ public class PartitionedOutputOperator
         private final AggregatedMemoryContext memoryContext;
         private final int pagePartitionerPoolSize;
         private final Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer;
+        private final NullSafeHashCompiler hashCompiler;
 
         public PartitionedOutputFactory(
                 PartitionFunction partitionFunction,
@@ -75,7 +84,8 @@ public class PartitionedOutputOperator
                 Optional<Slice> exchangeEncryptionKey,
                 AggregatedMemoryContext memoryContext,
                 int pagePartitionerPoolSize,
-                Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer)
+                Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer,
+                NullSafeHashCompiler hashCompiler)
         {
             this.partitionFunction = requireNonNull(partitionFunction, "partitionFunction is null");
             this.partitionChannels = requireNonNull(partitionChannels, "partitionChannels is null");
@@ -89,6 +99,7 @@ public class PartitionedOutputOperator
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.pagePartitionerPoolSize = pagePartitionerPoolSize;
             this.skewedPartitionRebalancer = requireNonNull(skewedPartitionRebalancer, "skewedPartitionRebalancer is null");
+            this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         }
 
         @Override
@@ -116,7 +127,8 @@ public class PartitionedOutputOperator
                     exchangeEncryptionKey,
                     memoryContext,
                     pagePartitionerPoolSize,
-                    skewedPartitionRebalancer);
+                    skewedPartitionRebalancer,
+                    hashCompiler);
         }
     }
 
@@ -140,7 +152,9 @@ public class PartitionedOutputOperator
         private final AggregatedMemoryContext memoryContext;
         private final int pagePartitionerPoolSize;
         private final Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer;
+        private final NullSafeHashCompiler hashCompiler;
         private final PagePartitionerPool pagePartitionerPool;
+        private final PartitionedOutputBloomFilter bloomFilter;
 
         public PartitionedOutputOperatorFactory(
                 int operatorId,
@@ -159,7 +173,8 @@ public class PartitionedOutputOperator
                 Optional<Slice> exchangeEncryptionKey,
                 AggregatedMemoryContext memoryContext,
                 int pagePartitionerPoolSize,
-                Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer)
+                Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer,
+                NullSafeHashCompiler hashCompiler)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -178,6 +193,16 @@ public class PartitionedOutputOperator
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.pagePartitionerPoolSize = pagePartitionerPoolSize;
             this.skewedPartitionRebalancer = requireNonNull(skewedPartitionRebalancer, "skewedPartitionRebalancer is null");
+            this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
+            this.bloomFilter = new PartitionedOutputBloomFilter(
+                    sourceTypes,
+                    partitionFunction,
+                    partitionChannels,
+                    partitionConstants,
+                    replicatesAnyRow,
+                    nullChannel,
+                    skewedPartitionRebalancer.isPresent(),
+                    hashCompiler);
             this.pagePartitionerPool = new PagePartitionerPool(
                     pagePartitionerPoolSize,
                     () -> {
@@ -210,23 +235,46 @@ public class PartitionedOutputOperator
         public Operator createOperator(DriverContext driverContext)
         {
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, PartitionedOutputOperator.class.getSimpleName());
-            return new PartitionedOutputOperator(
+            PartitionedOutputOperator operator = new PartitionedOutputOperator(
                     operatorContext,
                     pagePreprocessor,
                     outputBuffer,
                     pagePartitionerPool,
-                    skewedPartitionRebalancer);
+                    skewedPartitionRebalancer,
+                    bloomFilter);
+            bloomFilter.operatorCreated();
+            return operator;
+        }
+
+        /// Consumes the request of the join this output's partitioning serves for the Bloom filter of its build keys. The
+        /// output is the end of a producer output request's route, whether or not it binds the filter.
+        @Override
+        public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+        {
+            if (!request.isProducerOutputScoped() || !bloomFilter.bind(request, context)) {
+                context.stop(this, request);
+            }
+        }
+
+        @VisibleForTesting
+        PartitionedOutputBloomFilter getBloomFilter()
+        {
+            return bloomFilter;
         }
 
         @Override
         public void noMoreOperators()
         {
+            bloomFilter.noMoreOperators();
             pagePartitionerPool.close();
         }
 
         @Override
         public OperatorFactory duplicate()
         {
+            // The duplicate, such as the output of a right or full join's outer rows, binds and waits for the filter on its
+            // own, so a task waits for the filter at most once per output factory: once, plus once per outer join in the
+            // fragment, and never once per split.
             return new PartitionedOutputOperatorFactory(
                     operatorId,
                     planNodeId,
@@ -244,7 +292,8 @@ public class PartitionedOutputOperator
                     exchangeEncryptionKey,
                     memoryContext,
                     pagePartitionerPoolSize,
-                    skewedPartitionRebalancer);
+                    skewedPartitionRebalancer,
+                    hashCompiler);
         }
     }
 
@@ -255,15 +304,27 @@ public class PartitionedOutputOperator
     private final Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer;
     // outputBuffer is used only to block the operator from finishing if the outputBuffer is full
     private final OutputBuffer outputBuffer;
+    private final PartitionedOutputBloomFilter bloomFilter;
+    private final BloomFilterStats bloomStats = new BloomFilterStats();
     private ListenableFuture<Void> isBlocked = NOT_BLOCKED;
+    private boolean finishing;
     private boolean finished;
+    private boolean closed;
+    // the task's window for the Bloom filter while the operator waits in it
+    @Nullable
+    private BloomWait bloomWait;
+    private long bloomWaitStartNanos;
+    // the page the operator took when it started waiting, held until the window ends
+    @Nullable
+    private Page pendingPage;
 
-    public PartitionedOutputOperator(
+    private PartitionedOutputOperator(
             OperatorContext operatorContext,
             Function<Page, Page> pagePreprocessor,
             OutputBuffer outputBuffer,
             PagePartitionerPool pagePartitionerPool,
-            Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer)
+            Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer,
+            PartitionedOutputBloomFilter bloomFilter)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.pagePreprocessor = requireNonNull(pagePreprocessor, "pagePreprocessor is null");
@@ -271,6 +332,7 @@ public class PartitionedOutputOperator
         this.outputBuffer = requireNonNull(outputBuffer, "outputBuffer is null");
         this.pagePartitioner = requireNonNull(pagePartitionerPool.poll(), "pagePartitioner is null");
         this.skewedPartitionRebalancer = requireNonNull(skewedPartitionRebalancer, "skewedPartitionRebalancer is null");
+        this.bloomFilter = requireNonNull(bloomFilter, "bloomFilter is null");
         operatorContext.setInfoSupplier(new PartitionedOutputInfoSupplier(outputBuffer));
     }
 
@@ -283,29 +345,82 @@ public class PartitionedOutputOperator
     @Override
     public void finish()
     {
+        finishing = true;
         if (finished) {
             return;
         }
+        // An operator that holds a page keeps waiting for the filter after its input ends, so the page of a split that
+        // ends with its first page is filtered too. The driver calls finish again once the window ended.
+        if (bloomWait != null) {
+            if (!bloomWait.future().isDone()) {
+                return;
+            }
+            endBloomWait();
+        }
         finished = true;
-        operatorContext.setLatestMetrics(pagePartitionerPool.release(pagePartitioner, operatorContext));
+        // the pool may close the partitioner or keep it idle, so the operator adds the rows its split tested to the task's
+        // counts first, and reports a partition they stop
+        pagePartitioner.publishBloomCounts(bloomStats);
+        operatorContext.setLatestMetrics(withBloomFilterMetrics(pagePartitionerPool.release(pagePartitioner, operatorContext)));
     }
 
     @Override
     public boolean isFinished()
     {
-        return finished && isBlocked().isDone();
+        return finished && isOutputBlocked().isDone();
     }
 
     @Override
     public void close()
             throws Exception
     {
-        // make sure the operator is finished and partitionFunction released
-        finish();
+        if (closed) {
+            return;
+        }
+        closed = true;
+        // a closed operator sends nothing more, so it drops the page it holds and stops waiting
+        pendingPage = null;
+        try {
+            endBloomWait();
+            // make sure the operator is finished and partitionFunction released
+            finish();
+        }
+        finally {
+            bloomFilter.operatorClosed();
+        }
     }
 
     @Override
     public ListenableFuture<Void> isBlocked()
+    {
+        if (bloomWait != null) {
+            ListenableFuture<Void> blocked = bloomWait.future();
+            if (!blocked.isDone()) {
+                return blocked;
+            }
+            endBloomWait();
+        }
+        return isOutputBlocked();
+    }
+
+    /// Stops waiting for the Bloom filter, and partitions the page the operator held: filtered when the filter arrived in
+    /// the window, and unfiltered otherwise.
+    private void endBloomWait()
+    {
+        BloomWait wait = bloomWait;
+        if (wait == null) {
+            return;
+        }
+        bloomWait = null;
+        bloomStats.recordWait(System.nanoTime() - bloomWaitStartNanos, wait.claimTimeout());
+        Page page = pendingPage;
+        pendingPage = null;
+        if (page != null) {
+            partitionPageWithBloomFilter(page);
+        }
+    }
+
+    private ListenableFuture<Void> isOutputBlocked()
     {
         // Avoid re-synchronizing on the output buffer when operator is already blocked
         if (isBlocked.isDone()) {
@@ -320,20 +435,25 @@ public class PartitionedOutputOperator
     @Override
     public boolean needsInput()
     {
-        return !finished && isBlocked().isDone();
+        return !finishing && isBlocked().isDone();
     }
 
     @Override
     public void addInput(Page page)
     {
         requireNonNull(page, "page is null");
-        checkState(!finished);
+        checkState(!finishing);
 
         if (page.getPositionCount() == 0) {
             return;
         }
 
         page = pagePreprocessor.apply(page);
+        // without an active Bloom filter the operator partitions exactly as an output without a Bloom request does
+        if (bloomFilter.isActive()) {
+            addInputWithBloomFilter(page);
+            return;
+        }
         pagePartitioner.partitionPage(page, operatorContext);
 
         // Rebalance skewed partitions in the case of scale writer hash partitioning
@@ -351,6 +471,53 @@ public class PartitionedOutputOperator
             }
         }
         operatorContext.setLatestMetrics(pagePartitioner.getMetrics());
+    }
+
+    private void addInputWithBloomFilter(Page page)
+    {
+        if (bloomFilter.filter() == null) {
+            // The task's first page after binding starts its window, and each operator holds the page it took until the
+            // window ends: a task with no rows holds nothing back, and once the window ended no operator waits again.
+            BloomWait wait = bloomFilter.openWait(operatorContext.getDriverContext().getTimeoutExecutor());
+            if (wait != null) {
+                bloomWait = wait;
+                bloomWaitStartNanos = System.nanoTime();
+                pendingPage = page;
+                return;
+            }
+        }
+        partitionPageWithBloomFilter(page);
+    }
+
+    /// Partitions a page of an output that bound a Bloom filter, which never rebalances skewed partitions. The Bloom
+    /// metrics change with every page, so the operator reports them when it finishes rather than per page.
+    private void partitionPageWithBloomFilter(Page page)
+    {
+        // the filter is installed after the binding, so a driver that sees the filter sees the binding
+        AppliedBloomFilter filter = bloomFilter.filter();
+        if (filter != null) {
+            pagePartitioner.partitionPage(page, bloomFilter.binding(), filter, bloomStats, operatorContext);
+        }
+        else {
+            pagePartitioner.partitionPage(page, operatorContext);
+        }
+        operatorContext.setLatestMetrics(pagePartitioner.getMetrics());
+    }
+
+    private Metrics withBloomFilterMetrics(Metrics metrics)
+    {
+        // read the state once: a request can reach the output while its drivers run
+        PartitionedOutputBloomFilter.State state = bloomFilter.state();
+        if (state == null) {
+            return metrics;
+        }
+        return metrics.mergeWith(bloomStats.getMetrics(state, bloomFilter.filterBytes()));
+    }
+
+    /// The metrics of the Bloom filter a partitioned output applies, among the operator's metrics.
+    public static Metrics bloomFilterMetrics(Metrics operatorMetrics)
+    {
+        return BloomFilterStats.filterMetrics(operatorMetrics);
     }
 
     @Override

@@ -93,6 +93,19 @@ public record RuntimeConstraintRequest(
         return new RuntimeConstraintRequest(constraintId, channels.getFirst(), Kind.CONSTRAINT, ComparisonOperator.EQUAL, nullAllowed, Optional.empty(), OptionalInt.empty(), Optional.empty(), channels.subList(1, channels.size()));
     }
 
+    /// The request of a partitioned join for the Bloom filter of its build keys, over the tuple of all its probe keys.
+    /// Only the partitioner of the probe side's producers applies it, before it shuffles rows to the join's tasks.
+    public static RuntimeConstraintRequest bloomFilter(PlanNodeId joinId, List<Integer> probeKeyChannels)
+    {
+        requireNonNull(probeKeyChannels, "probeKeyChannels is null");
+        checkArgument(!probeKeyChannels.isEmpty(), "a Bloom filter has at least one probe key");
+        RuntimeConstraintId constraintId = bloomFilterConstraintId(joinId);
+        RuntimeConstraintRequest request = probeKeyChannels.size() == 1
+                ? new RuntimeConstraintRequest(constraintId, probeKeyChannels.getFirst())
+                : tuple(constraintId, probeKeyChannels, false);
+        return request.withConsumptionScope(ConsumptionScope.PRODUCER_OUTPUT);
+    }
+
     public RuntimeConstraintId subscription()
     {
         return subscriptionId.orElse(constraintId);
@@ -259,6 +272,12 @@ public record RuntimeConstraintRequest(
     {
         requireNonNull(semiJoinId, "semiJoinId is null");
         return new RuntimeConstraintId("semijoin_" + semiJoinId + "_constraint");
+    }
+
+    public static RuntimeConstraintId bloomFilterConstraintId(PlanNodeId joinId)
+    {
+        requireNonNull(joinId, "joinId is null");
+        return new RuntimeConstraintId("bloom_" + joinId + "_constraint");
     }
 
     public enum Kind

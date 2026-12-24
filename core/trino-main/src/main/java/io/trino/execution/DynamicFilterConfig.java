@@ -15,9 +15,11 @@ package io.trino.execution;
 
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
+import io.airlift.configuration.ConfigHidden;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.airlift.units.MaxDataSize;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
@@ -26,6 +28,7 @@ import jakarta.validation.constraints.NotNull;
 
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 @DefunctConfig({
         "dynamic-filtering-max-per-driver-row-count",
@@ -84,6 +87,10 @@ public class DynamicFilterConfig
     private int partitionedRangeRowLimitPerDriver = 30_000;
     private DataSize partitionedMaxSizePerOperator = DataSize.of(5, MEGABYTE);
     private DataSize maxSizePerFilter = DataSize.of(10, MEGABYTE);
+    private boolean bloomFilterEnabled;
+    private DataSize bloomFilterMaxSize = DataSize.of(16, MEGABYTE);
+    private Duration bloomFilterWaitTimeout = new Duration(1, SECONDS);
+    private DataSize bloomFilterMaxTotalSizePerQuery = DataSize.of(64, MEGABYTE);
 
     public boolean isEnableDynamicFiltering()
     {
@@ -260,6 +267,62 @@ public class DynamicFilterConfig
     public DynamicFilterConfig setMaxSizePerFilter(DataSize maxSizePerFilter)
     {
         this.maxSizePerFilter = maxSizePerFilter;
+        return this;
+    }
+
+    public boolean isBloomFilterEnabled()
+    {
+        return bloomFilterEnabled;
+    }
+
+    @Config("dynamic-filtering.bloom-filter.enabled")
+    @ConfigDescription("Filter the probe side of partitioned joins before it is shuffled, with a Bloom filter of each join task's build keys")
+    public DynamicFilterConfig setBloomFilterEnabled(boolean bloomFilterEnabled)
+    {
+        this.bloomFilterEnabled = bloomFilterEnabled;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getBloomFilterMaxSize()
+    {
+        return bloomFilterMaxSize;
+    }
+
+    @Config("dynamic-filtering.bloom-filter.max-size")
+    @ConfigDescription("Maximum size of the Bloom filters of one join, over all of its partitions")
+    public DynamicFilterConfig setBloomFilterMaxSize(DataSize bloomFilterMaxSize)
+    {
+        this.bloomFilterMaxSize = bloomFilterMaxSize;
+        return this;
+    }
+
+    @NotNull
+    public Duration getBloomFilterWaitTimeout()
+    {
+        return bloomFilterWaitTimeout;
+    }
+
+    @Config("dynamic-filtering.bloom-filter.wait-timeout")
+    @ConfigDescription("Maximum time the probe side of a join waits for its Bloom filter before it sends rows unfiltered")
+    public DynamicFilterConfig setBloomFilterWaitTimeout(Duration bloomFilterWaitTimeout)
+    {
+        this.bloomFilterWaitTimeout = bloomFilterWaitTimeout;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getBloomFilterMaxTotalSizePerQuery()
+    {
+        return bloomFilterMaxTotalSizePerQuery;
+    }
+
+    @ConfigHidden
+    @Config("dynamic-filtering.bloom-filter.max-total-size-per-query")
+    @ConfigDescription("Maximum total size of the Bloom filters of one query that the coordinator holds")
+    public DynamicFilterConfig setBloomFilterMaxTotalSizePerQuery(DataSize bloomFilterMaxTotalSizePerQuery)
+    {
+        this.bloomFilterMaxTotalSizePerQuery = bloomFilterMaxTotalSizePerQuery;
         return this;
     }
 }

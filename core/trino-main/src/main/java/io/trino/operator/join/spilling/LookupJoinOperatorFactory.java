@@ -226,7 +226,7 @@ public class LookupJoinOperatorFactory
     @Override
     public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
     {
-        return LookupJoinRuntimeConstraints.probeRequests(joinType, planNodeId, probeTypes, probeJoinChannels, runtimeConstraintComparisons);
+        return LookupJoinRuntimeConstraints.probeRequests(joinType, planNodeId, probeTypes, probeJoinChannels, runtimeConstraintComparisons, false);
     }
 
     @Override

@@ -240,6 +240,24 @@ especially when a range of values is selected from the build side of the join.
 The limits for min-max filters collection are defined by the properties
 based on `range-row-limit-per-driver`.
 
+## Bloom filters for partitioned joins
+
+For a partitioned join, Trino can also collect a Bloom filter of the build-side
+join keys of each partition, and use it to drop probe-side rows whose keys
+cannot match before they are sent over the network to the join. This applies
+to inner and right joins and to semi joins in a filter, when fault-tolerant
+execution is disabled and the join does not spill. Bloom filters need runtime
+constraint propagation, so they apply only when dynamic filtering is enabled
+and legacy dynamic filtering is disabled.
+
+Bloom filters are disabled by default. They can be enabled by setting either
+the `dynamic-filtering.bloom-filter.enabled` configuration property, or the
+session property `enable_bloom_dynamic_filtering` to `true`. The size of the
+filters of one join is limited by `dynamic-filtering.bloom-filter.max-size`.
+The probe side waits up to `dynamic-filtering.bloom-filter.wait-timeout`, or the
+`bloom_dynamic_filtering_wait_timeout` session property, for the filter before
+it sends rows unfiltered.
+
 ## Dimension tables layout
 
 Dynamic filtering works best for dimension tables where
