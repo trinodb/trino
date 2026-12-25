@@ -34,6 +34,7 @@ import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.DecimalType;
@@ -63,6 +64,7 @@ import java.util.Set;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Suppliers.memoize;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.parquet.BloomFilterStore.getBloomFilterStore;
 import static io.trino.parquet.ParquetCompressionUtils.decompress;
@@ -133,6 +135,16 @@ public final class PredicateUtils
             Map<List<String>, ColumnDescriptor> descriptorsByPath,
             DateTimeZone timeZone)
     {
+        return buildPredicate(requestedSchema, parquetTupleDomain, ImmutableList.of(), descriptorsByPath, timeZone);
+    }
+
+    public static TupleDomainParquetPredicate buildPredicate(
+            MessageType requestedSchema,
+            TupleDomain<ColumnDescriptor> parquetTupleDomain,
+            List<GuardedDomain> guardedDomains,
+            Map<List<String>, ColumnDescriptor> descriptorsByPath,
+            DateTimeZone timeZone)
+    {
         ImmutableList.Builder<ColumnDescriptor> columnReferences = ImmutableList.builder();
         for (String[] paths : requestedSchema.getPaths()) {
             ColumnDescriptor descriptor = descriptorsByPath.get(Arrays.asList(paths));
@@ -140,7 +152,7 @@ public final class PredicateUtils
                 columnReferences.add(descriptor);
             }
         }
-        return new TupleDomainParquetPredicate(parquetTupleDomain, columnReferences.build(), timeZone);
+        return new TupleDomainParquetPredicate(parquetTupleDomain, guardedDomains, columnReferences.build(), timeZone);
     }
 
     private static boolean predicateMatches(
@@ -191,11 +203,8 @@ public final class PredicateUtils
         Set<ColumnPath> columnsRead = descriptorsByPath.values().stream()
                 .map(column -> ColumnPath.get(column.getPath()))
                 .collect(toImmutableSet());
-        Set<ColumnPath> columnsFiltered = parquetTupleDomains.stream()
-                .flatMap(domain -> domain.getDomains().stream())
-                .flatMap(domains -> domains.keySet().stream())
-                .map(column -> ColumnPath.get(column.getPath()))
-                .collect(toImmutableSet());
+        boolean hasGuardedDomains = parquetPredicates.stream().anyMatch(TupleDomainParquetPredicate::hasGuardedDomains);
+        Set<ColumnPath> fileColumnsFiltered = getFilteredColumns(parquetTupleDomains);
 
         ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
         for (BlockMetadata block : parquetMetadata.getBlocks(splitStart, splitLength)) {
@@ -205,10 +214,23 @@ public final class PredicateUtils
             }
             Map<ColumnDescriptor, Statistics<?>> columnStatistics = getStatistics(columnsMetadata, descriptorsByPath);
             Map<ColumnDescriptor, Long> columnValueCounts = getColumnValueCounts(columnsMetadata, descriptorsByPath);
+            List<TupleDomainParquetPredicate> rowGroupPredicates = parquetPredicates;
+            List<TupleDomain<ColumnDescriptor>> rowGroupTupleDomains = parquetTupleDomains;
+            if (hasGuardedDomains) {
+                ImmutableList.Builder<TupleDomainParquetPredicate> rowGroupPredicatesBuilder = ImmutableList.builderWithExpectedSize(parquetPredicates.size());
+                for (TupleDomainParquetPredicate parquetPredicate : parquetPredicates) {
+                    rowGroupPredicatesBuilder.add(parquetPredicate.forRowGroup(columnsMetadata));
+                }
+                rowGroupPredicates = rowGroupPredicatesBuilder.build();
+                rowGroupTupleDomains = rowGroupPredicates.stream()
+                        .map(TupleDomainParquetPredicate::getEffectivePredicate)
+                        .collect(toImmutableList());
+            }
+            Set<ColumnPath> columnsFiltered = hasGuardedDomains ? getFilteredColumns(rowGroupTupleDomains) : fileColumnsFiltered;
             Supplier<Optional<ColumnIndexStore>> indexStore = memoize(() -> getColumnIndexStore(dataSource, block, columnsRead, columnsFiltered, parquetMetadata.getDecryptionContext()));
-            for (int i = 0; i < parquetTupleDomains.size(); i++) {
-                TupleDomain<ColumnDescriptor> parquetTupleDomain = parquetTupleDomains.get(i);
-                Optional<List<ColumnDescriptor>> candidateColumns = parquetPredicates.get(i).getIndexLookupCandidates(columnValueCounts, columnStatistics, dataSource.getId());
+            for (int i = 0; i < rowGroupTupleDomains.size(); i++) {
+                TupleDomain<ColumnDescriptor> parquetTupleDomain = rowGroupTupleDomains.get(i);
+                Optional<List<ColumnDescriptor>> candidateColumns = rowGroupPredicates.get(i).getIndexLookupCandidates(columnValueCounts, columnStatistics, dataSource.getId());
                 if (candidateColumns.isEmpty()) {
                     continue;
                 }
@@ -241,6 +263,15 @@ public final class PredicateUtils
             }
         }
         return rowGroupInfoBuilder.build();
+    }
+
+    private static Set<ColumnPath> getFilteredColumns(List<TupleDomain<ColumnDescriptor>> tupleDomains)
+    {
+        return tupleDomains.stream()
+                .flatMap(domain -> domain.getDomains().stream())
+                .flatMap(domains -> domains.keySet().stream())
+                .map(column -> ColumnPath.get(column.getPath()))
+                .collect(toImmutableSet());
     }
 
     private static Map<ColumnDescriptor, Statistics<?>> getStatistics(PrunedBlockMetadata columnsMetadata, Map<List<String>, ColumnDescriptor> descriptorsByPath)

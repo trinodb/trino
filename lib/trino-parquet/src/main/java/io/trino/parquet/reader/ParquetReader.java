@@ -1704,6 +1704,7 @@ public class ParquetReader
             List<RowGroupInfo> rowGroups,
             List<TupleDomainParquetPredicate> parquetPredicates,
             List<PrimitiveField> primitiveFields)
+            throws ParquetCorruptionException
     {
         FilteredRowRanges[] blockRowRanges = new FilteredRowRanges[rowGroups.size()];
         if (parquetPredicates.isEmpty()) {
@@ -1712,15 +1713,29 @@ public class ParquetReader
         Set<ColumnPath> paths = primitiveFields.stream()
                 .map(field -> ColumnPath.get(field.getDescriptor().getPath()))
                 .collect(toImmutableSet());
-        Optional<FilterPredicate> filter = TupleDomainParquetPredicate.toParquetFilter(parquetPredicates, paths);
-        if (filter.isEmpty()) {
-            return blockRowRanges;
+        boolean hasGuardedDomains = parquetPredicates.stream().anyMatch(TupleDomainParquetPredicate::hasGuardedDomains);
+        Optional<FilterPredicate> filter = Optional.empty();
+        if (!hasGuardedDomains) {
+            filter = TupleDomainParquetPredicate.toParquetFilter(parquetPredicates, paths);
+            if (filter.isEmpty()) {
+                return blockRowRanges;
+            }
         }
         for (int rowGroup = 0; rowGroup < rowGroups.size(); rowGroup++) {
             RowGroupInfo rowGroupInfo = rowGroups.get(rowGroup);
             Optional<ColumnIndexStore> rowGroupColumnIndexStore = rowGroupInfo.columnIndexStore();
             if (rowGroupColumnIndexStore.isEmpty()) {
                 continue;
+            }
+            if (hasGuardedDomains) {
+                ImmutableList.Builder<TupleDomainParquetPredicate> rowGroupPredicates = ImmutableList.builderWithExpectedSize(parquetPredicates.size());
+                for (TupleDomainParquetPredicate parquetPredicate : parquetPredicates) {
+                    rowGroupPredicates.add(parquetPredicate.forRowGroup(rowGroupInfo.prunedBlockMetadata()));
+                }
+                filter = TupleDomainParquetPredicate.toParquetFilter(rowGroupPredicates.build(), paths);
+                if (filter.isEmpty()) {
+                    continue;
+                }
             }
             long rowGroupRowCount = rowGroupInfo.prunedBlockMetadata().getRowCount();
             FilteredRowRanges rowRanges = new FilteredRowRanges(ColumnIndexFilter.calculateRowRanges(

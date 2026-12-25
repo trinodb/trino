@@ -25,6 +25,7 @@ import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.GroupColumnIO;
 import org.apache.parquet.io.PrimitiveColumnIO;
@@ -73,6 +74,7 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Comparator.comparingInt;
+import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REPEATED;
@@ -187,6 +189,36 @@ public final class ParquetVariantUtils
         return group.withNewFields(group.getFields().stream()
                 .map(field -> field.getName().equals(TYPED_VALUE) ? typedValue : field)
                 .collect(toImmutableList()));
+    }
+
+    /// Finds the column that holds the values of the path that have the type of the shredded field.
+    public static Optional<ShreddedColumn> findShreddedColumn(ParquetDataSourceId dataSourceId, GroupType variant, List<String> path)
+    {
+        ImmutableList.Builder<ColumnDescriptor> untypedValues = ImmutableList.builder();
+        Optional<VariantValueField> value = parseValueField(dataSourceId, variant);
+        for (String fieldName : path) {
+            value.flatMap(VariantValueField::untypedValue).map(PrimitiveField::getDescriptor).ifPresent(untypedValues::add);
+            value = value.flatMap(object -> object instanceof TypedObjectField typedObject ? typedObject.field(fieldName) : Optional.empty());
+        }
+        if (!(value.orElse(null) instanceof TypedPrimitiveField field)) {
+            return Optional.empty();
+        }
+        field.untypedValue().map(PrimitiveField::getDescriptor).ifPresent(untypedValues::add);
+        return Optional.of(new ShreddedColumn(field.typedValue().getDescriptor(), field.schema().typedValueType(), untypedValues.build()));
+    }
+
+    /// @param column the typed value column of the field
+    /// @param type the type of the field, which can be narrower than the type that Parquet stores
+    /// @param untypedValues the columns that hold the other values of the path. A value that does not have the type of the field is
+    ///         in the untyped value of the field, and if an object around the field is not shredded, it is in the untyped value of the object.
+    public record ShreddedColumn(ColumnDescriptor column, Type type, List<ColumnDescriptor> untypedValues)
+    {
+        public ShreddedColumn
+        {
+            requireNonNull(column, "column is null");
+            requireNonNull(type, "type is null");
+            untypedValues = ImmutableList.copyOf(untypedValues);
+        }
     }
 
     /// Parses the type of a variant column of a file, or returns empty if it is not valid.

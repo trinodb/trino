@@ -20,7 +20,9 @@ import io.airlift.units.DataSize;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.ParquetVariantUtils.ShreddedColumn;
 import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.spi.Page;
@@ -72,6 +74,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -83,6 +86,7 @@ import java.util.function.Function;
 import java.util.function.ObjIntConsumer;
 import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
@@ -98,6 +102,7 @@ import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.createVariantGroup;
 import static io.trino.parquet.ParquetTestUtils.getShreddedVariants;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
+import static io.trino.parquet.ParquetVariantUtils.findShreddedColumn;
 import static io.trino.parquet.ParquetVariantUtils.pruneVariantType;
 import static io.trino.parquet.reader.ShreddedVariantGroups.toParquetType;
 import static io.trino.parquet.reader.ShreddedVariantGroups.writeVariant;
@@ -280,7 +285,7 @@ class TestParquetReaderShreddedVariant
     private static void readVariants(ParquetDataSource dataSource, ParquetMetadata metadata, ParquetReaderOptions options, MessageType requestedSchema, Consumer<VariantBlock> consumer)
             throws IOException
     {
-        try (ParquetReader reader = createParquetReader(dataSource, metadata, requestedSchema, options, ImmutableList.of(VARIANT), ImmutableList.of("v"))) {
+        try (ParquetReader reader = createParquetReader(dataSource, metadata, requestedSchema, options, ImmutableList.of(VARIANT), ImmutableList.of("v"), ImmutableList.of())) {
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 consumer.accept((VariantBlock) page.getBlock(0));
             }
@@ -320,6 +325,113 @@ class TestParquetReaderShreddedVariant
         catch (TrinoException e) {
             return e.getMessage();
         }
+    }
+
+    /// A field with the wrong type, or a field of an object that is not shredded, can match a predicate on the field, but it is not
+    /// in the column of the field.
+    @Test
+    void testPredicateOnShreddedField()
+            throws IOException
+    {
+        VariantShreddingSchema schema = objectSchema(ImmutableMap.of("a", objectSchema(ImmutableMap.of("b", new PrimitiveSchema(BIGINT, true)))));
+        MessageType messageType = Types.buildMessage()
+                .required(INT64).named("id")
+                .addField(shredVariantType(createVariantGroup("v", OPTIONAL), schema))
+                .named("schema");
+        // The pages of the column have the values 0, 200, ..., 1800. The statistics of the column exclude the first match, and those of the pages the second one.
+        for (long match : ImmutableList.of(5000, 1001)) {
+            Variant matchingValue = Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.ofLong(match)))));
+            List<Variant> values = new ArrayList<>();
+            for (int rowGroup = 0; rowGroup < 5; rowGroup++) {
+                for (int row = 0; row < 100; row++) {
+                    values.add(switch (row % 10) {
+                        case 1 -> null;
+                        case 2 -> Variant.ofObject(ImmutableMap.of());
+                        case 3 -> Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofObject(ImmutableMap.of())));
+                        default -> Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.ofLong(row / 10 * 200L)))));
+                    });
+                }
+            }
+            int leafRow = 150;
+            int middleRow = 250;
+            int rootRow = 350;
+            int typedRow = 450;
+            values.set(leafRow, Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.ofString(Long.toString(match)))))));
+            values.set(middleRow, Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofString("not an object"))));
+            values.set(rootRow, Variant.ofString("not an object"));
+            values.set(typedRow, matchingValue);
+
+            Slice trinoFile = writeParquetFile(
+                    ParquetWriterOptions.builder()
+                            .setMaxRowGroupRowCount(100)
+                            .setMaxPageValueCount(10)
+                            .setBatchSize(10)
+                            .build(),
+                    messageType,
+                    ImmutableMap.of(ImmutableList.of("id"), BIGINT),
+                    ImmutableList.of(new Page(createIds(values.size()), shred(values, schema, true))));
+            assertReadsMatchingRows(new TestingParquetDataSource(trinoFile, ParquetReaderOptions.defaultOptions()), match, values);
+
+            // Trino always shreds the objects, but other writers do not have to
+            values.set(middleRow, matchingValue);
+            values.set(rootRow, matchingValue);
+            VariantBlock shredded = shred(values, schema, true);
+            Path file = directory.resolve("file.parquet");
+            ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                    .withRowGroupRowCountLimit(100)
+                    .withPageRowCountLimit(10)
+                    .withMinRowCountForPageSizeCheck(1);
+            ShreddedVariantGroups.writeFile(builder, messageType, values.size(), (group, row) -> {
+                group.append("id", (long) row);
+                if (row == middleRow || row == rootRow) {
+                    Group variant = group.addGroup("v")
+                            .append("metadata", Binary.fromConstantByteArray(matchingValue.metadata().toSlice().getBytes()));
+                    if (row == rootRow) {
+                        variant.append("value", Binary.fromConstantByteArray(matchingValue.data().getBytes()));
+                    }
+                    else {
+                        variant.addGroup("typed_value")
+                                .addGroup("a").append("value", Binary.fromConstantByteArray(matchingValue.getObjectField(utf8Slice("a")).orElseThrow().data().getBytes()));
+                    }
+                }
+                else if (values.get(row) != null) {
+                    writeVariant(group.addGroup("v"), shredded, row);
+                }
+            });
+            assertReadsMatchingRows(dataSource(file, ParquetReaderOptions.defaultOptions()), match, values);
+        }
+    }
+
+    private static void assertReadsMatchingRows(ParquetDataSource dataSource, long match, List<Variant> values)
+            throws IOException
+    {
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        MessageType schema = metadata.getFileMetaData().getSchema();
+        ShreddedColumn field = findShreddedColumn(dataSource.getId(), schema.getType("v").asGroupType(), ImmutableList.of("a", "b")).orElseThrow();
+        assertThat(field.type()).isEqualTo(BIGINT);
+        assertThat(field.untypedValues()).hasSize(3);
+        GuardedDomain domain = new GuardedDomain(field.column(), Domain.singleValue(BIGINT, match), field.untypedValues());
+
+        Map<Integer, Variant> rows = new HashMap<>();
+        try (ParquetReader reader = createParquetReader(dataSource, metadata, schema, ParquetReaderOptions.defaultOptions(), ImmutableList.of(BIGINT, VARIANT), ImmutableList.of("id", "v"), ImmutableList.of(domain))) {
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    rows.put((int) BIGINT.getLong(page.getBlock(0), position), (Variant) VARIANT.getObjectValue(page.getBlock(1), position));
+                }
+            }
+        }
+        // The first row group has only typed values, and the last one has only one page with the match
+        assertThat(rows.keySet()).isEqualTo(IntStream.concat(IntStream.range(100, 400), IntStream.range(450, 460)).boxed().collect(toImmutableSet()));
+        rows.forEach((row, value) -> assertVariant(value, values.get(row), false));
+    }
+
+    private static Block createIds(int count)
+    {
+        BlockBuilder ids = BIGINT.createFixedSizeBlockBuilder(count);
+        for (int id = 0; id < count; id++) {
+            BIGINT.writeLong(ids, id);
+        }
+        return ids.build();
     }
 
     @Test
