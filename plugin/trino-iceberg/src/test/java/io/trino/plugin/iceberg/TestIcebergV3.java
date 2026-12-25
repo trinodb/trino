@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.filesystem.Location;
@@ -26,6 +27,7 @@ import io.trino.plugin.iceberg.encryption.DefaultEncryptionManagerFactory;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.variant.Metadata;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
@@ -34,6 +36,7 @@ import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
@@ -58,16 +61,32 @@ import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFileFactory;
+import org.apache.iceberg.mapping.MappingUtil;
+import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.GeometryType;
+import org.apache.iceberg.variants.ShreddedObject;
+import org.apache.iceberg.variants.ValueArray;
+import org.apache.iceberg.variants.Variant;
+import org.apache.iceberg.variants.VariantMetadata;
+import org.apache.iceberg.variants.Variants;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroup;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.io.LocalOutputFile;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -95,6 +114,7 @@ import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.util.Locale.ENGLISH;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
+import static org.apache.iceberg.TableProperties.DEFAULT_NAME_MAPPING;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
@@ -2291,6 +2311,195 @@ public class TestIcebergV3
                                 (CAST(CAST(ROW(4, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200')
                             """);
         }
+    }
+
+    @Test
+    void testReadShreddedVariantWrittenByIceberg()
+            throws IOException
+    {
+        String tableName = "test_shredded_variant_" + randomNameSuffix();
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "v", Types.VariantType.get()));
+        Table table = createV3Table(tableName, schema);
+
+        MessageType shreddedType = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group typed_value {
+                    required group userId { optional binary value; optional int64 typed_value; }
+                    required group city { optional binary value; optional binary typed_value (STRING); }
+                    required group tags {
+                      optional binary value;
+                      optional group typed_value (LIST) {
+                        repeated group list {
+                          required group element { optional binary value; optional binary typed_value (STRING); }
+                        }
+                      }
+                    }
+                  }
+                }
+                """);
+        VariantMetadata metadata = Variants.metadata("city", "extra", "tags", "userId");
+        ValueArray tags = Variants.array();
+        tags.add(Variants.of("a"));
+        tags.add(Variants.of(7));
+        ShreddedObject shredded = Variants.object(metadata);
+        shredded.put("userId", Variants.of(100L));
+        shredded.put("city", Variants.of("Lima"));
+        shredded.put("tags", tags);
+        ShreddedObject partiallyShredded = Variants.object(metadata);
+        partiallyShredded.put("userId", Variants.of("unknown"));
+        partiallyShredded.put("extra", Variants.of(true));
+
+        String dataPath = table.location() + "/data/data-" + UUID.randomUUID() + ".parquet";
+        try (DataWriter<Record> writer = Parquet.writeData(table.io().newOutputFile(dataPath))
+                .forTable(table)
+                .withSpec(table.spec())
+                .withPartition(null)
+                .createWriterFunc(GenericParquetWriter::create)
+                .variantShreddingFunc((_, _) -> shreddedType.getType("typed_value"))
+                .build()) {
+            Record record = GenericRecord.create(schema);
+            writer.write(record.copy("id", 1, "v", Variant.of(metadata, shredded)));
+            writer.write(record.copy("id", 2, "v", Variant.of(metadata, partiallyShredded)));
+            writer.write(record.copy("id", 3, "v", Variant.of(metadata, Variants.of("text"))));
+            writer.write(record.copy("id", 4, "v", Variant.of(metadata, Variants.ofNull())));
+            writer.write(record.copy("id", 5));
+            writer.close();
+            DataFile dataFile = writer.toDataFile();
+            // Iceberg writes bounds for the shredded fields of the column
+            assertThat(dataFile.lowerBounds()).containsKey(2);
+            assertThat(dataFile.upperBounds()).containsKey(2);
+            table.newFastAppend().appendFile(dataFile).commit();
+        }
+        assertThat(getOnlyParquetDataFileMetadata(tableName).getFileMetaData().getSchema().containsPath(new String[] {"v", "typed_value", "userId", "typed_value"})).isTrue();
+
+        assertThat(query("SELECT id, CAST(v AS JSON) FROM " + tableName))
+                .matches(
+                        """
+                        VALUES
+                            (1, JSON '{"city":"Lima","tags":["a",7],"userId":100}'),
+                            (2, JSON '{"extra":true,"userId":"unknown"}'),
+                            (3, JSON '"text"'),
+                            (4, JSON 'null'),
+                            (5, NULL)
+                        """);
+        assertThat(query("SELECT CAST(v['userId'] AS BIGINT), CAST(v['tags'][1] AS VARCHAR) FROM " + tableName + " WHERE id = 1"))
+                .matches("VALUES (BIGINT '100', VARCHAR 'a')");
+        assertThat(query("SELECT id FROM " + tableName + " WHERE v IS NULL"))
+                .matches("VALUES 5");
+        assertThat(query("SHOW STATS FOR (SELECT v FROM " + tableName + ")"))
+                .skippingTypesCheck()
+                .matches("VALUES ('v', NULL, NULL, 0.2e0, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, 5e0, NULL, NULL)");
+        assertUpdate("DELETE FROM " + tableName + " WHERE v IS NULL OR id = 4", 2);
+        assertThat(query("SELECT id FROM " + tableName))
+                .matches("VALUES 1, 2, 3");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testShreddedVariantWithNameMapping()
+            throws IOException
+    {
+        // The names in a variant are case-sensitive, but the names in a struct that only looks like an unannotated variant are not
+        String tableName = "test_shredded_variant_name_mapping_" + randomNameSuffix();
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "Event", Types.VariantType.get()),
+                Types.NestedField.optional(2, "Item", Types.StructType.of(
+                        Types.NestedField.optional(3, "metadata", Types.BinaryType.get()),
+                        Types.NestedField.optional(4, "typed_value", Types.StructType.of(
+                                Types.NestedField.optional(5, "ItemId", Types.IntegerType.get()))))),
+                Types.NestedField.optional(6, "Nested", Types.StructType.of(
+                        Types.NestedField.optional(7, "Event", Types.VariantType.get()),
+                        Types.NestedField.optional(8, "Events", Types.ListType.ofOptional(9, Types.VariantType.get())),
+                        Types.NestedField.optional(10, "EventsByName", Types.MapType.ofOptional(11, 12, Types.StringType.get(), Types.VariantType.get())))));
+        Table table = createV3Table(tableName, schema);
+        table.updateProperties()
+                .set(DEFAULT_NAME_MAPPING, NameMappingParser.toJson(MappingUtil.create(table.schema())))
+                .commit();
+
+        MessageType fileSchema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group Event {
+                    required binary metadata;
+                    optional group typed_value {
+                      required group UserId { optional int32 typed_value; }
+                      required group userid { optional int32 typed_value; }
+                    }
+                  }
+                  optional group Item {
+                    optional binary metadata;
+                    optional group typed_value { optional int32 ItemId; }
+                  }
+                  optional group Nested {
+                    optional int32 Unmapped;
+                    optional group Event {
+                      required binary metadata;
+                      optional group typed_value { required group UserId { optional int32 typed_value; } }
+                    }
+                    optional group Events (LIST) {
+                      repeated group list {
+                        optional group element {
+                          required binary metadata;
+                          optional group typed_value { required group UserId { optional int32 typed_value; } }
+                        }
+                      }
+                    }
+                    optional group EventsByName (MAP) {
+                      repeated group key_value {
+                        required binary key (STRING);
+                        optional group value {
+                          required binary metadata;
+                          optional group typed_value { required group UserId { optional int32 typed_value; } }
+                        }
+                      }
+                    }
+                  }
+                }
+                """);
+        Path file = Files.createDirectories(Path.of(table.location()).resolve("data")).resolve("data.parquet");
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file)).withType(fileSchema).build()) {
+            Group row = new SimpleGroup(fileSchema);
+            Group event = row.addGroup("Event")
+                    .append("metadata", Binary.fromConstantByteArray(Metadata.EMPTY_METADATA_SLICE.getBytes()))
+                    .addGroup("typed_value");
+            event.addGroup("UserId").append("typed_value", 1);
+            event.addGroup("userid").append("typed_value", 2);
+            row.addGroup("Item").addGroup("typed_value").append("ItemId", 3);
+            Group nested = row.addGroup("Nested").append("Unmapped", 4);
+            Group mapEntry = nested.addGroup("EventsByName").addGroup("key_value").append("key", "first");
+            List<Group> nestedEvents = ImmutableList.of(
+                    nested.addGroup("Event"),
+                    nested.addGroup("Events").addGroup("list").addGroup("element"),
+                    mapEntry.addGroup("value"));
+            for (int i = 0; i < nestedEvents.size(); i++) {
+                nestedEvents.get(i)
+                        .append("metadata", Binary.fromConstantByteArray(Metadata.EMPTY_METADATA_SLICE.getBytes()))
+                        .addGroup("typed_value").addGroup("UserId").append("typed_value", 5 + i);
+            }
+            writer.write(row);
+        }
+        table.newFastAppend()
+                .appendFile(DataFiles.builder(table.spec())
+                        .withPath(file.toString())
+                        .withFormat(FileFormat.PARQUET)
+                        .withFileSizeInBytes(Files.size(file))
+                        .withRecordCount(1)
+                        .build())
+                .commit();
+
+        assertThat(query("SELECT CAST(event AS JSON) FROM " + tableName))
+                .matches("VALUES JSON '{\"UserId\":1,\"userid\":2}'");
+        assertThat(query("SELECT item.typed_value.itemid FROM " + tableName + " WHERE item.typed_value.itemid = 3"))
+                .matches("VALUES 3");
+        // The mapping does not list a field of the struct, or the columns of the variants. This reads the whole struct.
+        assertThat(query("SELECT nested IS NULL, CAST(nested.event AS JSON), CAST(nested.events[1] AS JSON), CAST(nested.eventsbyname['first'] AS JSON) FROM " + tableName))
+                .matches("VALUES (false, JSON '{\"UserId\":5}', JSON '{\"UserId\":6}', JSON '{\"UserId\":7}')");
+
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     private ParquetMetadata getOnlyParquetDataFileMetadata(String tableName)

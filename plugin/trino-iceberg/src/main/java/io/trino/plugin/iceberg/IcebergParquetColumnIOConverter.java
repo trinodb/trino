@@ -17,9 +17,10 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.parquet.Field;
 import io.trino.parquet.GroupField;
+import io.trino.parquet.ParquetCorruptionException;
+import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.PresenceField;
 import io.trino.parquet.PrimitiveField;
-import io.trino.parquet.VariantField;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
@@ -39,7 +40,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.parquet.ParquetTypeUtils.getArrayElementColumn;
 import static io.trino.parquet.ParquetTypeUtils.getMapKeyValueColumn;
 import static io.trino.parquet.ParquetTypeUtils.lookupColumnById;
-import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.parquet.ParquetVariantUtils.constructVariantField;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
@@ -48,12 +49,14 @@ public final class IcebergParquetColumnIOConverter
 {
     private IcebergParquetColumnIOConverter() {}
 
-    public static Optional<Field> constructField(FieldContext context, ColumnIO columnIO)
+    public static Optional<Field> constructField(ParquetDataSourceId dataSourceId, FieldContext context, ColumnIO columnIO)
+            throws ParquetCorruptionException
     {
-        return constructField(context, columnIO, ImmutableMap.of());
+        return constructField(dataSourceId, context, columnIO, ImmutableMap.of());
     }
 
-    static Optional<Field> constructField(FieldContext context, ColumnIO columnIO, Map<Integer, org.apache.parquet.schema.Type> presenceColumns)
+    static Optional<Field> constructField(ParquetDataSourceId dataSourceId, FieldContext context, ColumnIO columnIO, Map<Integer, org.apache.parquet.schema.Type> presenceColumns)
+            throws ParquetCorruptionException
     {
         requireNonNull(context, "context is null");
         requireNonNull(presenceColumns, "presenceColumns is null");
@@ -73,7 +76,7 @@ public final class IcebergParquetColumnIOConverter
             for (int i = 0; i < fields.size(); i++) {
                 RowType.Field rowField = fields.get(i);
                 ColumnIdentity fieldIdentity = subColumns.get(i);
-                Optional<Field> field = constructField(new FieldContext(rowField.getType(), fieldIdentity), lookupColumnById(groupColumnIO, fieldIdentity.getId()), presenceColumns);
+                Optional<Field> field = constructField(dataSourceId, new FieldContext(rowField.getType(), fieldIdentity), lookupColumnById(groupColumnIO, fieldIdentity.getId()), presenceColumns);
                 structHasParameters |= field.isPresent();
                 fieldsBuilder.add(field);
             }
@@ -98,12 +101,12 @@ public final class IcebergParquetColumnIOConverter
             ColumnIdentity keyIdentity = subColumns.get(0);
             ColumnIdentity valueIdentity = subColumns.get(1);
             // TODO validate column ID
-            Optional<Field> keyField = constructField(new FieldContext(mapType.getKeyType(), keyIdentity), keyValueColumnIO.getChild(0), presenceColumns);
+            Optional<Field> keyField = constructField(dataSourceId, new FieldContext(mapType.getKeyType(), keyIdentity), keyValueColumnIO.getChild(0), presenceColumns);
             if (keyField.isEmpty()) {
                 return Optional.empty();
             }
             // TODO validate column ID
-            Optional<Field> valueField = constructField(new FieldContext(mapType.getValueType(), valueIdentity), keyValueColumnIO.getChild(1), presenceColumns);
+            Optional<Field> valueField = constructField(dataSourceId, new FieldContext(mapType.getValueType(), valueIdentity), keyValueColumnIO.getChild(1), presenceColumns);
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(keyField, valueField)));
         }
         if (type instanceof ArrayType arrayType) {
@@ -115,33 +118,14 @@ public final class IcebergParquetColumnIOConverter
             checkArgument(subColumns.size() == 1, "Not an array: %s", context);
             ColumnIdentity elementIdentity = getOnlyElement(subColumns);
             // TODO validate column ID
-            Optional<Field> field = constructField(new FieldContext(arrayType.getElementType(), elementIdentity), getArrayElementColumn(arrayType.getElementType(), groupColumnIO.getChild(0)), presenceColumns);
+            Optional<Field> field = constructField(dataSourceId, new FieldContext(arrayType.getElementType(), elementIdentity), getArrayElementColumn(arrayType.getElementType(), groupColumnIO.getChild(0)), presenceColumns);
             if (field.isEmpty()) {
                 return Optional.empty();
             }
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(field)));
         }
         if (type == VARIANT) {
-            GroupColumnIO groupColumnIO = (GroupColumnIO) columnIO;
-
-            // Expect the Iceberg VARIANT Parquet shape:
-            // optional group variant (VARIANT) {
-            //   required binary metadata;
-            //   required binary value;
-            // }
-            if (groupColumnIO.getChildrenCount() != 2) {
-                throw new IllegalArgumentException("Invalid VARIANT column, expected exactly 2 children but found: " + groupColumnIO.getChildrenCount());
-            }
-
-            // Both should be primitive binary columns
-            PrimitiveColumnIO metadataPrimitive = getRequiredPrimitiveChild(groupColumnIO, "metadata");
-            PrimitiveColumnIO valuePrimitive = getRequiredPrimitiveChild(groupColumnIO, "value");
-
-            // metadata and value are required in unshredded form
-            Field metadataField = new PrimitiveField(VARBINARY, true, metadataPrimitive.getColumnDescriptor(), metadataPrimitive.getId());
-            Field valueField = new PrimitiveField(VARBINARY, true, valuePrimitive.getColumnDescriptor(), valuePrimitive.getId());
-
-            return Optional.of(new VariantField(type, repetitionLevel, definitionLevel, required, valueField, metadataField));
+            return Optional.of(constructVariantField(dataSourceId, type, columnIO));
         }
         PrimitiveColumnIO primitiveColumnIO = (PrimitiveColumnIO) columnIO;
         return Optional.of(new PrimitiveField(type, required, primitiveColumnIO.getColumnDescriptor(), primitiveColumnIO.getId()));
@@ -159,20 +143,6 @@ public final class IcebergParquetColumnIOConverter
         }
         PrimitiveColumnIO leaf = (PrimitiveColumnIO) current;
         return new PresenceField(leaf.getId(), leaf.getColumnDescriptor());
-    }
-
-    private static PrimitiveColumnIO getRequiredPrimitiveChild(GroupColumnIO groupColumnIO, String childName)
-    {
-        ColumnIO child = groupColumnIO.getChild(childName);
-        if (child == null) {
-            throw new IllegalArgumentException("Invalid VARIANT column, missing child '%s' in parent group '%s'"
-                    .formatted(childName, groupColumnIO.getType().getName()));
-        }
-        if (!(child instanceof PrimitiveColumnIO primitiveChild)) {
-            throw new IllegalArgumentException("Invalid VARIANT column, child '%s' in parent group '%s' must be primitive but is %s"
-                    .formatted(childName, groupColumnIO.getType().getName(), child.getClass().getSimpleName()));
-        }
-        return primitiveChild;
     }
 
     public record FieldContext(Type type, ColumnIdentity columnIdentity)

@@ -295,7 +295,7 @@ public class ParquetPageSourceFactory
                     parquetPredicates,
                     parquetWriteValidation,
                     parquetMetadata.getDecryptionContext());
-            return createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
+            return createParquetPageSource(dataSourceId, columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
         }
         catch (Exception e) {
             try {
@@ -493,6 +493,7 @@ public class ParquetPageSourceFactory
     }
 
     public static ConnectorPageSource createParquetPageSource(
+            ParquetDataSourceId dataSourceId,
             List<HiveColumnHandle> columnHandles,
             MessageType fileSchema,
             MessageColumnIO messageColumn,
@@ -529,7 +530,7 @@ public class ParquetPageSourceFactory
                 }
                 io.trino.spi.type.Type readType = coercer.map(TypeCoercer::getFromType).orElseGet(baseColumn::getBaseType);
 
-                Optional<Field> field = constructField(readType, columnIO);
+                Optional<Field> field = constructField(dataSourceId, readType, columnIO);
                 if (field.isEmpty()) {
                     transforms.constantValue(column.getType().createNullBlock());
                     continue;

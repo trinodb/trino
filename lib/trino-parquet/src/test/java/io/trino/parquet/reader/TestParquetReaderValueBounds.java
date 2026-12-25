@@ -195,8 +195,8 @@ public class TestParquetReaderValueBounds
         MessageColumnIO columnIO = getColumnIO(nestedSchema, nestedSchema);
         GroupColumnIO nestedColumnIO = (GroupColumnIO) lookupColumnByName(columnIO, "nested");
         List<Column> columns = ImmutableList.of(
-                new Column("top", constructField(BIGINT, lookupColumnByName(columnIO, "top")).orElseThrow()),
-                new Column("nested", constructField(BIGINT, nestedColumnIO.getChild("leaf")).orElseThrow()));
+                new Column("top", constructField(nestedSource.getId(), BIGINT, lookupColumnByName(columnIO, "top")).orElseThrow()),
+                new Column("nested", constructField(nestedSource.getId(), BIGINT, nestedColumnIO.getChild("leaf")).orElseThrow()));
         List<RowGroupInfo> rowGroups = ImmutableList.of(new RowGroupInfo(
                 PrunedBlockMetadata.createPrunedColumnsMetadata(
                         nestedMetadata.getBlocks().getFirst(),

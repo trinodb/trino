@@ -13,10 +13,13 @@
  */
 package io.trino.parquet.spark;
 
+import io.trino.spi.TrinoException;
+
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Arrays;
 
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
@@ -115,6 +118,14 @@ public final class VariantUtil
     // Long string value. The content is (4-byte little-endian unsigned integer representing the
     // string size) + (size bytes of string content).
     public static final int LONG_STR = 16;
+    // The following types can be stored in a variant, but are not supported here.
+    // Time without time zone. Content is 8-byte little-endian signed integer (microseconds).
+    public static final int TIME_NTZ = 17;
+    // Same as `TIMESTAMP` and `TIMESTAMP_NTZ`, but the content is the number of nanoseconds.
+    public static final int TIMESTAMP_NANOS = 18;
+    public static final int TIMESTAMP_NTZ_NANOS = 19;
+    // UUID value. Content is 16-byte big-endian.
+    public static final int UUID = 20;
 
     public static final byte VERSION = 1;
     // The lower 4 bits of the first metadata byte contain the version.
@@ -225,9 +236,18 @@ public final class VariantUtil
                 case FLOAT -> Type.FLOAT;
                 case BINARY -> Type.BINARY;
                 case LONG_STR -> Type.STRING;
+                case TIME_NTZ -> throw unsupportedType("time(6)");
+                case TIMESTAMP_NANOS -> throw unsupportedType("timestamp(9) with time zone");
+                case TIMESTAMP_NTZ_NANOS -> throw unsupportedType("timestamp(9)");
+                case UUID -> throw unsupportedType("uuid");
                 default -> throw new IllegalArgumentException("Unexpected type: " + typeInfo);
             };
         };
+    }
+
+    private static TrinoException unsupportedType(String type)
+    {
+        return new TrinoException(NOT_SUPPORTED, "Reading a variant with a value of type %s as JSON is not supported".formatted(type));
     }
 
     private static IllegalStateException unexpectedType(Type type)
@@ -535,9 +555,10 @@ public final class VariantUtil
                 case INT1 -> 2;
                 case INT2 -> 3;
                 case INT4, DATE, FLOAT -> 5;
-                case INT8, DOUBLE, TIMESTAMP, TIMESTAMP_NTZ -> 9;
+                case INT8, DOUBLE, TIMESTAMP, TIMESTAMP_NTZ, TIME_NTZ, TIMESTAMP_NANOS, TIMESTAMP_NTZ_NANOS -> 9;
                 case DECIMAL4 -> 6;
                 case DECIMAL8 -> 10;
+                case UUID -> 17;
                 case DECIMAL16 -> 18;
                 case BINARY, LONG_STR -> 1L + U32_SIZE + readUnsigned(value, position + 1, U32_SIZE);
                 default -> throw new IllegalArgumentException("Unexpected type: " + typeInfo);

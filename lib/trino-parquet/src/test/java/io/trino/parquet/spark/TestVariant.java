@@ -137,6 +137,8 @@ final class TestVariant
     {
         // a decimal header without its scale and digits
         assertMalformedVariant(new byte[] {32}, new byte[] {1, 0, 0}, "value at 0 of size 6 exceeds value length 1");
+        // a time without its eight bytes
+        assertMalformedVariant(new byte[] {68}, new byte[] {1, 0, 0}, "value at 0 of size 9 exceeds value length 1");
         // a long string whose length does not fit in the value
         assertMalformedVariant(new byte[] {64, -1, -1, -1, 127}, new byte[] {1, 0, 0}, "value at 0 of size 2147483652 exceeds value length 5");
     }
