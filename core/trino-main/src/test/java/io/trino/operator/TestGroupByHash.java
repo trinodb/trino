@@ -57,8 +57,8 @@ public class TestGroupByHash
     private static final int MAX_GROUP_ID = 500;
     private static final Session TEST_SESSION = TestingSession.testSessionBuilder().build();
     private static final int BIGINT_EXPECTED_REHASH = 20;
-    // first rehash moves from the initial capacity to 1024 (batch size) and last hash moves to 1024 * 1024,
-    // which is 1 initial rehash + 10 additional rehashes
+    // the first rehash moves from the initial capacity to 2048, which has room for a batch of 1024, and the last one moves
+    // to 2048 * 1024, which is 1 initial rehash + 10 additional rehashes
     private static final int VARCHAR_EXPECTED_REHASH = 11;
 
     private enum GroupByHashType
@@ -335,7 +335,7 @@ public class TestGroupByHash
         groupByHash.startReleasingOutput();
         // memory usage should have decreased from dropping the hash table
         long memoryUsageAfterReleasingOutput = groupByHash.getEstimatedSize();
-        // single immediate release of memory for the control and groupId by hash values
+        // single immediate release of memory for the directory
         assertThat(memoryUsageAfterReleasingOutput).isLessThan(memoryUsageAfterInput);
 
         // no more inputs accepted after switching to releasing output
@@ -618,7 +618,7 @@ public class TestGroupByHash
             assertThat(dictionaryLength).isEqualTo(groupByHash.getGroupCount());
             // assert we yield for every 3 rehashes
             // currentQuota is essentially the count we have successfully rehashed multiplied by 2 (as updateMemory is called twice per rehash)
-            // the rehash count is 10 = log(1_000 / 0.75)
+            // the flat hash grows 10 times from 16 to 16_384 slots, and the other one 13 times from 2 to 16_384 slots
             assertThat(currentQuota.get()).isEqualTo(2 * (groupByHashType == GroupByHashType.FLAT ? 10 : 13));
             assertThat(currentQuota.get() / 3 / 2).isEqualTo(yields);
 
@@ -647,7 +647,7 @@ public class TestGroupByHash
             assertThat(dictionaryLength).isEqualTo(getGroupIdsWork.getResult().length);
             // assert we yield for every 3 rehashes
             // currentQuota is essentially the count we have successfully rehashed multiplied by 2 (as updateMemory is called twice per rehash)
-            // the rehash count is 10 = log2(1_000 / 0.75)
+            // rehash count is the same as above
             assertThat(currentQuota.get()).isEqualTo(2 * (groupByHashType == GroupByHashType.FLAT ? 10 : 13));
             assertThat(currentQuota.get() / 3 / 2).isEqualTo(yields);
         }

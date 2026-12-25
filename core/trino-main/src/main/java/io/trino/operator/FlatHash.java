@@ -27,9 +27,12 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.trino.operator.AppendOnlyVariableWidthData.getChunkOffset;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
+import static it.unimi.dsi.fastutil.HashCommon.mix;
 import static java.lang.Math.addExact;
+import static java.lang.Math.ceilDiv;
 import static java.lang.Math.max;
 import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
@@ -41,24 +44,23 @@ public final class FlatHash
 {
     private static final int INSTANCE_SIZE = instanceSize(FlatHash.class);
 
-    private static final double DEFAULT_LOAD_FACTOR = 15.0 / 16;
+    private static final int MIN_CAPACITY = 16;
 
-    private static int computeCapacity(int maxSize, double loadFactor)
-    {
-        int capacity = (int) (maxSize / loadFactor);
-        return max(toIntExact(1L << (64 - Long.numberOfLeadingZeros(capacity - 1))), 16);
-    }
-
-    private static int calculateMaxFill(int capacity)
-    {
-        return toIntExact(capacity * 15L / 16);
-    }
+    // The directory is split into buckets of 8 slots, and a probe tests a whole bucket at once. Each bucket is 5 longs: one
+    // long with a control byte for each slot, slot 0 in the lowest byte, then four longs with two int group ids each, the
+    // even slot in the low half. A control byte is zero when the slot is empty, and otherwise has the high bit set above
+    // the low 7 bits of the mixed hash. A zeroed directory is empty.
+    private static final int SLOTS_PER_BUCKET_SHIFT = 3;
+    private static final int SLOTS_PER_BUCKET = 1 << SLOTS_PER_BUCKET_SHIFT;
+    private static final int LONGS_PER_BUCKET = 5;
+    private static final int CONTROL_HASH_BITS = 7;
+    private static final long CONTROL_HIGH_BITS = 0x80_80_80_80_80_80_80_80L;
+    private static final long CONTROL_LOW_BITS = 0x01_01_01_01_01_01_01_01L;
 
     private static final int RECORDS_PER_GROUP_SHIFT = 10;
     private static final int RECORDS_PER_GROUP = 1 << RECORDS_PER_GROUP_SHIFT;
     private static final int RECORDS_PER_GROUP_MASK = RECORDS_PER_GROUP - 1;
 
-    private static final int VECTOR_LENGTH = Long.BYTES;
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
 
     private final FlatHashStrategy flatHashStrategy;
@@ -70,14 +72,13 @@ public final class FlatHash
     private final int variableWidthOffset;
     private final int fixedValueOffset;
 
-    private byte[] control;
-    private int[] groupIdsByHash;
+    private long[] directory;
     private byte[][] fixedSizeRecords;
 
     private long fixedRecordGroupsRetainedSize;
     private long temporaryRehashRetainedSize;
     private int capacity;
-    private int mask;
+    private int bucketMask;
     private int nextGroupId;
     private int maxFill;
 
@@ -97,14 +98,12 @@ public final class FlatHash
         this.fixedValueOffset = variableWidthOffset + (hasVariableData ? AppendOnlyVariableWidthData.POINTER_SIZE : 0);
         this.fixedRecordSize = fixedValueOffset + flatHashStrategy.getTotalFlatFixedLength();
 
-        this.capacity = max(VECTOR_LENGTH, computeCapacity(expectedSize, DEFAULT_LOAD_FACTOR));
-        this.mask = capacity - 1;
+        this.capacity = computeCapacity(requiredCapacity(expectedSize), MIN_CAPACITY);
+        this.bucketMask = calculateBucketMask(capacity);
         this.maxFill = calculateMaxFill(capacity);
 
         int groupsRequired = recordGroupsRequiredForCapacity(capacity);
-        this.control = new byte[capacity + VECTOR_LENGTH];
-        this.groupIdsByHash = new int[capacity];
-        Arrays.fill(groupIdsByHash, -1);
+        this.directory = new long[directoryLength(capacity)];
         this.fixedSizeRecords = new byte[groupsRequired][];
     }
 
@@ -119,11 +118,10 @@ public final class FlatHash
         this.fixedValueOffset = other.fixedValueOffset;
         this.fixedRecordGroupsRetainedSize = other.fixedRecordGroupsRetainedSize;
         this.capacity = other.capacity;
-        this.mask = other.mask;
+        this.bucketMask = other.bucketMask;
         this.nextGroupId = other.nextGroupId;
         this.maxFill = other.maxFill;
-        this.control = other.control == null ? null : Arrays.copyOf(other.control, other.control.length);
-        this.groupIdsByHash = other.groupIdsByHash == null ? null : Arrays.copyOf(other.groupIdsByHash, other.groupIdsByHash.length);
+        this.directory = other.directory == null ? null : Arrays.copyOf(other.directory, other.directory.length);
         this.fixedSizeRecords = Arrays.stream(other.fixedSizeRecords)
                 .map(fixedSizeRecords -> fixedSizeRecords == null ? null : Arrays.copyOf(fixedSizeRecords, fixedSizeRecords.length))
                 .toArray(byte[][]::new);
@@ -136,8 +134,7 @@ public final class FlatHash
                 INSTANCE_SIZE,
                 fixedRecordGroupsRetainedSize,
                 temporaryRehashRetainedSize,
-                sizeOf(control),
-                sizeOf(groupIdsByHash),
+                sizeOf(directory),
                 sizeOf(fixedSizeRecords),
                 variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes());
     }
@@ -161,13 +158,14 @@ public final class FlatHash
     public void startReleasingOutput()
     {
         checkState(!isReleasingOutput(), "already releasing output");
-        control = null;
-        groupIdsByHash = null;
+        directory = null;
+        // a refused rehash leaves a reservation, and output never grows the hash
+        temporaryRehashRetainedSize = 0;
     }
 
     private boolean isReleasingOutput()
     {
-        return control == null;
+        return directory == null;
     }
 
     public long hashPosition(int groupId)
@@ -232,104 +230,151 @@ public final class FlatHash
         }
     }
 
+    /**
+     * Several threads may look up concurrently while no thread inserts, so a lookup must not write to this object.
+     */
     @Override
     public int getIfPresent(Block[] blocks, int position)
     {
+        checkState(!isReleasingOutput(), "already releasing output");
         long hash = flatHashStrategy.hash(blocks, position);
-        int index = getIndex(blocks, position, hash);
-        if (index >= 0) {
-            int groupId = groupIdsByHash[index];
-            if (groupId < 0) {
-                throw new IllegalStateException("groupId out of range");
-            }
-            return groupId;
-        }
-        return -1;
+        int groupIdOrEmptySlot = findGroupIdOrEmptySlot(directory, bucketMask, blocks, position, hash, mix(hash));
+        return groupIdOrEmptySlot >= 0 ? groupIdOrEmptySlot : -1;
     }
 
     @Override
     public int putIfAbsent(Block[] blocks, int position)
     {
+        checkState(!isReleasingOutput(), "already releasing output");
         long hash = flatHashStrategy.hash(blocks, position);
-        return putIfAbsent(blocks, position, hash);
-    }
-
-    public int putIfAbsent(Block[] blocks, int position, long hash)
-    {
-        int index = getIndex(blocks, position, hash);
-        if (index >= 0) {
-            int groupId = groupIdsByHash[index];
-            if (groupId < 0) {
-                throw new IllegalStateException("groupId out of range");
-            }
-            return groupId;
-        }
-
-        index = -index - 1;
-        int groupId = addNewGroup(index, blocks, position, hash);
+        int groupId = putIfAbsent(directory, bucketMask, blocks, position, hash);
         if (nextGroupId >= maxFill) {
-            rehash(0);
+            rehash(computeCapacity(capacity * 2L, capacity * 2L));
         }
         return groupId;
     }
 
-    private int getIndex(Block[] blocks, int position, long hash)
+    /**
+     * Inserts the values in {@code length} positions starting at {@code offset}, and writes the group id of each
+     * position to the same position in {@code groupIds}. The hash of position {@code offset + i} is {@code hashes[i]}.
+     * The caller must have ensured capacity for {@code length} new groups.
+     */
+    public void putIfAbsent(Block[] blocks, int offset, int length, long[] hashes, int[] groupIds)
+    {
+        checkAvailableCapacity(length);
+        long[] directory = this.directory;
+        int bucketMask = this.bucketMask;
+        for (int i = 0; i < length; i++) {
+            groupIds[offset + i] = putIfAbsent(directory, bucketMask, blocks, offset + i, hashes[i]);
+        }
+    }
+
+    /**
+     * Same as {@link #putIfAbsent(Block[], int, int, long[], int[])} for a caller that does not need the group ids.
+     */
+    public void putIfAbsent(Block[] blocks, int offset, int length, long[] hashes)
+    {
+        checkAvailableCapacity(length);
+        long[] directory = this.directory;
+        int bucketMask = this.bucketMask;
+        for (int i = 0; i < length; i++) {
+            putIfAbsent(directory, bucketMask, blocks, offset + i, hashes[i]);
+        }
+    }
+
+    private void checkAvailableCapacity(int batchSize)
     {
         checkState(!isReleasingOutput(), "already releasing output");
-        byte hashPrefix = (byte) ((hash & 0x7F) | 0x80);
-        int bucket = bucket((int) (hash >> 7));
+        checkState((long) nextGroupId + batchSize < maxFill, "capacity is not available for %s positions", batchSize);
+    }
 
-        int step = 1;
-        long repeated = repeat(hashPrefix);
+    private int putIfAbsent(long[] directory, int bucketMask, Block[] blocks, int position, long hash)
+    {
+        long mixedHash = mix(hash);
+        int groupIdOrEmptySlot = findGroupIdOrEmptySlot(directory, bucketMask, blocks, position, hash, mixedHash);
+        if (groupIdOrEmptySlot >= 0) {
+            return groupIdOrEmptySlot;
+        }
+        int groupId = addNewGroup(blocks, position, hash);
+        setSlot(directory, ~groupIdOrEmptySlot, mixedHash, groupId);
+        return groupId;
+    }
 
-        while (true) {
-            final long controlVector = (long) LONG_HANDLE.get(control, bucket);
+    /**
+     * Returns the group id of the value, or when it is absent, the bitwise complement of the empty slot to insert it in.
+     */
+    private int findGroupIdOrEmptySlot(long[] directory, int bucketMask, Block[] blocks, int position, long hash, long mixedHash)
+    {
+        long repeatedControl = controlByte(mixedHash) * CONTROL_LOW_BITS;
+        int bucket = homeBucket(mixedHash, bucketMask);
+        // advancing by 1, 2, 3, ... buckets visits every bucket, because the number of buckets is a power of two
+        for (int step = 1; ; step++) {
+            int bucketStart = bucket * LONGS_PER_BUCKET;
+            long control = directory[bucketStart];
 
-            int matchIndex = matchInVector(blocks, position, hash, bucket, repeated, controlVector);
-            if (matchIndex >= 0) {
-                return matchIndex;
+            // The borrow of the subtraction in match can also mark a slot above a true match, which valueIdentical rejects.
+            // It never marks an empty slot.
+            long matches = match(control, repeatedControl);
+            while (matches != 0) {
+                int slotInBucket = Long.numberOfTrailingZeros(matches) >>> 3;
+                int groupId = (int) (directory[bucketStart + 1 + (slotInBucket >>> 1)] >>> groupIdShift(slotInBucket));
+                if (valueIdentical(groupId, blocks, position, hash)) {
+                    return groupId;
+                }
+                matches &= matches - 1;
             }
 
-            int emptyIndex = findEmptyInVector(controlVector, bucket);
-            if (emptyIndex >= 0) {
-                return -emptyIndex - 1;
+            long empty = matchEmpty(control);
+            if (empty != 0) {
+                return ~((bucket << SLOTS_PER_BUCKET_SHIFT) + (Long.numberOfTrailingZeros(empty) >>> 3));
             }
-
-            bucket = bucket(bucket + step);
-            step += VECTOR_LENGTH;
+            bucket = (bucket + step) & bucketMask;
         }
     }
 
-    private int matchInVector(Block[] blocks, int position, long hash, int vectorStartBucket, long repeated, long controlVector)
+    private static int findEmptySlot(long[] directory, int bucketMask, long mixedHash)
     {
-        long controlMatches = match(controlVector, repeated);
-        while (controlMatches != 0) {
-            int index = bucket(vectorStartBucket + (Long.numberOfTrailingZeros(controlMatches) >>> 3));
-            int groupId = groupIdsByHash[index];
-            if (valueIdentical(groupId, blocks, position, hash)) {
-                return index;
+        int bucket = homeBucket(mixedHash, bucketMask);
+        for (int step = 1; ; step++) {
+            long empty = matchEmpty(directory[bucket * LONGS_PER_BUCKET]);
+            if (empty != 0) {
+                return (bucket << SLOTS_PER_BUCKET_SHIFT) + (Long.numberOfTrailingZeros(empty) >>> 3);
             }
-
-            controlMatches = controlMatches & (controlMatches - 1);
+            bucket = (bucket + step) & bucketMask;
         }
-        return -1;
     }
 
-    private int findEmptyInVector(long vector, int vectorStartBucket)
+    /**
+     * Fills an empty slot.
+     */
+    private static void setSlot(long[] directory, int slot, long mixedHash, int groupId)
     {
-        long controlMatches = match(vector, 0x00_00_00_00_00_00_00_00L);
-        if (controlMatches == 0) {
-            return -1;
-        }
-        int slot = Long.numberOfTrailingZeros(controlMatches) >>> 3;
-        return bucket(vectorStartBucket + slot);
+        int bucketStart = (slot >>> SLOTS_PER_BUCKET_SHIFT) * LONGS_PER_BUCKET;
+        int slotInBucket = slot & (SLOTS_PER_BUCKET - 1);
+        directory[bucketStart] |= controlByte(mixedHash) << (slotInBucket << 3);
+        directory[bucketStart + 1 + (slotInBucket >>> 1)] |= (long) groupId << groupIdShift(slotInBucket);
     }
 
-    private int addNewGroup(int index, Block[] blocks, int position, long hash)
+    private static int groupIdShift(int slotInBucket)
     {
-        setControl(index, (byte) ((hash & 0x7F) | 0x80));
+        return (slotInBucket & 1) << 5;
+    }
+
+    // The home bucket and the control byte come from the mixed hash. The raw hashes of small whole numbers stored as doubles,
+    // for example, share their low bits, and a fold to 32 bits would repeat the bits that partition exchanges.
+    private static int homeBucket(long mixedHash, int bucketMask)
+    {
+        return (int) (mixedHash >>> CONTROL_HASH_BITS) & bucketMask;
+    }
+
+    private static long controlByte(long mixedHash)
+    {
+        return (mixedHash & 0x7F) | 0x80;
+    }
+
+    private int addNewGroup(Block[] blocks, int position, long hash)
+    {
         int groupId = nextGroupId++;
-        groupIdsByHash[index] = groupId;
         int recordGroupIndex = recordGroupIndexForGroupId(groupId);
         int fixedRecordOffset = getFixedRecordOffset(groupId);
         byte[] fixedSizeRecords = this.fixedSizeRecords[recordGroupIndex];
@@ -366,84 +411,53 @@ public final class FlatHash
         return groupId;
     }
 
-    private void setControl(int index, byte hashPrefix)
-    {
-        control[index] = hashPrefix;
-        if (index < VECTOR_LENGTH) {
-            control[index + capacity] = hashPrefix;
-        }
-    }
-
+    /**
+     * Makes room for {@code batchSize} new groups, so that inserting them does not rehash. Returns false if the memory to
+     * do so is not available.
+     */
     public boolean ensureAvailableCapacity(int batchSize)
     {
         checkState(!isReleasingOutput(), "already releasing output");
-        long requiredMaxFill = nextGroupId + batchSize;
-        if (requiredMaxFill >= maxFill) {
-            long minimumRequiredCapacity = (requiredMaxFill + 1) * 16 / 15;
-            return tryRehash(toIntExact(minimumRequiredCapacity));
+        long requiredSize = (long) nextGroupId + batchSize;
+        if (requiredSize >= maxFill) {
+            return tryRehash(requiredCapacity(requiredSize));
         }
         return true;
     }
 
-    private boolean tryRehash(int minimumRequiredCapacity)
+    private boolean tryRehash(long requiredCapacity)
     {
-        int newCapacity = computeNewCapacity(minimumRequiredCapacity);
-        temporaryRehashRetainedSize = multiplyExact((long) newCapacity, Integer.BYTES + Byte.BYTES);
+        int newCapacity = computeCapacity(requiredCapacity, capacity * 2L);
+        temporaryRehashRetainedSize = sizeOfLongArray(directoryLength(newCapacity));
         if (!checkMemoryReservation.update()) {
             return false;
         }
 
-        rehash(minimumRequiredCapacity);
+        rehash(newCapacity);
         return true;
     }
 
-    private void rehash(int minimumRequiredCapacity)
+    private void rehash(int newCapacity)
     {
-        capacity = computeNewCapacity(minimumRequiredCapacity);
+        capacity = newCapacity;
         maxFill = calculateMaxFill(capacity);
-        mask = capacity - 1;
+        bucketMask = calculateBucketMask(capacity);
 
         // Resize the record groups top level array to accommodate the new record groups
         fixedSizeRecords = Arrays.copyOf(fixedSizeRecords, recordGroupsRequiredForCapacity(capacity));
 
-        // Construct the new hash table
-        control = new byte[capacity + VECTOR_LENGTH];
-        groupIdsByHash = new int[capacity];
-        Arrays.fill(groupIdsByHash, -1);
-
+        // Construct the new directory
+        long[] newDirectory = new long[directoryLength(capacity)];
         for (int groupId = 0; groupId < nextGroupId; groupId++) {
-            long hash = hashPosition(groupId);
-
-            byte hashPrefix = (byte) ((hash & 0x7F) | 0x80);
-            int bucket = bucket((int) (hash >> 7));
-
-            // getIndex is not used here because values in a rehash are always distinct
-            int step = 1;
-            while (true) {
-                final long controlVector = (long) LONG_HANDLE.get(control, bucket);
-                // values are already distinct, so just find the first empty slot
-                int emptyIndex = findEmptyInVector(controlVector, bucket);
-                if (emptyIndex >= 0) {
-                    setControl(emptyIndex, hashPrefix);
-                    if (groupIdsByHash[emptyIndex] != -1) {
-                        throw new IllegalStateException("groupId mapping already exists at index");
-                    }
-                    groupIdsByHash[emptyIndex] = groupId;
-                    break;
-                }
-                bucket = bucket(bucket + step);
-                step += VECTOR_LENGTH;
-            }
+            long mixedHash = mix(hashPosition(groupId));
+            // values are already distinct, so just find the first empty slot
+            setSlot(newDirectory, findEmptySlot(newDirectory, bucketMask, mixedHash), mixedHash, groupId);
         }
+        directory = newDirectory;
 
         // release temporary memory reservation
         temporaryRehashRetainedSize = 0;
         checkMemoryReservation.update();
-    }
-
-    private int bucket(int hash)
-    {
-        return hash & mask;
     }
 
     private static int recordGroupIndexForGroupId(int groupId)
@@ -463,7 +477,6 @@ public final class FlatHash
 
     private boolean valueIdentical(int groupId, Block[] rightBlocks, int rightPosition, long rightHash)
     {
-        checkArgument(groupId >= 0, "groupId is negative");
         byte[] fixedSizeRecords = getFixedSizeRecords(groupId);
         int fixedRecordsOffset = getFixedRecordOffset(groupId);
 
@@ -487,29 +500,54 @@ public final class FlatHash
                 rightPosition);
     }
 
-    private int computeNewCapacity(int minimumRequiredCapacity)
+    /**
+     * Doubles {@code initialCapacity}, a power of two, until it is at least {@code requiredCapacity}.
+     */
+    private static int computeCapacity(long requiredCapacity, long initialCapacity)
     {
-        checkArgument(minimumRequiredCapacity >= 0, "minimumRequiredCapacity must be positive");
-        long newCapacityLong = capacity * 2L;
-        while (newCapacityLong < minimumRequiredCapacity) {
-            newCapacityLong = multiplyExact(newCapacityLong, 2);
+        long capacity = initialCapacity;
+        while (capacity < requiredCapacity) {
+            capacity = multiplyExact(capacity, 2);
         }
-        if (newCapacityLong > Integer.MAX_VALUE) {
+        if (capacity > Integer.MAX_VALUE) {
             throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of hash table cannot exceed 1 billion entries");
         }
-        return toIntExact(newCapacityLong);
+        return toIntExact(capacity);
     }
 
-    private static long repeat(byte value)
+    /**
+     * The capacity required to hold {@code size} groups without reaching the maximum fill, which triggers a rehash.
+     */
+    private static long requiredCapacity(long size)
     {
-        return ((value & 0xFF) * 0x01_01_01_01_01_01_01_01L);
+        return ceilDiv((size + 1) * 8, 7);
     }
 
-    private static long match(long vector, long repeatedValue)
+    private static int calculateMaxFill(int capacity)
+    {
+        return toIntExact(capacity * 7L / 8);
+    }
+
+    private static int calculateBucketMask(int capacity)
+    {
+        return (capacity >>> SLOTS_PER_BUCKET_SHIFT) - 1;
+    }
+
+    private static int directoryLength(int capacity)
+    {
+        return multiplyExact(capacity >>> SLOTS_PER_BUCKET_SHIFT, LONGS_PER_BUCKET);
+    }
+
+    private static long matchEmpty(long control)
+    {
+        return ~control & CONTROL_HIGH_BITS;
+    }
+
+    private static long match(long control, long repeatedControl)
     {
         // HD 6-1
-        long comparison = vector ^ repeatedValue;
-        return (comparison - 0x01_01_01_01_01_01_01_01L) & ~comparison & 0x80_80_80_80_80_80_80_80L;
+        long comparison = control ^ repeatedControl;
+        return (comparison - CONTROL_LOW_BITS) & ~comparison & CONTROL_HIGH_BITS;
     }
 
     private static int recordGroupsRequiredForCapacity(int capacity)
