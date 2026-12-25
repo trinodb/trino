@@ -97,6 +97,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getOrcBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.getOrcBloomFilterFpp;
 import static io.trino.plugin.iceberg.IcebergUtil.getParquetBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumnNames;
+import static io.trino.plugin.iceberg.IcebergUtil.getParquetVariantShreddingMode;
 import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabledColumns;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
@@ -215,6 +216,7 @@ public class IcebergFileWriterFactory
                     .setBloomFilterColumns(getParquetBloomFilterColumns(storageProperties))
                     .setDictionaryDisabledColumns(resolveParquetDictionaryDisabledColumns(icebergSchema, parquetSchema, dictionaryDisabledColumnNames))
                     .setUseDeltaLengthByteArrayEncoding(getParquetWriterDeltaLengthByteArrayEncodingEnabled(session))
+                    .setVariantShreddingMode(getParquetVariantShreddingMode(session, storageProperties))
                     .build();
 
             HiveCompressionCodec compressionCodec = getHiveCompressionCodec(PARQUET, storageProperties)

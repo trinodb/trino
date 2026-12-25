@@ -35,7 +35,9 @@ import org.apache.iceberg.util.UnicodeUtil;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
+import org.apache.parquet.schema.LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 
@@ -45,12 +47,14 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -100,6 +104,12 @@ public final class ParquetUtil
         for (BlockMetadata block : blocks) {
             rowCount += block.rowCount();
             for (ColumnChunkMetadata column : block.columns()) {
+                Optional<String[]> variantPath = findVariantPath(parquetTypeWithIds, column.getPath().toArray());
+                if (variantPath.isPresent()) {
+                    addVariantMetrics(parquetTypeWithIds.getType(variantPath.get()), variantPath.get().length, column, fileSchema, metricsConfig, columnSizes, valueCounts, nullValueCounts, missingStats);
+                    continue;
+                }
+
                 Integer fieldId = fileSchema.aliasToId(column.getPath().toDotString());
                 if (fieldId == null) {
                     // fileSchema may contain a subset of columns present in the file
@@ -154,6 +164,55 @@ public final class ParquetUtil
                 createNanValueCounts(fieldMetricsMap.values().stream(), metricsConfig, fileSchema),
                 toBufferMap(fileSchema, lowerBounds),
                 toBufferMap(fileSchema, upperBounds));
+    }
+
+    /// Returns the path of the variant that contains the column. The columns below a variant have no field ids, and their number
+    /// depends on how the variant is shredded.
+    public static Optional<String[]> findVariantPath(MessageType messageType, String[] columnPath)
+    {
+        GroupType group = messageType;
+        for (int depth = 1; depth < columnPath.length; depth++) {
+            group = group.getType(columnPath[depth - 1]).asGroupType();
+            if (group.getLogicalTypeAnnotation() instanceof VariantLogicalTypeAnnotation) {
+                return Optional.of(Arrays.copyOf(columnPath, depth));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static void addVariantMetrics(
+            org.apache.parquet.schema.Type variant,
+            int variantDepth,
+            ColumnChunkMetadata column,
+            Schema fileSchema,
+            MetricsConfig metricsConfig,
+            Map<Integer, Long> columnSizes,
+            Map<Integer, Long> valueCounts,
+            Map<Integer, Long> nullValueCounts,
+            Set<Integer> missingStats)
+    {
+        if (variant.getId() == null || fileSchema.findField(variant.getId().intValue()) == null) {
+            return;
+        }
+        int fieldId = variant.getId().intValue();
+        increment(columnSizes, fieldId, column.getTotalSize());
+
+        // The metadata has exactly one entry for each variant, and is null only if the variant is null
+        String[] path = column.getPath().toArray();
+        if (path.length != variantDepth + 1 || !path[variantDepth].equals("metadata")) {
+            return;
+        }
+        if (MetricsUtil.metricsMode(fileSchema, metricsConfig, fieldId) == MetricsModes.None.get()) {
+            return;
+        }
+        increment(valueCounts, fieldId, column.getValueCount());
+        Statistics<?> stats = column.getStatistics();
+        if (stats != null && !stats.isEmpty()) {
+            increment(nullValueCounts, fieldId, stats.getNumNulls());
+        }
+        else {
+            missingStats.add(fieldId);
+        }
     }
 
     private static void updateFromFieldMetrics(

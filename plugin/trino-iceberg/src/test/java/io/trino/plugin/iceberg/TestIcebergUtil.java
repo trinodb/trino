@@ -184,15 +184,15 @@ public class TestIcebergUtil
         assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "plain", "true")))
                 .isEmpty();
         assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "payload", "false")))
-                .containsExactlyInAnyOrder("payload.metadata", "payload.value");
+                .containsExactly("payload");
         assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "a-b", "false")))
-                .containsExactlyInAnyOrder("a_x2Db.metadata", "a_x2Db.value");
+                .containsExactly("a_x2Db");
         assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "nested.payload", "false")))
-                .containsExactlyInAnyOrder("nested.payload.metadata", "nested.payload.value");
+                .containsExactly("nested.payload");
         assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "items.element", "false")))
-                .containsExactlyInAnyOrder("items.list.element.metadata", "items.list.element.value");
+                .containsExactly("items.list.element");
         assertThat(disabledColumns(schema, ImmutableMap.of(PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX + "attributes.value", "false")))
-                .containsExactlyInAnyOrder("attributes.key_value.value.metadata", "attributes.key_value.value.value");
+                .containsExactly("attributes.key_value.value");
     }
 
     private static Set<String> disabledColumns(Schema schema, Map<String, String> properties)

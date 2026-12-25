@@ -26,6 +26,7 @@ import io.airlift.units.MinDataSize;
 import io.airlift.units.MinRatio;
 import io.airlift.units.Ratio;
 import io.trino.filesystem.Location;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.plugin.hive.HiveCompressionOption;
 import jakarta.validation.constraints.AssertFalse;
@@ -42,6 +43,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.parquet.writer.VariantShreddingMode.PRESERVE;
 import static io.trino.plugin.iceberg.CatalogType.HIVE_METASTORE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
@@ -114,6 +116,7 @@ public class IcebergConfig
     private ParquetFooterCacheType parquetFooterCacheType = NONE;
     private DataSize parquetFooterCacheMemoryMaxSize = DataSize.of(10, MEGABYTE);
     private int domainCompactionThreshold = 1000;
+    private VariantShreddingMode parquetVariantShreddingMode = PRESERVE;
 
     public CatalogType getCatalogType()
     {
@@ -773,6 +776,20 @@ public class IcebergConfig
     public IcebergConfig setDomainCompactionThreshold(int domainCompactionThreshold)
     {
         this.domainCompactionThreshold = domainCompactionThreshold;
+        return this;
+    }
+
+    @NotNull
+    public VariantShreddingMode getParquetVariantShreddingMode()
+    {
+        return parquetVariantShreddingMode;
+    }
+
+    @Config("iceberg.parquet-variant-shredding-mode")
+    @ConfigDescription("Default shredding of variant columns when writing Parquet files")
+    public IcebergConfig setParquetVariantShreddingMode(VariantShreddingMode parquetVariantShreddingMode)
+    {
+        this.parquetVariantShreddingMode = parquetVariantShreddingMode;
         return this;
     }
 }

@@ -18,12 +18,16 @@ import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.HiveMetastore;
+import io.trino.parquet.metadata.BlockMetadata;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.geospatial.GeoPlugin;
 import io.trino.plugin.hive.HivePlugin;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.encryption.DefaultEncryptionManagerFactory;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
+import io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.testing.AbstractTestQueryFramework;
@@ -92,9 +96,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
@@ -112,6 +118,7 @@ import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_NAME_MAPPING;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
+import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.geometryType;
@@ -1940,6 +1947,18 @@ public class TestIcebergV3
                                 (CAST(CAST(ROW(3, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
                                 (CAST(CAST(ROW(4, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200')
                             """);
+
+            // The setting applies to all columns of a shredded variant
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES parquet_variant_shredding_mode = 'AUTO'");
+            assertUpdate("INSERT INTO " + table.getName() + " SELECT * FROM " + table.getName(), 1000);
+            columnsWithDictionary = getOnlyParquetDataFileMetadata(table.getName()).getBlocks().stream()
+                    .flatMap(block -> block.columns().stream())
+                    .filter(column -> column.getEncodingStats().hasDictionaryPages())
+                    .map(column -> column.getPath().toDotString())
+                    .collect(toImmutableList());
+            assertThat(columnsWithDictionary)
+                    .contains("dictionary.metadata", "dictionary.typed_value.id.typed_value")
+                    .allMatch(column -> column.startsWith("dictionary."));
         }
     }
 
@@ -2019,14 +2038,152 @@ public class TestIcebergV3
                 .matches("VALUES (BIGINT '100', VARCHAR 'a')");
         assertThat(query("SELECT id FROM " + tableName + " WHERE v IS NULL"))
                 .matches("VALUES 5");
+        // Only the file written by Trino has the size of the column
+        assertUpdate("INSERT INTO " + tableName + " VALUES (6, NULL), (7, CAST('text' AS VARIANT)), (8, CAST('text' AS VARIANT))", 3);
         assertThat(query("SHOW STATS FOR (SELECT v FROM " + tableName + ")"))
                 .skippingTypesCheck()
-                .matches("VALUES ('v', NULL, NULL, 0.2e0, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, 5e0, NULL, NULL)");
-        assertUpdate("DELETE FROM " + tableName + " WHERE v IS NULL OR id = 4", 2);
+                .matches("VALUES ('v', NULL, NULL, 0.25e0, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, 8e0, NULL, NULL)");
+        assertUpdate("DELETE FROM " + tableName + " WHERE v IS NULL OR id = 4", 3);
         assertThat(query("SELECT id FROM " + tableName))
-                .matches("VALUES 1, 2, 3");
+                .matches("VALUES 1, 2, 3, 7, 8");
 
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testWriteShreddedVariant()
+            throws IOException
+    {
+        String values =
+                """
+                SELECT x, CAST(CAST(ROW(x, 'name' || CAST(x AS varchar), IF(x % 100 = 0, x)) AS ROW(id bigint, name varchar, rare bigint)) AS VARIANT) v, ARRAY[CAST(x AS VARIANT)] a
+                FROM UNNEST(sequence(1, 10000)) AS t(x)
+                """;
+        String expected = "SELECT x, CAST(v AS JSON), CAST(a AS ARRAY(JSON)) FROM (" + values + ") UNION ALL VALUES (0, NULL, NULL), (-1, JSON '\"text\"', ARRAY[NULL])";
+        String shreddedColumns = MessageTypeParser.parseMessageType(
+                """
+                message table {
+                  optional int64 x = 1;
+                  optional group v (VARIANT(1)) = 2 {
+                    required binary metadata;
+                    optional binary value;
+                    optional group typed_value {
+                      required group id { optional binary value; optional int64 typed_value (INTEGER(64,true)); }
+                      required group name { optional binary value; optional binary typed_value (STRING); }
+                    }
+                  }
+                  optional group a (LIST) = 3 {
+                    repeated group list {
+                      optional group element (VARIANT(1)) = 4 { required binary metadata; optional binary value; optional int64 typed_value (INTEGER(64,true)); }
+                    }
+                  }
+                }
+                """).getFields().toString();
+
+        // A second writer can get too few rows to choose the columns
+        Session singleWriterSession = Session.builder(getSession())
+                .setSystemProperty("task_min_writer_count", "1")
+                .build();
+        try (TestTable source = newTrinoTable("test_write_shredded_variant_", "WITH (parquet_variant_shredding_mode = 'AUTO') AS " + values);
+                TestTable unshredded = newTrinoTable("test_write_unshredded_variant_", "AS " + values)) {
+            assertUpdate("INSERT INTO " + source.getName() + " VALUES (0, NULL, NULL), (-1, CAST('text' AS VARIANT), ARRAY[NULL])", 2);
+            assertUpdate(singleWriterSession, "ALTER TABLE " + source.getName() + " EXECUTE optimize");
+            assertThat(parquetColumns(source.getName())).containsExactly(shreddedColumns);
+
+            // Unshredded variants stay unshredded when the schema is preserved
+            String unshreddedColumns = IcebergParquetSchemaConverter.convert(loadTable(source.getName()).schema(), "table").getFields().toString();
+            assertThat(parquetColumns(unshredded.getName())).containsExactly(unshreddedColumns);
+
+            for (VariantShreddingMode mode : VariantShreddingMode.values()) {
+                Session session = Session.builder(singleWriterSession)
+                        .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", mode.name())
+                        .build();
+                String expectedColumns = mode == VariantShreddingMode.DISABLED ? unshreddedColumns : shreddedColumns;
+                try (TestTable copy = new TestTable(sql -> getQueryRunner().execute(session, sql), "test_copy_shredded_variant_", "AS SELECT * FROM " + source.getName())) {
+                    assertThat(parquetColumns(copy.getName())).containsExactly(expectedColumns);
+                    assertUpdate(session, "INSERT INTO " + copy.getName() + " SELECT * FROM " + source.getName() + " WHERE x % 2 = 1", 5000);
+                    // The first pages after a filter are small, and are merged without shredding
+                    assertThat(parquetColumns(copy.getName())).containsExactly(expectedColumns);
+                    assertUpdate(session, "ALTER TABLE " + copy.getName() + " EXECUTE optimize");
+                    assertThat(parquetColumns(copy.getName())).containsExactly(expectedColumns);
+                    assertThat(query("SELECT x, CAST(v AS JSON), CAST(a AS ARRAY(JSON)) FROM " + copy.getName()))
+                            .matches(expected + " UNION ALL SELECT * FROM (" + expected + ") t(x, v, a) WHERE x % 2 = 1");
+
+                    // The metrics of a variant do not depend on its columns, except for the size
+                    assertVariantMetrics(copy.getName(), "v", 2, 15002, 1);
+                    // The second null is the array that is null
+                    assertVariantMetrics(copy.getName(), "a.list.element", 4, 15002, 2);
+                    assertThat(query("SELECT count(*) FROM " + copy.getName() + " WHERE v IS NULL"))
+                            .matches("VALUES BIGINT '1'");
+                }
+            }
+        }
+    }
+
+    private Set<String> parquetColumns(String tableName)
+    {
+        return parquetFiles(tableName).stream()
+                .map(metadata -> metadata.getFileMetaData().getSchema())
+                // OPTIMIZE adds the row lineage columns
+                .map(schema -> schema.getFields().subList(0, 3).toString())
+                .collect(toImmutableSet());
+    }
+
+    private List<ParquetMetadata> parquetFiles(String tableName)
+    {
+        return computeActual("SELECT file_path FROM \"" + tableName + "$files\"").getOnlyColumnAsSet().stream()
+                .map(path -> getParquetFileMetadata(fileSystemFactory.create(SESSION).newInputFile(Location.of((String) path))))
+                .collect(toImmutableList());
+    }
+
+    private void assertVariantMetrics(String tableName, String variantPath, int fieldId, long valueCount, long nullCount)
+            throws IOException
+    {
+        long variantSize = 0;
+        for (ParquetMetadata metadata : parquetFiles(tableName)) {
+            for (BlockMetadata block : metadata.getBlocks()) {
+                variantSize += block.columns().stream()
+                        .filter(column -> column.getPath().toDotString().startsWith(variantPath + "."))
+                        .mapToLong(ColumnChunkMetadata::getTotalSize)
+                        .sum();
+            }
+        }
+        assertThat(query(
+                """
+                SELECT sum(column_sizes[%1$s]), sum(value_counts[%1$s]), sum(null_value_counts[%1$s])
+                FROM "%2$s$files"
+                """.formatted(fieldId, tableName)))
+                .matches("VALUES (BIGINT '%s', BIGINT '%s', BIGINT '%s')".formatted(variantSize, valueCount, nullCount));
+        assertThat(SnapshotChanges.builderFor(loadTable(tableName)).build().addedDataFiles()).allSatisfy(dataFile -> {
+            assertThat(dataFile.lowerBounds()).doesNotContainKey(fieldId);
+            assertThat(dataFile.upperBounds()).doesNotContainKey(fieldId);
+        });
+    }
+
+    @Test
+    void testParquetVariantShreddingModeTableProperty()
+            throws IOException
+    {
+        assertQueryFails(
+                "CREATE TABLE test_invalid_shredding_mode (v variant) WITH (parquet_variant_shredding_mode = 'PRESERVE')",
+                ".*\\QInvalid value [PRESERVE]. Valid values: [DISABLED, AUTO]\\E.*");
+        try (TestTable table = newTrinoTable("test_shredding_mode_", "(v variant) WITH (parquet_variant_shredding_mode = 'AUTO')")) {
+            assertThat(loadTable(table.getName()).properties()).containsEntry(PARQUET_SHRED_VARIANTS, "true");
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).contains("parquet_variant_shredding_mode = 'AUTO'");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES parquet_variant_shredding_mode = 'DISABLED'");
+            assertThat(loadTable(table.getName()).properties()).containsEntry(PARQUET_SHRED_VARIANTS, "false");
+            // The table property wins over the session property
+            Session session = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", "AUTO")
+                    .build();
+            assertUpdate(session, "INSERT INTO " + table.getName() + " VALUES CAST(1 AS VARIANT)", 1);
+            assertThat(getOnlyParquetDataFileMetadata(table.getName()).getFileMetaData().getSchema().containsPath(new String[] {"v", "typed_value"})).isFalse();
+
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES parquet_variant_shredding_mode = DEFAULT");
+            assertThat(loadTable(table.getName()).properties()).doesNotContainKey(PARQUET_SHRED_VARIANTS);
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).doesNotContain("parquet_variant_shredding_mode");
+        }
     }
 
     @Test

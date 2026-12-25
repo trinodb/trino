@@ -28,6 +28,7 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInputFile;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveCompressionOption;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
@@ -91,8 +92,6 @@ import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.types.Types.StructType;
-import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.schema.LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 
 import java.io.IOException;
@@ -103,7 +102,6 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
@@ -166,6 +164,7 @@ import static io.trino.plugin.iceberg.IcebergTableProperties.OBJECT_STORE_LAYOUT
 import static io.trino.plugin.iceberg.IcebergTableProperties.ORC_BLOOM_FILTER_COLUMNS_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.ORC_BLOOM_FILTER_FPP_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY;
+import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_VARIANT_SHREDDING_MODE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_WRITER_ROW_GROUP_SIZE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARTITIONING_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PROTECTED_ICEBERG_NATIVE_PROPERTIES;
@@ -188,6 +187,7 @@ import static io.trino.plugin.iceberg.TrinoMetricsReporter.TRINO_METRICS_REPORTE
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergType;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
+import static io.trino.plugin.iceberg.util.ParquetUtil.findVariantPath;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getAllPartitionFields;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getPartitionColumnType;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampFromNanos;
@@ -247,6 +247,7 @@ import static org.apache.iceberg.TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENA
 import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.WRITE_DATA_LOCATION;
 import static org.apache.iceberg.TableProperties.WRITE_LOCATION_PROVIDER_IMPL;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
@@ -438,6 +439,9 @@ public final class IcebergUtil
             properties.put(PARQUET_WRITER_ROW_GROUP_SIZE, DataSize.succinctBytes(Long.parseLong(icebergTable.properties().get(PARQUET_ROW_GROUP_SIZE_BYTES))));
         }
 
+        getParquetVariantShreddingMode(icebergTable.properties())
+                .ifPresent(mode -> properties.put(PARQUET_VARIANT_SHREDDING_MODE, mode));
+
         // iceberg ORC format bloom filter properties
         Optional<String> orcBloomFilterColumns = getOrcBloomFilterColumns(icebergTable.properties());
         if (orcBloomFilterColumns.isPresent()) {
@@ -485,6 +489,19 @@ public final class IcebergUtil
                 .collect(toImmutableSet());
     }
 
+    public static VariantShreddingMode getParquetVariantShreddingMode(ConnectorSession session, Map<String, String> storageProperties)
+    {
+        return getParquetVariantShreddingMode(storageProperties)
+                .orElseGet(() -> IcebergSessionProperties.getParquetVariantShreddingMode(session));
+    }
+
+    /// Returns empty if the table does not decide whether variants are shredded.
+    public static Optional<VariantShreddingMode> getParquetVariantShreddingMode(Map<String, String> properties)
+    {
+        return Optional.ofNullable(properties.get(PARQUET_SHRED_VARIANTS))
+                .map(value -> parseBoolean(value) ? VariantShreddingMode.AUTO : VariantShreddingMode.DISABLED);
+    }
+
     public static Set<String> getParquetDictionaryDisabledColumnNames(Map<String, String> properties)
     {
         return properties.entrySet().stream()
@@ -498,26 +515,18 @@ public final class IcebergUtil
         if (columnNames.isEmpty()) {
             return ImmutableSet.of();
         }
-        // The property names Iceberg columns, so match primitive columns by field id as Iceberg does;
-        // VARIANT leaves have no field id and resolve through their parent group's id.
+        // The property names Iceberg columns, so match primitive columns by field id as Iceberg does.
+        // The columns of a VARIANT have no field id. They are named by their group, because they depend on how it is shredded.
         return messageType.getColumns().stream()
-                .filter(column -> isParquetDictionaryDisabled(schema, messageType, column, columnNames))
-                .map(column -> String.join(".", column.getPath()))
+                .map(column -> findVariantPath(messageType, column.getPath()).orElse(column.getPath()))
+                .filter(path -> isParquetDictionaryDisabled(schema, messageType.getType(path), columnNames))
+                .map(path -> String.join(".", path))
                 .collect(toImmutableSet());
     }
 
-    private static boolean isParquetDictionaryDisabled(Schema schema, MessageType messageType, ColumnDescriptor column, Set<String> columnNames)
+    private static boolean isParquetDictionaryDisabled(Schema schema, org.apache.parquet.schema.Type column, Set<String> columnNames)
     {
-        if (column.getPrimitiveType().getId() != null) {
-            return columnNames.contains(schema.findColumnName(column.getPrimitiveType().getId().intValue()));
-        }
-
-        String[] path = column.getPath();
-        org.apache.parquet.schema.Type parentType = messageType.getType(Arrays.copyOf(path, path.length - 1));
-        if (!(parentType.getLogicalTypeAnnotation() instanceof VariantLogicalTypeAnnotation)) {
-            return false;
-        }
-        return columnNames.contains(schema.findColumnName(parentType.getId().intValue()));
+        return column.getId() != null && columnNames.contains(schema.findColumnName(column.getId().intValue()));
     }
 
     public static Optional<String> getOrcBloomFilterFpp(Map<String, String> properties)
@@ -1186,6 +1195,8 @@ public final class IcebergUtil
                 .ifPresent(value -> propertiesBuilder.put(WRITE_TARGET_FILE_SIZE_BYTES, Long.toString(value.toBytes())));
         IcebergTableProperties.getParquetWriterRowGroupSize(tableMetadata.getProperties())
                 .ifPresent(value -> propertiesBuilder.put(PARQUET_ROW_GROUP_SIZE_BYTES, Long.toString(value.toBytes())));
+        IcebergTableProperties.getParquetVariantShreddingMode(tableMetadata.getProperties())
+                .ifPresent(mode -> propertiesBuilder.put(PARQUET_SHRED_VARIANTS, Boolean.toString(mode == VariantShreddingMode.AUTO)));
 
         if (tableMetadata.getComment().isPresent()) {
             propertiesBuilder.put(TABLE_COMMENT, tableMetadata.getComment().get());

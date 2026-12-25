@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.units.DataSize;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveCompressionCodecs;
 import io.trino.plugin.hive.HiveCompressionOption;
@@ -60,6 +61,7 @@ import static org.apache.iceberg.TableProperties.METRICS_MAX_INFERRED_COLUMN_DEF
 import static org.apache.iceberg.TableProperties.ORC_BLOOM_FILTER_COLUMNS;
 import static org.apache.iceberg.TableProperties.ORC_BLOOM_FILTER_FPP;
 import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.RESERVED_PROPERTIES;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
 
@@ -80,10 +82,14 @@ public class IcebergTableProperties
     public static final String PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY = "parquet_bloom_filter_columns";
     public static final String TARGET_MAX_FILE_SIZE = "target_max_file_size";
     public static final String PARQUET_WRITER_ROW_GROUP_SIZE = "parquet_writer_row_group_size";
+    public static final String PARQUET_VARIANT_SHREDDING_MODE = "parquet_variant_shredding_mode";
     public static final String OBJECT_STORE_LAYOUT_ENABLED_PROPERTY = "object_store_layout_enabled";
     public static final String DATA_LOCATION_PROPERTY = "data_location";
     public static final String GC_ENABLED_PROPERTY = "gc_enabled";
     public static final String EXTRA_PROPERTIES_PROPERTY = "extra_properties";
+
+    // The mode is stored in a property of Iceberg, which can only turn shredding on or off
+    private static final List<VariantShreddingMode> PARQUET_VARIANT_SHREDDING_MODES = ImmutableList.of(VariantShreddingMode.DISABLED, VariantShreddingMode.AUTO);
 
     public static final Set<String> SUPPORTED_PROPERTIES = ImmutableSet.<String>builder()
             .add(FILE_FORMAT_PROPERTY)
@@ -105,6 +111,7 @@ public class IcebergTableProperties
             .add(PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY)
             .add(TARGET_MAX_FILE_SIZE)
             .add(PARQUET_WRITER_ROW_GROUP_SIZE)
+            .add(PARQUET_VARIANT_SHREDDING_MODE)
             .build();
 
     // These properties are used by Trino or Iceberg internally and cannot be set directly by users through extra_properties
@@ -117,6 +124,7 @@ public class IcebergTableProperties
             .add(FORMAT_VERSION)
             .add(WRITE_TARGET_FILE_SIZE_BYTES)
             .add(PARQUET_ROW_GROUP_SIZE_BYTES)
+            .add(PARQUET_SHRED_VARIANTS)
             .add(ENCRYPTION_TABLE_KEY)
             .add(GC_ENABLED)
             .build();
@@ -253,6 +261,18 @@ public class IcebergTableProperties
                         null,
                         value -> validateMaxDataSize(PARQUET_WRITER_ROW_GROUP_SIZE, value, DataSize.valueOf(PARQUET_WRITER_MAX_ROW_GROUP_SIZE)),
                         false))
+                .add(new PropertyMetadata<>(
+                        PARQUET_VARIANT_SHREDDING_MODE,
+                        "Shredding of variant columns when writing Parquet files. Possible values: %s".formatted(PARQUET_VARIANT_SHREDDING_MODES),
+                        VARCHAR,
+                        VariantShreddingMode.class,
+                        null,
+                        false,
+                        value -> PARQUET_VARIANT_SHREDDING_MODES.stream()
+                                .filter(mode -> mode.name().equalsIgnoreCase((String) value))
+                                .findFirst()
+                                .orElseThrow(() -> new IllegalArgumentException("Invalid value [%s]. Valid values: %s".formatted(value, PARQUET_VARIANT_SHREDDING_MODES))),
+                        VariantShreddingMode::name))
                 .add(new PropertyMetadata<>(
                         EXTRA_PROPERTIES_PROPERTY,
                         "Extra table properties",
@@ -423,6 +443,11 @@ public class IcebergTableProperties
     public static Optional<DataSize> getParquetWriterRowGroupSize(Map<String, Object> tableProperties)
     {
         return Optional.ofNullable((DataSize) tableProperties.get(PARQUET_WRITER_ROW_GROUP_SIZE));
+    }
+
+    public static Optional<VariantShreddingMode> getParquetVariantShreddingMode(Map<String, Object> tableProperties)
+    {
+        return Optional.ofNullable((VariantShreddingMode) tableProperties.get(PARQUET_VARIANT_SHREDDING_MODE));
     }
 
     public static Optional<String> getDataLocation(Map<String, Object> tableProperties)

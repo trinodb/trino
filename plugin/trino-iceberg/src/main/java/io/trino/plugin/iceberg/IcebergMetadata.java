@@ -40,6 +40,7 @@ import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.TableInfo;
 import io.trino.orc.OrcReaderOptions;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.classloader.ClassLoaderSafeSystemTable;
 import io.trino.plugin.base.filter.UtcConstraintExtractor;
 import io.trino.plugin.base.metrics.ApiCallStats;
@@ -352,6 +353,7 @@ import static io.trino.plugin.iceberg.IcebergTableProperties.MAX_PREVIOUS_VERSIO
 import static io.trino.plugin.iceberg.IcebergTableProperties.OBJECT_STORE_LAYOUT_ENABLED_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.ORC_BLOOM_FILTER_COLUMNS_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY;
+import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_VARIANT_SHREDDING_MODE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_WRITER_ROW_GROUP_SIZE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARTITIONING_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.SORTED_BY_PROPERTY;
@@ -487,6 +489,7 @@ import static org.apache.iceberg.TableProperties.OBJECT_STORE_ENABLED;
 import static org.apache.iceberg.TableProperties.ORC_BLOOM_FILTER_COLUMNS;
 import static org.apache.iceberg.TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.WRITE_DATA_LOCATION;
 import static org.apache.iceberg.TableProperties.WRITE_LOCATION_PROVIDER_IMPL;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
@@ -523,6 +526,7 @@ public class IcebergMetadata
             .add(ORC_BLOOM_FILTER_COLUMNS_PROPERTY)
             .add(PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY)
             .add(PARQUET_WRITER_ROW_GROUP_SIZE)
+            .add(PARQUET_VARIANT_SHREDDING_MODE)
             .add(PARTITIONING_PROPERTY)
             .add(SORTED_BY_PROPERTY)
             .add(TARGET_MAX_FILE_SIZE)
@@ -2904,6 +2908,16 @@ public class IcebergMetadata
         if (properties.containsKey(PARQUET_WRITER_ROW_GROUP_SIZE)) {
             DataSize rowGroupSize = getProperty(properties, PARQUET_WRITER_ROW_GROUP_SIZE);
             updateProperties.set(PARQUET_ROW_GROUP_SIZE_BYTES, Long.toString(rowGroupSize.toBytes()));
+        }
+
+        if (properties.containsKey(PARQUET_VARIANT_SHREDDING_MODE)) {
+            if (properties.get(PARQUET_VARIANT_SHREDDING_MODE).isPresent()) {
+                VariantShreddingMode mode = getProperty(properties, PARQUET_VARIANT_SHREDDING_MODE);
+                updateProperties.set(PARQUET_SHRED_VARIANTS, Boolean.toString(mode == VariantShreddingMode.AUTO));
+            }
+            else {
+                updateProperties.remove(PARQUET_SHRED_VARIANTS);
+            }
         }
 
         try {
