@@ -140,7 +140,7 @@ sequenceDiagram
     T->>C: list schemas, tables, columns (cached 10 minutes)
     C->>D: JDBC DatabaseMetaData
     D-->>C: tables and JDBC column types
-    C-->>T: Trino types, for example VARCHAR(2000), BIGINT, TIMESTAMP(3)
+    C-->>T: Trino types, for example VARCHAR, BIGINT, TIMESTAMP(3)
     T->>C: offer the filter id = 42 and the column list for pushdown
     C-->>T: accepted
     T->>C: get splits (one split per table scan)

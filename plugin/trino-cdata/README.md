@@ -210,7 +210,7 @@ visible in the driver log (`Logfile` and `Verbosity` connection properties).
 | `FLOAT`, `DOUBLE` | `DOUBLE` |
 | `NUMERIC(p, s)`, `DECIMAL(p, s)` with `p` up to 38 | `DECIMAL(p, s)` |
 | `CHAR`, `NCHAR` | `CHAR(n)` |
-| `VARCHAR`, `NVARCHAR`, `LONGVARCHAR`, `LONGNVARCHAR`, `CLOB`, `NCLOB` | `VARCHAR(n)` or `VARCHAR` |
+| `VARCHAR`, `NVARCHAR`, `LONGVARCHAR`, `LONGNVARCHAR`, `CLOB`, `NCLOB` | `VARCHAR` (unbounded, the declared length is not enforced by the source) |
 | `BINARY`, `VARBINARY`, `LONGVARBINARY`, `BLOB` | `VARBINARY` |
 | `DATE` | `DATE` |
 | `TIMESTAMP` | `TIMESTAMP(3)` |
@@ -220,7 +220,8 @@ with `unsupported-type-handling=CONVERT_TO_VARCHAR`. JSON documents are reported
 as strings and are read as `VARCHAR`; use `json_parse` in Trino.
 
 Observed for Zendesk: the driver exposes catalog `CData` and schema `Zendesk` (`zendesk` in
-Trino), string columns are `VARCHAR(2000)`, ticket custom fields appear as additional columns
+Trino), string columns are declared as `VARCHAR(2000)` but hold longer values (a ticket
+description, for example), which is why they are read as unbounded `VARCHAR`, ticket custom fields appear as additional columns
 named after the field, and string equality in the driver is case-sensitive.
 
 Timestamps: the Zendesk driver documentation states that date-time values are rendered in "the

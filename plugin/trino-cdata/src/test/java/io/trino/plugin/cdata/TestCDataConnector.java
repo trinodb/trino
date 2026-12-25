@@ -153,8 +153,8 @@ final class TestCDataConnector
                         """
                         VALUES
                             ('id', 'bigint'),
-                            ('subject', 'varchar(255)'),
-                            ('status', 'varchar(20)'),
+                            ('subject', 'varchar'),
+                            ('status', 'varchar'),
                             ('ispublic', 'boolean'),
                             ('followers', 'integer'),
                             ('score', 'decimal(10,2)'),
@@ -162,7 +162,7 @@ final class TestCDataConnector
                             ('duedate', 'date'),
                             ('createdat', 'timestamp(3)'),
                             ('attachment', 'varbinary'),
-                            ('custom field', 'varchar(50)')
+                            ('custom field', 'varchar')
                         """);
     }
 
@@ -183,8 +183,8 @@ final class TestCDataConnector
                 .matches(
                         """
                         VALUES
-                            (BIGINT '1', CAST('Printer on fire' AS varchar(255)), CAST('open' AS varchar(20)), true, 3, CAST(12.50 AS decimal(10, 2)), DOUBLE '4.5',
-                                DATE '2024-03-01', TIMESTAMP '2024-02-01 10:15:30.123', X'CAFE', CAST('red' AS varchar(50))),
+                            (BIGINT '1', VARCHAR 'Printer on fire', VARCHAR 'open', true, 3, CAST(12.50 AS decimal(10, 2)), DOUBLE '4.5',
+                                DATE '2024-03-01', TIMESTAMP '2024-02-01 10:15:30.123', X'CAFE', VARCHAR 'red'),
                             (BIGINT '5', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)
                         """);
         assertThat(query("SELECT count(*) FROM tickets WHERE status IS NULL")).matches("VALUES BIGINT '1'");
@@ -210,7 +210,7 @@ final class TestCDataConnector
             TestingDriver.reset();
             assertThat(query("SELECT subject FROM tickets WHERE " + predicate))
                     .isFullyPushedDown()
-                    .matches("VALUES CAST('Password reset' AS varchar(255)), CAST('Invoice question' AS varchar(255))");
+                    .matches("VALUES VARCHAR 'Password reset', VARCHAR 'Invoice question'");
             assertThat(TestingDriver.preparedSql()).contains("SELECT [Subject] FROM [CONNECTOR].[Zendesk].[Tickets] WHERE [Id] IN (?,?)");
         }
         // large and unbounded ranges stay ranges
@@ -240,14 +240,14 @@ final class TestCDataConnector
     {
         assertThat(query("SELECT subject FROM zendesk_plain.zendesk.tickets WHERE id = 2"))
                 .isNotFullyPushedDown(FilterNode.class)
-                .matches("VALUES CAST('Password reset' AS varchar(255))");
+                .matches("VALUES VARCHAR 'Password reset'");
         assertThat(TestingDriver.preparedSql()).isNotEmpty().noneMatch(sql -> sql.contains("WHERE"));
     }
 
     @Test
     void testProjectionPushdown()
     {
-        assertThat(query("SELECT id, \"custom field\" FROM tickets WHERE id = 1")).matches("VALUES (BIGINT '1', CAST('red' AS varchar(50)))");
+        assertThat(query("SELECT id, \"custom field\" FROM tickets WHERE id = 1")).matches("VALUES (BIGINT '1', VARCHAR 'red')");
         assertThat(lastSql()).startsWith("SELECT [Id], [Custom Field] FROM [CONNECTOR].[Zendesk].[Tickets]");
     }
 
@@ -274,7 +274,7 @@ final class TestCDataConnector
     void testAggregationOrderByAndJoinRunInTrino()
     {
         assertThat(query("SELECT status, count(*) FROM tickets GROUP BY status"))
-                .matches("VALUES (CAST('open' AS varchar(20)), BIGINT '2'), (CAST('solved' AS varchar(20)), BIGINT '1'), (CAST('OPEN' AS varchar(20)), BIGINT '1'), (NULL, BIGINT '1')");
+                .matches("VALUES (VARCHAR 'open', BIGINT '2'), (VARCHAR 'solved', BIGINT '1'), (VARCHAR 'OPEN', BIGINT '1'), (NULL, BIGINT '1')");
         assertThat(lastSql()).doesNotContain("GROUP BY").doesNotContain("count");
 
         assertThat(query("SELECT id FROM tickets ORDER BY id DESC LIMIT 2")).ordered().matches("VALUES BIGINT '5', BIGINT '4'");

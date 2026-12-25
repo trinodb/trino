@@ -41,7 +41,6 @@ import static io.trino.plugin.jdbc.StandardColumnMappings.bigintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.booleanColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.dateWriteFunctionUsingLocalDate;
 import static io.trino.plugin.jdbc.StandardColumnMappings.defaultCharColumnMapping;
-import static io.trino.plugin.jdbc.StandardColumnMappings.defaultVarcharColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.doubleColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.integerColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.realColumnMapping;
@@ -50,6 +49,7 @@ import static io.trino.plugin.jdbc.StandardColumnMappings.timestampWriteFunction
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.toTrinoTimestamp;
 import static io.trino.plugin.jdbc.StandardColumnMappings.varbinaryColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.varcharColumnMapping;
 import static io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties.getUnsupportedTypeHandling;
 import static io.trino.plugin.jdbc.UnsupportedTypeHandling.CONVERT_TO_VARCHAR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -58,6 +58,7 @@ import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.VarcharType.MAX_LENGTH;
+import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static java.lang.Math.toIntExact;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
@@ -121,7 +122,9 @@ public class CDataClient
             // String comparison in the driver's SQL engine is not documented to be case-sensitive, so only
             // equality is pushed down, and Trino applies the predicate again
             case Types.CHAR, Types.NCHAR -> Optional.of(exactPushdown(defaultCharColumnMapping(typeHandle.columnSize().orElse(MAX_LENGTH), false)));
-            case Types.VARCHAR, Types.NVARCHAR, Types.LONGVARCHAR, Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB -> Optional.of(exactPushdown(defaultVarcharColumnMapping(typeHandle.columnSize().orElse(MAX_LENGTH), false)));
+            // The length a CData driver reports is nominal, the API behind it does not enforce it (a Zendesk ticket
+            // description declared as VARCHAR(2000) can be longer), so a bounded type would fail the read
+            case Types.VARCHAR, Types.NVARCHAR, Types.LONGVARCHAR, Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB -> Optional.of(exactPushdown(varcharColumnMapping(createUnboundedVarcharType(), false)));
             case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> Optional.of(varbinaryColumnMapping());
             // Temporal predicates are not pushed down, the driver renders date-time values in the time zone of the machine
             case Types.DATE -> Optional.of(ColumnMapping.longMapping(DATE, dateReadFunction(), dateWriteFunctionUsingLocalDate(), DISABLE_PUSHDOWN));
