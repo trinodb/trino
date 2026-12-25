@@ -310,6 +310,35 @@ final class TestSpilledSharedFragments
         assertNothingLeft();
     }
 
+    @Test
+    void testDynamicFilterStatistics()
+    {
+        @Language("SQL") String sql =
+                """
+                WITH t AS (
+                    SELECT n.name, c.mktsegment, sum(o.totalprice) total
+                    FROM orders o, customer c, nation n
+                    WHERE o.custkey = c.custkey AND c.nationkey = n.nationkey
+                    GROUP BY n.name, c.mktsegment)
+                SELECT count(*), sum(a.total), sum(b.total)
+                FROM t a JOIN t b ON a.name = b.name AND a.mktsegment < b.mktsegment
+                """;
+        // the two joins of the common table expression run once, and nobody reads the two filters of the outer join
+        assertDynamicFilters(getSession(), sql, 2);
+        assertDynamicFilters(
+                Session.builder(getSession())
+                        .setSystemProperty(SHARE_COMMON_FRAGMENTS, "false")
+                        .build(),
+                sql,
+                6);
+    }
+
+    private void assertDynamicFilters(Session session, @Language("SQL") String sql, int expected)
+    {
+        QueryId queryId = getQueryRunner().executeWithPlan(session, sql).queryId();
+        assertThat(finalQueryInfo(queryId).getQueryStats().getDynamicFiltersStats().getTotalDynamicFilters()).isEqualTo(expected);
+    }
+
     private QueryInfo assertSpilledAndSameResults(@Language("SQL") String sql, Long... consumerCounts)
     {
         return assertSpilledAndSameResults(getSession(), sql, consumerCounts);

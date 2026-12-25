@@ -46,8 +46,10 @@ import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.testing.PlanTester;
@@ -61,6 +63,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -69,6 +72,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.Unit.PETABYTE;
 import static io.trino.SystemSessionProperties.COLLECT_PLAN_STATISTICS_FOR_ALL_QUERIES;
 import static io.trino.SystemSessionProperties.DEFAULT_FILTER_FACTOR_ENABLED;
+import static io.trino.SystemSessionProperties.FILTERING_SEMI_JOIN_TO_INNER;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
@@ -424,6 +428,44 @@ public class TestCommonFragmentDeduplicator
                 .build();
         assertThat(lineitemScanFilters(session, false, sql).stream().map(Set::size).sorted()).containsExactlyElementsOf(notShared);
         assertThat(lineitemScanFilters(session, true, sql).stream().map(Set::size).sorted()).containsExactlyElementsOf(shared);
+    }
+
+    @Test
+    public void testDynamicFilterWithoutReader()
+    {
+        // the shared scans of lineitem and orders do not read the dynamic filters of the first join and of the semi join
+        @Language("SQL") String sql =
+                """
+                WITH
+                    l AS (SELECT partkey FROM lineitem),
+                    o AS (SELECT custkey FROM orders)
+                SELECT count(*) FROM l a JOIN l b ON a.partkey = b.partkey
+                UNION ALL
+                SELECT count(*) FROM o WHERE custkey IN (SELECT suppkey FROM supplier)
+                UNION ALL
+                SELECT count(*) FROM customer LEFT JOIN o ON customer.custkey = o.custkey
+                UNION ALL
+                SELECT count(*) FROM partsupp JOIN part ON partsupp.partkey = part.partkey WHERE part.size = 1
+                """;
+        Session session = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(USE_TABLE_SCAN_NODE_PARTITIONING, "false")
+                .setSystemProperty(FILTERING_SEMI_JOIN_TO_INNER, "false")
+                .build();
+        assertThat(producedDynamicFilters(session, false, sql)).hasSize(3);
+        assertThat(producedDynamicFilters(session, true, sql)).hasSize(1);
+    }
+
+    private Set<DynamicFilterId> producedDynamicFilters(Session session, boolean share, @Language("SQL") String sql)
+    {
+        return fragments(session, share, sql).stream()
+                .flatMap(fragment -> searchFrom(fragment.getRoot()).findAll().stream())
+                .flatMap(node -> switch (node) {
+                    case JoinNode join -> join.getDynamicFilters().keySet().stream();
+                    case SemiJoinNode semiJoin -> semiJoin.getDynamicFilterId().stream();
+                    default -> Stream.of();
+                })
+                .collect(toImmutableSet());
     }
 
     /**

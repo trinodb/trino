@@ -164,20 +164,26 @@ public class DynamicFilterService
 
     public void registerQuery(Session session, PlanNode queryPlan, StatsAndCosts statsAndCosts, SubPlan fragmentedPlan)
     {
-        Set<DynamicFilterId> dynamicFilters = getProducedDynamicFilters(queryPlan);
-        Set<DynamicFilterId> replicatedDynamicFilters = getReplicatedDynamicFilters(queryPlan);
-
-        Set<DynamicFilterId> lazyDynamicFilters = fragmentedPlan.getAllFragments().stream()
-                .flatMap(plan -> getLazyDynamicFilters(plan).stream())
-                .collect(toImmutableSet());
+        List<PlanFragment> fragments = fragmentedPlan.getAllFragments();
 
         // the dynamic filters each fragment produces, for the fragments that produce any
-        Map<PlanFragmentId, Set<DynamicFilterId>> fragmentDynamicFilters = fragmentedPlan.getAllFragments().stream()
+        Map<PlanFragmentId, Set<DynamicFilterId>> fragmentDynamicFilters = fragments.stream()
                 .map(fragment -> Map.entry(fragment.getId(), getProducedDynamicFilters(fragment.getRoot())))
                 .filter(entry -> !entry.getValue().isEmpty())
                 .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
 
-        Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages = fragmentedPlan.getAllFragments().stream()
+        Set<DynamicFilterId> dynamicFilters = fragmentDynamicFilters.values().stream()
+                .flatMap(Set::stream)
+                .collect(toImmutableSet());
+        Set<DynamicFilterId> replicatedDynamicFilters = fragments.stream()
+                .flatMap(plan -> getReplicatedDynamicFilters(plan.getRoot()).stream())
+                .collect(toImmutableSet());
+
+        Set<DynamicFilterId> lazyDynamicFilters = fragments.stream()
+                .flatMap(plan -> getLazyDynamicFilters(plan).stream())
+                .collect(toImmutableSet());
+
+        Set<DynamicFilterId> dynamicFiltersConsumedByOtherStages = fragments.stream()
                 .flatMap(plan -> difference(getConsumedDynamicFilters(plan.getRoot()), fragmentDynamicFilters.getOrDefault(plan.getId(), ImmutableSet.of())).stream())
                 .collect(toImmutableSet());
 
@@ -185,7 +191,7 @@ public class DynamicFilterService
         if (!dynamicFilters.isEmpty()) {
             Optional<AdaptiveWait> adaptiveWait = Optional.empty();
             if (isAdaptiveWait(session)) {
-                Set<DynamicFilterId> singleTaskDynamicFilters = fragmentedPlan.getAllFragments().stream()
+                Set<DynamicFilterId> singleTaskDynamicFilters = fragments.stream()
                         .filter(fragment -> fragment.getPartitioning().isSingleNode())
                         .flatMap(fragment -> fragmentDynamicFilters.getOrDefault(fragment.getId(), ImmutableSet.of()).stream())
                         .collect(toImmutableSet());
@@ -1156,8 +1162,8 @@ public class DynamicFilterService
         private static ListenableFuture<Double> collectedDistinctValues(@Nullable DynamicFilterCollectionContext gate)
         {
             if (gate == null) {
-                // Unreachable by construction: registerQuery takes the registered dynamic filters and the classification
-                // from the same plan, so every gate is registered. A gate that is missing reduces nothing.
+                // The classification covers the plan before fragments were shared. The filters of removed copies, and
+                // filters that lost their last reader, are not collected. A gate that is missing reduces nothing.
                 return immediateFuture(Double.NaN);
             }
             // the gate resolves only after its collected domain reached its consumers
