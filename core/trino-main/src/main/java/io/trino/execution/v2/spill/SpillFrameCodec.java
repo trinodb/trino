@@ -19,7 +19,6 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PageSerializer;
-import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import jakarta.annotation.Nullable;
@@ -34,21 +33,23 @@ import java.io.UncheckedIOException;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.util.List;
-import java.util.Optional;
 
 import static io.trino.execution.buffer.PagesSerdeUtil.createPageCipher;
 import static io.trino.spi.StandardErrorCode.CORRUPT_PAGE;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static java.lang.Math.addExact;
+import static java.lang.Math.toIntExact;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static javax.crypto.Cipher.DECRYPT_MODE;
 import static javax.crypto.Cipher.ENCRYPT_MODE;
 
-/// Stores each page of one run as an encrypted frame that can be read on its
-/// own, so a range of the run needs none of the bytes before it. A frame is
+/// Stores each serialized page of one run as an encrypted frame that can be
+/// read on its own, so a range of the run needs none of the bytes before it. A
+/// frame is
 ///
 /// - a header: magic and version (4 bytes), ciphertext length (4), nonce (12)
-/// - the ciphertext of the serialized, compressed page
+/// - the ciphertext of the serialized page, which may be compressed
 /// - a 16-byte AES-GCM tag
 ///
 /// with integers little-endian. The tag also covers the header, the run id, and
@@ -74,34 +75,62 @@ final class SpillFrameCodec
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private final PagesSerdeFactory serdeFactory;
     private final String runId;
     private final SecretKey encryptionKey;
 
-    /// `serdeFactory` compresses the pages. The run id must be the one the run
-    /// was written with, wherever the run is read.
-    SpillFrameCodec(PagesSerdeFactory serdeFactory, String runId, SecretKey encryptionKey)
+    /// The run id must be the one the run was written with, wherever the run is read.
+    SpillFrameCodec(String runId, SecretKey encryptionKey)
     {
-        this.serdeFactory = requireNonNull(serdeFactory, "serdeFactory is null");
         this.runId = requireNonNull(runId, "runId is null");
         this.encryptionKey = requireNonNull(encryptionKey, "encryptionKey is null");
     }
 
+    /// The length of the frame that stores a serialized page.
+    static int frameLength(Slice serializedPage)
+    {
+        return addExact(serializedPage.length(), FRAME_OVERHEAD_BYTES);
+    }
+
+    /// Turns the serialized pages of one run into the bytes the run stores.
+    @FunctionalInterface
+    interface Framer
+    {
+        /// The stored form of a page, which starts `runOffset` bytes into the run.
+        Slice frame(Slice serializedPage, long runOffset);
+    }
+
+    /// Frames for the run's single writer. The page may be in use elsewhere, so
+    /// the frame gets an array of its own.
+    Framer createFramer()
+    {
+        FrameCipher cipher = new FrameCipher();
+        int runSalt = RANDOM.nextInt();
+        return (serializedPage, runOffset) -> {
+            byte[] frame = new byte[frameLength(serializedPage)];
+            Slice header = Slices.wrappedBuffer(frame, 0, HEADER_BYTES);
+            fillHeader(header, serializedPage.length(), runSalt, runOffset);
+            try {
+                cipher.start(ENCRYPT_MODE, header, runOffset).doFinal(serializedPage.byteArray(), serializedPage.byteArrayOffset(), serializedPage.length(), frame, HEADER_BYTES);
+            }
+            catch (GeneralSecurityException e) {
+                throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to encrypt spilled page", e);
+            }
+            return Slices.wrappedBuffer(frame);
+        };
+    }
+
     /// Frames for the run's single writer. The framer serializes each page itself
     /// and encrypts that serialized copy in place, so the page stays as it is.
-    SpillPageFramer createPageFramer()
+    SpillPageFramer createPageFramer(PageSerializer serializer)
     {
-        PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
+        requireNonNull(serializer, "serializer is null");
         FrameCipher cipher = new FrameCipher();
         int runSalt = RANDOM.nextInt();
         return (page, runOffset) -> {
             // The serializer returns every page in an array it does not use again.
             Slice serializedPage = serializer.serialize(page);
             Slice header = Slices.allocate(HEADER_BYTES);
-            header.setInt(0, MAGIC_AND_VERSION);
-            header.setInt(LENGTH_OFFSET, serializedPage.length());
-            header.setInt(NONCE_OFFSET, runSalt);
-            header.setLong(NONCE_OFFSET + Integer.BYTES, runOffset);
+            fillHeader(header, serializedPage.length(), runSalt, runOffset);
             return encryptInPlace(cipher, header, serializedPage, runOffset);
         };
     }
@@ -124,72 +153,74 @@ final class SpillFrameCodec
         }
     }
 
+    private static void fillHeader(Slice header, int length, int runSalt, long runOffset)
+    {
+        header.setInt(0, MAGIC_AND_VERSION);
+        header.setInt(LENGTH_OFFSET, length);
+        header.setInt(NONCE_OFFSET, runSalt);
+        header.setLong(NONCE_OFFSET + Integer.BYTES, runOffset);
+    }
+
     /// The pages of the frames in `[startOffset, endOffset)` of the run, whose
     /// bytes are the next ones in `input`. No frame of the run is larger than
     /// `maxFrameBytes`.
-    FrameReader readPages(InputStream input, long startOffset, long endOffset, int maxFrameBytes)
+    PageReader readPages(InputStream input, long startOffset, long endOffset, int maxFrameBytes, PageDeserializer deserializer)
     {
-        return new FrameReader(input, startOffset, endOffset, maxFrameBytes);
+        return new PageReader(input, startOffset, endOffset, maxFrameBytes, deserializer);
     }
 
-    final class FrameReader
+    /// The serialized pages of `frames`, which start at `startOffset` of the run.
+    /// Each gets an array of its own size, so holding one page keeps nothing else.
+    List<Slice> readSerializedPages(byte[] frames, long startOffset, int maxFrameBytes)
+    {
+        ImmutableList.Builder<Slice> pages = ImmutableList.builder();
+        FrameDecoder decoder = new FrameDecoder(startOffset, startOffset + frames.length, maxFrameBytes);
+        while (decoder.hasNext()) {
+            int position = toIntExact(decoder.offset - startOffset);
+            Slice header = Slices.wrappedBuffer(frames, position, HEADER_BYTES);
+            int length = decoder.payloadLength(header);
+            byte[] page = new byte[length];
+            decoder.decrypt(header, frames, position + HEADER_BYTES, length, page);
+            pages.add(Slices.wrappedBuffer(page));
+            decoder.advance(length);
+        }
+        return pages.build();
+    }
+
+    final class PageReader
             extends AbstractIterator<Page>
     {
         private final InputStream input;
-        private final long endOffset;
-        private final int maxFrameBytes;
-        private final PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
-        private final FrameCipher cipher = new FrameCipher();
+        private final PageDeserializer deserializer;
+        private final FrameDecoder decoder;
         private final Slice header = Slices.allocate(HEADER_BYTES);
-        private long offset;
 
-        private FrameReader(InputStream input, long startOffset, long endOffset, int maxFrameBytes)
+        private PageReader(InputStream input, long startOffset, long endOffset, int maxFrameBytes, PageDeserializer deserializer)
         {
             this.input = requireNonNull(input, "input is null");
-            this.offset = startOffset;
-            this.endOffset = endOffset;
-            this.maxFrameBytes = maxFrameBytes;
+            this.deserializer = requireNonNull(deserializer, "deserializer is null");
+            this.decoder = new FrameDecoder(startOffset, endOffset, maxFrameBytes);
         }
 
         /// Where the next page starts in the run, also after it failed to decode.
         long offset()
         {
-            return offset;
+            return decoder.offset;
         }
 
         @Override
         protected Page computeNext()
         {
-            if (offset == endOffset) {
+            if (!decoder.hasNext()) {
                 return endOfData();
             }
-            long maxLength = endOffset - offset - FRAME_OVERHEAD_BYTES;
-            if (maxLength < 0) {
-                throw corruptFrame("the range ends inside the frame", null);
-            }
             readFully(header.byteArray());
-            if (header.getInt(0) != MAGIC_AND_VERSION) {
-                throw corruptFrame("no frame starts here", null);
-            }
-            // The tag has not vouched for the length yet, so check it before allocating that much.
-            int length = header.getInt(LENGTH_OFFSET);
-            if (length < 0 || length > maxLength) {
-                throw corruptFrame("the frame does not fit in the range", null);
-            }
-            // The range can be the whole run, so a corrupt length that fits it can still take gigabytes.
-            if (length > maxFrameBytes - FRAME_OVERHEAD_BYTES) {
-                throw corruptFrame("the frame is longer than any in the run", null);
-            }
+            int length = decoder.payloadLength(header);
             byte[] payload = new byte[length + TAG_BYTES];
             readFully(payload);
-            try {
-                cipher.start(DECRYPT_MODE, header, offset).doFinal(payload, 0, payload.length, payload, 0);
-            }
-            catch (GeneralSecurityException e) {
-                throw corruptFrame("the frame was altered or belongs elsewhere", e);
-            }
+            decoder.decrypt(header, payload, 0, length, payload);
             Page page = deserializer.deserialize(Slices.wrappedBuffer(payload, 0, length));
-            offset += FRAME_OVERHEAD_BYTES + length;
+            decoder.advance(length);
             return page;
         }
 
@@ -203,8 +234,69 @@ final class SpillFrameCodec
                 throw new UncheckedIOException(e);
             }
             if (read != bytes.length) {
-                throw corruptFrame("the data ends inside the frame", null);
+                throw decoder.corruptFrame("the data ends inside the frame", null);
             }
+        }
+    }
+
+    /// Checks and decrypts the frames of a range one by one, wherever their bytes are.
+    private final class FrameDecoder
+    {
+        private final FrameCipher cipher = new FrameCipher();
+        private final long endOffset;
+        private final int maxFrameBytes;
+        // Where the next frame starts in the run.
+        private long offset;
+
+        private FrameDecoder(long startOffset, long endOffset, int maxFrameBytes)
+        {
+            this.offset = startOffset;
+            this.endOffset = endOffset;
+            this.maxFrameBytes = maxFrameBytes;
+        }
+
+        private boolean hasNext()
+        {
+            if (offset == endOffset) {
+                return false;
+            }
+            if (endOffset - offset < FRAME_OVERHEAD_BYTES) {
+                throw corruptFrame("the range ends inside the frame", null);
+            }
+            return true;
+        }
+
+        private int payloadLength(Slice header)
+        {
+            if (header.getInt(0) != MAGIC_AND_VERSION) {
+                throw corruptFrame("no frame starts here", null);
+            }
+            // The tag has not vouched for the length yet, so check it before anyone allocates that much.
+            int length = header.getInt(LENGTH_OFFSET);
+            if (length < 0 || length > endOffset - offset - FRAME_OVERHEAD_BYTES) {
+                throw corruptFrame("the frame does not fit in the range", null);
+            }
+            // The range can be the whole run, so a corrupt length that fits it can still take gigabytes.
+            if (length > maxFrameBytes - FRAME_OVERHEAD_BYTES) {
+                throw corruptFrame("the frame is longer than any in the run", null);
+            }
+            return length;
+        }
+
+        /// Decrypts to the start of `output`, which may be `bytes`. The tag follows the ciphertext.
+        private void decrypt(Slice header, byte[] bytes, int position, int length, byte[] output)
+        {
+            try {
+                cipher.start(DECRYPT_MODE, header, offset).doFinal(bytes, position, length + TAG_BYTES, output, 0);
+            }
+            catch (GeneralSecurityException e) {
+                throw corruptFrame("the frame was altered or belongs elsewhere", e);
+            }
+        }
+
+        private void advance(int length)
+        {
+            offset += FRAME_OVERHEAD_BYTES + length;
         }
 
         private TrinoException corruptFrame(String reason, @Nullable Throwable cause)

@@ -15,9 +15,11 @@ package io.trino.execution.v2.spill;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
+import io.airlift.slice.Slice;
 import io.trino.FeaturesConfig;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.CompressionCodec;
@@ -25,6 +27,7 @@ import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
+import io.trino.operator.SpillContext;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
@@ -47,6 +50,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -73,11 +77,14 @@ import static java.util.concurrent.Executors.newFixedThreadPool;
 /// spill context of the operator that wrote it, which enforces the query and
 /// node spill limits, and releases exactly that charge when deleted.
 ///
+/// The segments of [SpillSegmentStore] are always encrypted, because their format
+/// is the same everywhere.
+///
 /// The driver thread serializes and deserializes. Disk IO runs on the IO
 /// executor, at most one buffer in flight per writer or reader, so each keeps
 /// within its two buffers of `bufferBytes / 2`.
 public final class LocalSpillStorage
-        implements SpillStorage
+        implements SpillStorage, SpillSegmentStore
 {
     private static final Logger log = Logger.get(LocalSpillStorage.class);
 
@@ -92,6 +99,7 @@ public final class LocalSpillStorage
     private final int serdeBufferCount;
     private final SpillPathSelector spillPaths;
     private final Map<String, SealedRun> runs = new ConcurrentHashMap<>();
+    private final Map<String, TieredRun> segments = new ConcurrentHashMap<>();
     private final Map<LocalRunOutput, SpillRunWriter> writers = new ConcurrentHashMap<>();
     private final Map<LocalRunInput, SpillRunReader> readers = new ConcurrentHashMap<>();
 
@@ -134,6 +142,10 @@ public final class LocalSpillStorage
         for (Runnable task : executor.shutdownNow()) {
             if (task instanceof Future<?> io) {
                 io.cancel(false);
+            }
+            else {
+                // Nobody waits for the deletion of a segment, and nobody else would do it.
+                task.run();
             }
         }
     }
@@ -264,7 +276,7 @@ public final class LocalSpillStorage
 
     /// Backstop for task teardown, once every driver of the task has finished:
     /// close the task's open readers, abort its unsealed runs, and delete its
-    /// remaining runs, releasing their spill space.
+    /// remaining runs and segments, releasing their spill space.
     @Override
     public void deleteTaskRuns(TaskId taskId)
     {
@@ -275,6 +287,11 @@ public final class LocalSpillStorage
             runs.forEach((id, run) -> {
                 if (run.taskId().equals(taskId)) {
                     closer.register(() -> deleteRun(id));
+                }
+            });
+            segments.forEach((id, segment) -> {
+                if (segment.identity().taskId().equals(taskId) && segments.remove(id, segment)) {
+                    closer.register(segment::delete);
                 }
             });
             writers.forEach((output, writer) -> {
@@ -316,6 +333,62 @@ public final class LocalSpillStorage
 
     @Override
     public void deleteQueryRuns(QueryId queryId, Collection<String> publishedRemoteKeys) {}
+
+    @Override
+    public ListenableFuture<SpilledSegment> writeSegment(TaskId taskId, SpillContext spillContext, Supplier<List<Slice>> pages)
+    {
+        requireNonNull(taskId, "taskId is null");
+        requireNonNull(spillContext, "spillContext is null");
+        requireNonNull(pages, "pages is null");
+        return SpillSegments.submit(executor, () -> {
+            List<Slice> segmentPages = pages.get();
+            RunIdentity identity = SpillSegments.newIdentity(taskId);
+            SpilledSegment segment = SpillSegments.layOut(identity, segmentPages);
+            LocalSpillFile file = LocalSpillFile.create(spillPaths, spillPaths.nextSpillPath(), identity.queryId(), spillContext.newLocalSpillContext());
+            try {
+                SpillSegments.writeLocalFile(identity, segment, segmentPages, file, _ -> {});
+            }
+            catch (Throwable failure) {
+                closeAllSuppress(failure, file::delete);
+                throw failure;
+            }
+            segments.put(identity.runId(), TieredRun.local(identity, segment.handle(), System.nanoTime(), file));
+            return segment;
+        });
+    }
+
+    @Override
+    public ListenableFuture<List<Slice>> readPages(SpillRunHandle segment, long offset, long length)
+    {
+        return SpillSegments.submit(executor, () -> {
+            TieredRun run = segments.get(segment.id());
+            checkArgument(run != null, "Spill segment %s does not exist", segment.id());
+            checkRange(segment, offset, length);
+            return SpillSegments.readLocalFile(run, offset, toIntExact(length))
+                    .orElseThrow(() -> new IllegalArgumentException("Spill segment %s does not exist".formatted(segment.id())));
+        });
+    }
+
+    @Override
+    public ListenableFuture<List<SpillRunDescriptor>> publishSegments(List<SpillRunHandle> segments)
+    {
+        throw new UnsupportedOperationException("Segments on local disk cannot be published");
+    }
+
+    @Override
+    public SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId)
+    {
+        throw new UnsupportedOperationException("Segments on local disk cannot be attached");
+    }
+
+    @Override
+    public void deleteSegment(SpillRunHandle segment)
+    {
+        TieredRun run = segments.remove(segment.id());
+        if (run != null) {
+            SpillSegments.deleteInBackground(run, executor);
+        }
+    }
 
     static int bufferSize(long bufferBytes)
     {

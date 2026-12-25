@@ -17,21 +17,28 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.inject.Inject;
+import io.airlift.concurrent.MoreFutures;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
+import io.airlift.slice.Slice;
 import io.trino.ExceededSpillLimitException;
 import io.trino.FeaturesConfig;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.CompressionCodec;
+import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.execution.v2.spill.SpillBufferPool.Lease;
-import io.trino.execution.v2.spill.SpillFrameCodec.FrameReader;
+import io.trino.execution.v2.spill.SpillFrameCodec.PageReader;
+import io.trino.execution.v2.spill.SpillRunHints.DurabilityMode;
 import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
+import io.trino.operator.SpillContext;
 import io.trino.plugin.base.util.UncheckedCloser;
+import io.trino.spi.ErrorCode;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -57,34 +64,50 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Maps.toMap;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
+import static com.google.common.util.concurrent.Futures.transformAsync;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
+import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.concurrent.MoreFutures.getDone;
+import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
+import static io.trino.execution.v2.spill.DiskTier.MULTI_CONSUMER_BUFFER;
 import static io.trino.execution.v2.spill.DiskTier.SPILL_HOT;
 import static io.trino.execution.v2.spill.LocalSpillStorage.MAX_BUFFER_BYTES;
 import static io.trino.execution.v2.spill.LocalSpillStorage.bufferSize;
 import static io.trino.execution.v2.spill.LocalSpillStorage.checkRange;
 import static io.trino.execution.v2.spill.SpillFrameCodec.FRAME_OVERHEAD_BYTES;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.EAGER_REMOTE;
+import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.LOCAL_FIRST;
 import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.MULTI_READ;
 import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.READ_ONCE;
+import static io.trino.execution.v2.spill.SpillSegments.frameCodec;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
+import static io.trino.spi.StandardErrorCode.CORRUPT_PAGE;
+import static io.trino.spi.StandardErrorCode.EXCEEDED_SPILL_LIMIT;
+import static io.trino.spi.StandardErrorCode.OUT_OF_SPILL_SPACE;
+import static io.trino.spi.StandardErrorCode.SERVER_SHUTTING_DOWN;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
 import static io.trino.util.Ciphers.deserializeAesEncryptionKey;
+import static java.lang.Math.ceilDiv;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -131,10 +154,13 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// buffer pool, through their context. Closing a reader or writer waits neither
 /// for memory nor for the remote requests it starts, but it waits for the one
 /// read or write under way, which still uses the caller's buffers. Remote IO
-/// blocks threads for long, so it stays off the local IO threads. [TieredRun]
-/// describes how a sealed run changes places.
+/// blocks threads for long, so it stays off the local IO threads. Nobody waits
+/// for segments through a context, so everything that takes long for them runs
+/// on the remote IO threads: remote requests, and the waits for write buffers and
+/// for local disk space. The local IO threads only write, read and delete files.
+/// [TieredRun] describes how a sealed run changes places.
 public final class TieredSpillStorage
-        implements SpillStorage
+        implements SpillStorage, SpillSegmentStore
 {
     private static final Logger log = Logger.get(TieredSpillStorage.class);
 
@@ -143,6 +169,11 @@ public final class TieredSpillStorage
     // Publishing starts over when an upload fails, because it may have joined one that was started long before.
     private static final int MAX_PUBLISH_ATTEMPTS = 3;
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000;
+    // Local disk does not take a segment, but nothing is wrong with it.
+    private static final Set<ErrorCode> EXPECTED_LOCAL_FAILURES = ImmutableSet.of(
+            EXCEEDED_SPILL_LIMIT.toErrorCode(),
+            OUT_OF_SPILL_SPACE.toErrorCode(),
+            SERVER_SHUTTING_DOWN.toErrorCode());
 
     private final SpillObjectStore store;
     private final CompressionCodec compressionCodec;
@@ -342,7 +373,7 @@ public final class TieredSpillStorage
         int buffer = bufferSize(bufferBytes);
         requireNonNull(context, "context is null");
         RunIdentity identity = new RunIdentity(randomUUID().toString(), context.taskId(), types, compressionCodec, createRandomAesEncryptionKey(), hints.readPattern(), SPILL_HOT);
-        SpillPageFramer framer = frameCodec(identity).createPageFramer();
+        SpillPageFramer framer = frameCodec(identity).createPageFramer(serdeFactories.get(identity.compressionCodec()).createSerializer(Optional.empty()));
 
         TieredRunOutput output = new TieredRunOutput(identity, hints, context);
         SpillRunWriter writer;
@@ -378,25 +409,21 @@ public final class TieredSpillStorage
         int requestedBuffer = bufferSize(bufferBytes);
         requireNonNull(context, "context is null");
 
-        Optional<LocalSpillFile> localFile = run.pinLocalFile();
-        if (localFile.isPresent()) {
-            FileChannel channel;
-            try {
-                channel = localFile.get().open(READ);
-            }
-            catch (Throwable failure) {
-                run.unpinLocalFile();
-                throw failure;
-            }
+        Optional<PinnedRunInput> localInput = PinnedRunInput.open(run, offset + length);
+        if (localInput.isPresent()) {
             // A short range needs no more than its own size.
             int buffer = toIntExact(min(requestedBuffer, length));
-            return openReader(new PinnedRunInput(run, localFile.get(), channel, offset + length), offset, length, stream -> readPages(run, stream, offset, length), buffer, localExecutor, context);
+            return openReader(localInput.get(), offset, length, stream -> decodePages(run, stream, offset, length), buffer, localExecutor, context);
         }
 
-        boolean cached = readCacheEnabled && run.identity().readPattern() == MULTI_READ;
-        awaitObjects(ImmutableList.of(run), context);
+        awaitObjects(ImmutableList.of(run), context::awaitSpillIo);
         RemoteLocation remote = run.remoteLocation().orElseThrow();
-        return openRemoteRange(run, remote, offset, length, bufferBytes, cached, context);
+        return openRemoteRange(run, remote, offset, length, bufferBytes, isCached(run), context);
+    }
+
+    private boolean isCached(TieredRun run)
+    {
+        return readCacheEnabled && run.identity().readPattern() == MULTI_READ;
     }
 
     private SpillRunReader openRemoteRange(TieredRun run, RemoteLocation remote, long offset, long length, long bufferBytes, boolean cached, ExecutionContext context)
@@ -411,13 +438,13 @@ public final class TieredSpillStorage
             stats.recordSmallChunkReader();
         }
         RemoteRunInput input = new RemoteRunInput(store, blockCache, stats, remote, run.identity().queryId(), lease, cached);
-        AtomicReference<FrameReader> pages = new AtomicReference<>();
+        AtomicReference<PageReader> pages = new AtomicReference<>();
         SpillRunReader reader = openReader(
                 input,
                 offset,
                 length,
                 stream -> {
-                    pages.set(readPages(run, stream, offset, length));
+                    pages.set(decodePages(run, stream, offset, length));
                     return pages.get();
                 },
                 buffer,
@@ -533,11 +560,16 @@ public final class TieredSpillStorage
     @Override
     public List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context)
     {
-        requireNonNull(context, "context is null");
+        return publish(handles, context::awaitSpillIo);
+    }
+
+    /// Waits for uploads through `waiter`, as [#awaitObjects] does.
+    private List<SpillRunDescriptor> publish(List<SpillRunHandle> handles, Consumer<ListenableFuture<?>> waiter)
+    {
         List<TieredRun> published = handles.stream()
                 .map(this::findRun)
                 .collect(toImmutableList());
-        awaitObjects(published, context);
+        awaitObjects(published, waiter);
         // Nothing waits from here on, so a driver cannot be canceled when only some of the objects are handed over.
         return published.stream()
                 .map(TieredRun::publish)
@@ -545,7 +577,8 @@ public final class TieredSpillStorage
     }
 
     /// Upload the runs that have no object, and wait until all of them have one.
-    private void awaitObjects(List<TieredRun> runs, ExecutionContext context)
+    /// `waiter` returns once a future is done, and throws the failure if it failed.
+    private void awaitObjects(List<TieredRun> runs, Consumer<ListenableFuture<?>> waiter)
     {
         int attempt = 1;
         while (true) {
@@ -562,7 +595,7 @@ public final class TieredSpillStorage
                 ListenableFuture<Void> uploaded = upload.done();
                 try {
                     // A driver that is canceled here leaves the uploads to the runs, which are still the task's.
-                    context.awaitSpillIo(uploaded);
+                    waiter.accept(uploaded);
                 }
                 catch (Throwable failure) {
                     if (uploaded.state() != Future.State.FAILED || attempt == MAX_PUBLISH_ATTEMPTS) {
@@ -580,6 +613,11 @@ public final class TieredSpillStorage
     @Override
     public SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode)
     {
+        return attach(descriptor, types, taskId, mode, SPILL_HOT);
+    }
+
+    private SpillRunHandle attach(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode, DiskTier tier)
+    {
         requireNonNull(mode, "mode is null");
         ReadPattern readPattern = switch (mode) {
             case EXCLUSIVE -> READ_ONCE;
@@ -592,12 +630,182 @@ public final class TieredSpillStorage
                 descriptor.compressionCodec(),
                 deserializeAesEncryptionKey(descriptor.encryptionKey()),
                 readPattern,
-                SPILL_HOT);
+                tier);
         // The run may be attached where it was written, or more than once, so it needs a new id.
         SpillRunHandle handle = new SpillRunHandle(randomUUID().toString(), descriptor.rowCount(), descriptor.uncompressedBytes(), descriptor.diskBytes(), descriptor.maxFrameBytes());
         RemoteObject object = RemoteObject.attached(descriptor.remoteKey(), descriptor.remoteObjectLength(), descriptor.bundled(), mode == AttachMode.EXCLUSIVE, deleter, blockCache);
         runs.put(handle.id(), TieredRun.remote(identity, handle, ticker.read(), new RemoteLocation(object, descriptor.remoteOffset())));
         return handle;
+    }
+
+    @Override
+    public ListenableFuture<SpilledSegment> writeSegment(TaskId taskId, SpillContext spillContext, Supplier<List<Slice>> pages)
+    {
+        requireNonNull(taskId, "taskId is null");
+        requireNonNull(spillContext, "spillContext is null");
+        requireNonNull(pages, "pages is null");
+        return SpillSegments.submit(remoteExecutor, () -> {
+            if (!diskManager.admitLocalSpill()) {
+                return writeRemoteSegment(taskId, pages);
+            }
+            try {
+                return writeLocalSegment(taskId, spillContext, pages);
+            }
+            catch (TrinoException localFailure) {
+                if (EXPECTED_LOCAL_FAILURES.contains(localFailure.getErrorCode())) {
+                    log.debug(localFailure, "Local disk cannot take a spill segment, so it goes to remote storage");
+                }
+                else {
+                    log.warn(localFailure, "Failed to write a spill segment to local disk, so it goes to remote storage");
+                }
+                try {
+                    return writeRemoteSegment(taskId, pages);
+                }
+                catch (Throwable failure) {
+                    failure.addSuppressed(localFailure);
+                    throw failure;
+                }
+            }
+        });
+    }
+
+    /// Waits for local disk space, so this runs on the remote executor, and takes a local IO thread only to write the file.
+    private SpilledSegment writeLocalSegment(TaskId taskId, SpillContext spillContext, Supplier<List<Slice>> pages)
+    {
+        RunIdentity identity = SpillSegments.newIdentity(taskId);
+        // The waits for disk space and for a thread can be long, so ask for the pages again after them instead of holding them.
+        SpilledSegment segment = SpillSegments.layOut(identity, pages.get());
+        Path path = disks.nextPath();
+        LocalRunSpace space = new LocalRunSpace(disks.openAccount(path), localSpillUsage.newMultiConsumerBufferContext(spillContext));
+        LocalSpillFile file = createFile(path, identity.queryId(), space);
+        try {
+            Optional<TrinoException> refusal = space.reserve(segment.handle().diskBytes(), MoreFutures::getFutureValue);
+            if (refusal.isPresent()) {
+                throw refusal.get();
+            }
+            getFutureValue(SpillSegments.submit(localExecutor, () -> {
+                SpillSegments.writeLocalFile(identity, segment, pages.get(), file, space::addWrittenBytes);
+                return null;
+            }));
+            space.releaseUnused();
+        }
+        catch (Throwable failure) {
+            closeAllSuppress(failure, file::delete);
+            throw failure;
+        }
+        runs.put(identity.runId(), TieredRun.local(identity, segment.handle(), ticker.read(), file));
+        diskManager.usageIncreased();
+        return segment;
+    }
+
+    /// Waits for memory from the write buffer pool and for the network, so this runs on the remote executor.
+    private SpilledSegment writeRemoteSegment(TaskId taskId, Supplier<List<Slice>> pages)
+    {
+        RunIdentity identity = SpillSegments.newIdentity(taskId);
+        // The wait for memory can be long, so ask for the pages again after it instead of holding them.
+        SpilledSegment segment = SpillSegments.layOut(identity, pages.get());
+        RemoteRunSink sink = createRemoteSink(identity);
+        TieredRun run;
+        try {
+            sink.charge(segment.handle().diskBytes());
+            getFutureValue(sink.ready());
+            SpillSegments.writeFrames(identity, segment, pages.get(), chunk -> {
+                while (sink.hasBacklog()) {
+                    sink.writeStagedChunk();
+                }
+                sink.write(chunk);
+            });
+            if (sink.isStaged()) {
+                run = sealStaged(identity, segment.handle(), sink, LOCAL_FIRST);
+            }
+            else {
+                run = TieredRun.remote(identity, segment.handle(), ticker.read(), getFutureValue(sink.commit(newDirectExecutorService())));
+            }
+        }
+        catch (Throwable failure) {
+            sink.abort(directExecutor());
+            throw failure;
+        }
+        runs.put(identity.runId(), run);
+        return segment;
+    }
+
+    @Override
+    public ListenableFuture<List<Slice>> readPages(SpillRunHandle segment, long offset, long length)
+    {
+        TieredRun run;
+        int readLength;
+        try {
+            run = findRun(segment);
+            checkRange(segment, offset, length);
+            readLength = toIntExact(length);
+        }
+        catch (RuntimeException e) {
+            return immediateFailedFuture(e);
+        }
+        if (run.isRemote()) {
+            return SpillSegments.submit(remoteExecutor, () -> readRemoteSegment(run, offset, readLength));
+        }
+        return transformAsync(
+                SpillSegments.submit(localExecutor, () -> SpillSegments.readLocalFile(run, offset, readLength)),
+                // The file may have been evicted before the read started.
+                pages -> pages.map(Futures::immediateFuture).orElseGet(() -> SpillSegments.submit(remoteExecutor, () -> readRemoteSegment(run, offset, readLength))),
+                directExecutor());
+    }
+
+    private List<Slice> readRemoteSegment(TieredRun run, long offset, int length)
+    {
+        awaitObjects(ImmutableList.of(run), MoreFutures::getFutureValue);
+        RemoteLocation remote = run.remoteLocation().orElseThrow();
+        // The caller pays for the frames and for the pages. The pages are made after the last read, and until then
+        // their share pays for the memory of the store's client. So a client that needs more gets smaller reads.
+        int maxReadBytes = ceilDiv(length, max(1, store.inputBufferFactor()));
+        if (isCached(run)) {
+            RemoteRunInput cachedInput = openSegmentObject(run, remote, true);
+            try (cachedInput) {
+                return SpillSegments.readPages(run, cachedInput, offset, length, maxReadBytes);
+            }
+            catch (TrinoException e) {
+                if (!e.getErrorCode().equals(CORRUPT_PAGE.toErrorCode())) {
+                    throw e;
+                }
+                // As in CachedRunReader, only the object can tell whether the segment is lost.
+                log.warn(e, "Failed to decode spill that was read through the local cache, so it is read again from remote storage");
+                cachedInput.dropCachedBlocks(offset);
+            }
+        }
+        try (RemoteRunInput input = openSegmentObject(run, remote, false)) {
+            return SpillSegments.readPages(run, input, offset, length, maxReadBytes);
+        }
+    }
+
+    private RemoteRunInput openSegmentObject(TieredRun run, RemoteLocation remote, boolean cached)
+    {
+        // The bytes go straight to memory of the caller, so there is no buffer to lease.
+        return new RemoteRunInput(store, blockCache, stats, remote, run.identity().queryId(), readBuffers.takeAvailable(0), cached);
+    }
+
+    @Override
+    public ListenableFuture<List<SpillRunDescriptor>> publishSegments(List<SpillRunHandle> segments)
+    {
+        List<SpillRunHandle> published = ImmutableList.copyOf(segments);
+        return SpillSegments.submit(remoteExecutor, () -> publish(published, MoreFutures::getFutureValue));
+    }
+
+    @Override
+    public SpillRunHandle attachSegment(SpillRunDescriptor descriptor, TaskId taskId)
+    {
+        return attach(descriptor, ImmutableList.of(), taskId, AttachMode.SHARED, MULTI_CONSUMER_BUFFER);
+    }
+
+    @Override
+    public void deleteSegment(SpillRunHandle segment)
+    {
+        TieredRun run = runs.remove(segment.id());
+        if (run != null) {
+            // This may delete the file of the segment and cached blocks of its object.
+            SpillSegments.deleteInBackground(run, localExecutor);
+        }
     }
 
     private TieredRun findRun(SpillRunHandle handle, List<Type> types)
@@ -614,14 +822,52 @@ public final class TieredSpillStorage
         return run;
     }
 
-    private SpillFrameCodec frameCodec(RunIdentity identity)
+    private PageReader decodePages(TieredRun run, InputStream stream, long offset, long length)
     {
-        return new SpillFrameCodec(serdeFactories.get(identity.compressionCodec()), identity.runId(), identity.encryptionKey());
+        PageDeserializer deserializer = serdeFactories.get(run.identity().compressionCodec()).createDeserializer(Optional.empty());
+        return frameCodec(run.identity()).readPages(stream, offset, offset + length, run.handle().maxFrameBytes(), deserializer);
     }
 
-    private FrameReader readPages(TieredRun run, InputStream stream, long offset, long length)
+    /// The file owns `space`, which is closed here if there is no file.
+    private LocalSpillFile createFile(Path path, QueryId queryId, LocalRunSpace space)
     {
-        return frameCodec(run.identity()).readPages(stream, offset, offset + length, run.handle().maxFrameBytes());
+        try {
+            return disks.createFile(path, queryId, space);
+        }
+        catch (Throwable failure) {
+            closeAllSuppress(failure, space);
+            throw failure;
+        }
+    }
+
+    private RemoteRunSink createRemoteSink(RunIdentity identity)
+    {
+        RemoteObjectWriter object = objects.create(identity.queryId(), identity.runId());
+        long outputBufferBytes = store.outputBufferBytes();
+        // One lease covers the staged bytes and the output, which may allocate
+        // all of its buffers at the first write, while nearly all staged bytes
+        // are still here. The run passes the size floor by up to one chunk, and
+        // the chunk on its way is there twice. Once the staged bytes are
+        // written, only the output is left, and a chunk that a move reads from
+        // local disk.
+        Lease lease = writeBuffers.request(minRemoteObjectBytes + 2 * MAX_BUFFER_BYTES + outputBufferBytes);
+        if (!lease.granted().isDone()) {
+            // Bundles that are not needed yet may hold the memory. A bundle that
+            // gets its first run after this finds this request, in sealStaged.
+            uploader.startBundles();
+        }
+        return new RemoteRunSink(object, lease, minRemoteObjectBytes, outputBufferBytes + MAX_BUFFER_BYTES);
+    }
+
+    /// Hand over a small run that is in memory only, to share an object with others.
+    private TieredRun sealStaged(RunIdentity identity, SpillRunHandle handle, RemoteRunSink sink, DurabilityMode durabilityMode)
+    {
+        TieredRun run = TieredRun.pending(identity, handle, ticker.read());
+        uploader.addStaged(run, sink.takeStaged(), sink.charge(), durabilityMode == EAGER_REMOTE);
+        if (writeBuffers.hasWaiting()) {
+            uploader.startBundles();
+        }
+        return run;
     }
 
     /// Writes one run to local disk or to remote storage. When a local run
@@ -673,7 +919,7 @@ public final class TieredSpillStorage
             if (diskManager.admitLocalSpill() && openLocalFile()) {
                 return;
             }
-            remote = createRemoteSink();
+            remote = createRemoteSink(identity);
             context.awaitSpillIo(remote.ready());
         }
 
@@ -698,32 +944,7 @@ public final class TieredSpillStorage
         {
             Path path = disks.nextPath();
             localSpace = new LocalRunSpace(disks.openAccount(path), context.newLocalSpillContext());
-            try {
-                localFile = disks.createFile(path, identity.queryId(), localSpace);
-            }
-            catch (Throwable failure) {
-                closeAllSuppress(failure, localSpace);
-                throw failure;
-            }
-        }
-
-        private RemoteRunSink createRemoteSink()
-        {
-            RemoteObjectWriter object = objects.create(identity.queryId(), identity.runId());
-            long outputBufferBytes = store.outputBufferBytes();
-            // One lease covers the staged bytes and the output, which may allocate
-            // all of its buffers at the first write, while nearly all staged bytes
-            // are still here. The run passes the size floor by up to one chunk, and
-            // the chunk on its way is there twice. Once the staged bytes are
-            // written, only the output is left, and a chunk that a move reads from
-            // local disk.
-            Lease lease = writeBuffers.request(minRemoteObjectBytes + 2 * MAX_BUFFER_BYTES + outputBufferBytes);
-            if (!lease.granted().isDone()) {
-                // Bundles that are not needed yet may hold the memory. A bundle that
-                // gets its first run after this finds this request, in seal.
-                uploader.startBundles();
-            }
-            return new RemoteRunSink(object, lease, minRemoteObjectBytes, outputBufferBytes + MAX_BUFFER_BYTES);
+            localFile = createFile(path, identity.queryId(), localSpace);
         }
 
         @Override
@@ -753,7 +974,7 @@ public final class TieredSpillStorage
         private Optional<TrinoException> tryChargeLocal(long bytes)
         {
             // Reserve first, because the spill context counts the bytes it charges as spilled, and a move counts them itself.
-            Optional<TrinoException> refusal = localSpace.reserve(bytes, context);
+            Optional<TrinoException> refusal = localSpace.reserve(bytes, context::awaitSpillIo);
             if (refusal.isPresent()) {
                 return refusal;
             }
@@ -777,7 +998,7 @@ public final class TieredSpillStorage
         private void prepareMove(long bytes)
         {
             // The local charge stays until the move has deleted the file.
-            nextRemote = createRemoteSink();
+            nextRemote = createRemoteSink(identity);
             nextRemote.charge(chargedBytes + bytes);
             // The spill context has counted the bytes before these.
             context.recordSpilledData(bytes);
@@ -852,11 +1073,7 @@ public final class TieredSpillStorage
                 run = TieredRun.local(identity, handle, ticker.read(), localFile);
             }
             else if (remote.isStaged()) {
-                run = TieredRun.pending(identity, handle, ticker.read());
-                uploader.addStaged(run, remote.takeStaged(), remote.charge(), hints.durabilityMode() == EAGER_REMOTE);
-                if (writeBuffers.hasWaiting()) {
-                    uploader.startBundles();
-                }
+                run = sealStaged(identity, handle, remote, hints.durabilityMode());
             }
             else {
                 ListenableFuture<RemoteLocation> committed = remote.commit(remoteExecutor);

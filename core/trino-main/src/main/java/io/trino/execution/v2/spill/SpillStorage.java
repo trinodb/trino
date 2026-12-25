@@ -101,6 +101,8 @@ public interface SpillStorage
 
     /// Make a published run readable here, without IO. The new handle belongs
     /// to the task, and works like that of a run written here.
+    /// [#readerSerdeBufferBytes] goes by the codec of this node, so size readers of
+    /// the run by the codec in its descriptor.
     SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode);
 
     /// Backstop for the end of a query: release what the query left here, and

@@ -17,8 +17,8 @@ import io.trino.spi.UncheckedCloseable;
 
 import java.nio.ByteBuffer;
 
-/// Where a [BufferedRunReader] gets the bytes of one run. Its calls never
-/// overlap, and no read is in flight when it is closed.
+/// Where a reader gets the bytes of one run. Its calls never overlap, and no
+/// read is in flight when it is closed.
 interface SpillRunInput
         extends UncheckedCloseable
 {

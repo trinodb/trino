@@ -46,7 +46,7 @@ import static java.util.Objects.requireNonNull;
 /// The driver waits for the lease, charges bytes, takes over a run that stayed
 /// in memory, starts the commit, and aborts. The writes, the commit, and
 /// abandoning an object that was started run on the remote IO executor, one at a
-/// time.
+/// time. A segment has no driver, and one remote IO thread does all of this.
 final class RemoteRunSink
 {
     private final RemoteObjectWriter object;

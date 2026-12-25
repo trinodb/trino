@@ -51,7 +51,7 @@ final class TestSpillFrameCodec
     private static final List<Type> TYPES = ImmutableList.of(BIGINT, VARCHAR);
 
     private final SecretKey key = createRandomAesEncryptionKey();
-    private final SpillFrameCodec codec = new SpillFrameCodec(SERDE_FACTORY, "test_run", key);
+    private final SpillFrameCodec codec = new SpillFrameCodec("test_run", key);
     private final List<Page> pages = ImmutableList.of(page(50), page(30_000), page(50));
     private final int maxFrameBytes = frames(codec).stream().mapToInt(Slice::length).max().orElseThrow();
 
@@ -105,6 +105,20 @@ final class TestSpillFrameCodec
     }
 
     @Test
+    void testFramesPagesInUse()
+    {
+        // The page is a part of an array that others still read.
+        Slice serializedPage = SERDE_FACTORY.createSerializer(Optional.empty()).serialize(pages.getFirst());
+        Slice shared = Slices.allocate(serializedPage.length() + 200);
+        shared.setBytes(100, serializedPage);
+        Slice before = shared.copy();
+
+        Slice frame = codec.createFramer().frame(shared.slice(100, serializedPage.length()), 5000);
+        assertThat(shared).isEqualTo(before);
+        assertThat(codec.readSerializedPages(frame.getBytes(), 5000, frame.length())).containsExactly(serializedPage);
+    }
+
+    @Test
     void testDetectsAnyFlippedByte()
     {
         Slice frame = frames(codec).getFirst();
@@ -126,7 +140,7 @@ final class TestSpillFrameCodec
         assertCorrupt(0, moved.length(), moved);
 
         // Even a run that shared the key could not lend its frames.
-        Slice otherRun = frames(new SpillFrameCodec(SERDE_FACTORY, "other_run", key)).getFirst();
+        Slice otherRun = frames(new SpillFrameCodec("other_run", key)).getFirst();
         assertCorrupt(0, otherRun.length(), otherRun);
     }
 
@@ -160,11 +174,14 @@ final class TestSpillFrameCodec
         assertTrinoExceptionThrownBy(() -> read(codec, startOffset, endOffset, bytes))
                 .hasErrorCode(CORRUPT_PAGE)
                 .hasMessageStartingWith("Corrupt spill data in run test_run at offset " + startOffset);
+        assertTrinoExceptionThrownBy(() -> codec.readSerializedPages(bytes.getBytes(), startOffset, maxFrameBytes))
+                .hasErrorCode(CORRUPT_PAGE)
+                .hasMessageStartingWith("Corrupt spill data in run test_run at offset " + startOffset);
     }
 
     private List<Slice> frames(SpillFrameCodec codec)
     {
-        SpillPageFramer framer = codec.createPageFramer();
+        SpillPageFramer framer = codec.createPageFramer(SERDE_FACTORY.createSerializer(Optional.empty()));
         ImmutableList.Builder<Slice> frames = ImmutableList.builder();
         long offset = 0;
         for (Page page : pages) {
@@ -179,7 +196,7 @@ final class TestSpillFrameCodec
 
     private List<Page> read(SpillFrameCodec codec, long startOffset, long endOffset, Slice bytes)
     {
-        return ImmutableList.copyOf(codec.readPages(bytes.getInput(), startOffset, endOffset, maxFrameBytes));
+        return ImmutableList.copyOf(codec.readPages(bytes.getInput(), startOffset, endOffset, maxFrameBytes, SERDE_FACTORY.createDeserializer(Optional.empty())));
     }
 
     private static Page page(int positions)

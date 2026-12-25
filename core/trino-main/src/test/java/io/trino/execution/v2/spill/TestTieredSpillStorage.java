@@ -16,6 +16,7 @@ package io.trino.execution.v2.spill;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.sun.management.ThreadMXBean;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
@@ -31,15 +32,18 @@ import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.execution.v2.spill.SpillRunHints.DurabilityMode;
 import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
+import io.trino.execution.v2.spill.SpillSegmentStore.SpilledSegment;
 import io.trino.execution.v2.spill.SpillStorage.AttachMode;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Hold;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Operation;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Read;
+import io.trino.operator.TaskContext;
 import io.trino.server.SliceSerialization.SliceDeserializer;
 import io.trino.server.SliceSerialization.SliceSerializer;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.block.VariableWidthBlock;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -48,6 +52,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -66,8 +71,11 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
@@ -103,9 +111,11 @@ import static io.trino.spi.StandardErrorCode.SERVER_SHUTTING_DOWN;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
+import static java.lang.Math.ceilDiv;
 import static java.lang.Math.min;
 import static java.util.concurrent.Executors.newFixedThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -255,6 +265,91 @@ final class TestTieredSpillStorage
         storage.deleteTaskRuns(writeContext.taskId());
     }
 
+    @ParameterizedTest
+    @EnumSource(names = {"LOCAL", "EVICTED", "SMALL_DIRECT", "LARGE_DIRECT", "MOVED_MID_WRITE", "DISK_FULL_MID_WRITE", "DISK_FAILED_MID_WRITE", "ATTACHED"})
+    void testSegmentReadsBackTheSameFromAnywhere(Placement placement)
+            throws Exception
+    {
+        TieredSpillStorage storage = placement == Placement.SMALL_DIRECT || placement == Placement.LARGE_DIRECT ? storage(noDisk, LZ4) : storage(diskManager, LZ4);
+        TaskContext task = task(placement == Placement.MOVED_MID_WRITE ? DataSize.of(100, KILOBYTE) : DataSize.of(1, GIGABYTE));
+        List<Slice> pages = segmentPages(1, switch (placement) {
+            case SMALL_DIRECT -> 10 * KB;
+            // This takes several chunks.
+            case LARGE_DIRECT -> 2500 * KB;
+            default -> 300 * KB;
+        });
+        if (placement == Placement.DISK_FULL_MID_WRITE) {
+            disk.setTotal(100 * KB);
+            ticker.increment(1, SECONDS);
+        }
+        AtomicInteger requests = new AtomicInteger();
+        SpilledSegment segment = getFutureValue(storage.writeSegment(task.getTaskId(), spillContext(task), () -> {
+            // The storage asks for the second time right before it charges the file and opens it.
+            if (placement == Placement.DISK_FAILED_MID_WRITE && requests.incrementAndGet() == 2) {
+                try {
+                    Files.delete(getOnlyElement(listFiles(spillPath)));
+                }
+                catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            }
+            return pages;
+        }));
+        if (placement == Placement.EVICTED) {
+            fillDisk();
+        }
+        boolean remote = placement != Placement.LOCAL && placement != Placement.ATTACHED;
+        assertThat(storage.isRemote(segment.handle())).isEqualTo(remote);
+        assertThat(listFiles(spillPath)).hasSize(remote ? 0 : 1);
+        assertThat(spillSpace.getCurrentBytes()).isEqualTo(remote ? 0 : segment.handle().diskBytes());
+        // What was reserved ahead is free again.
+        assertThat(disks.headroomBytes()).isEqualTo(disk.totalBytes() - spillSpace.getCurrentBytes());
+
+        if (placement != Placement.ATTACHED) {
+            assertSegmentPages(storage, segment, pages);
+            assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(remote ? segment.handle().diskBytes() : 0);
+            storage.deleteSegment(segment.handle());
+            storage.deleteSegment(segment.handle());
+            assertThatThrownBy(() -> readSegment(storage, segment, 0, 1))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("does not exist");
+            return;
+        }
+
+        SpillRunDescriptor descriptor = getOnlyElement(getFutureValue(storage.publishSegments(ImmutableList.of(segment.handle()))));
+        // The segment goes with the other runs of its task, but the object stays.
+        storage.deleteTaskRuns(task.getTaskId());
+        TieredSpillStorage reader = storage(noDisk, NONE);
+        SpilledSegment attached = new SpilledSegment(reader.attachSegment(descriptor, task().getTaskId()), segment.pageOffsets());
+        assertSegmentPages(reader, attached, pages);
+        reader.deleteSegment(attached.handle());
+        remoteIo.awaitIdle();
+        assertThat(store.objects()).containsOnlyKeys(descriptor.remoteKey());
+        reader.deleteQueryRuns(QUERY_ID, ImmutableList.of(descriptor.remoteKey()));
+    }
+
+    /// The caller pays for the stored bytes and the pages. Before there are pages, the memory of
+    /// the store's client has to fit in their share.
+    @ParameterizedTest
+    @CsvSource({"true, 0, 1", "true, 1, 1", "true, 3, 3", "false, 3, 3"})
+    void testSegmentReadSizes(boolean cacheEnabled, int inputBufferFactor, int requests)
+    {
+        store.setInputBufferFactor(inputBufferFactor);
+        // Without memory for a block, the cache reads from the store straight to the caller.
+        config.setReadCacheEnabled(cacheEnabled)
+                .setReadBufferPoolSize(DataSize.ofBytes(0));
+        TieredSpillStorage storage = storage(noDisk, NONE);
+        List<Slice> pages = segmentPages(1, 300 * KB);
+        SpilledSegment segment = writeSegment(storage, task(), pages);
+
+        assertThat(readSegment(storage, segment, 0, pages.size())).isEqualTo(pages);
+        long maxReadBytes = ceilDiv(segment.handle().diskBytes(), requests);
+        assertThat(store.reads())
+                .hasSize(requests)
+                .allMatch(read -> read.length() <= maxReadBytes);
+        storage.deleteSegment(segment.handle());
+    }
+
     @Test
     void testLeavesDiskOnlyAsNeeded()
     {
@@ -327,6 +422,54 @@ final class TestTieredSpillStorage
         spillSpace.free(otherBytes + moreBytes);
         storage.deleteTaskRuns(context.taskId());
         otherTasks.forEach(otherTask -> storage.deleteTaskRuns(otherTask.taskId()));
+    }
+
+    @Test
+    void testLeavesDiskInTierOrder()
+            throws Exception
+    {
+        TieredSpillStorage storage = storage();
+        TaskContext task = task();
+        // The run is larger and older, so it would go first if it were in the same tier.
+        SpillRunHandle run = writeRun(storage, context(task), 1, 280 * KB);
+        ticker.increment(10, SECONDS);
+        SpilledSegment segment = writeSegment(storage, task, segmentPages(2, 230 * KB));
+        ticker.increment(1, MINUTES);
+
+        // The segment counts exactly once.
+        long localBytes = run.diskBytes() + segment.handle().diskBytes();
+        assertThat(spillSpace.getCurrentBytes()).isEqualTo(localBytes);
+        long otherBytes = DISK_BUDGET * 90 / 100 - localBytes;
+        spillSpace.reserve(otherBytes);
+        assertThat(diskManager.admitLocalSpill()).isTrue();
+        spillSpace.reserve(1);
+        assertThat(diskManager.admitLocalSpill()).isFalse();
+        spillSpace.free(otherBytes + 1);
+
+        // Above the routine watermark, a copy of the segment is enough.
+        reclaimWithSpill(DISK_BUDGET * 73 / 100);
+        assertThat(listFiles(spillPath)).hasSize(2);
+        assertThat(getOnlyElement(store.objects().values())).hasSize((int) segment.handle().diskBytes());
+
+        // Above the high watermark, the segment is enough.
+        reclaimWithSpill(DISK_BUDGET * 805 / 1000);
+        assertThat(storage.isRemote(segment.handle())).isTrue();
+        assertThat(storage.isRemote(run)).isFalse();
+        assertThat(store.objects()).hasSize(1);
+
+        reclaimWithSpill(DISK_BUDGET * 805 / 1000);
+        assertThat(storage.isRemote(run)).isTrue();
+        storage.deleteTaskRuns(task.getTaskId());
+    }
+
+    /// Reclaim while other spill of the node brings its local spill to this many bytes.
+    private void reclaimWithSpill(long bytes)
+    {
+        long otherBytes = bytes - spillSpace.getCurrentBytes();
+        spillSpace.reserve(otherBytes);
+        reclaim();
+        reclaim();
+        spillSpace.free(otherBytes);
     }
 
     @Test
@@ -478,7 +621,13 @@ final class TestTieredSpillStorage
     {
         for (boolean moved : new boolean[] {false, true}) {
             TieredSpillStorage storage = moved ? storage() : storage(noDisk, NONE);
-            ExecutionContext context = context(task(DataSize.of(100, KILOBYTE)));
+            TaskContext task = task(DataSize.of(100, KILOBYTE));
+            fail(failed, 1);
+            assertTrinoExceptionThrownBy(() -> writeSegment(storage, task, segmentPages(1, 300 * KB)))
+                    .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                    .hasMessage("Failed to write spill to remote storage");
+            assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
+            ExecutionContext context = context(task);
             fail(failed, 1);
             assertTrinoExceptionThrownBy(() -> writeRun(storage, context, 1, 300 * KB))
                     .hasErrorCode(GENERIC_INTERNAL_ERROR)
@@ -487,6 +636,96 @@ final class TestTieredSpillStorage
             assertThat(store.objects()).isEmpty();
             assertThat(storage.getStats().getRunsMovedMidWrite().getTotalCount()).isEqualTo(moved ? 1 : 0);
         }
+    }
+
+    /// The writer can lose interest whenever the storage asks for the pages. Nothing is left then.
+    @Test
+    void testCanceledSegmentWrite()
+            throws Exception
+    {
+        for (boolean moved : new boolean[] {false, true}) {
+            TieredSpillStorage storage = moved ? storage() : storage(noDisk, NONE);
+            TaskContext task = task(DataSize.of(100, KILOBYTE));
+            List<Slice> pages = segmentPages(1, 300 * KB);
+            // The storage asks before each of the two writes and after the waits of each. Without local disk there is one write.
+            for (int lastRequest = 1; lastRequest <= (moved ? 4 : 2); lastRequest++) {
+                AtomicInteger requests = new AtomicInteger(lastRequest);
+                assertThatThrownBy(() -> getFutureValue(storage.writeSegment(task.getTaskId(), spillContext(task), () -> {
+                    if (requests.decrementAndGet() == 0) {
+                        throw new CancellationException("canceled");
+                    }
+                    return pages;
+                }))).isInstanceOf(CancellationException.class).hasMessage("canceled");
+                assertThat(requests.get()).isZero();
+                assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
+            }
+        }
+
+        // The writer loses interest while a cache gives back disk space.
+        TieredSpillStorage storage = storage();
+        TaskContext task = task();
+        TestingReclaimableDiskCache cache = fillDiskWithCache();
+        AtomicBoolean canceled = new AtomicBoolean();
+        List<Slice> pages = segmentPages(1, 300 * KB);
+        ListenableFuture<SpilledSegment> write = storage.writeSegment(task.getTaskId(), spillContext(task), () -> {
+            if (canceled.get()) {
+                throw new CancellationException("canceled");
+            }
+            return pages;
+        });
+        awaitReclaim(cache);
+        canceled.set(true);
+        cache.completeReclaims();
+        assertThatThrownBy(() -> getFutureValue(write)).isInstanceOf(CancellationException.class).hasMessage("canceled");
+        assertThat(listFiles(spillPath)).isEmpty();
+        assertThat(spillSpace.getCurrentBytes()).isZero();
+        assertThat(disks.headroomBytes()).isEqualTo(disk.totalBytes());
+    }
+
+    /// The threads that write local files also serve every read of a local file, and the deletions that make room.
+    @Test
+    void testSegmentWriteWaitingForDiskLeavesLocalIoToOthers()
+            throws Exception
+    {
+        ExecutorService localIo = newFixedThreadPool(1, daemonThreadsNamed("test-local-io-%s"));
+        TieredSpillStorage storage = storage(diskManager, NONE, localIo);
+        TaskContext task = task();
+        ExecutionContext context = context(task);
+        SpillRunHandle run = writeRun(storage, context, 1, 100 * KB);
+        List<Slice> pages = segmentPages(2, 100 * KB);
+        SpilledSegment segment = writeSegment(storage, task, pages);
+
+        TestingReclaimableDiskCache cache = fillDiskWithCache();
+        List<Slice> waitingPages = segmentPages(3, 300 * KB);
+        ListenableFuture<SpilledSegment> waiting = storage.writeSegment(task.getTaskId(), spillContext(task), () -> waitingPages);
+        awaitReclaim(cache);
+        assertThat(drivers.submit(() -> readSegment(storage, segment, 0, pages.size())).get(10, SECONDS)).isEqualTo(pages);
+        assertRunPages(drivers.submit(() -> readRun(storage, run, context)).get(10, SECONDS), run, 1);
+        storage.deleteSegment(segment.handle());
+        // The only thread has done the deletion once it gets to this.
+        localIo.submit(() -> {}).get(10, SECONDS);
+        assertThat(spillSpace.getCurrentBytes()).isEqualTo(run.diskBytes());
+        assertThat(waiting).isNotDone();
+
+        cache.completeReclaims();
+        SpilledSegment written = getFutureValue(waiting);
+        assertThat(storage.isRemote(written.handle())).isFalse();
+        assertSegmentPages(storage, written, waitingPages);
+        storage.deleteTaskRuns(task.getTaskId());
+    }
+
+    /// A cache has all the free space of the disk, and gives some back when the test completes its reclaims.
+    private TestingReclaimableDiskCache fillDiskWithCache()
+    {
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(disk, disks.headroomBytes());
+        // The account stays open, because the cache still holds bytes at the end.
+        diskSpaceManager.createCacheAccount("test-cache", spillPath, DISK_BYTES, cache);
+        return cache;
+    }
+
+    private static void awaitReclaim(TestingReclaimableDiskCache cache)
+    {
+        assertEventually(() -> assertThat(cache.pendingReclaims()).isPositive());
     }
 
     /// The limit has room for the run once, also while the object of the failed
@@ -526,10 +765,15 @@ final class TestTieredSpillStorage
         }
         TieredSpillStorage storage = moved ? storage() : storage(noDisk, NONE);
         // The local limit is above the remote one, so the move itself passes the remote limit.
-        ExecutionContext context = context(task(DataSize.of(250, KILOBYTE)));
-        assertTrinoExceptionThrownBy(() -> writeRun(storage, context, 1, 400 * KB))
-                .hasErrorCode(EXCEEDED_SPILL_LIMIT)
-                .hasMessageStartingWith(queryLimit ? "Query exceeded per-query remote spill limit" : "Query exceeded remote spill limit");
+        TaskContext task = task(DataSize.of(250, KILOBYTE));
+        ExecutionContext context = context(task);
+        for (ThrowingCallable write : ImmutableList.<ThrowingCallable>of(
+                () -> writeRun(storage, context, 1, 400 * KB),
+                () -> writeSegment(storage, task, segmentPages(1, 400 * KB)))) {
+            assertTrinoExceptionThrownBy(write)
+                    .hasErrorCode(EXCEEDED_SPILL_LIMIT)
+                    .hasMessageStartingWith(queryLimit ? "Query exceeded per-query remote spill limit" : "Query exceeded remote spill limit");
+        }
 
         if (moved) {
             // Uploads over the limit are skipped, and publishing fails. The run is still good.
@@ -855,13 +1099,13 @@ final class TestTieredSpillStorage
     void testFramingStaysWithinWriterReservation(int megabytes)
     {
         PagesSerdeFactory serdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, LZ4);
-        SpillFrameCodec codec = new SpillFrameCodec(serdeFactory, "test_run", createRandomAesEncryptionKey());
+        SpillFrameCodec codec = new SpillFrameCodec("test_run", createRandomAesEncryptionKey());
         // The first use of a cipher can load a library.
-        codec.createPageFramer().frame(incompressiblePage(1), 0);
+        codec.createPageFramer(serdeFactory.createSerializer(Optional.empty())).frame(incompressiblePage(1), 0);
 
         int pageBytes = megabytes * 1024 * 1024;
         Page page = incompressiblePage(pageBytes);
-        SpillPageFramer framer = codec.createPageFramer();
+        SpillPageFramer framer = codec.createPageFramer(serdeFactory.createSerializer(Optional.empty()));
         ThreadMXBean threads = (ThreadMXBean) ManagementFactory.getThreadMXBean();
         long before = threads.getCurrentThreadAllocatedBytes();
         framer.frame(page, 0);
@@ -920,10 +1164,7 @@ final class TestTieredSpillStorage
 
         TestingReclaimableDiskCache cache = null;
         if (wait == Wait.DISK_SPACE) {
-            // The cache has the whole disk, and takes its time to give space back.
-            cache = new TestingReclaimableDiskCache(disk, DISK_BYTES);
-            // The account stays open, because the cache still holds bytes at the end.
-            diskSpaceManager.createCacheAccount("test-cache", spillPath, DISK_BYTES, cache);
+            cache = fillDiskWithCache();
         }
         SpillRunWriter holder = null;
         if (wait == Wait.WRITE_LEASE || wait == Wait.MOVE_LEASE) {
@@ -1157,6 +1398,44 @@ final class TestTieredSpillStorage
         storage.deleteRun(damaged);
     }
 
+    @Test
+    void testDamagedCacheFallsBackToObjectForSegment()
+            throws Exception
+    {
+        TieredSpillStorage storage = storage();
+        List<Slice> pages = segmentPages(1, 300 * KB);
+        SpilledSegment segment = writeSegment(storage, task(), pages);
+        fillDisk();
+        assertThat(readSegment(storage, segment, 0, pages.size())).isEqualTo(pages);
+        remoteIo.awaitIdle();
+
+        byte[] block = Arrays.copyOfRange(getOnlyElement(store.objects().values()), SIZE_FLOOR, 2 * SIZE_FLOOR);
+        Path damagedFile = findCachedBlock(block);
+        block[100]++;
+        Files.write(damagedFile, block);
+        int reads = store.reads().size();
+        assertThat(readSegment(storage, segment, 0, pages.size())).isEqualTo(pages);
+        assertThat(store.reads().subList(reads, store.reads().size()))
+                .containsExactly(new Read(getOnlyElement(store.objects().keySet()), 0, (int) segment.handle().diskBytes()));
+        assertThat(damagedFile).doesNotExist();
+        storage.deleteSegment(segment.handle());
+    }
+
+    @Test
+    void testDeleteSegmentDuringRemoteRead()
+    {
+        TieredSpillStorage storage = storage(noDisk, NONE);
+        SpilledSegment segment = writeSegment(storage, task(), segmentPages(1, 100 * KB));
+        try (Hold hold = store.hold(Operation.READ)) {
+            ListenableFuture<List<Slice>> read = storage.readPages(segment.handle(), 0, segment.handle().diskBytes());
+            hold.awaitReached();
+            storage.deleteSegment(segment.handle());
+            assertThat(read).isNotDone();
+        }
+        // Whether the read succeeds does not matter, but it must not leave anything.
+        remoteIo.awaitIdle();
+    }
+
     private Path findCachedBlock(byte[] block)
             throws Exception
     {
@@ -1326,6 +1605,49 @@ final class TestTieredSpillStorage
         drivers.submit(writer::close).get(10, SECONDS);
     }
 
+    @Test
+    void testSegmentsAfterDestroy()
+            throws Exception
+    {
+        ThreadPoolExecutor localIo = new ThreadPoolExecutor(1, 1, 0, SECONDS, new LinkedBlockingQueue<>(), daemonThreadsNamed("test-local-io-%s"));
+        TieredSpillStorage storage = storage(diskManager, NONE, localIo);
+        TaskContext task = task();
+        List<Slice> pages = segmentPages(1, 100 * KB);
+        CountDownLatch released = new CountDownLatch(1);
+        localIo.execute(() -> awaitUninterruptibly(released));
+        ListenableFuture<SpilledSegment> write = storage.writeSegment(task.getTaskId(), spillContext(task), () -> pages);
+        while (localIo.getQueue().isEmpty()) {
+            Thread.onSpinWait();
+        }
+        TestingReclaimableDiskCache cache = fillDiskWithCache();
+        ListenableFuture<SpilledSegment> waiting = storage.writeSegment(task.getTaskId(), spillContext(task), () -> pages);
+        awaitReclaim(cache);
+        // The write belongs to the caller, also when the task ends.
+        storage.deleteTaskRuns(task.getTaskId());
+        // Shutdown waits for the write that already has its place in the queue.
+        Future<?> destroyed = drivers.submit(storage::destroy);
+        while (!localIo.isShutdown()) {
+            Thread.onSpinWait();
+        }
+        // The other write gets its disk space too late.
+        cache.completeReclaims();
+        assertTrinoExceptionThrownBy(() -> getFutureValue(waiting)).hasErrorCode(SERVER_SHUTTING_DOWN);
+        released.countDown();
+        SpilledSegment segment = getFutureValue(write);
+        destroyed.get(10, SECONDS);
+        assertThat(listFiles(spillPath)).hasSize(1);
+        assertThat(spillSpace.getCurrentBytes()).isEqualTo(segment.handle().diskBytes());
+        assertThat(disks.headroomBytes()).isEqualTo(disk.totalBytes() - segment.handle().diskBytes());
+
+        for (ListenableFuture<?> failed : ImmutableList.of(
+                storage.writeSegment(task.getTaskId(), spillContext(task), () -> pages),
+                storage.readPages(segment.handle(), 0, segment.handle().diskBytes()),
+                storage.publishSegments(ImmutableList.of(segment.handle())))) {
+            assertTrinoExceptionThrownBy(() -> getFutureValue(failed)).hasErrorCode(SERVER_SHUTTING_DOWN);
+        }
+        storage.deleteSegment(segment.handle());
+    }
+
     /// Everything at once, on a disk and pools that are too small for it. This
     /// checks that every run reads back what was written, whatever moves it
     /// meanwhile, that nobody gets stuck, and through [#tearDown] that nothing
@@ -1348,6 +1670,7 @@ final class TestTieredSpillStorage
         TieredSpillStorage storage = storage(diskManager, NONE, localIo);
         // Runs that any thread may read, while any thread may delete them.
         ConcurrentLinkedQueue<SharedRun> sharedRuns = new ConcurrentLinkedQueue<>();
+        ConcurrentLinkedQueue<SharedSegment> sharedSegments = new ConcurrentLinkedQueue<>();
         ConcurrentLinkedQueue<SpillRunDescriptor> published = new ConcurrentLinkedQueue<>();
         AtomicBoolean finished = new AtomicBoolean();
         Future<?> reclaimer = drivers.submit(() -> {
@@ -1363,10 +1686,12 @@ final class TestTieredSpillStorage
         for (int thread = 0; thread < threads; thread++) {
             int seed = thread;
             // One query limit is so small that its runs also move while they are written.
-            ExecutionContext context = context(task(DataSize.of(seed % 4 == 0 ? 150 : 1_000_000, KILOBYTE)));
+            TaskContext task = task(DataSize.of(seed % 4 == 0 ? 150 : 1_000_000, KILOBYTE));
+            ExecutionContext context = context(task);
             workers.add(drivers.submit(() -> {
                 Random random = new Random(seed);
                 List<SharedRun> ownRuns = new ArrayList<>();
+                List<SharedSegment> ownSegments = new ArrayList<>();
                 awaitUninterruptibly(start);
                 for (int i = 0; i < runsPerThread; i++) {
                     int runSeed = seed * runsPerThread + i;
@@ -1393,7 +1718,7 @@ final class TestTieredSpillStorage
                             published.add(descriptor.get());
                         }
                         catch (RuntimeException e) {
-                            checkDeleted(written, e);
+                            checkDeleted(written.deleted(), e);
                         }
                     }
                     for (SharedRun run : sharedRuns) {
@@ -1402,8 +1727,33 @@ final class TestTieredSpillStorage
                                 assertRunPages(readRun(storage, run.handle(), context), run.handle(), run.seed());
                             }
                             catch (RuntimeException e) {
-                                checkDeleted(run, e);
+                                checkDeleted(run.deleted(), e);
                             }
+                        }
+                    }
+                    if (random.nextInt(3) == 0) {
+                        List<Slice> pages = segmentPages(runSeed, bytes);
+                        SharedSegment segment = new SharedSegment(writeSegment(storage, task, pages), pages, new AtomicBoolean());
+                        ownSegments.add(segment);
+                        sharedSegments.add(segment);
+                    }
+                    for (SharedSegment segment : sharedSegments) {
+                        if (random.nextInt(4) == 0) {
+                            int startPage = random.nextInt(segment.pages().size());
+                            int endPage = random.nextInt(startPage, segment.pages().size()) + 1;
+                            try {
+                                assertThat(readSegment(storage, segment.segment(), startPage, endPage)).isEqualTo(segment.pages().subList(startPage, endPage));
+                            }
+                            catch (RuntimeException e) {
+                                checkDeleted(segment.deleted(), e);
+                            }
+                        }
+                    }
+                    if (sharedSegments.size() > 6) {
+                        SharedSegment victim = sharedSegments.poll();
+                        if (victim != null) {
+                            victim.deleted().set(true);
+                            storage.deleteSegment(victim.segment().handle());
                         }
                     }
                     if (random.nextInt(5) == 0) {
@@ -1440,6 +1790,7 @@ final class TestTieredSpillStorage
                     }
                 }
                 ownRuns.forEach(run -> run.deleted().set(true));
+                ownSegments.forEach(segment -> segment.deleted().set(true));
                 storage.deleteTaskRuns(context.taskId());
             }));
         }
@@ -1454,6 +1805,9 @@ final class TestTieredSpillStorage
         }
         reclaimer.get();
         storage.deleteQueryRuns(QUERY_ID, published.stream().map(SpillRunDescriptor::remoteKey).collect(toImmutableList()));
+        // Segments are deleted in the background.
+        localIo.shutdown();
+        assertThat(localIo.awaitTermination(10, SECONDS)).isTrue();
         // The test is only worth something if runs took every way out.
         assertThat(storage.getStats().getRunsMovedMidWrite().getTotalCount()).isPositive();
         assertThat(storage.getStats().getRemoteReadBytes().getTotalCount()).isPositive();
@@ -1464,9 +1818,11 @@ final class TestTieredSpillStorage
 
     private record SharedRun(SpillRunHandle handle, int seed, AtomicBoolean deleted) {}
 
-    private static void checkDeleted(SharedRun run, RuntimeException failure)
+    private record SharedSegment(SpilledSegment segment, List<Slice> pages, AtomicBoolean deleted) {}
+
+    private static void checkDeleted(AtomicBoolean deleted, RuntimeException failure)
     {
-        if (!run.deleted().get()) {
+        if (!deleted.get()) {
             throw failure;
         }
     }
