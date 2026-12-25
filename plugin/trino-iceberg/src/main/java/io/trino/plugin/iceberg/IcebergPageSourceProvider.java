@@ -18,6 +18,7 @@ import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.SetMultimap;
 import io.airlift.slice.Slice;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -126,6 +127,7 @@ import org.apache.iceberg.io.IOUtil;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.mapping.MappedField;
+import org.apache.iceberg.mapping.MappedFields;
 import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.parquet.ParquetSchemaUtil;
@@ -142,6 +144,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -155,6 +158,7 @@ import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -163,6 +167,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.ImmutableSetMultimap.toImmutableSetMultimap;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -209,7 +214,6 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetVectoriz
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFromMetadata;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.useParquetBloomFilter;
 import static io.trino.plugin.iceberg.IcebergSplitSource.partitionMatchesPredicate;
-import static io.trino.plugin.iceberg.IcebergUtil.convertToLowercase;
 import static io.trino.plugin.iceberg.IcebergUtil.deserializePartitionValue;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnHandle;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionFieldValues;
@@ -1253,8 +1257,7 @@ public class IcebergPageSourceProvider
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
             MessageType fileSchema = fileMetaData.getSchema();
             if (nameMapping.isPresent() && !ParquetSchemaUtil.hasIds(fileSchema)) {
-                // NameMapping conversion is necessary because MetadataReader converts all column names to lowercase and NameMapping is case sensitive
-                fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToLowercase(nameMapping.get()));
+                fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToFileNames(nameMapping.get(), fileSchema));
             }
 
             // Mapping from Iceberg field ID to Parquet fields.
@@ -1760,6 +1763,34 @@ public class IcebergPageSourceProvider
             }
         }
         return fieldsById.buildOrThrow();
+    }
+
+    /// Creates a new NameMapping that finds the names in the file schema, because NameMapping is case sensitive.
+    ///
+    /// MetadataReader converts column names to lowercase, except inside a group with the columns of a variant. That group
+    /// can also be a struct, so the mapping has the names as they are in the file too.
+    private static NameMapping convertToFileNames(NameMapping nameMapping, MessageType fileSchema)
+    {
+        SetMultimap<String, String> fileNames = fileSchema.getPaths().stream()
+                .flatMap(Arrays::stream)
+                .collect(toImmutableSetMultimap(name -> name.toLowerCase(ENGLISH), identity()));
+        return NameMapping.of(convertToFileNames(nameMapping.asMappedFields(), fileNames));
+    }
+
+    private static MappedFields convertToFileNames(@Nullable MappedFields mappedFields, SetMultimap<String, String> fileNames)
+    {
+        if (mappedFields == null) {
+            return null;
+        }
+        return MappedFields.of(mappedFields.fields().stream()
+                .map(mappedField -> {
+                    Set<String> names = mappedField.names().stream()
+                            .map(name -> name.toLowerCase(ENGLISH))
+                            .flatMap(name -> Stream.concat(Stream.of(name), fileNames.get(name).stream()))
+                            .collect(toImmutableSet());
+                    return MappedField.of(mappedField.id(), names, convertToFileNames(mappedField.nestedMapping(), fileNames));
+                })
+                .collect(toImmutableList()));
     }
 
     @VisibleForTesting
