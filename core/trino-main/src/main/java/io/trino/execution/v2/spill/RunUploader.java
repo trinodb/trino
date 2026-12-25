@@ -440,7 +440,7 @@ final class RunUploader
                     remaining.remove(member);
                 }
             }
-            // Those that are deleted by now need no reference.
+            // Those that are deleted by now need no reference, so a run that is left alone owns the object.
             offsets.keySet().removeIf(member -> member.canceled);
             if (offsets.isEmpty()) {
                 writer.abandon();

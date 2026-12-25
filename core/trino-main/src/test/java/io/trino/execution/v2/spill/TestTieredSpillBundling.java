@@ -17,15 +17,19 @@ import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.trino.execution.v2.ExecutionContext;
+import io.trino.execution.v2.spill.SpillStorage.AttachMode;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Hold;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Operation;
 import io.trino.spi.Page;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Future;
 import java.util.stream.IntStream;
@@ -40,6 +44,7 @@ import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.lang.Math.ceilDiv;
 import static java.lang.Math.toIntExact;
+import static java.util.stream.Collectors.groupingBy;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestTieredSpillBundling
@@ -149,7 +154,19 @@ final class TestTieredSpillBundling
                     }
                 }
                 assertThat(getOnlyElement(store.objects().values())).hasSize(toIntExact(expectedBytes));
+
+                // A run that is alone by the time of the commit owns the object like any other.
+                boolean bundled = kept.size() > 1 || stage.compareTo(BundleStage.COMMITTING) >= 0;
+                List<SpillRunDescriptor> descriptors = storage.publishRuns(kept.stream().map(members::get).collect(toImmutableList()), context);
+                assertThat(descriptors).allMatch(descriptor -> descriptor.bundled() == bundled);
                 storage.deleteTaskRuns(context.taskId());
+                TieredSpillStorage other = storage();
+                SpillRunHandle attached = other.attachRun(descriptors.getFirst(), LONGS, context.taskId(), AttachMode.EXCLUSIVE);
+                assertRunPages(readRun(other, attached, context), attached, kept.getFirst());
+                other.deleteRun(attached);
+                remoteIo.awaitIdle();
+                assertThat(store.objects()).hasSize(bundled ? 1 : 0);
+                storage.deleteQueryRuns(QUERY_ID, store.objects().keySet());
             }
         }
     }
@@ -167,6 +184,9 @@ final class TestTieredSpillBundling
         }
         else {
             assertTrinoExceptionThrownBy(() -> readRun(storage, members.get(0), context))
+                    .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                    .hasRootCauseMessage("Injected failure of " + failed);
+            assertTrinoExceptionThrownBy(() -> storage.publishRun(members.get(1), context))
                     .hasErrorCode(GENERIC_INTERNAL_ERROR)
                     .hasRootCauseMessage("Injected failure of " + failed);
         }
@@ -209,6 +229,74 @@ final class TestTieredSpillBundling
         assertTrinoExceptionThrownBy(() -> readRun(storage, members.get(2), context)).hasErrorCode(GENERIC_INTERNAL_ERROR);
         assertThat(store.usedKeys()).hasSize(1);
         storage.deleteTaskRuns(context.taskId());
+    }
+
+    @Test
+    void testPublishRunsSharesObjects()
+            throws Exception
+    {
+        TieredSpillStorage storage = storage();
+        ExecutionContext context = context(task());
+        ExecutionContext otherContext = context(task());
+        List<SpillRunHandle> runs = new ArrayList<>();
+        for (int i = 0; i < 11; i++) {
+            runs.add(writeRun(storage, context, i, (i == 3 ? 100 : 60) * KB));
+        }
+        SpillRunHandle otherTask = writeRun(storage, otherContext, 11, 20 * KB);
+        runs.add(otherTask);
+        spillSpace.reserve(DISK_BUDGET);
+        runs.add(writeRun(storage, context, 12, 10 * KB));
+        spillSpace.free(DISK_BUDGET);
+
+        List<SpillRunDescriptor> descriptors = storage.publishRuns(runs, context);
+        assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
+        Map<String, List<SpillRunDescriptor>> objects = descriptors.stream().collect(groupingBy(SpillRunDescriptor::remoteKey));
+        // The large run, the other task's run, and two bundles, because one would be larger than eight times the floor.
+        assertThat(store.objects().keySet()).isEqualTo(objects.keySet());
+        assertThat(objects.values().stream().map(List::size)).containsExactlyInAnyOrder(1, 1, 2, 9);
+        objects.values().forEach(object -> assertThat(object).allMatch(descriptor -> descriptor.bundled() == (object.size() > 1)));
+        assertThat(store.objects().values()).allMatch(object -> object.length <= 8 * SIZE_FLOOR);
+        assertThat(storage.publishRuns(runs, context)).isEqualTo(descriptors);
+        assertThat(store.usedKeys()).hasSize(4);
+
+        storage.deleteTaskRuns(context.taskId());
+        storage.deleteTaskRuns(otherContext.taskId());
+        TieredSpillStorage other = storage();
+        for (int i = 0; i < runs.size(); i++) {
+            SpillRunHandle attached = other.attachRun(descriptors.get(i), LONGS, context.taskId(), AttachMode.SHARED);
+            assertRunPages(readRun(other, attached, context), attached, i);
+        }
+        other.deleteTaskRuns(context.taskId());
+        storage.deleteQueryRuns(QUERY_ID, objects.keySet());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPublishedMemberHandsOverBundle(boolean deleteFirst)
+    {
+        TieredSpillStorage storage = storage();
+        ExecutionContext context = context(task());
+        List<SpillRunHandle> members = writeMembers(storage, context);
+        startBundle();
+        remoteIo.awaitIdle();
+        SpillRunHandle published = members.get(0);
+        SpillRunHandle deleted = members.get(1);
+        SpillRunHandle kept = members.get(2);
+        if (deleteFirst) {
+            storage.deleteRun(deleted);
+            // The others still pay for the whole object.
+            assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(getOnlyElement(store.objects().values()).length);
+        }
+        SpillRunDescriptor descriptor = storage.publishRun(published, context);
+        assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
+        storage.deleteRun(deleted);
+        storage.deleteRun(published);
+        fillDisk();
+        assertRunPages(readRun(storage, kept, context), kept, 2);
+        storage.deleteRun(kept);
+        remoteIo.awaitIdle();
+        assertThat(store.objects()).containsOnlyKeys(descriptor.remoteKey());
+        storage.deleteQueryRuns(QUERY_ID, ImmutableList.of(descriptor.remoteKey()));
     }
 
     @Test
@@ -272,16 +360,21 @@ final class TestTieredSpillBundling
         for (int i = 0; i < 200; i++) {
             ExecutionContext context = context(task());
             SpillRunHandle read = writeRun(storage, context, 1, 20 * KB);
-            // Of another size, so that no run can be written twice in place of the deleted one.
+            // Of different sizes, so that no run can be written twice in place of the deleted one.
+            SpillRunHandle published = writeRun(storage, context, 2, 15 * KB);
             SpillRunHandle deleted = writeRun(storage, context, 3, 5 * KB);
             SpillRunWriter filling = storage.createRun(LONGS, SMALL_BUFFERS, context);
-            for (int page = 0; filling.writtenDiskBytes() < 45 * KB; page++) {
+            for (int page = 0; filling.writtenDiskBytes() < 30 * KB; page++) {
                 filling.append(page(4, page));
             }
-            CyclicBarrier start = new CyclicBarrier(3);
+            CyclicBarrier start = new CyclicBarrier(4);
             Future<List<Page>> reader = drivers.submit(() -> {
                 start.await();
                 return readRun(storage, read, context);
+            });
+            Future<SpillRunDescriptor> publisher = drivers.submit(() -> {
+                start.await();
+                return storage.publishRun(published, context);
             });
             Future<?> deleter = drivers.submit(() -> {
                 start.await();
@@ -291,14 +384,16 @@ final class TestTieredSpillBundling
             start.await();
             SpillRunHandle filled = filling.seal();
             assertRunPages(reader.get(), read, 1);
+            String publishedKey = publisher.get().remoteKey();
             deleter.get();
             assertRunPages(readRun(storage, filled, context), filled, 4);
             storage.deleteTaskRuns(context.taskId());
+            storage.deleteQueryRuns(QUERY_ID, ImmutableList.of(publishedKey));
             remoteIo.awaitIdle();
             assertThat(store.objects()).isEmpty();
 
             // No run is ever written twice.
-            expectedBytes += read.diskBytes() + filled.diskBytes();
+            expectedBytes += read.diskBytes() + published.diskBytes() + filled.diskBytes();
             long writtenBytes = storage.getStats().getRemoteWrittenBytes().getTotalCount();
             assertThat(writtenBytes).isBetween(expectedBytes, expectedBytes + deleted.diskBytes());
             expectedBytes = writtenBytes;

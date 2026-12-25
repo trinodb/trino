@@ -15,40 +15,61 @@ package io.trino.execution.v2.spill;
 
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import jakarta.annotation.Nullable;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
 /// An object in remote storage, and what the runs of this worker that refer to
-/// it share: the duty to delete the object, and its charge. Every sealed run
-/// that has the object holds one reference, and releases it once. The last one
-/// deletes the object.
+/// it share: the duty to delete the object, and its charge. Both go at once.
+/// Either the last run lets go of an object this worker owns, which deletes it,
+/// or the object is handed over with a descriptor, and then this worker never
+/// deletes it.
+///
+/// Every sealed or attached run that has the object holds one reference, and
+/// releases it once.
 @ThreadSafe
 final class RemoteObject
 {
     private final String key;
     private final long length;
+    private final boolean bundled;
     private final SpillObjectDeleter deleter;
-    private final RemoteSpillTracker.Charge charge;
 
     @GuardedBy("this")
     private int references;
+    @GuardedBy("this")
+    private boolean owned;
+    @GuardedBy("this")
+    @Nullable
+    private RemoteSpillTracker.Charge charge;
 
-    private RemoteObject(String key, long length, SpillObjectDeleter deleter, int references, RemoteSpillTracker.Charge charge)
+    private RemoteObject(String key, long length, boolean bundled, SpillObjectDeleter deleter, int references, boolean owned, @Nullable RemoteSpillTracker.Charge charge)
     {
         this.key = requireNonNull(key, "key is null");
         this.length = length;
+        this.bundled = bundled;
         this.deleter = requireNonNull(deleter, "deleter is null");
         checkArgument(references > 0, "references must be positive: %s", references);
         this.references = references;
-        this.charge = requireNonNull(charge, "charge is null");
+        this.owned = owned;
+        this.charge = charge;
     }
 
     /// An object this worker wrote for a number of runs, which each hold a reference.
     static RemoteObject written(String key, long length, int runs, RemoteSpillTracker.Charge charge, SpillObjectDeleter deleter)
     {
-        return new RemoteObject(key, length, deleter, runs, charge);
+        requireNonNull(charge, "charge is null");
+        return new RemoteObject(key, length, runs > 1, deleter, runs, true, charge);
+    }
+
+    /// An object that came with the descriptor of one run. An object with
+    /// several runs is never the worker's to delete, because it cannot see who
+    /// has the others.
+    static RemoteObject attached(String key, long length, boolean bundled, boolean exclusive, SpillObjectDeleter deleter)
+    {
+        return new RemoteObject(key, length, bundled, deleter, 1, exclusive && !bundled, null);
     }
 
     String key()
@@ -61,16 +82,49 @@ final class RemoteObject
         return length;
     }
 
+    /// Whether the object holds several runs.
+    boolean bundled()
+    {
+        return bundled;
+    }
+
+    /// Leave the object to whoever gets its descriptor. Runs here may still read
+    /// it. Returns false when the last run has let go of it already, because
+    /// then it may be gone.
+    boolean handOver()
+    {
+        RemoteSpillTracker.Charge released;
+        synchronized (this) {
+            if (references == 0) {
+                return false;
+            }
+            owned = false;
+            released = charge;
+            charge = null;
+        }
+        if (released != null) {
+            released.close();
+        }
+        return true;
+    }
+
     /// Drop the reference of one run.
     void release()
     {
+        boolean delete;
+        RemoteSpillTracker.Charge released;
         synchronized (this) {
             checkState(references > 0, "Object has no references");
             references--;
             if (references > 0) {
                 return;
             }
+            delete = owned;
+            released = charge;
+            charge = null;
         }
-        deleter.delete(key, charge);
+        if (delete) {
+            deleter.delete(key, released);
+        }
     }
 }

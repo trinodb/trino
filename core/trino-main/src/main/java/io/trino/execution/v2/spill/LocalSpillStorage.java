@@ -27,6 +27,7 @@ import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.type.Type;
 import io.trino.spiller.NodeSpillConfig;
@@ -40,6 +41,7 @@ import javax.crypto.SecretKey;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -293,6 +295,21 @@ public final class LocalSpillStorage
     {
         return false;
     }
+
+    @Override
+    public List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context)
+    {
+        throw new UnsupportedOperationException("Runs on local disk cannot be published");
+    }
+
+    @Override
+    public SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode)
+    {
+        throw new UnsupportedOperationException("Runs on local disk cannot be attached");
+    }
+
+    @Override
+    public void deleteQueryRuns(QueryId queryId, Collection<String> publishedRemoteKeys) {}
 
     static int bufferSize(long bufferBytes)
     {

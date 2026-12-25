@@ -14,7 +14,13 @@
 package io.trino.execution.v2.spill;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.sun.management.ThreadMXBean;
+import io.airlift.json.JsonCodec;
+import io.airlift.json.JsonCodecFactory;
+import io.airlift.json.JsonMapperProvider;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.slice.XxHash64;
 import io.airlift.units.DataSize;
@@ -24,10 +30,14 @@ import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.execution.v2.spill.SpillRunHints.DurabilityMode;
+import io.trino.execution.v2.spill.SpillStorage.AttachMode;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Hold;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Operation;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Read;
+import io.trino.server.SliceSerialization.SliceDeserializer;
+import io.trino.server.SliceSerialization.SliceSerializer;
 import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.VariableWidthBlock;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
@@ -46,12 +56,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -106,6 +120,7 @@ final class TestTieredSpillStorage
         MOVED_MID_WRITE,
         DISK_FULL_MID_WRITE,
         DISK_FAILED_MID_WRITE,
+        ATTACHED,
     }
 
     @ParameterizedTest
@@ -118,7 +133,8 @@ final class TestTieredSpillStorage
             default -> storage(diskManager, LZ4);
         };
         DataSize queryMaxSpill = placement == Placement.MOVED_MID_WRITE ? DataSize.of(100, KILOBYTE) : DataSize.of(1, GIGABYTE);
-        ExecutionContext context = context(task(queryMaxSpill));
+        ExecutionContext writeContext = context(task(queryMaxSpill));
+        ExecutionContext context = writeContext;
         if (placement == Placement.UNHEALTHY_DISK) {
             Files.delete(spillPath);
         }
@@ -166,19 +182,30 @@ final class TestTieredSpillStorage
             fillDisk();
         }
 
+        TieredSpillStorage reader = storage;
+        SpillRunHandle readRun = run;
+        if (placement == Placement.ATTACHED) {
+            SpillRunDescriptor descriptor = storage.publishRun(run, context);
+            // The original task ends before the run is read elsewhere.
+            storage.deleteTaskRuns(context.taskId());
+            reader = storage(noDisk, NONE);
+            context = context(task());
+            readRun = reader.attachRun(descriptor, TYPES, context.taskId(), AttachMode.EXCLUSIVE);
+        }
+
         long maxFrameBytes = IntStream.range(0, pages.size()).mapToLong(i -> offsets.get(i + 1) - offsets.get(i)).max().orElseThrow();
-        assertThat(run.maxFrameBytes()).isEqualTo(maxFrameBytes);
+        assertThat(readRun.maxFrameBytes()).isEqualTo(maxFrameBytes);
 
         if (small) {
             // The run stays in memory until someone needs it.
             assertThat(store.usedKeys()).isEmpty();
             assertThat(storage.getWriteBufferBytes()).isEqualTo(neighborBytes + run.diskBytes());
-            storage.openRun(run, TYPES, SMALL_BUFFERS, context).close();
+            reader.openRun(readRun, TYPES, SMALL_BUFFERS, context).close();
             assertThat(storage.getWriteBufferBytes()).isZero();
         }
 
         boolean remote = placement != Placement.LOCAL;
-        assertThat(storage.isRemote(run)).isEqualTo(remote);
+        assertThat(reader.isRemote(readRun)).isEqualTo(remote);
         assertThat(listFiles(spillPath)).hasSize(remote ? 0 : 1);
         assertThat(spillSpace.getCurrentBytes()).isEqualTo(remote ? 0 : run.diskBytes());
         // What was reserved ahead is free again.
@@ -193,32 +220,35 @@ final class TestTieredSpillStorage
             assertThat(key[1]).isEqualTo("test-cluster");
             assertThat(key[2]).isEqualTo(QUERY_ID.toString());
         }
-        assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(remote ? neighborBytes + run.diskBytes() : 0);
+        assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(remote && placement != Placement.ATTACHED ? neighborBytes + run.diskBytes() : 0);
         assertThat(storage.getStats().getRunsMovedMidWrite().getTotalCount()).isEqualTo(switch (placement) {
-            case LOCAL, EVICTED, SMALL_DIRECT, BUNDLED, LARGE_DIRECT, UNHEALTHY_DISK -> 0;
+            case LOCAL, EVICTED, SMALL_DIRECT, BUNDLED, LARGE_DIRECT, UNHEALTHY_DISK, ATTACHED -> 0;
             case MOVED_MID_WRITE, DISK_FULL_MID_WRITE, DISK_FAILED_MID_WRITE -> 1;
         });
 
-        assertPagesEqual(TYPES, readAll(storage, run, SMALL_BUFFERS, context), pages);
+        assertPagesEqual(TYPES, readAll(reader, readRun, SMALL_BUFFERS, context), pages);
         for (int start = 0; start < pages.size(); start++) {
             int end = min(start + 2, pages.size());
             assertPagesEqual(
                     TYPES,
-                    readRange(storage, run, offsets.get(start), offsets.get(end) - offsets.get(start), SMALL_BUFFERS, context),
+                    readRange(reader, readRun, offsets.get(start), offsets.get(end) - offsets.get(start), SMALL_BUFFERS, context),
                     pages.subList(start, end));
         }
-        assertThat(readRange(storage, run, offsets.get(1), 0, SMALL_BUFFERS, context)).isEmpty();
+        assertThat(readRange(reader, readRun, offsets.get(1), 0, SMALL_BUFFERS, context)).isEmpty();
 
-        // The spill counts once, wherever it went.
-        assertThat(context.stats().toOperatorStats().getSpilledDataSize().toBytes()).isEqualTo(neighborBytes + run.diskBytes());
+        // The spill counts once, wherever it went and whoever read it.
+        assertThat(writeContext.stats().toOperatorStats().getSpilledDataSize().toBytes()).isEqualTo(neighborBytes + run.diskBytes());
         assertThat(spillerStats.getTotalSpilledBytes()).isEqualTo(neighborBytes + run.diskBytes());
 
-        storage.deleteRun(run);
-        storage.deleteRun(run);
-        assertThatThrownBy(() -> storage.openRun(run, TYPES, SMALL_BUFFERS, context))
+        reader.deleteRun(readRun);
+        reader.deleteRun(readRun);
+        SpillRunHandle deleted = readRun;
+        ExecutionContext readContext = context;
+        TieredSpillStorage deletedFrom = reader;
+        assertThatThrownBy(() -> deletedFrom.openRun(deleted, TYPES, SMALL_BUFFERS, readContext))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("does not exist");
-        storage.deleteTaskRuns(context.taskId());
+        storage.deleteTaskRuns(writeContext.taskId());
     }
 
     @Test
@@ -457,21 +487,26 @@ final class TestTieredSpillStorage
 
     /// The limit has room for the run once, also while the object of the failed
     /// commit is not deleted yet.
-    @Test
-    void testRetryAfterFailedCommitFitsLimit()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRetryAfterFailedCommitFitsLimit(boolean published)
     {
         config.setQueryMaxRemoteSpillPerNode(DataSize.of(50, KILOBYTE));
-        TieredSpillStorage storage = storage(noDisk, NONE);
+        TieredSpillStorage storage = published ? storage() : storage(noDisk, NONE);
         ExecutionContext context = context(task());
         SpillRunHandle run = writeRun(storage, context, 1, 40 * KB);
         store.fail(Operation.COMMIT, 1);
         try (Hold hold = store.hold(Operation.DELETE)) {
+            if (published) {
+                storage.publishRun(run, context);
+            }
             assertRunPages(readRun(storage, run, context), run, 1);
             hold.awaitReached();
             assertThat(store.usedKeys()).hasSize(2);
-            assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(run.diskBytes());
+            assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(published ? 0 : run.diskBytes());
         }
         storage.deleteTaskRuns(context.taskId());
+        storage.deleteQueryRuns(QUERY_ID, store.objects().keySet());
     }
 
     @ParameterizedTest
@@ -493,9 +528,10 @@ final class TestTieredSpillStorage
                 .hasMessageStartingWith(queryLimit ? "Query exceeded per-query remote spill limit" : "Query exceeded remote spill limit");
 
         if (moved) {
-            // Uploads over the limit are skipped. The run is still good.
+            // Uploads over the limit are skipped, and publishing fails. The run is still good.
             SpillRunHandle run = writeRun(storage, context, 2, 220 * KB, EAGER_REMOTE);
             assertThat(storage.getStats().getSkippedUploads().getTotalCount()).isEqualTo(1);
+            assertTrinoExceptionThrownBy(() -> storage.publishRun(run, context)).hasErrorCode(EXCEEDED_SPILL_LIMIT);
             assertRunPages(readRun(storage, run, context), run, 2);
             storage.deleteRun(run);
 
@@ -542,6 +578,118 @@ final class TestTieredSpillStorage
         assertThat(storage.getStats().getSkippedUploads().getTotalCount()).isEqualTo(2);
         spillSpace.free(DISK_BUDGET);
         storage.deleteTaskRuns(context.taskId());
+    }
+
+    @Test
+    void testPublishedRunOutlivesItsTask()
+            throws Exception
+    {
+        TieredSpillStorage storage = storage();
+        ExecutionContext context = context(task());
+        SpillRunHandle run;
+        List<SpillRunDescriptor> descriptors;
+        try (Hold hold = store.hold(Operation.WRITE)) {
+            run = writeRun(storage, context, 1, 200 * KB, EAGER_REMOTE);
+            hold.awaitReached();
+            // Both callers join the upload under way.
+            List<BlockingControl> controls = ImmutableList.of(new BlockingControl(), new BlockingControl());
+            List<Future<SpillRunDescriptor>> publishers = controls.stream()
+                    .map(control -> drivers.submit(() -> storage.publishRun(run, context(task(), control))))
+                    .collect(toImmutableList());
+            controls.forEach(BlockingControl::awaitBlocked);
+            hold.release();
+            descriptors = ImmutableList.of(publishers.get(0).get(), publishers.get(1).get(), storage.publishRun(run, context));
+        }
+        SpillRunDescriptor descriptor = descriptors.getFirst();
+        assertThat(descriptors).allMatch(descriptor::equals);
+        assertThat(store.usedKeys()).containsExactly(descriptor.remoteKey());
+        assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
+        // The local copy serves reads until the task ends.
+        assertThat(storage.isRemote(run)).isFalse();
+        storage.deleteTaskRuns(context.taskId());
+        remoteIo.awaitIdle();
+        assertThat(listFiles(spillPath)).isEmpty();
+        assertThat(store.objects()).hasSize(1);
+
+        // The descriptor reaches the next worker as JSON, but never a log.
+        JsonCodec<SpillRunDescriptor> codec = new JsonCodecFactory(new JsonMapperProvider()
+                .withJsonSerializers(ImmutableMap.of(Slice.class, new SliceSerializer()))
+                .withJsonDeserializers(ImmutableMap.of(Slice.class, new SliceDeserializer())))
+                .jsonCodec(SpillRunDescriptor.class);
+        SpillRunDescriptor received = codec.fromJson(codec.toJson(descriptor));
+        assertThat(received).isEqualTo(descriptor);
+        assertThat(descriptor.toString()).contains("encryptionKey=[REDACTED]");
+
+        TieredSpillStorage other = storage();
+        ExecutionContext otherContext = context(task());
+        SpillRunDescriptor bundled = new SpillRunDescriptor(
+                received.id(),
+                received.remoteKey(),
+                0,
+                received.remoteObjectLength(),
+                true,
+                received.rowCount(),
+                received.uncompressedBytes(),
+                received.diskBytes(),
+                received.maxFrameBytes(),
+                received.compressionCodec(),
+                received.encryptionKey());
+        SpillRunHandle shared = other.attachRun(received, LONGS, otherContext.taskId(), AttachMode.SHARED);
+        SpillRunHandle member = other.attachRun(bundled, LONGS, otherContext.taskId(), AttachMode.EXCLUSIVE);
+        SpillRunHandle exclusive = other.attachRun(received, LONGS, otherContext.taskId(), AttachMode.EXCLUSIVE);
+        for (SpillRunHandle attached : ImmutableList.of(shared, member, exclusive)) {
+            assertRunPages(readRun(other, attached, otherContext), run, 1);
+        }
+        // Publishing an attached run passes it on, and with it the claim to the object.
+        assertThat(other.publishRun(exclusive, otherContext)).isEqualTo(descriptor);
+        other.deleteRun(shared);
+        other.deleteRun(member);
+        other.deleteTaskRuns(otherContext.taskId());
+        remoteIo.awaitIdle();
+        assertThat(store.objects()).hasSize(1);
+        assertThatThrownBy(() -> other.publishRun(shared, otherContext))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("does not exist");
+
+        // The end of the query takes the published objects, and what the query left on the worker.
+        writeRun(other, otherContext, 2, 100 * KB);
+        other.deleteQueryRuns(QUERY_ID, ImmutableList.of(descriptor.remoteKey()));
+        remoteIo.awaitIdle();
+        assertThat(store.objects()).isEmpty();
+    }
+
+    @Test
+    void testPublishRetriesFailedUpload()
+    {
+        TieredSpillStorage storage = storage();
+        ExecutionContext context = context(task());
+        List<SpillRunHandle> runs = ImmutableList.of(writeRun(storage, context, 1, 40 * KB), writeRun(storage, context, 2, 40 * KB));
+        store.fail(Operation.WRITE, 3);
+        assertTrinoExceptionThrownBy(() -> storage.publishRun(runs.getFirst(), context)).hasErrorCode(GENERIC_INTERNAL_ERROR);
+        assertRunPages(readRun(storage, runs.getFirst(), context), runs.getFirst(), 1);
+        store.fail(Operation.WRITE, 2);
+        assertThat(storage.publishRuns(runs, context)).hasSize(2);
+        // The runs still share an object after the retries.
+        assertThat(store.objects()).hasSize(1);
+        storage.deleteQueryRuns(QUERY_ID, store.objects().keySet());
+    }
+
+    @Test
+    void testPublishRunsHandsOverAllOrNothing()
+    {
+        TieredSpillStorage storage = storage();
+        ExecutionContext context = context(task());
+        List<SpillRunHandle> runs = ImmutableList.of(
+                writeRun(storage, context, 1, 100 * KB, EAGER_REMOTE),
+                writeRun(storage, context, 2, 100 * KB));
+        remoteIo.awaitIdle();
+        store.fail(Operation.WRITE, 10);
+        assertTrinoExceptionThrownBy(() -> storage.publishRuns(runs, context)).hasErrorCode(GENERIC_INTERNAL_ERROR);
+        assertThat(store.objects()).hasSize(1);
+        // The objects still belong to the runs.
+        storage.deleteTaskRuns(context.taskId());
+        remoteIo.awaitIdle();
+        assertThat(store.objects()).isEmpty();
     }
 
     /// Uploads that free local disk get a turn while others keep coming that someone waits for.
@@ -610,6 +758,64 @@ final class TestTieredSpillStorage
     {
         assertThat(store.usedKeys().stream().map(key -> key.substring(key.lastIndexOf('/') + 1, key.lastIndexOf('.'))))
                 .containsExactly(Arrays.stream(runs).map(SpillRunHandle::id).toArray(String[]::new));
+    }
+
+    /// Either the run is published, and the object stays, or it is deleted together with the object.
+    @Test
+    void testPublishRacesDelete()
+            throws Exception
+    {
+        TieredSpillStorage storage = storage(noDisk, NONE);
+        ExecutionContext context = context(task());
+        SpillRunDescriptor descriptor = storage.publishRun(writeRun(storage, context, 1, KB), context);
+        CyclicBarrier start = new CyclicBarrier(2);
+        // Attached runs need no IO, which makes room for many tries.
+        List<SpillRunHandle> runs = IntStream.range(0, 20_000)
+                .mapToObj(i -> storage.attachRun(withKey(descriptor, "key" + i), LONGS, context.taskId(), AttachMode.EXCLUSIVE))
+                .collect(toImmutableList());
+        Future<Set<String>> publisher = drivers.submit(() -> {
+            ImmutableSet.Builder<String> published = ImmutableSet.builder();
+            for (SpillRunHandle run : runs) {
+                start.await(10, SECONDS);
+                try {
+                    published.add(storage.publishRun(run, context).remoteKey());
+                }
+                catch (IllegalArgumentException e) {
+                    assertThat(e).hasMessageContaining("does not exist");
+                }
+            }
+            return published.build();
+        });
+        try {
+            for (SpillRunHandle run : runs) {
+                start.await(10, SECONDS);
+                storage.deleteRun(run);
+            }
+        }
+        catch (BrokenBarrierException | TimeoutException _) {
+            // The publisher failed, and reports why.
+        }
+        Set<String> published = publisher.get(10, SECONDS);
+        remoteIo.awaitIdle();
+        assertThat(store.deletedKeys()).doesNotContainAnyElementsOf(published).hasSize(runs.size() - published.size());
+        storage.deleteTaskRuns(context.taskId());
+        storage.deleteQueryRuns(QUERY_ID, ImmutableList.of(descriptor.remoteKey()));
+    }
+
+    private static SpillRunDescriptor withKey(SpillRunDescriptor descriptor, String key)
+    {
+        return new SpillRunDescriptor(
+                descriptor.id(),
+                key,
+                descriptor.remoteOffset(),
+                descriptor.remoteObjectLength(),
+                descriptor.bundled(),
+                descriptor.rowCount(),
+                descriptor.uncompressedBytes(),
+                descriptor.diskBytes(),
+                descriptor.maxFrameBytes(),
+                descriptor.compressionCodec(),
+                descriptor.encryptionKey());
     }
 
     @Test
@@ -689,6 +895,7 @@ final class TestTieredSpillStorage
         SEAL,
         READ,
         READ_PENDING,
+        PUBLISH,
     }
 
     @ParameterizedTest
@@ -699,7 +906,7 @@ final class TestTieredSpillStorage
         // The pool has room for one writer.
         config.setWriteBufferPoolSize(DataSize.ofBytes(SIZE_FLOOR));
         TieredSpillStorage storage = switch (wait) {
-            case MOVE_LEASE, DISK_SPACE -> storage();
+            case MOVE_LEASE, DISK_SPACE, PUBLISH -> storage();
             case WRITE_LEASE, WRITE, SEAL, READ, READ_PENDING -> storage(noDisk, NONE);
         };
         ExecutionContext context = context(task(DataSize.of(100, KILOBYTE)));
@@ -723,7 +930,7 @@ final class TestTieredSpillStorage
         }
         SpillRunHandle run = switch (wait) {
             case WRITE_LEASE, MOVE_LEASE, DISK_SPACE, WRITE, SEAL -> null;
-            case READ -> writeRun(storage, context, 3, 90 * KB);
+            case READ, PUBLISH -> writeRun(storage, context, 3, 90 * KB);
             case READ_PENDING -> writeRun(storage, context, 3, 50 * KB);
         };
 
@@ -732,12 +939,13 @@ final class TestTieredSpillStorage
             case MOVE_LEASE -> () -> writeRun(storage, canceledContext, 4, 200 * KB);
             case WRITE -> () -> writeRun(storage, canceledContext, 4, 500 * KB);
             case READ, READ_PENDING -> () -> readRun(storage, run, canceledContext);
+            case PUBLISH -> () -> storage.publishRun(run, canceledContext);
         };
         try (Hold hold = switch (wait) {
             // These wait for memory or disk space, and make no request.
             case WRITE_LEASE, MOVE_LEASE, DISK_SPACE -> null;
             case READ -> store.hold(Operation.READ);
-            case WRITE, READ_PENDING -> store.hold(Operation.WRITE);
+            case WRITE, READ_PENDING, PUBLISH -> store.hold(Operation.WRITE);
             case SEAL -> store.hold(Operation.COMMIT);
         }) {
             Future<Object> running = drivers.submit(driver);
@@ -759,8 +967,12 @@ final class TestTieredSpillStorage
             }
         }
         remoteIo.awaitIdle();
-        if (wait == Wait.READ_PENDING) {
+        if (wait == Wait.PUBLISH) {
             // The upload went on, and the run is still the task's.
+            assertThat(store.objects()).hasSize(1);
+            assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(run.diskBytes());
+        }
+        if (wait == Wait.READ_PENDING) {
             assertRunPages(readRun(storage, run, context), run, 3);
         }
         if (holder != null) {
@@ -826,7 +1038,7 @@ final class TestTieredSpillStorage
     }
 
     @Test
-    void testDeletionIsRetried()
+    void testDeletionIsBatchedAndRetried()
     {
         TieredSpillStorage storage = storage(noDisk, NONE);
         ExecutionContext context = context(task());
@@ -841,6 +1053,29 @@ final class TestTieredSpillStorage
         remoteIo.awaitIdle();
         assertThat(store.objects()).isEmpty();
         assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
+
+        // Deletions that arrive during a request go together, a thousand at a time.
+        SpillRunHandle first = writeRun(storage, context, 2, 100 * KB);
+        try (Hold hold = store.hold(Operation.DELETE)) {
+            storage.deleteRun(first);
+            hold.awaitReached();
+            storage.deleteQueryRuns(new QueryId("other_query"), LongStream.range(0, 1500).mapToObj(id -> "key" + id).toList());
+        }
+        remoteIo.awaitIdle();
+        assertThat(store.deleteRequests()).containsExactly(1, 1, 1, 1000, 500);
+
+        // An object that cannot be deleted is left to the storage, and stops counting.
+        SpillRunHandle orphan = writeRun(storage, context, 3, 100 * KB);
+        store.fail(Operation.DELETE, 5);
+        storage.deleteRun(orphan);
+        for (int retry = 0; retry < 4; retry++) {
+            remoteIo.awaitIdle();
+            assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isEqualTo(orphan.diskBytes());
+            scheduler.runRetries();
+        }
+        remoteIo.awaitIdle();
+        assertThat(storage.getRemoteSpillSpace().getCurrentBytes()).isZero();
+        storage.deleteQueryRuns(QUERY_ID, store.objects().keySet());
     }
 
     @Test
@@ -873,6 +1108,8 @@ final class TestTieredSpillStorage
         config.setWriteBufferPoolSize(DataSize.ofBytes(SIZE_FLOOR));
         TieredSpillStorage storage = storage();
         ExecutionContext context = context(task());
+        SpillRunHandle uploading = writeRun(storage, context, 1, 100 * KB);
+        SpillRunHandle queued = writeRun(storage, context, 2, 100 * KB);
         List<SpillRunHandle> deleted = ImmutableList.of(3, 4).stream()
                 .map(seed -> writeRun(storage, context, seed, 50 * KB, EAGER_REMOTE))
                 .collect(toImmutableList());
@@ -889,10 +1126,13 @@ final class TestTieredSpillStorage
         spillSpace.free(DISK_BUDGET);
 
         try (Hold upload = store.hold(Operation.WRITE); Hold delete = store.hold(Operation.DELETE)) {
-            writeRun(storage, context, 1, 100 * KB, EAGER_REMOTE);
+            BlockingControl uploadingControl = new BlockingControl();
+            BlockingControl queuedControl = new BlockingControl();
+            Future<?> uploadingPublisher = drivers.submit(() -> storage.publishRun(uploading, context(task(), uploadingControl)));
+            uploadingControl.awaitBlocked();
             upload.awaitReached();
-            // The only worker is busy, so this one waits.
-            writeRun(storage, context, 2, 100 * KB, EAGER_REMOTE);
+            Future<?> queuedPublisher = drivers.submit(() -> storage.publishRun(queued, context(task(), queuedControl)));
+            queuedControl.awaitBlocked();
             deleted.forEach(storage::deleteRun);
             delete.awaitReached();
 
@@ -901,8 +1141,10 @@ final class TestTieredSpillStorage
                 storage.destroy();
                 storeIdle.set(remoteIo.isTerminated());
             });
-            // A waiting driver fails. Shutdown waits for the pending deletions, and for the upload that was running.
-            assertTrinoExceptionThrownBy(() -> getFutureValue(waitingWriter)).hasErrorCode(SERVER_SHUTTING_DOWN);
+            // Waiting drivers fail. Shutdown waits for the pending deletions, and for the upload that was running.
+            for (Future<?> failed : ImmutableList.of(waitingWriter, queuedPublisher)) {
+                assertTrinoExceptionThrownBy(() -> getFutureValue(failed)).hasErrorCode(SERVER_SHUTTING_DOWN);
+            }
             awaitTimedWait(destroyer);
             assertThat(remoteIo.isShutdown()).isFalse();
             delete.release();
@@ -910,6 +1152,7 @@ final class TestTieredSpillStorage
             awaitTimedWait(destroyer);
             assertThat(store.objects()).isEmpty();
             upload.release();
+            assertTrinoExceptionThrownBy(() -> getFutureValue(uploadingPublisher)).hasErrorCode(SERVER_SHUTTING_DOWN);
             destroyer.join(SECONDS.toMillis(10));
             assertThat(destroyer.isAlive()).isFalse();
             assertThat(storeIdle).isTrue();
@@ -974,6 +1217,7 @@ final class TestTieredSpillStorage
         TieredSpillStorage storage = storage(diskManager, NONE, localIo);
         // Runs that any thread may read, while any thread may delete them.
         ConcurrentLinkedQueue<SharedRun> sharedRuns = new ConcurrentLinkedQueue<>();
+        ConcurrentLinkedQueue<SpillRunDescriptor> published = new ConcurrentLinkedQueue<>();
         AtomicBoolean finished = new AtomicBoolean();
         Future<?> reclaimer = drivers.submit(() -> {
             while (!finished.get()) {
@@ -1009,6 +1253,17 @@ final class TestTieredSpillStorage
                     SharedRun written = new SharedRun(handle, runSeed, new AtomicBoolean());
                     ownRuns.add(written);
                     sharedRuns.add(written);
+                    Optional<SpillRunDescriptor> descriptor = Optional.empty();
+                    if (random.nextInt(5) == 0) {
+                        // Only this thread's own run, which may be deleted at any time.
+                        try {
+                            descriptor = Optional.of(storage.publishRun(written.handle(), context));
+                            published.add(descriptor.get());
+                        }
+                        catch (RuntimeException e) {
+                            checkDeleted(written, e);
+                        }
+                    }
                     for (SharedRun run : sharedRuns) {
                         if (random.nextInt(4) == 0) {
                             try {
@@ -1019,12 +1274,37 @@ final class TestTieredSpillStorage
                             }
                         }
                     }
+                    if (random.nextInt(5) == 0) {
+                        // A task hands over many small runs, and two consumers attach each of them.
+                        List<SpillRunHandle> movedRuns = IntStream.range(0, 4)
+                                .mapToObj(_ -> writeRun(storage, context, runSeed, random.nextInt(1, 40) * KB))
+                                .collect(toImmutableList());
+                        storage.deleteRun(movedRuns.getFirst());
+                        List<SpillRunHandle> remaining = movedRuns.subList(1, 4);
+                        List<SpillRunDescriptor> moved = storage.publishRuns(remaining, context);
+                        published.addAll(moved);
+                        remaining.forEach(storage::deleteRun);
+                        for (SpillRunDescriptor member : moved) {
+                            SpillRunHandle one = storage.attachRun(member, LONGS, context.taskId(), AttachMode.SHARED);
+                            SpillRunHandle two = storage.attachRun(member, LONGS, context.taskId(), AttachMode.SHARED);
+                            assertRunPages(readRun(storage, one, context), one, runSeed);
+                            storage.deleteRun(one);
+                            assertRunPages(readRun(storage, two, context), two, runSeed);
+                        }
+                    }
                     if (sharedRuns.size() > 6) {
                         SharedRun victim = sharedRuns.poll();
                         if (victim != null) {
                             victim.deleted().set(true);
                             storage.deleteRun(victim.handle());
                         }
+                    }
+                    if (descriptor.isPresent()) {
+                        SpillRunHandle attached = storage.attachRun(descriptor.get(), LONGS, context.taskId(), AttachMode.EXCLUSIVE);
+                        assertRunPages(readRun(storage, attached, context), attached, runSeed);
+                        // Others may still read the object through the original run.
+                        written.deleted().set(true);
+                        storage.deleteRun(attached);
                     }
                 }
                 ownRuns.forEach(run -> run.deleted().set(true));
@@ -1041,10 +1321,12 @@ final class TestTieredSpillStorage
             finished.set(true);
         }
         reclaimer.get();
+        storage.deleteQueryRuns(QUERY_ID, published.stream().map(SpillRunDescriptor::remoteKey).collect(toImmutableList()));
         // The test is only worth something if runs took every way out.
         assertThat(storage.getStats().getRunsMovedMidWrite().getTotalCount()).isPositive();
         assertThat(storage.getStats().getRemoteReadBytes().getTotalCount()).isPositive();
         assertThat(storage.getStats().getSmallChunkReaders().getTotalCount()).isPositive();
+        assertThat(published).anyMatch(SpillRunDescriptor::bundled);
     }
 
     private record SharedRun(SpillRunHandle handle, int seed, AtomicBoolean deleted) {}

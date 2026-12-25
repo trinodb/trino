@@ -32,7 +32,7 @@ public record SpillRunHints(DurabilityMode durabilityMode)
         LOCAL_FIRST,
         /// Start copying the run to remote storage as soon as it is sealed. This
         /// is best effort: if the copy fails or would pass a spill limit, the run
-        /// stays local until its disk space is needed.
+        /// stays local until its disk space is needed or it is published.
         EAGER_REMOTE,
     }
 }

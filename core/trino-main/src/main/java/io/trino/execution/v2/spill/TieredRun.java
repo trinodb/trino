@@ -24,6 +24,7 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -38,9 +39,9 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 ///   memory. Small runs that are written remotely start here. The upload may
 ///   wait for other runs, until someone needs this one.
 /// - tiered: a file and an object with the same bytes
-/// - remote: only an object. Large runs that are written remotely start here.
-///   Evicting the file of a tiered run leads here, and so does the upload of a
-///   pending one.
+/// - remote: only an object. Large runs that are written remotely and attached
+///   runs start here. Evicting the file of a tiered run leads here, and so does
+///   the upload of a pending one.
 /// - lost: nothing, because the upload of a pending run failed for good. Every
 ///   use of the run fails with the cause.
 /// - deleted, from any of the others
@@ -51,10 +52,10 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 /// deletes the file. Someone who cannot pin the file anymore reads the object.
 ///
 /// A run with an object holds one reference to it, which it releases when it is
-/// deleted. The [RemoteObject] holds the charge of the object, and is shared by
-/// all runs whose bytes it has. An upload keeps what it needs for a run itself,
-/// until the run takes the reference, and gives it up when the run is deleted
-/// first.
+/// deleted. The [RemoteObject] knows whether this worker owns the object, holds
+/// its charge, and is shared by all runs whose bytes it has. An upload keeps
+/// what it needs for a run itself, until the run takes the reference, and gives
+/// it up when the run is deleted first.
 ///
 /// The lock guards these states only. Each transition takes what has to be
 /// deleted, released, or canceled out of the run under the lock, so only one
@@ -288,6 +289,27 @@ final class TieredRun
         }
         evicted.deleteQuietly();
         return true;
+    }
+
+    /// Leave the object, which the run must have, to the holder of the returned descriptor.
+    SpillRunDescriptor publish()
+    {
+        RemoteLocation location = remoteLocation().orElseThrow(() -> new IllegalStateException("Spill run has no object"));
+        RemoteObject object = location.object();
+        // The run may have been deleted since, and its object with it.
+        checkArgument(object.handOver(), "Spill run %s does not exist", handle.id());
+        return new SpillRunDescriptor(
+                identity.runId(),
+                object.key(),
+                location.offset(),
+                object.length(),
+                object.bundled(),
+                handle.rowCount(),
+                handle.uncompressedBytes(),
+                handle.diskBytes(),
+                handle.maxFrameBytes(),
+                identity.compressionCodec(),
+                wrappedBuffer(identity.encryptionKey().getEncoded()));
     }
 
     /// Never waits for the network: a running upload stops by itself, and the

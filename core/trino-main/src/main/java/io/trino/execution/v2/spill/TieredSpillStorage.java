@@ -15,6 +15,7 @@ package io.trino.execution.v2.spill;
 
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import io.airlift.log.Logger;
@@ -27,6 +28,7 @@ import io.trino.execution.v2.spill.SpillBufferPool.Lease;
 import io.trino.execution.v2.spill.SpillFrameCodec.FrameReader;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.spill.SpillObjectStore;
@@ -43,17 +45,20 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Maps.toMap;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
@@ -65,11 +70,13 @@ import static io.trino.execution.v2.spill.SpillFrameCodec.FRAME_OVERHEAD_BYTES;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.EAGER_REMOTE;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
+import static io.trino.util.Ciphers.deserializeAesEncryptionKey;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.nio.file.StandardOpenOption.WRITE;
+import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static java.util.UUID.randomUUID;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -91,9 +98,9 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// operator that wrote it, like [LocalSpillStorage], and also reserves their
 /// disk space, as [LocalRunSpace] describes. It charges its remote bytes to the
 /// [RemoteSpillTracker]. Each charge is made before the bytes are written and
-/// released once they are gone. An object that is given up, because a write
-/// or the commit failed or the run was aborted first, stops counting before it is
-/// deleted.
+/// released once they are gone. Publishing a run gives up its charge. An object
+/// that is given up, because a write or the commit failed or the run was aborted
+/// first, stops counting before it is deleted.
 ///
 /// The [NodeDiskManager] decides when local disk has to be freed. Then the
 /// [LocalRunReclaimer] picks runs for the [RunUploader], and evicts those that
@@ -115,11 +122,14 @@ public final class TieredSpillStorage
 
     // Remote reads use all that the caller funds, up to a size past which a read gains nothing.
     private static final long MAX_REMOTE_CHUNK_BYTES = 64 * 1024 * 1024;
+    // Publishing starts over when an upload fails, because it may have joined one that was started long before.
+    private static final int MAX_PUBLISH_ATTEMPTS = 3;
     private static final long SHUTDOWN_TIMEOUT_MILLIS = 5_000;
 
     private final SpillObjectStore store;
     private final CompressionCodec compressionCodec;
-    private final PagesSerdeFactory serdeFactory;
+    // An attached run may have been written with another codec.
+    private final Map<CompressionCodec, PagesSerdeFactory> serdeFactories;
     private final SpillerStats spillerStats;
     private final SpillDisks disks;
     private final NodeDiskManager diskManager;
@@ -165,7 +175,7 @@ public final class TieredSpillStorage
     {
         this.store = requireNonNull(store, "store is null");
         this.compressionCodec = requireNonNull(compressionCodec, "compressionCodec is null");
-        this.serdeFactory = createSpillingPagesSerdeFactory(blockEncodingSerde, compressionCodec);
+        this.serdeFactories = toMap(asList(CompressionCodec.values()), codec -> createSpillingPagesSerdeFactory(blockEncodingSerde, codec));
         this.spillerStats = requireNonNull(spillerStats, "spillerStats is null");
         this.disks = requireNonNull(disks, "disks is null");
         this.diskManager = requireNonNull(diskManager, "diskManager is null");
@@ -261,7 +271,7 @@ public final class TieredSpillStorage
         requireNonNull(hints, "hints is null");
         int buffer = bufferSize(bufferBytes);
         requireNonNull(context, "context is null");
-        RunIdentity identity = new RunIdentity(randomUUID().toString(), context.taskId(), types, createRandomAesEncryptionKey());
+        RunIdentity identity = new RunIdentity(randomUUID().toString(), context.taskId(), types, compressionCodec, createRandomAesEncryptionKey());
         SpillPageFramer framer = frameCodec(identity).createPageFramer();
 
         TieredRunOutput output = new TieredRunOutput(identity, hints, context);
@@ -378,12 +388,28 @@ public final class TieredSpillStorage
 
     /// Backstop for task teardown, once every driver of the task has finished:
     /// close the task's open readers, abort its unsealed runs, and delete its
-    /// remaining runs.
+    /// remaining runs. Objects of published runs stay.
     @Override
     public void deleteTaskRuns(TaskId taskId)
     {
         requireNonNull(taskId, "taskId is null");
         release(taskId::equals);
+    }
+
+    @Override
+    public void deleteQueryRuns(QueryId queryId, Collection<String> publishedRemoteKeys)
+    {
+        requireNonNull(queryId, "queryId is null");
+        requireNonNull(publishedRemoteKeys, "publishedRemoteKeys is null");
+        try {
+            release(taskId -> taskId.queryId().equals(queryId));
+        }
+        finally {
+            // Runs that share an object come with the same key.
+            for (String key : ImmutableSet.copyOf(publishedRemoteKeys)) {
+                deleter.delete(key, null);
+            }
+        }
     }
 
     private void release(Predicate<TaskId> releaseTask)
@@ -409,9 +435,24 @@ public final class TieredSpillStorage
         }
     }
 
+    @Override
+    public List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context)
+    {
+        requireNonNull(context, "context is null");
+        List<TieredRun> published = handles.stream()
+                .map(this::findRun)
+                .collect(toImmutableList());
+        awaitObjects(published, context);
+        // Nothing waits from here on, so a driver cannot be canceled when only some of the objects are handed over.
+        return published.stream()
+                .map(TieredRun::publish)
+                .collect(toImmutableList());
+    }
+
     /// Upload the runs that have no object, and wait until all of them have one.
     private void awaitObjects(List<TieredRun> runs, ExecutionContext context)
     {
+        int attempt = 1;
         while (true) {
             List<TieredRun> remaining = runs.stream()
                     .filter(run -> run.remoteLocation().isEmpty())
@@ -419,12 +460,43 @@ public final class TieredSpillStorage
             if (remaining.isEmpty()) {
                 return;
             }
-            // Runs that change meanwhile are left out, and looked at again.
+            boolean failed = false;
+            // All of them go together, also when tried again, so that small runs share objects. Runs that
+            // change meanwhile are left out, and looked at again.
             for (RunUploader.Member upload : uploader.uploadNow(remaining)) {
-                // A driver that is canceled here leaves the uploads to the runs, which are still the task's.
-                context.awaitSpillIo(upload.done());
+                ListenableFuture<Void> uploaded = upload.done();
+                try {
+                    // A driver that is canceled here leaves the uploads to the runs, which are still the task's.
+                    context.awaitSpillIo(uploaded);
+                }
+                catch (Throwable failure) {
+                    if (uploaded.state() != Future.State.FAILED || attempt == MAX_PUBLISH_ATTEMPTS) {
+                        throw failure;
+                    }
+                    failed = true;
+                }
+            }
+            if (failed) {
+                attempt++;
             }
         }
+    }
+
+    @Override
+    public SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode)
+    {
+        requireNonNull(mode, "mode is null");
+        RunIdentity identity = new RunIdentity(
+                descriptor.id(),
+                taskId,
+                types,
+                descriptor.compressionCodec(),
+                deserializeAesEncryptionKey(descriptor.encryptionKey()));
+        // The run may be attached where it was written, or more than once, so it needs a new id.
+        SpillRunHandle handle = new SpillRunHandle(randomUUID().toString(), descriptor.rowCount(), descriptor.uncompressedBytes(), descriptor.diskBytes(), descriptor.maxFrameBytes());
+        RemoteObject object = RemoteObject.attached(descriptor.remoteKey(), descriptor.remoteObjectLength(), descriptor.bundled(), mode == AttachMode.EXCLUSIVE, deleter);
+        runs.put(handle.id(), TieredRun.remote(identity, handle, ticker.read(), new RemoteLocation(object, descriptor.remoteOffset())));
+        return handle;
     }
 
     private TieredRun findRun(SpillRunHandle handle, List<Type> types)
@@ -443,7 +515,7 @@ public final class TieredSpillStorage
 
     private SpillFrameCodec frameCodec(RunIdentity identity)
     {
-        return new SpillFrameCodec(serdeFactory, identity.runId(), identity.encryptionKey());
+        return new SpillFrameCodec(serdeFactories.get(identity.compressionCodec()), identity.runId(), identity.encryptionKey());
     }
 
     private FrameReader readPages(TieredRun run, InputStream stream, long offset, long length)

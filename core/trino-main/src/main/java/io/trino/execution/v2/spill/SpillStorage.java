@@ -13,16 +13,22 @@
  */
 package io.trino.execution.v2.spill;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.execution.TaskId;
 import io.trino.execution.v2.ExecutionContext;
+import io.trino.spi.QueryId;
 import io.trino.spi.type.Type;
 
+import java.util.Collection;
 import java.util.List;
+
+import static com.google.common.collect.Iterables.getOnlyElement;
 
 /// Where operators write and read sealed spill runs. Operators only see run
 /// handles, so a durable store can replace local disk without changing them.
 /// [LocalSpillStorage] keeps the runs on local disk, and [TieredSpillStorage]
-/// moves them on to object storage.
+/// moves them on to object storage. There a run can be published, and then
+/// attached by another worker.
 ///
 /// A writer or reader keeps the IO buffers its caller funds within
 /// `bufferBytes`, next to the [#writerSerdeBufferBytes] or
@@ -68,4 +74,41 @@ public interface SpillStorage
 
     /// Whether reading the run now goes to remote storage.
     boolean isRemote(SpillRunHandle handle);
+
+    /// Wait, on the driver through `context`, until the run is in remote
+    /// storage, and return what another worker needs to read it. From then on
+    /// neither [#deleteRun] nor [#deleteTaskRuns] deletes the remote data. It
+    /// belongs to whoever holds the descriptor, until an exclusive attach or
+    /// [#deleteQueryRuns] deletes it. Idempotent. Storage that keeps its runs on
+    /// the worker supports neither this nor [#attachRun].
+    default SpillRunDescriptor publishRun(SpillRunHandle handle, ExecutionContext context)
+    {
+        return getOnlyElement(publishRuns(ImmutableList.of(handle), context));
+    }
+
+    /// Publish several runs, and return their descriptors in the same order. All
+    /// of them need room under the remote spill limits at the same time. When this
+    /// fails or is canceled, no run is published, and all of them still belong to
+    /// their tasks. The only exception is a run that is deleted meanwhile, which
+    /// may fail this after others are published.
+    List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context);
+
+    /// Make a published run readable here, without IO. The new handle belongs
+    /// to the task, and works like that of a run written here.
+    SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode);
+
+    /// Backstop for the end of a query: release what the query left here, and
+    /// delete the remote data of its published runs. `publishedRemoteKeys` are
+    /// the keys from the descriptors, because storage does not remember them.
+    /// Storage that publishes nothing leaves its runs to [#deleteTaskRuns].
+    void deleteQueryRuns(QueryId queryId, Collection<String> publishedRemoteKeys);
+
+    enum AttachMode
+    {
+        /// This is the run's only consumer, so deleting the attached run, also when
+        /// its task ends, deletes the object, unless other runs share it.
+        EXCLUSIVE,
+        /// Others may read the run too, so only [#deleteQueryRuns] deletes its remote data.
+        SHARED,
+    }
 }
