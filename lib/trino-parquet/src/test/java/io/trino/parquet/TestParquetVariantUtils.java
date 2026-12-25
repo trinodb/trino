@@ -13,13 +13,17 @@
  */
 package io.trino.parquet;
 
+import io.trino.parquet.ParquetVariantUtils.ShreddedColumn;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.schema.GroupType;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static io.trino.parquet.ParquetVariantUtils.findShreddedColumn;
 import static io.trino.parquet.ParquetVariantUtils.parseValueField;
 import static io.trino.parquet.ParquetVariantUtils.pruneVariantType;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static org.apache.parquet.schema.MessageTypeParser.parseMessageType;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -45,6 +49,25 @@ class TestParquetVariantUtils
         assertThat(prune(variant, List.of("missing"))).isEqualTo(variantType(shredded.formatted("optional group name { optional binary value; }")));
         assertThat(prune(variant, List.of("address", "missing")))
                 .isEqualTo(variantType(shredded.formatted("optional group address { optional group typed_value { optional group zip { optional int32 typed_value; } } }")));
+    }
+
+    @Test
+    void testFindShreddedColumn()
+    {
+        GroupType variant = variantType("optional group typed_value { optional group a { optional group typed_value { optional group b { optional binary value; optional int64 typed_value; } } } }");
+        VariantValueField value = parseValueField(DATA_SOURCE_ID, variant).orElseThrow();
+
+        ShreddedColumn column = findShreddedColumn(value, List.of("a", "b")).orElseThrow();
+        assertThat(column.column().getPath()).containsExactly("v", "typed_value", "a", "typed_value", "b", "typed_value");
+        assertThat(column.type()).isEqualTo(BIGINT);
+        assertThat(column.untypedValues()).extracting(ColumnDescriptor::getPath)
+                .containsExactly(new String[] {"v", "value"}, new String[] {"v", "typed_value", "a", "typed_value", "b", "value"});
+
+        // An object, missing fields, and a field of a primitive value
+        assertThat(findShreddedColumn(value, List.of("a"))).isEmpty();
+        assertThat(findShreddedColumn(value, List.of("missing"))).isEmpty();
+        assertThat(findShreddedColumn(value, List.of("a", "missing"))).isEmpty();
+        assertThat(findShreddedColumn(value, List.of("a", "b", "c"))).isEmpty();
     }
 
     @Test

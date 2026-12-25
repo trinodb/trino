@@ -16,6 +16,7 @@ package io.trino.parquet.predicate;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.parquet.BloomFilterStore;
@@ -23,6 +24,8 @@ import io.trino.parquet.DictionaryPage;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.dictionary.Dictionary;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.plugin.base.type.DecodedTimestamp;
 import io.trino.plugin.base.type.TrinoTimestampEncoder;
 import io.trino.spi.predicate.Domain;
@@ -70,6 +73,7 @@ import java.util.function.Function;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.math.LongMath.saturatedMultiply;
 import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
 import static io.trino.parquet.ParquetTimestampUtils.decodeInt64Timestamp;
@@ -102,14 +106,72 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 public class TupleDomainParquetPredicate
 {
     private final TupleDomain<ColumnDescriptor> effectivePredicate;
+    private final List<GuardedDomain> guardedDomains;
     private final List<ColumnDescriptor> columns;
     private final DateTimeZone timeZone;
 
     public TupleDomainParquetPredicate(TupleDomain<ColumnDescriptor> effectivePredicate, List<ColumnDescriptor> columns, DateTimeZone timeZone)
     {
+        this(effectivePredicate, ImmutableList.of(), columns, timeZone);
+    }
+
+    /**
+     * @param guardedDomains the domains that hold only for some row groups. If there are any, the methods that evaluate the predicate
+     *         throw {@link IllegalStateException}, and must be called on the result of {@link #forRowGroup} instead.
+     */
+    public TupleDomainParquetPredicate(TupleDomain<ColumnDescriptor> effectivePredicate, List<GuardedDomain> guardedDomains, List<ColumnDescriptor> columns, DateTimeZone timeZone)
+    {
         this.effectivePredicate = requireNonNull(effectivePredicate, "effectivePredicate is null");
+        this.guardedDomains = ImmutableList.copyOf(requireNonNull(guardedDomains, "guardedDomains is null"));
         this.columns = ImmutableList.copyOf(requireNonNull(columns, "columns is null"));
         this.timeZone = requireNonNull(timeZone, "timeZone is null");
+    }
+
+    /**
+     * Returns the predicates for one row group. This is the same list if no predicate has guarded domains.
+     */
+    public static List<TupleDomainParquetPredicate> forRowGroup(List<TupleDomainParquetPredicate> predicates, PrunedBlockMetadata rowGroup)
+            throws ParquetCorruptionException
+    {
+        if (predicates.stream().noneMatch(TupleDomainParquetPredicate::hasGuardedDomains)) {
+            return predicates;
+        }
+        ImmutableList.Builder<TupleDomainParquetPredicate> rowGroupPredicates = ImmutableList.builderWithExpectedSize(predicates.size());
+        for (TupleDomainParquetPredicate predicate : predicates) {
+            rowGroupPredicates.add(predicate.forRowGroup(rowGroup));
+        }
+        return rowGroupPredicates.build();
+    }
+
+    /**
+     * Returns the predicate for one row group, which includes the guarded domains that apply to it. A predicate with guarded domains
+     * cannot be evaluated before this.
+     */
+    public TupleDomainParquetPredicate forRowGroup(PrunedBlockMetadata rowGroup)
+            throws ParquetCorruptionException
+    {
+        if (guardedDomains.isEmpty()) {
+            return this;
+        }
+        ImmutableList.Builder<TupleDomain<ColumnDescriptor>> tupleDomains = ImmutableList.<TupleDomain<ColumnDescriptor>>builder()
+                .add(effectivePredicate);
+        for (GuardedDomain guardedDomain : guardedDomains) {
+            if (guardedDomain.appliesTo(rowGroup)) {
+                tupleDomains.add(TupleDomain.withColumnDomains(ImmutableMap.of(guardedDomain.column(), guardedDomain.domain())));
+            }
+        }
+        return new TupleDomainParquetPredicate(TupleDomain.intersect(tupleDomains.build()), columns, timeZone);
+    }
+
+    public boolean hasGuardedDomains()
+    {
+        return !guardedDomains.isEmpty();
+    }
+
+    TupleDomain<ColumnDescriptor> getEffectivePredicate()
+    {
+        checkState(guardedDomains.isEmpty(), "Guarded domains must be checked for a row group first");
+        return effectivePredicate;
     }
 
     /**
@@ -132,10 +194,10 @@ public class TupleDomainParquetPredicate
             ParquetDataSourceId id)
             throws ParquetCorruptionException
     {
-        if (effectivePredicate.isNone()) {
+        if (getEffectivePredicate().isNone()) {
             return Optional.empty();
         }
-        Map<ColumnDescriptor, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
+        Map<ColumnDescriptor, Domain> effectivePredicateDomains = getEffectivePredicate().getDomains()
                 .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
 
         ImmutableList.Builder<ColumnDescriptor> candidateColumns = ImmutableList.builder();
@@ -185,10 +247,10 @@ public class TupleDomainParquetPredicate
     public boolean matches(DictionaryDescriptor dictionary)
     {
         requireNonNull(dictionary, "dictionary is null");
-        if (effectivePredicate.isNone()) {
+        if (getEffectivePredicate().isNone()) {
             return false;
         }
-        Map<ColumnDescriptor, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
+        Map<ColumnDescriptor, Domain> effectivePredicateDomains = getEffectivePredicate().getDomains()
                 .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
 
         Domain effectivePredicateDomain = effectivePredicateDomains.get(dictionary.getColumnDescriptor());
@@ -208,11 +270,11 @@ public class TupleDomainParquetPredicate
             throws ParquetCorruptionException
     {
         requireNonNull(columnIndexStore, "columnIndexStore is null");
-        if (effectivePredicate.isNone()) {
+        if (getEffectivePredicate().isNone()) {
             return false;
         }
 
-        Map<ColumnDescriptor, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
+        Map<ColumnDescriptor, Domain> effectivePredicateDomains = getEffectivePredicate().getDomains()
                 .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
 
         for (ColumnDescriptor column : columns) {
@@ -252,10 +314,10 @@ public class TupleDomainParquetPredicate
     {
         requireNonNull(bloomFilterStore, "bloomFilterStore is null");
 
-        if (effectivePredicate.isNone()) {
+        if (getEffectivePredicate().isNone()) {
             return false;
         }
-        Map<ColumnDescriptor, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
+        Map<ColumnDescriptor, Domain> effectivePredicateDomains = getEffectivePredicate().getDomains()
                 .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
 
         for (ColumnDescriptor column : columns) {
@@ -298,7 +360,7 @@ public class TupleDomainParquetPredicate
     {
         FilterPredicate filter = null;
         for (TupleDomainParquetPredicate disjunct : disjuncts) {
-            if (disjunct.effectivePredicate.isNone()) {
+            if (disjunct.getEffectivePredicate().isNone()) {
                 continue;
             }
             FilterPredicate clause = disjunct.convertToParquetFilter(projectedPaths);
@@ -858,7 +920,7 @@ public class TupleDomainParquetPredicate
         FilterPredicate filter = null;
 
         for (ColumnDescriptor column : columns) {
-            Domain domain = effectivePredicate.getDomains().get().get(column);
+            Domain domain = getEffectivePredicate().getDomains().get().get(column);
             if (domain == null || domain.isNone()) {
                 continue;
             }
@@ -888,6 +950,36 @@ public class TupleDomainParquetPredicate
         }
 
         return filter;
+    }
+
+    /**
+     * A domain that only restricts the rows of the row groups in which some other columns are null in every row. This is for data
+     * that is stored in several columns, like a field of a shredded variant, which is in a typed column or in an untyped one.
+     *
+     * @param nullColumns the columns that can hold a matching value that is not in the column of the domain. Statistics of the
+     *         row group must prove that they are all null, or else the domain is ignored for the row group.
+     */
+    public record GuardedDomain(ColumnDescriptor column, Domain domain, List<ColumnDescriptor> nullColumns)
+    {
+        public GuardedDomain
+        {
+            requireNonNull(column, "column is null");
+            requireNonNull(domain, "domain is null");
+            nullColumns = ImmutableList.copyOf(nullColumns);
+        }
+
+        private boolean appliesTo(PrunedBlockMetadata rowGroup)
+                throws ParquetCorruptionException
+        {
+            for (ColumnDescriptor nullColumn : nullColumns) {
+                ColumnChunkMetadata columnChunk = rowGroup.getColumnChunkMetaData(nullColumn);
+                Statistics<?> statistics = columnChunk.getStatistics();
+                if (statistics == null || !statistics.isNumNullsSet() || statistics.getNumNulls() != columnChunk.getValueCount()) {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
     /**

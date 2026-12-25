@@ -21,8 +21,11 @@ import io.airlift.log.Logging;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.parquet.metadata.BlockMetadata;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.DictionaryDescriptor;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.TestingParquetDataSource;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
@@ -79,6 +82,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.parquet.ParquetEncoding.PLAIN_DICTIONARY;
 import static io.trino.parquet.ParquetTimestampUtils.JULIAN_EPOCH_OFFSET_DAYS;
 import static io.trino.parquet.ParquetTypeUtils.paddingBigInteger;
+import static io.trino.parquet.metadata.PrunedBlockMetadata.createPrunedColumnsMetadata;
 import static io.trino.parquet.predicate.TupleDomainParquetPredicate.checkInBloomFilter;
 import static io.trino.parquet.predicate.TupleDomainParquetPredicate.getDomain;
 import static io.trino.spi.predicate.Domain.all;
@@ -86,6 +90,8 @@ import static io.trino.spi.predicate.Domain.create;
 import static io.trino.spi.predicate.Domain.notNull;
 import static io.trino.spi.predicate.Domain.onlyNull;
 import static io.trino.spi.predicate.Domain.singleValue;
+import static io.trino.spi.predicate.Range.greaterThan;
+import static io.trino.spi.predicate.Range.lessThan;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -118,6 +124,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.temporal.ChronoField.MICRO_OF_SECOND;
 import static java.util.Arrays.asList;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.apache.parquet.hadoop.metadata.CompressionCodecName.UNCOMPRESSED;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.decimalType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.intType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
@@ -130,6 +137,7 @@ import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.joda.time.DateTimeZone.UTC;
 
 public class TestTupleDomainParquetPredicate
@@ -1187,6 +1195,59 @@ public class TestTupleDomainParquetPredicate
                 ImmutableMap.of(columnA, longColumnStats(32, 42), columnB, longColumnStats(42, 500)),
                 ID))
                 .isEqualTo(Optional.of(ImmutableList.of(columnA, columnB)));
+    }
+
+    @Test
+    public void testGuardedDomains()
+            throws ParquetCorruptionException
+    {
+        ColumnDescriptor typedValue = new ColumnDescriptor(new String[] {"typed_value"}, Types.optional(INT64).named("typed_value"), 0, 1);
+        ColumnDescriptor value = new ColumnDescriptor(new String[] {"value"}, Types.optional(BINARY).named("value"), 0, 1);
+        Statistics<?> onlyNulls = Statistics.getBuilderForReading(value.getPrimitiveType()).withNumNulls(2).build();
+        Statistics<?> oneValue = Statistics.getBuilderForReading(value.getPrimitiveType()).withNumNulls(1).build();
+        Statistics<?> noNullCount = Statistics.getBuilderForReading(value.getPrimitiveType()).build();
+
+        // The typed values are between 0 and 10, but the row group can have a match in the other column
+        GuardedDomain noTypedMatch = new GuardedDomain(typedValue, singleValue(BIGINT, 100L), ImmutableList.of(value));
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, noTypedMatch)).isTrue();
+        assertThat(excludesRowGroup(typedValue, value, oneValue, noTypedMatch)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, noNullCount, noTypedMatch)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, null, noTypedMatch)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, oneValue, new GuardedDomain(typedValue, singleValue(BIGINT, 100L), ImmutableList.of()))).isTrue();
+
+        // Several domains of a column must all match
+        GuardedDomain low = new GuardedDomain(typedValue, Domain.create(ValueSet.ofRanges(lessThan(BIGINT, 5L)), false), ImmutableList.of(value));
+        GuardedDomain high = new GuardedDomain(typedValue, Domain.create(ValueSet.ofRanges(greaterThan(BIGINT, 5L)), false), ImmutableList.of(value));
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, low)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, high)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, low, high)).isTrue();
+
+        TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(TupleDomain.all(), ImmutableList.of(low), ImmutableList.of(typedValue, value), UTC);
+        assertThatThrownBy(() -> predicate.getIndexLookupCandidates(ImmutableMap.of(), ImmutableMap.of(), ID))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Guarded domains must be checked for a row group first");
+    }
+
+    /**
+     * Returns whether the statistics of the row group exclude every row, if the typed values are between 0 and 10.
+     */
+    private static boolean excludesRowGroup(ColumnDescriptor typedValue, ColumnDescriptor value, Statistics<?> valueStatistics, GuardedDomain... guardedDomains)
+            throws ParquetCorruptionException
+    {
+        Statistics<?> typedValueStatistics = longColumnStats(0, 10);
+        PrunedBlockMetadata rowGroup = createPrunedColumnsMetadata(
+                new BlockMetadata(0, 2, ImmutableList.of(columnChunk(typedValue, typedValueStatistics), columnChunk(value, valueStatistics))),
+                ID,
+                ImmutableMap.of(ImmutableList.copyOf(typedValue.getPath()), typedValue, ImmutableList.copyOf(value.getPath()), value));
+        return new TupleDomainParquetPredicate(TupleDomain.all(), ImmutableList.copyOf(guardedDomains), ImmutableList.of(typedValue, value), UTC)
+                .forRowGroup(rowGroup)
+                .getIndexLookupCandidates(ImmutableMap.of(typedValue, 2L), ImmutableMap.of(typedValue, typedValueStatistics), ID)
+                .isEmpty();
+    }
+
+    private static ColumnChunkMetadata columnChunk(ColumnDescriptor column, Statistics<?> statistics)
+    {
+        return ColumnChunkMetadata.get(ColumnPath.get(column.getPath()), column.getPrimitiveType(), UNCOMPRESSED, null, ImmutableSet.of(), statistics, 0, 0, 2, 0, 0);
     }
 
     @Test

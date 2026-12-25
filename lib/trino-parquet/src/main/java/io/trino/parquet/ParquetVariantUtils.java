@@ -26,6 +26,7 @@ import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.GroupColumnIO;
 import org.apache.parquet.io.PrimitiveColumnIO;
@@ -214,6 +215,40 @@ public final class ParquetVariantUtils
         return group.withNewFields(group.getFields().stream()
                 .map(field -> field.getName().equals(TYPED_VALUE) ? typedValue : field)
                 .collect(toImmutableList()));
+    }
+
+    /// Finds the column that holds the values of the path that have the type of the shredded field.
+    ///
+    /// @param value the fields of the variant, from [#parseValueField]
+    public static Optional<ShreddedColumn> findShreddedColumn(VariantValueField value, List<String> path)
+    {
+        ImmutableList.Builder<ColumnDescriptor> untypedValues = ImmutableList.builder();
+        for (String fieldName : path) {
+            value.untypedValue().map(PrimitiveField::getDescriptor).ifPresent(untypedValues::add);
+            if (!(value instanceof TypedObjectField object) || object.field(fieldName).isEmpty()) {
+                return Optional.empty();
+            }
+            value = object.field(fieldName).orElseThrow();
+        }
+        if (!(value instanceof TypedPrimitiveField field)) {
+            return Optional.empty();
+        }
+        field.untypedValue().map(PrimitiveField::getDescriptor).ifPresent(untypedValues::add);
+        return Optional.of(new ShreddedColumn(field.typedValue().getDescriptor(), field.schema().typedValueType(), untypedValues.build()));
+    }
+
+    /// @param column the typed value column of the field
+    /// @param type the type of the field, which can be narrower than the type that Parquet stores
+    /// @param untypedValues the columns that hold the other values of the path. A value that does not have the type of the field is
+    ///         in the untyped value of the field, and if an object around the field is not shredded, it is in the untyped value of the object.
+    public record ShreddedColumn(ColumnDescriptor column, Type type, List<ColumnDescriptor> untypedValues)
+    {
+        public ShreddedColumn
+        {
+            requireNonNull(column, "column is null");
+            requireNonNull(type, "type is null");
+            untypedValues = ImmutableList.copyOf(untypedValues);
+        }
     }
 
     private static VariantValueField constructValueField(ParquetDataSourceId dataSourceId, GroupColumnIO group, boolean root)
