@@ -18,6 +18,7 @@ import io.trino.plugin.pinot.PinotException;
 import io.trino.plugin.pinot.PinotSplit;
 import org.apache.pinot.common.datatable.DataTable;
 
+import java.io.Closeable;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
@@ -27,6 +28,7 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public interface PinotDataFetcher
+        extends Closeable
 {
     default void checkExceptions(DataTable dataTable, PinotSplit split, String query)
     {
@@ -47,6 +49,9 @@ public interface PinotDataFetcher
     void fetchData();
 
     PinotDataTableWithSize getNextDataTable();
+
+    @Override
+    void close();
 
     class RowCountChecker
     {
