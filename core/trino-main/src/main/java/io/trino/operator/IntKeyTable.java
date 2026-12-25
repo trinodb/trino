@@ -14,9 +14,13 @@
 package io.trino.operator;
 
 import io.trino.spi.block.Bitmap;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ByteArrayBlock;
+import io.trino.spi.block.ByteArrayBlockBuilder;
 import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.IntArrayBlockBuilder;
 import io.trino.spi.block.ShortArrayBlock;
+import io.trino.spi.block.ShortArrayBlockBuilder;
 import io.trino.spi.block.ValueBlock;
 
 import java.util.Arrays;
@@ -79,6 +83,31 @@ final class IntKeyTable
     public long getKey(int groupId)
     {
         return keysByGroupId[groupId];
+    }
+
+    @Override
+    protected void appendNonNullKeysTo(int startGroupId, int count, BlockBuilder blockBuilder)
+    {
+        int[] keysByGroupId = this.keysByGroupId;
+        int endGroupId = startGroupId + count;
+        switch (blockBuilder) {
+            case IntArrayBlockBuilder ints -> {
+                for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+                    ints.writeInt(keysByGroupId[groupId]);
+                }
+            }
+            case ShortArrayBlockBuilder shorts -> {
+                for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+                    shorts.writeShort((short) keysByGroupId[groupId]);
+                }
+            }
+            case ByteArrayBlockBuilder bytes -> {
+                for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+                    bytes.writeByte((byte) keysByGroupId[groupId]);
+                }
+            }
+            default -> throw new IllegalArgumentException("Unexpected block builder: " + blockBuilder.getClass().getName());
+        }
     }
 
     @Override

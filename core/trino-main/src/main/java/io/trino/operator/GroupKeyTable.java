@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -79,6 +80,27 @@ abstract sealed class GroupKeyTable
     public abstract long getKey(int groupId);
 
     /**
+     * Appends the keys of {@code count} consecutive groups, and null for the null group.
+     */
+    public final void appendKeysTo(int startGroupId, int count, BlockBuilder blockBuilder)
+    {
+        int nonNullCount = count;
+        if (nullGroupId >= startGroupId && nullGroupId < startGroupId + count) {
+            nonNullCount = nullGroupId - startGroupId;
+        }
+        appendNonNullKeysTo(startGroupId, nonNullCount, blockBuilder);
+        if (nonNullCount < count) {
+            blockBuilder.appendNull();
+            appendNonNullKeysTo(nullGroupId + 1, count - nonNullCount - 1, blockBuilder);
+        }
+    }
+
+    /**
+     * Appends the keys of {@code count} consecutive groups, none of which is the null group.
+     */
+    protected abstract void appendNonNullKeysTo(int startGroupId, int count, BlockBuilder blockBuilder);
+
+    /**
      * Drops the hash table. Only the keys can be read after this.
      */
     public abstract void releaseSlots();
@@ -103,11 +125,6 @@ abstract sealed class GroupKeyTable
     protected final int addGroup()
     {
         return groupCount++;
-    }
-
-    public final int getNullGroupId()
-    {
-        return nullGroupId;
     }
 
     public final int getGroupCount()

@@ -14,7 +14,9 @@
 package io.trino.operator;
 
 import io.trino.spi.block.Bitmap;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.LongArrayBlockBuilder;
 import io.trino.spi.block.ValueBlock;
 
 import java.util.Arrays;
@@ -78,6 +80,17 @@ final class LongKeyTable
     public long getKey(int groupId)
     {
         return keysByGroupId[groupId];
+    }
+
+    @Override
+    protected void appendNonNullKeysTo(int startGroupId, int count, BlockBuilder blockBuilder)
+    {
+        LongArrayBlockBuilder longs = (LongArrayBlockBuilder) blockBuilder;
+        long[] keysByGroupId = this.keysByGroupId;
+        int endGroupId = startGroupId + count;
+        for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+            longs.writeLong(keysByGroupId[groupId]);
+        }
     }
 
     @Override

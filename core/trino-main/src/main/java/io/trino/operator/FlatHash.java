@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import io.trino.spi.BlocksHash;
+import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -32,9 +33,11 @@ import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static it.unimi.dsi.fastutil.HashCommon.mix;
 import static java.lang.Math.addExact;
 import static java.lang.Math.ceilDiv;
+import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.requireNonNull;
 
 public final class FlatHash
@@ -149,7 +152,7 @@ public final class FlatHash
 
     /**
      * Releases memory associated with the hash table which is no longer necessary to produce output. Subsequent
-     * calls to insert new elements are rejected, and calls to {@link FlatHash#appendTo(int, BlockBuilder[])} will
+     * calls to insert new elements are rejected, and calls to {@link FlatHash#appendTo(int, int, PageBuilder, BlockBuilder[])} will
      * incrementally release memory associated with prior groupId values assuming that the caller will only call into
      * the method to produce output in a sequential fashion.
      */
@@ -186,36 +189,72 @@ public final class FlatHash
         return flatHashStrategy.hash(slab, fixedRecordOffset + fixedValueOffset, variableWidthData, variableWidthChunk, variableChunkOffset);
     }
 
-    public void appendTo(int groupId, BlockBuilder[] blockBuilders)
+    /**
+     * Appends the values of up to {@code count} consecutive groups, and returns the number of groups appended. If any value varies in
+     * size, this stops after the group that fills the page, and otherwise it appends all groups.
+     *
+     * @param blockBuilders the builders of the page for the values
+     */
+    public int appendTo(int startGroupId, int count, PageBuilder pageBuilder, BlockBuilder[] blockBuilders)
     {
-        checkArgument(groupId < nextGroupId, "groupId out of range");
+        checkFromIndexSize(startGroupId, count, nextGroupId);
 
-        byte[] fixedSizeRecords = records.slab(groupId);
-        int recordOffset = records.offset(groupId);
+        int shift = records.shift();
+        int endGroupId = startGroupId + count;
+        int groupId = startGroupId;
+        while (groupId < endGroupId) {
+            int slabIndex = groupId >>> shift;
+            int slabEndGroupId = min(endGroupId, (slabIndex + 1) << shift);
+            int recordOffset = records.offset(groupId);
+            // every record in the previous slab was read before the first record of a slab
+            if (isReleasingOutput() && recordOffset == 0 && slabIndex > 0) {
+                releaseRecordsBefore(slabIndex);
+            }
+            groupId += appendRecordsTo(records.slab(groupId), recordOffset, slabEndGroupId - groupId, pageBuilder, blockBuilders);
+            if (variableWidthData != null && pageBuilder.isFull()) {
+                break;
+            }
+        }
+        return groupId - startGroupId;
+    }
+
+    private void releaseRecordsBefore(int slabIndex)
+    {
+        records.releaseSlab(slabIndex - 1);
+        if (variableWidthData != null) {
+            variableWidthData.freeChunksBefore(slabFirstChunks[slabIndex]);
+        }
+    }
+
+    private int appendRecordsTo(byte[] slab, int recordOffset, int count, PageBuilder pageBuilder, BlockBuilder[] blockBuilders)
+    {
+        FlatHashStrategy flatHashStrategy = this.flatHashStrategy;
+        AppendOnlyVariableWidthData variableWidthData = this.variableWidthData;
+        boolean usesSharedPointer = this.usesSharedPointer;
+        int variableWidthOffset = this.variableWidthOffset;
+        int fixedValueOffset = this.fixedValueOffset;
+        int recordSize = records.recordSize();
 
         byte[] variableWidthChunk = null;
         int variableChunkOffset = 0;
-        if (usesSharedPointer) {
-            variableWidthChunk = variableWidthData.getChunk(fixedSizeRecords, recordOffset + variableWidthOffset);
-            variableChunkOffset = getChunkOffset(fixedSizeRecords, recordOffset + variableWidthOffset);
-        }
-
-        flatHashStrategy.readFlat(
-                fixedSizeRecords,
-                recordOffset + fixedValueOffset,
-                variableWidthData,
-                variableWidthChunk,
-                variableChunkOffset,
-                blockBuilders);
-
-        // the first record of a slab is read after every record in the previous slab
-        if (isReleasingOutput() && recordOffset == 0 && groupId > 0) {
-            int slabIndex = groupId >>> records.shift();
-            records.releaseSlab(slabIndex - 1);
-            if (variableWidthData != null) {
-                variableWidthData.freeChunksBefore(slabFirstChunks[slabIndex]);
+        for (int i = 0; i < count; i++) {
+            if (usesSharedPointer) {
+                variableWidthChunk = variableWidthData.getChunk(slab, recordOffset + variableWidthOffset);
+                variableChunkOffset = getChunkOffset(slab, recordOffset + variableWidthOffset);
             }
+            flatHashStrategy.readFlat(
+                    slab,
+                    recordOffset + fixedValueOffset,
+                    variableWidthData,
+                    variableWidthChunk,
+                    variableChunkOffset,
+                    blockBuilders);
+            if (variableWidthData != null && pageBuilder.isFull()) {
+                return i + 1;
+            }
+            recordOffset += recordSize;
         }
+        return count;
     }
 
     /**

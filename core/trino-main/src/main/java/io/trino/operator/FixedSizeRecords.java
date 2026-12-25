@@ -117,6 +117,11 @@ public final class FixedSizeRecords
         return mask;
     }
 
+    public int recordSize()
+    {
+        return recordSize;
+    }
+
     /**
      * Direct access to the slab array for hot loops; it is replaced when the store grows.
      */

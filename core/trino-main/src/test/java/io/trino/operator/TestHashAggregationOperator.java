@@ -51,7 +51,6 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
-import io.trino.spi.block.PageBuilderStatus;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.metrics.Metric;
@@ -117,6 +116,7 @@ import static io.trino.operator.OperatorAssertion.toPagesPartial;
 import static io.trino.operator.SpillMetrics.SPILL_COUNT_METRIC_NAME;
 import static io.trino.operator.SpillMetrics.SPILL_DATA_SIZE;
 import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.MAX_CACHED_STATE_ROWS_BYTES;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -786,7 +786,7 @@ public class TestHashAggregationOperator
         // See InMemoryHashAggregationBuilder.buildTypes()
         int fixedWidthSize = SIZE_OF_LONG +     // Used by LongGroupByHash
                 SIZE_OF_LONG + SIZE_OF_DOUBLE;  // Used by COUNT and LONG_AVERAGE aggregators
-        int multiSlicePositionCount = (int) (1.5 * PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES / fixedWidthSize);
+        int multiSlicePositionCount = (int) (1.5 * DEFAULT_MAX_PAGE_SIZE_IN_BYTES / fixedWidthSize);
 
         List<Integer> hashChannels = Ints.asList(1);
         RowPagesBuilder rowPagesBuilder = rowPagesBuilder(BIGINT, BIGINT);
@@ -811,6 +811,73 @@ public class TestHashAggregationOperator
                 Optional.empty());
 
         assertThat(toPages(operatorFactory, createDriverContext(), input)).hasSize(2);
+    }
+
+    @Test
+    public void testOutputPageSizeWithLargeResults()
+    {
+        TestingAggregationFunction arrayAgg = FUNCTION_RESOLUTION.getAggregateFunction("array_agg", fromTypes(BIGINT));
+        // many groups of one value, then groups whose arrays are thousands of times larger
+        int smallGroupCount = 1_000;
+        int largeGroupCount = 100;
+        int largeGroupValues = 10_000;
+        List<Page> input = new ArrayList<>();
+        input.add(new Page(createLongSequenceBlock(0, smallGroupCount), createLongSequenceBlock(0, smallGroupCount)));
+        MaterializedResult.Builder expected = resultBuilder(BIGINT, BIGINT, new ArrayType(BIGINT), BIGINT);
+        for (long group = 0; group < smallGroupCount; group++) {
+            expected.row(group, 1L, ImmutableList.of(group), group);
+        }
+        List<Long> largeValues = LongStream.range(0, largeGroupValues).boxed().toList();
+        for (long group = smallGroupCount; group < smallGroupCount + largeGroupCount; group++) {
+            input.add(new Page(createRepeatedValuesBlock(group, largeGroupValues), createLongSequenceBlock(0, largeGroupValues)));
+            expected.row(group, (long) largeGroupValues, largeValues, largeGroupValues * (largeGroupValues - 1L) / 2);
+        }
+
+        OperatorFactory operatorFactory = aggregationOperatorFactory(
+                SINGLE,
+                ImmutableList.of(
+                        COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()),
+                        arrayAgg.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty()),
+                        LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty())),
+                1_000);
+        DriverContext driverContext = createDriverContext();
+        List<Page> pages = toPages(operatorFactory, driverContext, input);
+
+        // each page but the last ends at the group that fills it
+        long largeGroupBytes = largeGroupValues * (SIZE_OF_LONG + 2L);
+        for (Page page : pages.subList(0, pages.size() - 1)) {
+            assertThat(page.getSizeInBytes()).isBetween((long) DEFAULT_MAX_PAGE_SIZE_IN_BYTES, DEFAULT_MAX_PAGE_SIZE_IN_BYTES + largeGroupBytes);
+        }
+        assertThat(pages.getLast().getSizeInBytes()).isLessThan(DEFAULT_MAX_PAGE_SIZE_IN_BYTES + largeGroupBytes);
+        assertPagesEqualIgnoreOrder(driverContext, pages, expected.build());
+    }
+
+    @Test
+    public void testOutputPageSizeWithLargeKeys()
+    {
+        int largeKeyBytes = 300_000;
+        // a small key, then keys that are thousands of times larger
+        List<String> keys = new ArrayList<>();
+        keys.add("");
+        IntStream.range(0, 50).mapToObj(key -> ("%0" + largeKeyBytes + "d").formatted(key)).forEach(keys::add);
+        MaterializedResult.Builder expected = resultBuilder(VARCHAR, BIGINT);
+        keys.forEach(key -> expected.row(key, 1L));
+
+        OperatorFactory operatorFactory = aggregationOperatorFactory(
+                SINGLE,
+                VARCHAR,
+                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty())),
+                1_000,
+                fusedAggregationCompiler);
+        DriverContext driverContext = createDriverContext();
+        List<Page> pages = toPages(operatorFactory, driverContext, ImmutableList.of(new Page(createStringsBlock(keys))));
+
+        // each page but the last ends at the key that fills it
+        for (Page page : pages.subList(0, pages.size() - 1)) {
+            assertThat(page.getSizeInBytes()).isBetween((long) DEFAULT_MAX_PAGE_SIZE_IN_BYTES, (long) DEFAULT_MAX_PAGE_SIZE_IN_BYTES + largeKeyBytes);
+        }
+        assertThat(pages.getLast().getSizeInBytes()).isLessThan(DEFAULT_MAX_PAGE_SIZE_IN_BYTES + largeKeyBytes);
+        assertPagesEqualIgnoreOrder(driverContext, pages, expected.build());
     }
 
     @Test
@@ -1448,6 +1515,7 @@ public class TestHashAggregationOperator
         FusedAggregationCompiler compiler = new FusedAggregationCompiler();
         HashAggregationOperatorFactory operatorFactory = aggregationOperatorFactory(
                 SINGLE,
+                BIGINT,
                 ImmutableList.of(fusedAggregation("count", BIGINT, 1), fusedAggregation("sum", DOUBLE, 2)),
                 100,
                 compiler);
@@ -1900,15 +1968,15 @@ public class TestHashAggregationOperator
 
     private HashAggregationOperatorFactory aggregationOperatorFactory(Step step, List<AggregatorFactory> aggregatorFactories, int expectedGroups)
     {
-        return aggregationOperatorFactory(step, aggregatorFactories, expectedGroups, fusedAggregationCompiler);
+        return aggregationOperatorFactory(step, BIGINT, aggregatorFactories, expectedGroups, fusedAggregationCompiler);
     }
 
-    private HashAggregationOperatorFactory aggregationOperatorFactory(Step step, List<AggregatorFactory> aggregatorFactories, int expectedGroups, FusedAggregationCompiler compiler)
+    private HashAggregationOperatorFactory aggregationOperatorFactory(Step step, Type groupByType, List<AggregatorFactory> aggregatorFactories, int expectedGroups, FusedAggregationCompiler compiler)
     {
         return new HashAggregationOperatorFactory(
                 0,
                 new PlanNodeId("test"),
-                ImmutableList.of(BIGINT),
+                ImmutableList.of(groupByType),
                 ImmutableList.of(0),
                 ImmutableList.of(),
                 step,
