@@ -324,7 +324,7 @@ public class TestGroupByHash
     public void testReleaseMemoryOnOutput()
     {
         Type type = VARCHAR;
-        // values expands into multiple FlatGroupByHash fixed record groups
+        // values expands into multiple slabs of FlatGroupByHash records
         Block valuesBlock = createStringSequenceBlock(0, 1_000_000);
 
         GroupByHash groupByHash = createGroupByHash(ImmutableList.of(type), shouldCacheHashValue(false, ImmutableList.of(type)), 10_000, false, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), () -> true);
@@ -348,13 +348,13 @@ public class TestGroupByHash
 
         PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
         int groupId = 0;
-        // FlatGroupByHash first 1024 records are within the first record group
-        for (; groupId < 1024; groupId++) {
+        // the first slab of FlatGroupByHash holds 32,768 records of 13 bytes
+        for (; groupId < 32_768; groupId++) {
             groupByHash.appendValuesTo(groupId, pageBuilder);
             pageBuilder.declarePosition();
         }
         pageBuilder.build();
-        // No memory released yet after completing the first group
+        // No memory released yet after completing the first slab
         assertThat(groupByHash.getEstimatedSize()).isEqualTo(memoryUsageAfterReleasingOutput);
 
         groupByHash.appendValuesTo(groupId++, pageBuilder);
