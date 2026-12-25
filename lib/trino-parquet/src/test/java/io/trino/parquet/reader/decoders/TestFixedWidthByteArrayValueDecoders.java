@@ -248,9 +248,8 @@ public final class TestFixedWidthByteArrayValueDecoders
                 Random random = new Random(dataSize);
                 byte[][] bytes = new byte[dataSize][];
                 for (int i = 0; i < dataSize; i++) {
-                    bytes[i] = paddingBigInteger(
-                            new BigInteger(Math.min(typeLength * Byte.SIZE - 1, 126), random),
-                            typeLength);
+                    BigInteger value = new BigInteger(Math.min(typeLength * Byte.SIZE - 1, 126), random);
+                    bytes[i] = paddingBigInteger(random.nextBoolean() ? value : value.negate(), typeLength);
                 }
                 return writeBytes(valuesWriter, bytes);
             }

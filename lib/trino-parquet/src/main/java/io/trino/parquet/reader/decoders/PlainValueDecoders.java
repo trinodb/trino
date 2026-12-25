@@ -13,12 +13,11 @@
  */
 package io.trino.parquet.reader.decoders;
 
-import io.airlift.slice.Slices;
+import io.airlift.slice.Slice;
 import io.trino.parquet.reader.SimpleSliceInputStream;
 import io.trino.parquet.reader.flat.BinaryBuffer;
 import io.trino.plugin.base.type.DecodedTimestamp;
 import io.trino.spi.type.Decimals;
-import io.trino.spi.type.Int128;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
 
@@ -194,15 +193,13 @@ public final class PlainValueDecoders
             implements ValueDecoder<long[]>
     {
         private final int typeLength;
-        private final byte[] inputBytes;
 
         private SimpleSliceInputStream input;
 
         public LongDecimalPlainValueDecoder(int typeLength)
         {
-            checkArgument(typeLength > 0 && typeLength <= 16, "typeLength %s should be in range (1-16) for a long decimal", typeLength);
+            checkArgument(typeLength > Long.BYTES && typeLength <= 16, "typeLength %s should be in range (9-16) for a long decimal", typeLength);
             this.typeLength = typeLength;
-            this.inputBytes = new byte[typeLength];
         }
 
         @Override
@@ -214,12 +211,17 @@ public final class PlainValueDecoders
         @Override
         public void read(long[] values, int offset, int length)
         {
+            Slice inputSlice = input.readSlice(length * typeLength);
             int endOffset = (offset + length) * 2;
+            // A value is 9 to 16 bytes, big-endian. The low half is its last 8 bytes. The high half is read from its first
+            // 8 bytes, and the arithmetic shift drops those that belong to the low half and extends the sign.
+            int highBytesLength = typeLength - Long.BYTES;
+            int highShift = Long.SIZE - (highBytesLength * Byte.SIZE);
+            int inputOffset = 0;
             for (int currentOutputOffset = offset * 2; currentOutputOffset < endOffset; currentOutputOffset += 2) {
-                input.readBytes(Slices.wrappedBuffer(inputBytes), 0, typeLength);
-                Int128 value = Int128.fromBigEndian(inputBytes);
-                values[currentOutputOffset] = value.getHigh();
-                values[currentOutputOffset + 1] = value.getLow();
+                values[currentOutputOffset] = Long.reverseBytes(inputSlice.getLongUnchecked(inputOffset)) >> highShift;
+                values[currentOutputOffset + 1] = Long.reverseBytes(inputSlice.getLongUnchecked(inputOffset + highBytesLength));
+                inputOffset += typeLength;
             }
         }
 
