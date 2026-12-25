@@ -15,15 +15,20 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
+import io.trino.spi.Page;
+import io.trino.spi.PageBuilder;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.IntStream;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
@@ -42,6 +47,8 @@ public class TestFlatHash
 {
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
     private static final FlatHashStrategyCompiler COMPILER = new FlatHashStrategyCompiler(TYPE_OPERATORS, new NullSafeHashCompiler(TYPE_OPERATORS));
+    // does not have the block builders that the tests write to, so it is never full
+    private static final PageBuilder UNLIMITED_PAGE = new PageBuilder(ImmutableList.of());
 
     @Test
     public void testKeysStartingInSameBucket()
@@ -95,7 +102,7 @@ public class TestFlatHash
 
         BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, keyCount)).toArray(BlockBuilder[]::new);
         for (int groupId = 0; groupId < keyCount; groupId++) {
-            flatHash.appendTo(groupId, blockBuilders);
+            flatHash.appendTo(groupId, 1, UNLIMITED_PAGE, blockBuilders);
         }
         for (int i = 0; i < blocks.length; i++) {
             assertBlockEquals(types.get(i), blockBuilders[i].build(), blocks[i]);
@@ -135,8 +142,75 @@ public class TestFlatHash
     }
 
     @Test
+    public void testUnavailableCapacity()
+    {
+        Block[] blocks = {createLongSequenceBlock(0, 100)};
+        AtomicBoolean memoryAvailable = new AtomicBoolean(true);
+        FlatHash flatHash = new FlatHash(COMPILER.getFlatHashStrategy(ImmutableList.of(BIGINT)), false, 1, memoryAvailable::get);
+        assertThat(flatHash.putIfAbsent(blocks, 0)).isEqualTo(0);
+        int capacity = flatHash.getCapacity();
+        long size = flatHash.getEstimatedSize();
+
+        // more groups than any table can hold
+        assertThatThrownBy(() -> createFlatHash(ImmutableList.of(BIGINT), false, Integer.MAX_VALUE))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Size of hash table cannot exceed 1 billion entries");
+        assertThatThrownBy(() -> flatHash.ensureAvailableCapacity(Integer.MAX_VALUE))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Size of hash table cannot exceed 1 billion entries");
+
+        // without memory the table does not grow, and is charged for the memory it waits for
+        memoryAvailable.set(false);
+        assertThat(flatHash.ensureAvailableCapacity(100)).isFalse();
+        assertThat(flatHash.getCapacity()).isEqualTo(capacity);
+        assertThat(flatHash.getEstimatedSize()).isGreaterThan(size);
+        assertThatThrownBy(() -> flatHash.putIfAbsent(blocks, 0, 100, new long[100]))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("capacity is not available for 100 positions");
+        assertThatThrownBy(() -> flatHash.putIfAbsent(blocks, 0, 100, new long[100], new int[100]))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("capacity is not available for 100 positions");
+        assertThat(flatHash.size()).isEqualTo(1);
+        assertThat(flatHash.getIfPresent(blocks, 0)).isEqualTo(0);
+
+        // the output needs no larger table, so it is not charged for one
+        flatHash.startReleasingOutput();
+        assertThat(flatHash.getEstimatedSize()).isLessThan(size);
+    }
+
+    @Test
+    public void testInvalidCalls()
+    {
+        Block[] blocks = {createLongSequenceBlock(0, 10)};
+        BlockBuilder[] blockBuilders = {BIGINT.createFixedSizeBlockBuilder(10)};
+        FlatHash flatHash = createFlatHash(ImmutableList.of(BIGINT), false, 10);
+        for (int position = 0; position < 10; position++) {
+            flatHash.putIfAbsent(blocks, position);
+        }
+
+        assertThatThrownBy(() -> flatHash.appendTo(-1, 1, UNLIMITED_PAGE, blockBuilders)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> flatHash.appendTo(9, 2, UNLIMITED_PAGE, blockBuilders)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> flatHash.hashPosition(-1)).isInstanceOf(IllegalArgumentException.class).hasMessage("groupId out of range: -1");
+        assertThatThrownBy(() -> flatHash.hashPosition(10)).isInstanceOf(IllegalArgumentException.class).hasMessage("groupId out of range: 10");
+
+        flatHash.startReleasingOutput();
+        for (ThrowingCallable call : ImmutableList.<ThrowingCallable>of(
+                () -> flatHash.getIfPresent(blocks, 0),
+                () -> flatHash.putIfAbsent(blocks, 0),
+                () -> flatHash.putIfAbsent(blocks, 0, 1, new long[1]),
+                () -> flatHash.putIfAbsent(blocks, 0, 1, new long[1], new int[1]),
+                () -> flatHash.ensureAvailableCapacity(1),
+                flatHash::startReleasingOutput)) {
+            assertThatThrownBy(call)
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("already releasing output");
+        }
+    }
+
+    @Test
     public void testReleaseWhileProducingOutput()
     {
+        testReleaseWhileProducingOutput(ImmutableList.of(BIGINT));
         testReleaseWhileProducingOutput(ImmutableList.of(BIGINT, VARCHAR));
         // the string has its own pointer to its data, and the array uses the pointer that the record shares
         testReleaseWhileProducingOutput(ImmutableList.of(BIGINT, VARCHAR, new ArrayType(BIGINT)));
@@ -146,15 +220,18 @@ public class TestFlatHash
 
     private static void testReleaseWhileProducingOutput(List<Type> types)
     {
-        FlatHash flatHash = createFlatHash(types, false, 1);
-        FlatHashStrategy flatHashStrategy = COMPILER.getFlatHashStrategy(types);
-        int recordSize = (flatHashStrategy.usesSharedPointer() ? AppendOnlyVariableWidthData.POINTER_SIZE : 0) + flatHashStrategy.getTotalFlatFixedLength();
-        int recordsPerSlab = 1 << FixedSizeRecords.slabShift(recordSize);
+        int recordsPerSlab = 1 << FixedSizeRecords.slabShift(recordSize(COMPILER.getFlatHashStrategy(types)));
         int groupCount = recordsPerSlab * 5 / 2;
 
-        // the strings and array of the first record in each slab are empty, so it does not point to a variable width chunk
+        // The strings and array of the first record in each slab are empty, so it does not point to a variable width chunk. The
+        // strings in the first record of the second slab are null instead.
         Block stringBlock = createStringsBlock(IntStream.range(0, groupCount)
-                .mapToObj(groupId -> groupId % recordsPerSlab == 0 ? "" : "%0100d".formatted(groupId))
+                .mapToObj(groupId -> {
+                    if (groupId == recordsPerSlab) {
+                        return null;
+                    }
+                    return groupId % recordsPerSlab == 0 ? "" : "%0100d".formatted(groupId);
+                })
                 .toList());
         Block arrayBlock = createArrayBigintBlock(IntStream.range(0, groupCount)
                 .mapToObj(groupId -> groupId % recordsPerSlab == 0 ? ImmutableList.<Long>of() : ImmutableList.of((long) groupId))
@@ -164,29 +241,79 @@ public class TestFlatHash
         for (int i = 1; i < blocks.length; i++) {
             blocks[i] = types.get(i) == VARCHAR ? stringBlock : arrayBlock;
         }
+
+        // one group at a time, ranges that end at, or cross, the end of a slab, and everything at once
+        for (int rangeSize : new int[] {1, 256, 1_000, groupCount}) {
+            // without a limit, and with pages that a few hundred strings fill, anywhere in a slab
+            for (int maxPageBytes : new int[] {Integer.MAX_VALUE, 50_000}) {
+                assertReleaseWhileProducingOutput(types, blocks, rangeSize, maxPageBytes);
+            }
+        }
+    }
+
+    private static void assertReleaseWhileProducingOutput(List<Type> types, Block[] blocks, int rangeSize, int maxPageBytes)
+    {
+        FlatHashStrategy flatHashStrategy = COMPILER.getFlatHashStrategy(types);
+        int recordSize = recordSize(flatHashStrategy);
+        int recordsPerSlab = 1 << FixedSizeRecords.slabShift(recordSize);
+        int groupCount = blocks[0].getPositionCount();
+        // at least half of the strings of the records
+        long variableWidthPerRecord = flatHashStrategy.usesVariableWidthData() ? 50 : 0;
+
+        FlatHash flatHash = createFlatHash(types, false, 1);
         for (int position = 0; position < groupCount; position++) {
             flatHash.putIfAbsent(blocks, position);
         }
 
         flatHash.startReleasingOutput();
-        BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, groupCount)).toArray(BlockBuilder[]::new);
-        for (int groupId = 0; groupId < groupCount; groupId++) {
+        PageBuilder pageBuilder = PageBuilder.withMaxPageSize(maxPageBytes, types);
+        BlockBuilder[] blockBuilders = new BlockBuilder[types.size()];
+        int groupId = 0;
+        while (groupId < groupCount) {
+            for (int i = 0; i < blockBuilders.length; i++) {
+                blockBuilders[i] = pageBuilder.getBlockBuilder(i);
+            }
+            int maxCount = min(rangeSize, groupCount - groupId);
             long sizeBefore = flatHash.getEstimatedSize();
-            flatHash.appendTo(groupId, blockBuilders);
+            int count = flatHash.appendTo(groupId, maxCount, pageBuilder, blockBuilders);
+            pageBuilder.declarePositions(count);
+            if (flatHashStrategy.usesVariableWidthData()) {
+                // only the last group goes past the limit
+                assertThat(count).isPositive();
+                assertThat(count == maxCount || pageBuilder.isFull()).isTrue();
+                assertThat(pageBuilder.getSizeInBytes()).isLessThan(maxPageBytes + 1_000L);
+            }
+            else {
+                assertThat(count).isEqualTo(maxCount);
+            }
+
             long releasedBytes = sizeBefore - flatHash.getEstimatedSize();
-            if (groupId > 0 && groupId % recordsPerSlab == 0) {
-                // the previous slab, and at least half of the strings of its records
-                assertThat(releasedBytes).isGreaterThan(recordsPerSlab * (recordSize + 50L));
+            int lastGroupId = groupId + count - 1;
+            int startedSlabs = lastGroupId / recordsPerSlab - (groupId == 0 ? 0 : (groupId - 1) / recordsPerSlab);
+            if (startedSlabs > 0) {
+                // each previous slab, and the strings of its records
+                assertThat(releasedBytes).isGreaterThan((recordSize + variableWidthPerRecord) * recordsPerSlab * startedSlabs);
             }
             else {
                 assertThat(releasedBytes).isZero();
             }
-            // the group just produced is still there
-            assertThat(flatHash.hashPosition(groupId)).isEqualTo(flatHashStrategy.hash(blocks, groupId));
+            // the last group just produced is still there
+            assertThat(flatHash.hashPosition(lastGroupId)).isEqualTo(flatHashStrategy.hash(blocks, lastGroupId));
+
+            groupId += count;
+            if (pageBuilder.isFull() || groupId == groupCount) {
+                Page page = pageBuilder.build();
+                for (int i = 0; i < blocks.length; i++) {
+                    assertBlockEquals(types.get(i), page.getBlock(i), blocks[i].getRegion(groupId - page.getPositionCount(), page.getPositionCount()));
+                }
+                pageBuilder.reset();
+            }
         }
-        for (int i = 0; i < blocks.length; i++) {
-            assertBlockEquals(types.get(i), blockBuilders[i].build(), blocks[i]);
-        }
+    }
+
+    private static int recordSize(FlatHashStrategy flatHashStrategy)
+    {
+        return (flatHashStrategy.usesSharedPointer() ? AppendOnlyVariableWidthData.POINTER_SIZE : 0) + flatHashStrategy.getTotalFlatFixedLength();
     }
 
     @Test
@@ -210,7 +337,7 @@ public class TestFlatHash
         long sizeBeforeOutput = flatHash.getEstimatedSize();
         BlockBuilder[] blockBuilders = {VARCHAR.createBlockBuilder(null, firstGroupOfSlab + 1), VARCHAR.createBlockBuilder(null, firstGroupOfSlab + 1)};
         for (int groupId = 0; groupId <= firstGroupOfSlab; groupId++) {
-            flatHash.appendTo(groupId, blockBuilders);
+            flatHash.appendTo(groupId, 1, UNLIMITED_PAGE, blockBuilders);
         }
         // the previous slab and its strings are released, but nothing of the group just produced
         assertThat(flatHash.getEstimatedSize()).isLessThan(sizeBeforeOutput);
@@ -258,7 +385,7 @@ public class TestFlatHash
     private static void assertGroup(FlatHash flatHash, int groupId, long expectedLong, String expectedString)
     {
         BlockBuilder[] blockBuilders = {BIGINT.createFixedSizeBlockBuilder(1), VARCHAR.createBlockBuilder(null, 1)};
-        flatHash.appendTo(groupId, blockBuilders);
+        flatHash.appendTo(groupId, 1, UNLIMITED_PAGE, blockBuilders);
         assertThat(BIGINT.getLong(blockBuilders[0].build(), 0)).isEqualTo(expectedLong);
         Slice string = VARCHAR.getSlice(blockBuilders[1].build(), 0);
         assertThat(string.toStringUtf8()).isEqualTo(expectedString);

@@ -146,6 +146,25 @@ public class GroupedAggregator
         }
     }
 
+    /**
+     * Evaluates {@code count} consecutive groups.
+     */
+    public void evaluate(int startGroupId, int count, BlockBuilder output)
+    {
+        GroupedAccumulator accumulator = this.accumulator;
+        int endGroupId = startGroupId + count;
+        if (step.isOutputPartial()) {
+            for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+                accumulator.evaluateIntermediate(groupId, output);
+            }
+        }
+        else {
+            for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+                accumulator.evaluateFinal(groupId, output);
+            }
+        }
+    }
+
     // todo this should return a new GroupedAggregator instead of modifying the existing object
     public void setSpillOutput()
     {

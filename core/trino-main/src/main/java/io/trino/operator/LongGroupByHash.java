@@ -17,7 +17,6 @@ import com.google.common.annotations.VisibleForTesting;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
-import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
@@ -40,6 +39,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static java.lang.Math.min;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -153,16 +153,11 @@ public class LongGroupByHash
     }
 
     @Override
-    public void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    public int appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder)
     {
-        checkArgument(groupId >= 0, "groupId is negative");
-        BlockBuilder blockBuilder = pageBuilder.getBlockBuilder(0);
-        if (groupId == table.getNullGroupId()) {
-            blockBuilder.appendNull();
-        }
-        else {
-            type.writeLong(blockBuilder, table.getKey(groupId));
-        }
+        checkFromIndexSize(startGroupId, count, table.getGroupCount());
+        table.appendKeysTo(startGroupId, count, pageBuilder.getBlockBuilder(0));
+        return count;
     }
 
     @Override

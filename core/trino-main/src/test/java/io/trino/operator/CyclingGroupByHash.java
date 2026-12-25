@@ -67,7 +67,7 @@ public class CyclingGroupByHash
     }
 
     @Override
-    public void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    public int appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder)
     {
         throw new UnsupportedOperationException("Not yet supported");
     }

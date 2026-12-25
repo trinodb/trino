@@ -68,6 +68,7 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Math.min;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -384,14 +385,18 @@ public class TestGroupByHash
     private static void assertGroups(GroupByHash groupByHash, Type type, Block expected)
     {
         int groupCount = groupByHash.getGroupCount();
-        PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
-        for (int groupId = 0; groupId < groupCount; groupId++) {
-            pageBuilder.declarePosition();
-            groupByHash.appendValuesTo(groupId, pageBuilder);
+        // half of the groups one at a time and the others as a range, and then all groups as one range
+        for (int rangeStart : new int[] {groupCount / 2, 0}) {
+            PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
+            for (int groupId = 0; groupId < rangeStart; groupId++) {
+                groupByHash.appendValuesTo(groupId, pageBuilder);
+            }
+            groupByHash.appendValuesTo(rangeStart, groupCount - rangeStart, pageBuilder);
+            pageBuilder.declarePositions(groupCount);
+            Block output = pageBuilder.build().getBlock(0);
+            assertThat(output).isInstanceOf(expected.getClass());
+            BlockAssertions.assertBlockEquals(type, output, expected);
         }
-        Block output = pageBuilder.build().getBlock(0);
-        assertThat(output).isInstanceOf(expected.getClass());
-        BlockAssertions.assertBlockEquals(type, output, expected);
     }
 
     @Test
@@ -594,12 +599,14 @@ public class TestGroupByHash
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessage("groupId already released");
 
-        for (; groupId < valuesBlock.getPositionCount(); groupId++) {
-            groupByHash.appendValuesTo(groupId, pageBuilder);
-            pageBuilder.declarePosition();
+        while (groupId < valuesBlock.getPositionCount()) {
+            int count = groupByHash.appendValuesTo(groupId, min(1_000, valuesBlock.getPositionCount() - groupId), pageBuilder);
+            pageBuilder.declarePositions(count);
+            groupId += count;
         }
         // More memory released
         assertThat(groupByHash.getEstimatedSize()).isLessThan(memoryUsageAfterFirstRelease);
+        BlockAssertions.assertBlockEquals(type, pageBuilder.build().getBlock(0), valuesBlock);
     }
 
     @Test
