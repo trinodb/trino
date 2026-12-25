@@ -43,6 +43,7 @@ import io.trino.operator.project.IsNullPageProjection;
 import io.trino.operator.project.PageFieldsToInputParametersRewriter;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.PageProjectionGroup;
 import io.trino.operator.project.RowConstructorPageProjection;
 import io.trino.operator.project.RowFieldPageProjection;
 import io.trino.operator.project.SelectedPositions;
@@ -101,6 +102,7 @@ import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
+import static io.trino.sql.gen.tile.TileProjectionGroup.compileTileProjectionGroups;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
@@ -348,6 +350,16 @@ public class PageFunctionCompiler
 
         ResolvedFunction coercion = metadata.getCoercion(charVarcharCoercion, source.type(), cast.type());
         return compileColumnarProjection(cast, coercion, ImmutableList.of(source), layout);
+    }
+
+    /// Compiles the groups of projections that are evaluated together because they share work. The other projections are in no group.
+    public List<Supplier<PageProjectionGroup>> compileProjectionGroups(List<? extends Expression> projections, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion)
+    {
+        return compileTileProjectionGroups(
+                projections,
+                layout,
+                functionKernelCompiler,
+                cast -> metadata.getCoercion(charVarcharCoercion, cast.expression().type(), cast.type()));
     }
 
     private Optional<Supplier<PageProjection>> compileTileProjection(

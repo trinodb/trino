@@ -15,14 +15,18 @@ package io.trino.sql.gen;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Streams;
 import io.airlift.slice.DynamicSliceOutput;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TestingSourcePage;
 import io.trino.operator.project.ConstantPageProjection;
 import io.trino.operator.project.InputChannels;
+import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.PageProjectionGroup;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -34,6 +38,7 @@ import io.trino.spi.block.IntArrayBlockEncoding;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.ScalarFunction;
@@ -47,6 +52,7 @@ import io.trino.sql.gen.ColumnarProjectionAssertions.Input;
 import io.trino.sql.gen.tile.FunctionKernelCompiler;
 import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.gen.tile.TileProgram;
+import io.trino.sql.gen.tile.TileProjectionGroup;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
@@ -66,6 +72,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntFunction;
@@ -76,10 +83,13 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.metadata.InternalFunctionBundle.extractFunctions;
+import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.block.Bitmap.set;
@@ -117,6 +127,7 @@ import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static java.lang.Double.doubleToRawLongBits;
@@ -127,6 +138,7 @@ import static java.math.BigInteger.TWO;
 import static java.math.BigInteger.ZERO;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 final class TestTilePageProjection
 {
@@ -187,6 +199,14 @@ final class TestTilePageProjection
                 input(X, NO_NULLS, position -> 7L * position),
                 input(A, position -> position % 7 == 3, position -> position),
                 input(B, position -> position % 11 == 5, position -> -position));
+
+        // The sum of A and B is read again after other steps used scratch registers
+        Expression sum = TILES.operator(ADD, A, B);
+        TILES.assertEquivalent(
+                TILES.operator(ADD, TILES.operator(ADD, TILES.operator(ADD, sum, X), TILES.operator(SUBTRACT, X, integer(2))), sum),
+                input(X, NO_NULLS, position -> 7L * position),
+                input(A, position -> position % 7 == 3, position -> position),
+                input(B, position -> position % 11 == 5, position -> 3L * position));
     }
 
     @Test
@@ -902,6 +922,42 @@ final class TestTilePageProjection
 
         // A null constant decides the result without the function
         assertCalls(0, 0, TEST_FUNCTION_TILES.operator(ADD, new Constant(INTEGER, null), function), RunLengthEncodedBlock.create(INTEGER, null, POSITIONS), sevenOrNull, b);
+
+        // This is not a test of its own, because tests run in parallel and the counter is shared
+        assertCallsOfRepeatedFunction();
+    }
+
+    /// Sharing the result of a function must not add calls.
+    private static void assertCallsOfRepeatedFunction()
+    {
+        int nullPosition = 1500;
+        Expression function = TEST_FUNCTION_TILES.function("counted", B);
+        Block a = block(INTEGER, POSITIONS, position -> position == nullPosition, position -> position);
+        Block b = block(INTEGER, POSITIONS, NO_NULLS, position -> 2L * position);
+        Block x = block(INTEGER, POSITIONS, position -> position == nullPosition + 1, position -> position);
+
+        // One use needs every row, in either order
+        Expression sum = TEST_FUNCTION_TILES.operator(ADD, function, A);
+        assertGroupCalls(POSITIONS, ImmutableList.of(new Coalesce(A, function), sum), a, b, x);
+        assertGroupCalls(POSITIONS, ImmutableList.of(sum, new Coalesce(A, function)), a, b, x);
+        // Both uses need the same rows
+        assertGroupCalls(1, ImmutableList.of(new Coalesce(A, function), new Coalesce(A, TEST_FUNCTION_TILES.operator(ADD, function, integer(1)))), a, b, x);
+        // No use needs the rows of the other, so each one calls the function for its own
+        assertGroupCalls(2, ImmutableList.of(new Coalesce(A, function), new Coalesce(X, function)), a, b, x);
+        // Most rows are needed, so the function is called for all of them
+        assertGroupCalls(
+                2 * POSITIONS,
+                ImmutableList.of(TEST_FUNCTION_TILES.operator(ADD, A, function), TEST_FUNCTION_TILES.operator(ADD, X, function)),
+                a,
+                b,
+                x);
+
+        // The same for the branches of CASE
+        Expression isOne = TEST_FUNCTION_TILES.operator(EQUAL, A, integer(1));
+        Expression whenOne = caseWhen(isOne, function, A);
+        assertGroupCalls(POSITIONS, ImmutableList.of(whenOne, sum), a, b, x);
+        assertGroupCalls(1, ImmutableList.of(whenOne, caseWhen(isOne, TEST_FUNCTION_TILES.operator(ADD, function, integer(1)), X)), a, b, x);
+        assertGroupCalls(1 + POSITIONS, ImmutableList.of(whenOne, caseWhen(isOne, A, function)), a, b, x);
     }
 
     /// If most rows need a function, it is also called for the others, and their failures must not replay the page.
@@ -1402,6 +1458,12 @@ final class TestTilePageProjection
                         TILES.cast(TILES.operator(ADD, new FieldReference(orderReference, 0), A), createDecimalType(10, 0))),
                 order,
                 a);
+
+        // Two fields of one column are not two columns, so these projections stay separate like others of one column
+        Expression total = TILES.operator(MULTIPLY, new FieldReference(itemReference, 0), TILES.cast(new FieldReference(itemReference, 1), createDecimalType(10, 0)));
+        assertThat(compileGroups(ImmutableList.of(total, TILES.operator(ADD, total, total)), layout(ImmutableList.of(item)))).isEmpty();
+        Expression sum = TILES.operator(ADD, new FieldReference(itemReference, 1), A);
+        assertGroup(ImmutableList.of(sum, TILES.operator(SUBTRACT, sum, new FieldReference(itemReference, 1))), ImmutableList.of(0, 1), ImmutableList.of(item, a));
     }
 
     @Test
@@ -1512,6 +1574,19 @@ final class TestTilePageProjection
             assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(overflow), allPositions), replayed);
         }
         assertBlockEquals(INTEGER, projection.project(SESSION, SourcePage.create(noOverflow), allPositions), replayed);
+
+        // A group also stops evaluating pages that must be evaluated again
+        Expression sum = TILES.operator(ADD, X, TILES.operator(ADD, A, B));
+        PageProjectionGroup group = getOnlyElement(compileGroups(
+                ImmutableList.of(sum, TILES.cast(sum, BIGINT)),
+                ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1, Symbol.from(X), 2))).get();
+        SourcePage validPage = group.getInputChannels().getInputChannels(SourcePage.create(noOverflow));
+        SourcePage failingPage = group.getInputChannels().getInputChannels(SourcePage.create(overflow));
+        assertThat(group.project(validPage, allPositions)).isPresent();
+        for (int call = 0; call < 3; call++) {
+            assertThat(group.project(failingPage, allPositions)).isEmpty();
+        }
+        assertThat(group.project(validPage, allPositions)).isEmpty();
     }
 
     @Test
@@ -1851,15 +1926,273 @@ final class TestTilePageProjection
         }
     }
 
-    public static final class DecimalFunction
+    @Test
+    void testProjectionGroup()
     {
-        private DecimalFunction() {}
+        Reference price = new Reference(createDecimalType(7, 2), "price");
+        Reference discount = new Reference(createDecimalType(4, 2), "discount");
+        Reference tax = new Reference(createDecimalType(4, 2), "tax");
+        Constant one = new Constant(createDecimalType(1, 0), 1L);
+        List<Input> inputs = ImmutableList.of(
+                decimalInput(price, NO_NULLS),
+                decimalInput(discount, position -> position % 7 == 3),
+                decimalInput(tax, position -> position % 11 == 5));
 
-        @ScalarFunction("second_decimal")
-        @SqlType("decimal(5,2)")
-        public static long secondDecimal(@SqlType("decimal(5,4)") long left, @SqlType("decimal(5,2)") long right)
-        {
-            return right;
+        Expression discountFactor = TILES.operator(SUBTRACT, one, discount);
+        Expression discountedPrice = TILES.operator(MULTIPLY, price, discountFactor);
+        Expression charge = TILES.operator(MULTIPLY, discountedPrice, TILES.operator(ADD, one, tax));
+
+        // One result is an operand of the other
+        assertGroup(ImmutableList.of(discountedPrice, tax, charge), ImmutableList.of(0, 2), inputs);
+        assertGroup(ImmutableList.of(charge, tax, discountedPrice), ImmutableList.of(0, 2), inputs);
+        // A result with a wider type of the same scale adds no operation
+        assertGroup(ImmutableList.of(charge, TILES.cast(discountedPrice, createDecimalType(13, 4))), ImmutableList.of(0, 1), inputs);
+        // The shared operation is not a result, and the projection of one column stays separate
+        assertGroup(ImmutableList.of(discountFactor, discountedPrice, TILES.operator(MULTIPLY, discountFactor, tax)), ImmutableList.of(1, 2), inputs);
+
+        // The results of TPC-H query 1 are long decimals
+        DecimalType wideType = createDecimalType(12, 2);
+        Expression widePrice = TILES.cast(price, wideType);
+        Expression wideDiscountedPrice = TILES.operator(MULTIPLY, widePrice, TILES.operator(SUBTRACT, one, TILES.cast(discount, wideType)));
+        Expression wideCharge = TILES.operator(MULTIPLY, wideDiscountedPrice, TILES.operator(ADD, one, TILES.cast(tax, wideType)));
+        assertGroup(ImmutableList.of(wideDiscountedPrice, wideCharge), ImmutableList.of(0, 1), inputs);
+        assertGroup(ImmutableList.of(wideCharge, wideDiscountedPrice), ImmutableList.of(0, 1), inputs);
+        // The shared short decimal is scaled for each sum
+        Expression wideTax = TILES.cast(tax, createDecimalType(20, 4));
+        assertGroup(ImmutableList.of(TILES.operator(ADD, discountFactor, wideTax), TILES.operator(SUBTRACT, wideTax, discountFactor)), ImmutableList.of(0, 1), inputs);
+
+        // The same column is not shared work
+        assertThat(compileGroups(ImmutableList.of(TILES.operator(MULTIPLY, price, discount), TILES.operator(MULTIPLY, price, tax)), layout(inputs))).isEmpty();
+    }
+
+    @Test
+    void testProjectionGroupWithCoalesce()
+    {
+        List<Input> inputs = ImmutableList.of(
+                input(A, position -> position % 7 == 3, position -> position),
+                input(B, position -> position % 11 == 5, position -> -2L * position),
+                // The second tile has no nulls, so it skips the fallback of X
+                input(X, position -> position % 5 == 2 && (position < 1024 || position >= 2048), position -> 3L * position));
+        Expression sum = TILES.operator(ADD, A, B);
+
+        assertGroup(ImmutableList.of(new Coalesce(sum, integer(1)), TILES.operator(ADD, new Coalesce(sum, integer(1)), B)), ImmutableList.of(0, 1), inputs);
+        // Three operands are evaluated as two operations, and the first one is the result of the other projection
+        assertGroup(ImmutableList.of(new Coalesce(sum, A, integer(0)), new Coalesce(sum, A)), ImmutableList.of(0, 1), inputs);
+
+        // A sum for the rows where X is null does not have the results that other rows need
+        Expression fallback = new Coalesce(X, sum);
+        assertGroup(ImmutableList.of(fallback, sum), ImmutableList.of(0, 1), inputs);
+        assertGroup(ImmutableList.of(sum, fallback), ImmutableList.of(0, 1), inputs);
+        assertGroup(ImmutableList.of(fallback, TILES.operator(SUBTRACT, sum, integer(1))), ImmutableList.of(0, 1), inputs);
+        assertGroup(ImmutableList.of(fallback, new Coalesce(A, sum)), ImmutableList.of(0, 1), inputs);
+    }
+
+    @Test
+    void testProjectionGroupWithCase()
+    {
+        List<Input> inputs = ImmutableList.of(
+                input(A, position -> position % 7 == 3, position -> position % 100),
+                input(B, position -> position % 11 == 5, position -> position / 1024 == 1 ? 1000 : position % 90),
+                input(X, position -> position % 13 == 7, position -> 3L * position));
+        Expression days = TILES.operator(SUBTRACT, A, B);
+        Expression isLate = TILES.operator(LESS_THAN, integer(30), days);
+        Expression isInRange = new Logical(AND, ImmutableList.of(isLate, TILES.operator(LESS_THAN_OR_EQUAL, days, integer(60))));
+
+        // Conditions over the same difference, as in TPC-DS query 50
+        assertGroup(
+                ImmutableList.of(
+                        caseWhen(TILES.operator(LESS_THAN_OR_EQUAL, days, integer(30)), integer(1), integer(0)),
+                        caseWhen(isInRange, integer(1), integer(0)),
+                        caseWhen(TILES.operator(LESS_THAN, integer(60), days), integer(1), integer(0))),
+                ImmutableList.of(0, 1, 2),
+                inputs);
+        // Booleans are results of their own, and conditions of other results
+        assertGroup(
+                ImmutableList.of(isLate, not(isLate), isInRange, new IsNull(isInRange), caseWhen(isInRange, X, B), caseWhen(isLate, X, days)),
+                ImmutableList.of(0, 1, 2, 3, 4, 5),
+                inputs);
+        assertGroup(
+                ImmutableList.of(caseWhen(isInRange, X, B), new IsNull(isInRange), isInRange, not(isLate), isLate),
+                ImmutableList.of(0, 1, 2, 3, 4),
+                inputs);
+
+        // A sum for the rows of one branch does not have the results that other rows need
+        Expression sum = TILES.operator(ADD, X, B);
+        Expression whenLate = caseWhen(isLate, sum, A);
+        Expression whenNotLate = caseWhen(isLate, A, sum);
+        for (List<Expression> projections : ImmutableList.of(
+                ImmutableList.of(whenLate, whenNotLate),
+                ImmutableList.of(whenLate, sum),
+                ImmutableList.of(sum, whenNotLate),
+                ImmutableList.of(whenLate, new Logical(OR, ImmutableList.of(isLate, TILES.operator(LESS_THAN, sum, integer(500))))))) {
+            assertGroup(projections, ImmutableList.of(0, 1), inputs);
+        }
+    }
+
+    /// The rows of the second and third tile are not at the start of the block that another projection of the group writes.
+    @Test
+    void testProjectionGroupReadsResultOfOtherProjection()
+    {
+        List<Input> inputs = ImmutableList.of(
+                input(A, position -> position % 7 == 3, position -> position),
+                input(B, position -> position % 11 == 5, position -> -2L * position),
+                input(X, position -> position % 13 == 7, position -> position % 3));
+        Expression isZero = TILES.operator(LESS_THAN, X, integer(1));
+        Expression sum = TILES.operator(ADD, A, B);
+        Expression coalesce = new Coalesce(A, B);
+        Expression bigintCoalesce = new Coalesce(TILES.cast(A, BIGINT), TILES.cast(B, BIGINT));
+        for (Expression result : ImmutableList.of(sum, coalesce, bigintCoalesce)) {
+            Constant zero = new Constant(result.type(), 0L);
+            for (Expression reader : ImmutableList.of(caseWhen(isZero, result, zero), caseWhen(isZero, zero, result))) {
+                assertGroup(ImmutableList.of(result, reader), ImmutableList.of(0, 1), inputs);
+                assertGroup(ImmutableList.of(reader, result), ImmutableList.of(0, 1), inputs);
+            }
+        }
+        for (Expression result : ImmutableList.of(sum, coalesce)) {
+            for (OperatorType comparison : ImmutableList.of(EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL)) {
+                assertGroup(ImmutableList.of(result, TILES.operator(comparison, result, X)), ImmutableList.of(0, 1), inputs);
+            }
+        }
+    }
+
+    /// One projection that needs the generated code for a page is enough to evaluate the whole group separately.
+    @Test
+    void testPagesForGeneratedCodeInGroup()
+    {
+        Map<Symbol, Integer> layout = ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1, Symbol.from(X), 2);
+        Block values = block(INTEGER, POSITIONS, NO_NULLS, position -> position);
+        SourcePage page = SourcePage.create(new Page(values, values, values));
+        SelectedPositions allPositions = SelectedPositions.positionsRange(0, POSITIONS);
+        SelectedPositions list = SelectedPositions.positionsList(IntStream.range(0, POSITIONS).toArray(), 0, POSITIONS);
+        SelectedPositions smallPage = SelectedPositions.positionsRange(0, MIN_CONDITION_ROWS - 1);
+
+        Expression sum = TILES.operator(ADD, A, B);
+        Expression coalesce = new Coalesce(sum, X);
+        Expression condition = caseWhen(TILES.operator(LESS_THAN, sum, X), A, X);
+        PageProjectionGroup group = getOnlyElement(compileGroups(ImmutableList.of(condition, sum, coalesce), layout)).get();
+        // These pages are not failures, so any number of them does not turn the group off
+        for (int call = 0; call < 4; call++) {
+            assertThat(group.project(page, list)).isEmpty();
+            assertThat(group.project(page, smallPage)).isEmpty();
+        }
+        assertThat(group.project(page, allPositions)).isPresent();
+
+        group = getOnlyElement(compileGroups(ImmutableList.of(sum, coalesce), layout)).get();
+        assertThat(group.project(page, list)).isEmpty();
+        assertThat(group.project(page, smallPage)).isPresent();
+
+        group = getOnlyElement(compileGroups(ImmutableList.of(sum, TILES.cast(sum, BIGINT)), layout)).get();
+        assertThat(group.project(page, list)).isPresent();
+        assertThat(group.project(page, smallPage)).isPresent();
+    }
+
+    @Test
+    void testProjectionGroupDoesNotLoadUnusedColumn()
+    {
+        Expression sum = TILES.operator(ADD, A, B);
+        PageProjectionGroup group = getOnlyElement(compileGroups(
+                ImmutableList.of(new Coalesce(sum, X), TILES.cast(sum, BIGINT)),
+                ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1, Symbol.from(X), 2))).get();
+        Block noNulls = block(INTEGER, POSITIONS, NO_NULLS, position -> position);
+        TestingSourcePage page = new TestingSourcePage(POSITIONS, noNulls, noNulls, null);
+        assertThat(group.project(group.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, POSITIONS))).isPresent();
+        assertThat(page.wasLoaded(2)).isFalse();
+    }
+
+    @Test
+    void testRepeatedOperation()
+    {
+        Reference left = new Reference(createDecimalType(7, 2), "left");
+        Reference right = new Reference(createDecimalType(7, 2), "right");
+        // A wider type of the same scale adds no operation
+        Expression sum = TILES.cast(TILES.operator(ADD, left, right), createDecimalType(9, 2));
+        Expression square = TILES.operator(MULTIPLY, sum, sum);
+
+        TileProgram program = compileProgram(square, ImmutableMap.of(Symbol.from(left), 0, Symbol.from(right), 1));
+        assertThat(program.steps().size()).isEqualTo(2);
+        TILES.assertEquivalent(square, decimalInput(left, position -> position % 7 == 3), decimalInput(right, position -> position % 11 == 5));
+    }
+
+    private static void assertGroupCalls(int expectedCalls, List<Expression> projections, Block... blocks)
+    {
+        Map<Symbol, Integer> layout = ImmutableMap.of(Symbol.from(A), 0, Symbol.from(B), 1, Symbol.from(X), 2);
+        PageFunctionCompiler compiler = TEST_FUNCTIONS.getPageFunctionCompiler();
+        PageProjectionGroup group = getOnlyElement(compiler.compileProjectionGroups(projections, layout, SQL_STANDARD)).get();
+        SourcePage page = SourcePage.create(new Page(blocks));
+        SelectedPositions positions = SelectedPositions.positionsRange(0, POSITIONS);
+
+        COUNTED_CALLS.set(0);
+        List<Block> results = group.project(group.getInputChannels().getInputChannels(page), positions).orElseThrow();
+        assertThat(COUNTED_CALLS).hasValue(expectedCalls);
+        for (int index = 0; index < projections.size(); index++) {
+            PageProjection generated = compiler.compileProjection(projections.get(index), layout, SQL_STANDARD, Optional.empty(), false, false).get();
+            assertBlockEquals(INTEGER, results.get(index), generated.project(SESSION, generated.getInputChannels().getInputChannels(page), positions));
+        }
+    }
+
+    @Test
+    void testProjectionGroupFailure()
+    {
+        Expression sum = TILES.operator(ADD, A, B);
+        List<Input> inputs = ImmutableList.of(
+                input(A, NO_NULLS, position -> position),
+                input(B, NO_NULLS, position -> position),
+                input(X, NO_NULLS, position -> switch (position) {
+                    case 1400 -> Integer.MAX_VALUE - 2000;
+                    case 2100 -> Integer.MAX_VALUE;
+                    default -> 0;
+                }));
+        // The last projection fails for an earlier row than the projection between the members of the group
+        List<Expression> projections = ImmutableList.of(
+                TILES.cast(sum, BIGINT),
+                TILES.operator(ADD, X, integer(1501)),
+                TILES.operator(ADD, sum, X));
+        assertThat(compileGroup(projections, inputs).getProjections()).containsExactly(0, 2);
+
+        Page page = new Page(inputs.stream().map(Input::block).toArray(Block[]::new));
+        TrinoException expected = catchThrowableOfType(
+                TrinoException.class,
+                () -> process(createPageProcessor(projections, inputs, false, POSITIONS), page));
+        assertThat(expected).isNotNull();
+        assertTrinoExceptionThrownBy(() -> process(createPageProcessor(projections, inputs, true, POSITIONS), page))
+                .hasErrorCode(expected::getErrorCode)
+                .hasMessage(expected.getMessage());
+    }
+
+    private static void assertGroup(List<Expression> projections, List<Integer> expectedGroup, List<Input> inputs)
+    {
+        assertThat(compileGroup(projections, inputs).getProjections()).isEqualTo(expectedGroup);
+
+        Page page = new Page(inputs.stream().map(Input::block).toArray(Block[]::new));
+        for (int batchSize : new int[] {1, POSITIONS}) {
+            List<Page> expected = process(createPageProcessor(projections, inputs, false, batchSize), page);
+            List<Page> actual = process(createPageProcessor(projections, inputs, true, batchSize), page);
+            assertThat(actual).hasSameSizeAs(expected);
+            for (int index = 0; index < expected.size(); index++) {
+                assertPageEquals(projections.stream().map(Expression::type).collect(toImmutableList()), actual.get(index), expected.get(index));
+            }
+        }
+
+        // The processor evaluates the projections separately for some batches, and also if the group fails
+        int[] everyThirdPosition = IntStream.range(0, POSITIONS).filter(position -> position % 3 == 0).toArray();
+        List<SelectedPositions> selections = ImmutableList.<SelectedPositions>builder()
+                .add(SelectedPositions.positionsRange(0, POSITIONS))
+                .add(SelectedPositions.positionsList(everyThirdPosition, 0, everyThirdPosition.length))
+                .addAll(IntStream.range(0, POSITIONS).mapToObj(position -> SelectedPositions.positionsRange(position, 1)).iterator())
+                .build();
+        PageProjectionGroup group = ((TileProjectionGroup) compileGroup(projections, inputs)).withAlwaysTryTiles();
+        List<PageProjection> generated = expectedGroup.stream()
+                .map(index -> FUNCTIONS.getPageFunctionCompiler().compileProjection(projections.get(index), layout(inputs), SQL_STANDARD, Optional.empty(), false, false).get())
+                .collect(toImmutableList());
+        for (SelectedPositions selection : selections) {
+            List<Block> results = group.project(group.getInputChannels().getInputChannels(SourcePage.create(page)), selection).orElseThrow();
+            for (int index = 0; index < results.size(); index++) {
+                PageProjection projection = generated.get(index);
+                assertBlockEquals(
+                        projections.get(expectedGroup.get(index)).type(),
+                        results.get(index),
+                        projection.project(SESSION, projection.getInputChannels().getInputChannels(SourcePage.create(page)), selection));
+            }
         }
     }
 
@@ -1870,6 +2203,51 @@ final class TestTilePageProjection
                 layout,
                 new FunctionKernelCompiler(FUNCTIONS.getPlannerContext().getFunctionManager(), 0),
                 cast -> FUNCTIONS.getMetadata().getCoercion(SQL_STANDARD, cast.expression().type(), cast.type())).orElseThrow();
+    }
+
+    private static List<Supplier<PageProjectionGroup>> compileGroups(List<Expression> projections, Map<Symbol, Integer> layout)
+    {
+        return FUNCTIONS.getPageFunctionCompiler().compileProjectionGroups(projections, layout, SQL_STANDARD);
+    }
+
+    private static PageProjectionGroup compileGroup(List<Expression> projections, List<Input> inputs)
+    {
+        return getOnlyElement(compileGroups(projections, layout(inputs))).get();
+    }
+
+    private static PageProcessor createPageProcessor(List<Expression> projections, List<Input> inputs, boolean vectorized, int batchSize)
+    {
+        return FUNCTIONS.getExpressionCompiler()
+                .compilePageProcessor(SQL_STANDARD, true, true, true, vectorized, Optional.empty(), Optional.empty(), projections, layout(inputs), Optional.empty(), OptionalInt.of(batchSize))
+                .apply(DynamicFilter.EMPTY);
+    }
+
+    private static List<Page> process(PageProcessor processor, Page page)
+    {
+        return Streams.stream(processor.process(SESSION, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"), SourcePage.create(page)))
+                .flatMap(Optional::stream)
+                .collect(toImmutableList());
+    }
+
+    private static Map<Symbol, Integer> layout(List<Input> inputs)
+    {
+        ImmutableMap.Builder<Symbol, Integer> layout = ImmutableMap.builder();
+        for (int channel = 0; channel < inputs.size(); channel++) {
+            layout.put(new Symbol(inputs.get(channel).type(), inputs.get(channel).name()), channel);
+        }
+        return layout.buildOrThrow();
+    }
+
+    public static final class DecimalFunction
+    {
+        private DecimalFunction() {}
+
+        @ScalarFunction("second_decimal")
+        @SqlType("decimal(5,2)")
+        public static long secondDecimal(@SqlType("decimal(5,4)") long left, @SqlType("decimal(5,2)") long right)
+        {
+            return right;
+        }
     }
 
     /// Asserts the result for the columns `a`, `b` and `x`, or the other columns of [#tileProjection]. The projection must load
