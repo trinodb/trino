@@ -153,6 +153,9 @@ public final class VariantType
     {
         VariantBlock variantBlock = (VariantBlock) block.getUnderlyingValueBlock();
         int valuePosition = block.getUnderlyingValuePosition(position);
+        if (variantBlock.isShredded()) {
+            return variantBlock.isNull(valuePosition) ? 0 : getFlatVariableWidthSize(variantBlock.getVariant(valuePosition));
+        }
         int valueLength = variantBlock.getValueLength(valuePosition);
         if (valueLength == 0) {
             return 0;
@@ -163,6 +166,14 @@ public final class VariantType
             return toIntExact((long) Integer.BYTES + variantBlock.getMetadataLength(valuePosition) + valueLength);
         }
         return valueLength;
+    }
+
+    private static int getFlatVariableWidthSize(Variant value)
+    {
+        if (value.basicType().isContainer()) {
+            return toIntExact((long) Integer.BYTES + value.metadata().toSlice().length() + value.data().length());
+        }
+        return value.data().length();
     }
 
     @Override
@@ -258,6 +269,10 @@ public final class VariantType
             @FlatVariableWidth byte[] variableSizeSlice,
             @FlatVariableOffset int variableSizeOffset)
     {
+        if (block.isShredded()) {
+            writeFlatFromStack(block.getVariant(position), fixedSizeSlice, fixedSizeOffset, variableSizeSlice, variableSizeOffset);
+            return;
+        }
         Slice valueSlice = block.getRawValueSlice();
         int valueOffset = block.getValueOffset(position);
         int valueLength = block.getValueLength(position);
@@ -326,6 +341,9 @@ public final class VariantType
             @BlockPosition VariantBlock rightBlock,
             @BlockIndex int rightPosition)
     {
+        if (leftBlock.isShredded() || rightBlock.isShredded()) {
+            return equalOperator(leftBlock.getVariant(leftPosition), rightBlock.getVariant(rightPosition));
+        }
         Slice leftSlice = leftBlock.getRawValueSlice();
         int leftOffset = leftBlock.getValueOffset(leftPosition);
         int leftLength = leftBlock.getValueLength(leftPosition);
@@ -345,6 +363,9 @@ public final class VariantType
     @ScalarOperator(EQUAL)
     private static boolean equalOperator(@BlockPosition VariantBlock leftBlock, @BlockIndex int leftPosition, Variant right)
     {
+        if (leftBlock.isShredded()) {
+            return equalOperator(leftBlock.getVariant(leftPosition), right);
+        }
         Slice leftSlice = leftBlock.getRawValueSlice();
         int leftOffset = leftBlock.getValueOffset(leftPosition);
         int leftLength = leftBlock.getValueLength(leftPosition);
@@ -381,6 +402,9 @@ public final class VariantType
     @ScalarOperator(XX_HASH_64)
     private static long xxHash64Operator(@BlockPosition VariantBlock block, @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return block.getVariant(position).longHashCode();
+        }
         return VariantUtils.hashCode(
                 block.getMetadata(position),
                 block.getRawValueSlice(),

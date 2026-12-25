@@ -191,23 +191,22 @@ public abstract class AbstractTestBlock
                 }
 
                 field.setAccessible(true);
+                Object value = field.get(block);
+                if (value == null) {
+                    continue;
+                }
 
                 if (type == Slice.class) {
-                    Slice slice = (Slice) field.get(block);
-                    if (slice != null) {
-                        retainedSize += slice.getRetainedSize();
-                    }
+                    retainedSize += ((Slice) value).getRetainedSize();
                 }
                 else if (type == BlockBuilderStatus.class) {
-                    if (field.get(block) != null) {
-                        retainedSize += BlockBuilderStatus.INSTANCE_SIZE;
-                    }
+                    retainedSize += BlockBuilderStatus.INSTANCE_SIZE;
                 }
                 else if (Block.class.isAssignableFrom(type)) {
-                    retainedSize += ((Block) field.get(block)).getRetainedSizeInBytes();
+                    retainedSize += ((Block) value).getRetainedSizeInBytes();
                 }
                 else if (type == Block[].class) {
-                    Block[] blocks = (Block[]) field.get(block);
+                    Block[] blocks = (Block[]) value;
                     retainedSize += sizeOf(blocks);
                     for (Block innerBlock : blocks) {
                         assertRetainedSize(innerBlock);
@@ -215,31 +214,31 @@ public abstract class AbstractTestBlock
                     }
                 }
                 else if (type == SliceOutput.class) {
-                    retainedSize += ((SliceOutput) field.get(block)).getRetainedSize();
+                    retainedSize += ((SliceOutput) value).getRetainedSize();
                 }
                 else if (type == int[].class) {
-                    retainedSize += sizeOf((int[]) field.get(block));
+                    retainedSize += sizeOf((int[]) value);
                 }
                 else if (type == boolean[].class) {
-                    retainedSize += sizeOf((boolean[]) field.get(block));
+                    retainedSize += sizeOf((boolean[]) value);
                 }
                 else if (type == byte[].class) {
-                    retainedSize += sizeOf((byte[]) field.get(block));
+                    retainedSize += sizeOf((byte[]) value);
                 }
                 else if (type == long[].class) {
-                    retainedSize += sizeOf((long[]) field.get(block));
+                    retainedSize += sizeOf((long[]) value);
                 }
                 else if (type == short[].class) {
-                    retainedSize += sizeOf((short[]) field.get(block));
+                    retainedSize += sizeOf((short[]) value);
                 }
                 else if (type == DictionaryId.class) {
                     retainedSize += instanceSize(DictionaryId.class);
                 }
                 else if (type == MapHashTables.class) {
-                    retainedSize += ((MapHashTables) field.get(block)).getRetainedSizeInBytes();
+                    retainedSize += ((MapHashTables) value).getRetainedSizeInBytes();
                 }
                 else if (type == VariantMetadataCache.class) {
-                    retainedSize += ((VariantMetadataCache) field.get(block)).getRetainedSizeInBytes();
+                    retainedSize += ((VariantMetadataCache) value).getRetainedSizeInBytes();
                 }
                 else if (type == MethodHandle.class) {
                     // MethodHandles are only used in MapBlock,
@@ -365,7 +364,7 @@ public abstract class AbstractTestBlock
         return block.copyRegion(0, block.getPositionCount());
     }
 
-    private static Block copyBlockViaBlockSerde(Block block)
+    protected static Block copyBlockViaBlockSerde(Block block)
     {
         DynamicSliceOutput sliceOutput = new DynamicSliceOutput(1024);
         TESTING_BLOCK_ENCODING_SERDE.writeBlock(sliceOutput, block);

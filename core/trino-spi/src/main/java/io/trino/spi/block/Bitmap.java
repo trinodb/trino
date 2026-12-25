@@ -263,6 +263,18 @@ public final class Bitmap
         }
     }
 
+    /// Returns a compact offset-zero bitmap of the selected positions, or null if every selected position is set. A null
+    /// bitmap is treated as fully set. The positions are not checked.
+    static long[] copyBitmapPositions(@Nullable long[] rawWords, int rawBitOffset, int[] positions, int positionsOffset, int positionCount)
+    {
+        if (rawWords == null) {
+            return null;
+        }
+        long[] newBitmap = new long[wordsForBits(positionCount)];
+        copyBits(rawWords, rawBitOffset, positions, positionsOffset, newBitmap, 0, positionCount);
+        return hasUnsetBit(newBitmap, 0, positionCount) ? newBitmap : null;
+    }
+
     /// Returns whether any bit in the logical range is unset. A null bitmap is treated as fully set.
     public static boolean hasUnsetBit(@Nullable long[] rawWords, int rawBitOffset, int bitCount)
     {
