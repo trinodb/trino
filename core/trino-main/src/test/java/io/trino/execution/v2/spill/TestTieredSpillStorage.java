@@ -27,9 +27,17 @@ import io.airlift.slice.XxHash64;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.disk.TestingReclaimableDiskCache;
+import io.trino.execution.buffer.OutputBufferSpill;
+import io.trino.execution.buffer.OutputBufferStateMachine;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
+import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.execution.buffer.SpillableMultiConsumerOutputBuffer;
+import io.trino.execution.buffer.SpillableMultiConsumerOutputBuffer.PartitionPages;
+import io.trino.execution.buffer.SpillableMultiConsumerOutputBuffer.PublishedSegment;
 import io.trino.execution.v2.ExecutionContext;
+import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.spill.SpillRunHints.DurabilityMode;
 import io.trino.execution.v2.spill.SpillRunHints.ReadPattern;
 import io.trino.execution.v2.spill.SpillSegmentStore.SpilledSegment;
@@ -38,6 +46,7 @@ import io.trino.execution.v2.spill.TestingSpillObjectStore.Hold;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Operation;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Read;
 import io.trino.operator.TaskContext;
+import io.trino.plugin.base.util.Lazy;
 import io.trino.server.SliceSerialization.SliceDeserializer;
 import io.trino.server.SliceSerialization.SliceSerializer;
 import io.trino.spi.Page;
@@ -82,6 +91,7 @@ import java.util.stream.LongStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.io.MoreFiles.listFiles;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
@@ -95,6 +105,7 @@ import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.EAGER_REMOTE;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.LOCAL_FIRST;
 import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.MULTI_READ;
@@ -103,6 +114,7 @@ import static io.trino.execution.v2.spill.TestLocalSpillStorage.TYPES;
 import static io.trino.execution.v2.spill.TestLocalSpillStorage.readAll;
 import static io.trino.execution.v2.spill.TestLocalSpillStorage.readRange;
 import static io.trino.execution.v2.spill.TestLocalSpillStorage.typesPage;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.PageAssertions.assertPagesEqual;
 import static io.trino.spi.StandardErrorCode.CORRUPT_PAGE;
@@ -349,6 +361,58 @@ final class TestTieredSpillStorage
                 .hasSize(requests)
                 .allMatch(read -> read.length() <= maxReadBytes);
         storage.deleteSegment(segment.handle());
+    }
+
+    /// Other workers can read every partition of an output buffer, after the buffer itself is gone.
+    @Test
+    void testPublishOutputBuffer()
+    {
+        TieredSpillStorage storage = storage();
+        TaskContext task = task();
+        SpillableMultiConsumerOutputBuffer buffer = new SpillableMultiConsumerOutputBuffer(
+                task.getTaskId(),
+                1,
+                new OutputBufferStateMachine(task.getTaskId(), directExecutor()),
+                PipelinedOutputBuffers.createInitial(PARTITIONED)
+                        .withBuffer(new OutputBufferId(0), 0)
+                        .withBuffer(new OutputBufferId(1), 1)
+                        .withNoMoreBufferIds(),
+                DataSize.ofBytes(100 * KB),
+                Lazy.from(() -> newSimpleAggregatedMemoryContext().newLocalMemoryContext("test")),
+                directExecutor(),
+                () -> {},
+                new OutputBufferSpill(storage, spillContext(task), Optional::empty, MaintenanceHeadroom.NONE, DataSize.ofBytes(50 * KB), DataSize.ofBytes(500 * KB)));
+        List<List<Slice>> partitions = ImmutableList.of(segmentPages(1, 200 * KB), segmentPages(2, 200 * KB));
+        for (int i = 0; i < partitions.getFirst().size(); i++) {
+            buffer.enqueue(0, ImmutableList.of(partitions.get(0).get(i)));
+            buffer.enqueue(1, ImmutableList.of(partitions.get(1).get(i)));
+        }
+        buffer.setNoMorePages();
+        ListenableFuture<List<PublishedSegment>> publish;
+        try (Hold upload = store.hold(Operation.WRITE)) {
+            publish = buffer.publishSegments();
+            upload.awaitReached();
+            // The buffer keeps its segments until they are published.
+            buffer.destroy();
+        }
+        List<PublishedSegment> published = getFutureValue(publish);
+        assertThat(published).hasSizeGreaterThan(4);
+
+        TieredSpillStorage reader = storage(noDisk, NONE);
+        List<List<Slice>> result = ImmutableList.of(new ArrayList<>(), new ArrayList<>());
+        for (PublishedSegment segment : published) {
+            SpilledSegment attached = new SpilledSegment(reader.attachSegment(segment.descriptor(), task().getTaskId()), segment.pageOffsets());
+            for (PartitionPages pages : segment.partitions()) {
+                List<Slice> partition = result.get(pages.partition());
+                assertThat(pages.firstSequence()).isEqualTo(partition.size());
+                partition.addAll(readSegment(reader, attached, pages.firstPage(), pages.firstPage() + pages.pageCount()));
+            }
+            reader.deleteSegment(attached.handle());
+        }
+        assertThat(result).isEqualTo(partitions);
+        reader.deleteQueryRuns(QUERY_ID, published.stream()
+                .map(segment -> segment.descriptor().remoteKey())
+                .collect(toImmutableList()));
     }
 
     @Test

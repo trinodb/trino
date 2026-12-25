@@ -17,7 +17,8 @@ package io.trino.execution.v2.memory;
 ///
 /// The budget never runs a reclaim on its own thread. It records a target
 /// and wakes the owner's driver, which calls [#reclaim] on the driver thread
-/// at its next safe point.
+/// at its next safe point. An owner without a driver, such as an output buffer,
+/// reclaims on an executor when it is signaled, and nobody calls [#reclaim].
 public interface SpillableOwner
 {
     /// Bytes a reclaim could release now, and zero while a reclaim would
