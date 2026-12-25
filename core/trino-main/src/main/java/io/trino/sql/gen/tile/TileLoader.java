@@ -32,6 +32,10 @@ import static java.util.Objects.checkFromIndexSize;
 /// Points a register to the selected rows of a block, one tile at a time.
 interface TileLoader
 {
+    /// The minimum number of rows in a tile for gathering validity bits eight rows at a time. In benchmarks, that made projections up
+    /// to 1.6 times as fast on Graviton4 and Graviton5, but slower for fewer rows, and up to 10% slower on Xeon 6.
+    int MIN_UNROLLED_VALIDITY_ROWS = "aarch64".equals(System.getProperty("os.arch")) ? 320 : Integer.MAX_VALUE;
+
     /// Loads the selected rows from `start` to `start + length`.
     void load(int start, int length);
 
@@ -165,7 +169,18 @@ interface TileLoader
     }
 
     /// Builds each word before it is stored, and does not branch on the data, because nulls are often unpredictable.
-    private static void gatherValidity(long[] validity, int validityOffset, int[] positions, int positionsOffset, long[] output, int length)
+    static void gatherValidity(long[] validity, int validityOffset, int[] positions, int positionsOffset, long[] output, int length, int minUnrolledRows)
+    {
+        if (length < minUnrolledRows) {
+            gatherValiditySingleRows(validity, validityOffset, positions, positionsOffset, output, length);
+            return;
+        }
+        for (int start = 0; start < length; start += Long.SIZE) {
+            output[start / Long.SIZE] = gatherValidityWord(validity, validityOffset, positions, positionsOffset + start, Math.min(Long.SIZE, length - start));
+        }
+    }
+
+    private static void gatherValiditySingleRows(long[] validity, int validityOffset, int[] positions, int positionsOffset, long[] output, int length)
     {
         for (int start = 0; start < length; start += Long.SIZE) {
             int count = Math.min(Long.SIZE, length - start);
@@ -176,6 +191,34 @@ interface TileLoader
             }
             output[start / Long.SIZE] = word;
         }
+    }
+
+    /// Reads eight rows in each iteration, because the JIT compiles that to faster code than a loop over single rows on some CPUs.
+    private static long gatherValidityWord(long[] validity, int validityOffset, int[] positions, int positionsOffset, int count)
+    {
+        long word = 0;
+        int row = 0;
+        for (; row <= count - 8; row += 8) {
+            int index = positionsOffset + row;
+            long bits = bit(validity, validityOffset + positions[index]) |
+                    (bit(validity, validityOffset + positions[index + 1]) << 1) |
+                    (bit(validity, validityOffset + positions[index + 2]) << 2) |
+                    (bit(validity, validityOffset + positions[index + 3]) << 3) |
+                    (bit(validity, validityOffset + positions[index + 4]) << 4) |
+                    (bit(validity, validityOffset + positions[index + 5]) << 5) |
+                    (bit(validity, validityOffset + positions[index + 6]) << 6) |
+                    (bit(validity, validityOffset + positions[index + 7]) << 7);
+            word |= bits << row;
+        }
+        for (; row < count; row++) {
+            word |= bit(validity, validityOffset + positions[positionsOffset + row]) << row;
+        }
+        return word;
+    }
+
+    private static long bit(long[] bitmap, int index)
+    {
+        return (bitmap[index >>> 6] >>> index) & 1;
     }
 
     /// @param offset the first position, which is not the index of its first element if a value has two
@@ -215,7 +258,7 @@ interface TileLoader
                 case INT128 -> gatherInt128s((long[]) source.values(), source.offset(), positions, positionsOffset, (long[]) values, length);
             }
             if (validity != null) {
-                gatherValidity(source.validity(), source.offset(), positions, positionsOffset, validity, length);
+                gatherValidity(source.validity(), source.offset(), positions, positionsOffset, validity, length, MIN_UNROLLED_VALIDITY_ROWS);
                 if (source.storage() == TileStorage.BOOLEAN) {
                     register.clearNullBooleans(length);
                 }
