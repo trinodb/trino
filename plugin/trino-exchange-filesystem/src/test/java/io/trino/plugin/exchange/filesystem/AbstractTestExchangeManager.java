@@ -29,6 +29,7 @@ import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeContext;
 import io.trino.spi.exchange.ExchangeId;
 import io.trino.spi.exchange.ExchangeManager;
+import io.trino.spi.exchange.ExchangeOrphanCleanup;
 import io.trino.spi.exchange.ExchangeSink;
 import io.trino.spi.exchange.ExchangeSinkHandle;
 import io.trino.spi.exchange.ExchangeSinkInstanceHandle;
@@ -93,18 +94,24 @@ public abstract class AbstractTestExchangeManager
     protected abstract void deleteFile(URI file)
             throws Exception;
 
-    private record TestExchangeContext(ExchangeId exchangeId)
+    private record TestExchangeContext(QueryId queryId, ExchangeId exchangeId)
             implements ExchangeContext
     {
         private TestExchangeContext(ExchangeId exchangeId)
         {
-            this.exchangeId = requireNonNull(exchangeId, "exchangeId is null");
+            this(new QueryId("query"), exchangeId);
+        }
+
+        private TestExchangeContext
+        {
+            requireNonNull(queryId, "queryId is null");
+            requireNonNull(exchangeId, "exchangeId is null");
         }
 
         @Override
         public QueryId getQueryId()
         {
-            return new QueryId("query");
+            return queryId;
         }
 
         @Override
@@ -340,11 +347,55 @@ public abstract class AbstractTestExchangeManager
     }
 
     @Test
+    public void testDeleteOrphanedData()
+            throws Exception
+    {
+        QueryId orphanedQueryId = new QueryId("orphaned_query");
+        ExchangeId orphanedExchangeId = createRandomExchangeId();
+        Exchange orphanedExchange = createExchangeWithData(new TestExchangeContext(orphanedQueryId, orphanedExchangeId), "orphaned");
+        ExchangeId activeExchangeId = createRandomExchangeId();
+        Exchange activeExchange = createExchangeWithData(new TestExchangeContext(new QueryId("active_query"), activeExchangeId), "active");
+        List<ExchangeSourceHandle> orphanedHandles = orphanedExchange.getSourceHandles().getNextBatch().get().handles();
+        List<ExchangeSourceHandle> activeHandles = activeExchange.getSourceHandles().getNextBatch().get().handles();
+
+        ((ExchangeOrphanCleanup) exchangeManager).deleteOrphanedData(orphanedQueryId::equals).get();
+
+        assertThat(readData(activeHandles, singleSinkOutputSelector(activeExchangeId))).containsExactly("active");
+        assertThatThrownBy(() -> readData(orphanedHandles, singleSinkOutputSelector(orphanedExchangeId)))
+                .isInstanceOfSatisfying(TrinoException.class, exception ->
+                        assertThat(exception.getErrorCode()).isEqualTo(EXCHANGE_DATA_UNRECOVERABLE.toErrorCode()));
+
+        orphanedExchange.close();
+        activeExchange.close();
+    }
+
+    @Test
     public void testMaxOutputPartitionCountCheck()
     {
         assertThatThrownBy(() -> exchangeManager.createExchange(new TestExchangeContext(createRandomExchangeId()), 51, false))
                 .hasMessageContaining("Max number of output partitions exceeded for exchange")
                 .hasFieldOrPropertyWithValue("errorCode", MAX_OUTPUT_PARTITION_COUNT_EXCEEDED.toErrorCode());
+    }
+
+    private Exchange createExchangeWithData(ExchangeContext context, String value)
+            throws Exception
+    {
+        Exchange exchange = exchangeManager.createExchange(context, 1, false);
+        ExchangeSinkHandle sinkHandle = exchange.addSink(0);
+        exchange.noMoreSinks();
+        writeData(exchange.instantiateSink(sinkHandle, 0).get(), ImmutableListMultimap.of(0, value), true);
+        exchange.sinkFinished(sinkHandle, 0);
+        exchange.allRequiredSinksFinished();
+        return exchange;
+    }
+
+    private static ExchangeSourceOutputSelector singleSinkOutputSelector(ExchangeId exchangeId)
+    {
+        return ExchangeSourceOutputSelector.builder(ImmutableSet.of(exchangeId))
+                .include(exchangeId, 0, 0)
+                .setPartitionCount(exchangeId, 1)
+                .setFinal()
+                .build();
     }
 
     private void writeData(ExchangeSinkInstanceHandle handle, Multimap<Integer, String> data, boolean finish)

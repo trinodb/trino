@@ -14,23 +14,41 @@
 package io.trino.plugin.exchange.filesystem;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.airlift.bootstrap.LifeCycleManager;
+import io.airlift.log.Logger;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeContext;
 import io.trino.spi.exchange.ExchangeManager;
+import io.trino.spi.exchange.ExchangeOrphanCleanup;
 import io.trino.spi.exchange.ExchangeSink;
 import io.trino.spi.exchange.ExchangeSinkInstanceHandle;
 import io.trino.spi.exchange.ExchangeSource;
 import jakarta.annotation.PreDestroy;
 
 import java.net.URI;
+import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.Futures.getDone;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.plugin.exchange.filesystem.FileSystemExchange.extractQueryId;
 import static io.trino.plugin.exchange.filesystem.FileSystemExchangeErrorCode.MAX_OUTPUT_PARTITION_COUNT_EXCEEDED;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -38,8 +56,10 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 
 public class FileSystemExchangeManager
-        implements ExchangeManager
+        implements ExchangeManager, ExchangeOrphanCleanup
 {
+    private static final Logger log = Logger.get(FileSystemExchangeManager.class);
+
     public static final String PATH_SEPARATOR = "/";
 
     private final LifeCycleManager lifeCycleManager;
@@ -148,5 +168,92 @@ public class FileSystemExchangeManager
     public void shutdown()
     {
         lifeCycleManager.stop();
+    }
+
+    @Override
+    public CompletableFuture<Void> deleteOrphanedData(Predicate<QueryId> isOrphaned)
+    {
+        requireNonNull(isOrphaned, "isOrphaned is null");
+        List<ListenableFuture<Void>> futures = baseDirectories.stream()
+                .map(baseDirectory -> deleteOrphanedData(baseDirectory, isOrphaned))
+                .collect(toImmutableList());
+        return toCompletableFuture(Futures.whenAllComplete(futures).call(() -> {
+            RuntimeException failure = null;
+            for (int i = 0; i < futures.size(); i++) {
+                try {
+                    getDone(futures.get(i));
+                }
+                catch (ExecutionException e) {
+                    RuntimeException baseDirectoryFailure = new RuntimeException("Failed to delete orphaned exchange data in " + baseDirectories.get(i), e.getCause());
+                    if (failure == null) {
+                        failure = baseDirectoryFailure;
+                    }
+                    else {
+                        failure.addSuppressed(baseDirectoryFailure);
+                    }
+                }
+            }
+            if (failure != null) {
+                throw failure;
+            }
+            return null;
+        }, directExecutor()));
+    }
+
+    private ListenableFuture<Void> deleteOrphanedData(URI baseDirectory, Predicate<QueryId> isOrphaned)
+    {
+        return Futures.transformAsync(
+                exchangeStorage.listDirectories(baseDirectory),
+                directories -> {
+                    List<URI> orphanedDirectories = directories.stream()
+                            .filter(directory -> extractQueryId(directory).filter(isOrphaned).isPresent())
+                            .collect(toImmutableList());
+                    if (orphanedDirectories.isEmpty()) {
+                        return immediateVoidFuture();
+                    }
+
+                    List<List<URI>> batches = Lists.partition(orphanedDirectories, exchangeFileListingParallelism);
+                    AtomicInteger deletedCount = new AtomicInteger();
+                    AtomicInteger failedBatchCount = new AtomicInteger();
+                    AtomicReference<Throwable> failure = new AtomicReference<>();
+                    return Futures.transform(
+                            deleteInBatches(batches.iterator(), deletedCount, failedBatchCount, failure),
+                            _ -> {
+                                if (deletedCount.get() > 0) {
+                                    log.info("Deleted %s orphaned exchange directories in %s", deletedCount.get(), baseDirectory);
+                                }
+                                if (failure.get() != null) {
+                                    throw new RuntimeException(format("Failed to delete orphaned exchange directories in %s of %s batches", failedBatchCount.get(), batches.size()), failure.get());
+                                }
+                                return null;
+                            },
+                            directExecutor());
+                },
+                directExecutor());
+    }
+
+    private ListenableFuture<Void> deleteInBatches(Iterator<List<URI>> batches, AtomicInteger deletedCount, AtomicInteger failedBatchCount, AtomicReference<Throwable> firstFailure)
+    {
+        if (!batches.hasNext()) {
+            return immediateVoidFuture();
+        }
+        List<URI> batch = batches.next();
+        ListenableFuture<Void> deleteFuture = Futures.transform(
+                Futures.submitAsync(() -> exchangeStorage.deleteRecursively(batch), directExecutor()),
+                _ -> {
+                    deletedCount.addAndGet(batch.size());
+                    return null;
+                },
+                directExecutor());
+        ListenableFuture<Void> batchFuture = Futures.catching(
+                deleteFuture,
+                Exception.class,
+                e -> {
+                    failedBatchCount.incrementAndGet();
+                    firstFailure.compareAndSet(null, e);
+                    return null;
+                },
+                directExecutor());
+        return Futures.transformAsync(batchFuture, _ -> deleteInBatches(batches, deletedCount, failedBatchCount, firstFailure), executor);
     }
 }
