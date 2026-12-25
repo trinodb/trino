@@ -1660,6 +1660,12 @@ final class TestOperatorMemory
                 }
 
                 @Override
+                public int maxRemoteMergeFanIn()
+                {
+                    return Integer.MAX_VALUE;
+                }
+
+                @Override
                 public List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context)
                 {
                     throw new UnsupportedOperationException();

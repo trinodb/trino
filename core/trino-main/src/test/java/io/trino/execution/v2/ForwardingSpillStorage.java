@@ -29,12 +29,12 @@ import java.util.List;
 import static java.util.Objects.requireNonNull;
 
 // Spill storage that passes every call on, so a test overrides only the call it intercepts
-class ForwardingSpillStorage
+public class ForwardingSpillStorage
         implements SpillStorage
 {
     private final SpillStorage delegate;
 
-    ForwardingSpillStorage(SpillStorage delegate)
+    public ForwardingSpillStorage(SpillStorage delegate)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
     }
@@ -85,6 +85,12 @@ class ForwardingSpillStorage
     public boolean isRemote(SpillRunHandle handle)
     {
         return delegate.isRemote(handle);
+    }
+
+    @Override
+    public int maxRemoteMergeFanIn()
+    {
+        return delegate.maxRemoteMergeFanIn();
     }
 
     @Override

@@ -367,6 +367,12 @@ final class TestV2TaskPlanning
             }
 
             @Override
+            public int maxRemoteMergeFanIn()
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
             public List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context)
             {
                 throw new UnsupportedOperationException();

@@ -144,6 +144,7 @@ public final class TieredSpillStorage
     private final Ticker ticker;
 
     private final long minRemoteObjectBytes;
+    private final int maxRemoteMergeFanIn;
     private final long minReadChunkBytes;
     private final SpillBufferPool readBuffers;
     private final SpillBufferPool writeBuffers;
@@ -192,6 +193,7 @@ public final class TieredSpillStorage
         this.ticker = requireNonNull(ticker, "ticker is null");
 
         this.minRemoteObjectBytes = config.getMinRemoteObjectSize().toBytes();
+        this.maxRemoteMergeFanIn = config.getMaxRemoteMergeFanIn();
         this.minReadChunkBytes = config.getMinReadChunkSize().toBytes();
         this.readBuffers = new SpillBufferPool(config.getReadBufferPoolSize().toBytes());
         this.writeBuffers = new SpillBufferPool(config.getWriteBufferPoolSize().toBytes());
@@ -411,6 +413,12 @@ public final class TieredSpillStorage
     public boolean isRemote(SpillRunHandle handle)
     {
         return findRun(handle).isRemote();
+    }
+
+    @Override
+    public int maxRemoteMergeFanIn()
+    {
+        return maxRemoteMergeFanIn;
     }
 
     @Override

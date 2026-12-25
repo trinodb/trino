@@ -16,13 +16,17 @@ package io.trino.execution.v2.spill;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
+import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStateMachine;
 import io.trino.execution.buffer.CompressionCodec;
+import io.trino.execution.v2.DriverControl;
 import io.trino.execution.v2.ExecutionContext;
+import io.trino.execution.v2.ForwardingSpillStorage;
 import io.trino.execution.v2.V2DriverHarness;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
@@ -35,6 +39,7 @@ import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -60,14 +65,17 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.MoreFiles.listFiles;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.ExceededSpillLimitException.exceededLocalLimit;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
@@ -93,6 +101,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @Timeout(30)
@@ -299,7 +308,122 @@ final class TestSortedRunMerger
         }
     }
 
+    @ParameterizedTest
+    // local runs, larger remote runs, whether merged runs are remote, megabytes on top of what these
+    // runs need (empty for a budget that funds any runs), and the local+remote runs of each merge
+    @CsvSource({
+            "2, 6, true, , 0+2 0+3 2+3",
+            "2, 6, false, , 0+2 0+2 4+2",
+            "5, 3, true, , 5+3",
+            "0, 5, false, 7, 0+2 1+3",
+            "2, 6, false, 0, 2+6",
+            "0, 60, false, 0, 0+60",
+    })
+    void testFinalMergeOfRemoteRuns(int localRuns, int remoteRuns, boolean mergedRunsAreRemote, Integer spareMegabytes, String expectedMerges)
+            throws Exception
+    {
+        ExecutionContext context = context();
+        SpillStorage localStorage = storage(LZ4);
+        List<SpillRunHandle> runs = writeRuns(localStorage, localRuns + remoteRuns, context);
+        List<SpillRunHandle> remote = runs.subList(localRuns, runs.size());
+        PartlyRemoteStorage storage = new PartlyRemoteStorage(localStorage, runs, remote, mergedRunsAreRemote);
+
+        List<Page> merged;
+        try (SortedRunMerger merger = new SortedRunMerger(storage, runs, TYPES, BY_KEY, 64, new SpillRunMetrics(), context)) {
+            long budgetBytes = finalMergeBytes(storage, runs.size(), false);
+            if (spareMegabytes != null) {
+                budgetBytes = merger.finalMergeBytes(false) + DataSize.of(spareMegabytes, MEGABYTE).toBytes();
+            }
+            merger.startFinalMerge(Optional.empty(), budgetBytes);
+            merged = readPages(merger);
+        }
+        assertThat(storage.describeMerges()).isEqualTo(expectedMerges);
+        if (storage.merges.size() > 1) {
+            assertThat(storage.merges.getFirst()).containsExactlyElementsOf(remote.subList(0, 2));
+        }
+        assertSameDataInOrder(TYPES, merged, ImmutableList.of(rows(range(0, 5 * runs.size() * (runs.size() + 1)), "row ")));
+        assertNoSpill();
+    }
+
+    @ParameterizedTest
+    // local runs, larger remote runs, whether merged runs are remote, and the local+remote runs of each merge
+    @CsvSource({
+            "8, 0, false, 7+0 2+0",
+            "6, 2, false, 6+1 1+1",
+            "3, 5, false, 3+3 0+2 2+0",
+            "0, 7, true, 0+2 0+3 0+3 0+2",
+    })
+    void testIntermediatePassWithRemoteRuns(int localRuns, int remoteRuns, boolean mergedRunsAreRemote, String expectedMerges)
+            throws Exception
+    {
+        ExecutionContext context = context();
+        SpillStorage localStorage = storage(LZ4);
+        List<SpillRunHandle> runs = writeRuns(localStorage, localRuns + remoteRuns, context);
+        // Without a cap, the first pass reads all runs but the largest.
+        PartlyRemoteStorage storage = new PartlyRemoteStorage(localStorage, runs, runs.subList(localRuns, runs.size()), mergedRunsAreRemote);
+        try (SortedRunMerger merger = new SortedRunMerger(storage, runs, TYPES, BY_KEY, 64, new SpillRunMetrics(), context)) {
+            while (merger.runCount() > 2) {
+                merger.mergeIntermediatePass(2, DataSize.of(64, MEGABYTE).toBytes());
+            }
+            merger.startFinalMerge(Optional.empty(), finalMergeBytes(storage, 2, false));
+            readPages(merger);
+        }
+        assertThat(storage.describeMerges()).isEqualTo(expectedMerges);
+        assertNoSpill();
+    }
+
+    /// The merge of remote runs before the final merge has a writer open, and a
+    /// reclaim may open another one.
+    @Test
+    void testReclaimsRunBetweenPassesOfFinalMerge()
+            throws Exception
+    {
+        ReclaimingControl control = new ReclaimingControl();
+        ExecutionContext context = context(control);
+        SpillStorage localStorage = storage(LZ4);
+        List<SpillRunHandle> runs = writeRuns(localStorage, 6, context);
+        PartlyRemoteStorage storage = new PartlyRemoteStorage(localStorage, runs, runs, true);
+        List<String> reclaims = new ArrayList<>();
+        control.reclaim = () -> reclaims.add("%s, %s open writers".formatted(storage.describeMerges(), storage.openWriters));
+        storage.onFirstWriter = () -> control.reclaimPending = true;
+        try (SortedRunMerger merger = new SortedRunMerger(storage, runs, TYPES, BY_KEY, 64, new SpillRunMetrics(), context)) {
+            merger.startFinalMerge(Optional.empty(), finalMergeBytes(storage, runs.size(), false));
+            readPages(merger);
+        }
+        assertThat(storage.describeMerges()).isEqualTo("0+2 0+3 0+3");
+        // Right before the second pass
+        assertThat(reclaims).containsExactly("0+2, 0 open writers");
+        assertThat(control.holdingHeadroom).isFalse();
+        assertNoSpill();
+    }
+
+    @Test
+    void testFinalMergeWithoutSpillSpaceForPasses()
+            throws Exception
+    {
+        ExecutionContext context = context();
+        SpillStorage localStorage = storage(LZ4);
+        // The merge of the smallest runs makes more than one page.
+        List<SpillRunHandle> runs = writeRuns(localStorage, 5, 10_000, context);
+        PartlyRemoteStorage storage = new PartlyRemoteStorage(localStorage, runs, runs, true);
+        storage.maxAppends = 1;
+        List<Page> merged;
+        try (SortedRunMerger merger = new SortedRunMerger(storage, runs, TYPES, BY_KEY, 64, new SpillRunMetrics(), context)) {
+            merger.startFinalMerge(Optional.empty(), finalMergeBytes(storage, runs.size(), false));
+            merged = readPages(merger);
+        }
+        assertThat(storage.describeMerges()).isEqualTo("0+3 0+5");
+        assertThat(storage.openWriters).isZero();
+        assertSameDataInOrder(TYPES, merged, ImmutableList.of(rows(range(0, 150_000), "row ")));
+        assertNoSpill();
+    }
+
     private ExecutionContext context()
+    {
+        return context(syncControl());
+    }
+
+    private ExecutionContext context(DriverControl control)
     {
         QueryContext queryContext = new QueryContext(
                 QUERY_ID,
@@ -321,7 +445,7 @@ final class TestSortedRunMerger
                 true,
                 FAIL_AT_BUDGET);
         DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
-        return V2DriverHarness.executionContext(driver, 0, new PlanNodeId("merge"), "merge", syncControl());
+        return V2DriverHarness.executionContext(driver, 0, new PlanNodeId("merge"), "merge", control);
     }
 
     private LocalSpillStorage storage(CompressionCodec codec)
@@ -340,6 +464,35 @@ final class TestSortedRunMerger
             pages.forEach(writer::append);
             return writer.seal();
         }
+    }
+
+    private static List<SpillRunHandle> writeRuns(SpillStorage storage, int count, ExecutionContext context)
+    {
+        return writeRuns(storage, count, 10, context);
+    }
+
+    /// Runs that together hold consecutive keys. The first has `rows` of them,
+    /// and each of the others `rows` more than the one before.
+    private static List<SpillRunHandle> writeRuns(SpillStorage storage, int count, int rows, ExecutionContext context)
+    {
+        List<Long> keys = new ArrayList<>(range(0, rows * count * (count + 1) / 2));
+        Collections.shuffle(keys, new Random(42));
+        ImmutableList.Builder<SpillRunHandle> runs = ImmutableList.builder();
+        int start = 0;
+        for (int run = 1; run <= count; run++) {
+            runs.add(writeRun(storage, context, ImmutableList.of(rows(sorted(keys.subList(start, start + run * rows)), "row "))));
+            start += run * rows;
+        }
+        return runs.build();
+    }
+
+    private static List<Page> readPages(SortedRunMerger merger)
+    {
+        ImmutableList.Builder<Page> pages = ImmutableList.builder();
+        for (Page page = merger.nextPage(); page != null; page = merger.nextPage()) {
+            pages.add(page);
+        }
+        return pages.build();
     }
 
     private void assertNoSpill()
@@ -362,5 +515,142 @@ final class TestSortedRunMerger
     private static Page rows(List<Long> keys, String prefix)
     {
         return new Page(createLongsBlock(keys), createStringsBlock(keys.stream().map(key -> prefix + key).collect(toImmutableList())));
+    }
+
+    /// Local storage that says some runs are remote, asks for merges of at most
+    /// three of them, and notes what each merge reads.
+    private static final class PartlyRemoteStorage
+            extends ForwardingSpillStorage
+    {
+        private final List<SpillRunHandle> originalRuns;
+        private final List<SpillRunHandle> remoteRuns;
+        private final boolean mergedRunsAreRemote;
+        // A merge opens its runs before it creates one.
+        private final List<List<SpillRunHandle>> merges = new ArrayList<>(ImmutableList.of(new ArrayList<>()));
+        private int openWriters;
+        private Runnable onFirstWriter = () -> {};
+        // The appends to one writer before it reaches a spill limit
+        private int maxAppends = Integer.MAX_VALUE;
+
+        private PartlyRemoteStorage(SpillStorage delegate, List<SpillRunHandle> originalRuns, List<SpillRunHandle> remoteRuns, boolean mergedRunsAreRemote)
+        {
+            super(delegate);
+            this.originalRuns = ImmutableList.copyOf(originalRuns);
+            this.remoteRuns = ImmutableList.copyOf(remoteRuns);
+            this.mergedRunsAreRemote = mergedRunsAreRemote;
+        }
+
+        /// The number of local and remote runs of each merge that has opened any.
+        private String describeMerges()
+        {
+            return merges.stream()
+                    .filter(merge -> !merge.isEmpty())
+                    .map(merge -> {
+                        long remote = merge.stream().filter(this::isRemote).count();
+                        return (merge.size() - remote) + "+" + remote;
+                    })
+                    .collect(joining(" "));
+        }
+
+        @Override
+        public boolean isRemote(SpillRunHandle handle)
+        {
+            return remoteRuns.contains(handle) || (mergedRunsAreRemote && !originalRuns.contains(handle));
+        }
+
+        @Override
+        public int maxRemoteMergeFanIn()
+        {
+            return 3;
+        }
+
+        @Override
+        public SpillRunWriter createRun(List<Type> types, long bufferBytes, SpillRunHints hints, ExecutionContext context)
+        {
+            merges.add(new ArrayList<>());
+            if (merges.size() == 2) {
+                onFirstWriter.run();
+            }
+            openWriters++;
+            SpillRunWriter writer = super.createRun(types, bufferBytes, hints, context);
+            return new SpillRunWriter()
+            {
+                private int appends;
+
+                @Override
+                public void append(Page page)
+                {
+                    if (appends == maxAppends) {
+                        throw exceededLocalLimit(DataSize.ofBytes(writer.writtenDiskBytes()));
+                    }
+                    appends++;
+                    writer.append(page);
+                }
+
+                @Override
+                public long writtenDiskBytes()
+                {
+                    return writer.writtenDiskBytes();
+                }
+
+                @Override
+                public SpillRunHandle seal()
+                {
+                    return writer.seal();
+                }
+
+                @Override
+                public void close()
+                {
+                    openWriters--;
+                    writer.close();
+                }
+            };
+        }
+
+        @Override
+        public SpillRunReader openRun(SpillRunHandle handle, List<Type> types, long bufferBytes, ExecutionContext context)
+        {
+            merges.getLast().add(handle);
+            return super.openRun(handle, types, bufferBytes, context);
+        }
+    }
+
+    /// Runs a pending reclaim at a checkpoint, except while the driver holds headroom.
+    private static final class ReclaimingControl
+            implements DriverControl
+    {
+        private Runnable reclaim = () -> {};
+        private boolean reclaimPending;
+        private boolean holdingHeadroom;
+
+        @Override
+        public void checkpoint()
+        {
+            if (reclaimPending && !holdingHeadroom) {
+                reclaimPending = false;
+                reclaim.run();
+            }
+        }
+
+        @Override
+        public UncheckedCloseable enterHeadroom()
+        {
+            checkState(!holdingHeadroom, "Driver already holds headroom");
+            holdingHeadroom = true;
+            return () -> holdingHeadroom = false;
+        }
+
+        @Override
+        public void await(ListenableFuture<?> future, BlockedReason reason)
+        {
+            getDone(future);
+        }
+
+        @Override
+        public void observe(ListenableFuture<?> future)
+        {
+            throw new AssertionError("unexpected observation");
+        }
     }
 }

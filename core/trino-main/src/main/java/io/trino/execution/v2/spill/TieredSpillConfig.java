@@ -37,6 +37,7 @@ public class TieredSpillConfig
 
     private boolean readCacheEnabled = true;
 
+    private int maxRemoteMergeFanIn = 12;
     private DataSize minReadChunkSize = DataSize.of(4, MEGABYTE);
     private DataSize readBufferPoolSize = DataSize.of(256, MEGABYTE);
     private DataSize writeBufferPoolSize = DataSize.of(256, MEGABYTE);
@@ -122,6 +123,20 @@ public class TieredSpillConfig
     public TieredSpillConfig setReadCacheEnabled(boolean readCacheEnabled)
     {
         this.readCacheEnabled = readCacheEnabled;
+        return this;
+    }
+
+    @Min(2)
+    public int getMaxRemoteMergeFanIn()
+    {
+        return maxRemoteMergeFanIn;
+    }
+
+    @Config("spill.remote.max-merge-fan-in")
+    @ConfigDescription("Number of runs in remote storage that a merge reads at the same time, unless it lacks the memory or spill space to combine smaller runs first")
+    public TieredSpillConfig setMaxRemoteMergeFanIn(int maxRemoteMergeFanIn)
+    {
+        this.maxRemoteMergeFanIn = maxRemoteMergeFanIn;
         return this;
     }
 

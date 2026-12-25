@@ -41,6 +41,7 @@ public class TestTieredSpillConfig
                 .setMinRemoteObjectSize(DataSize.of(8, MEGABYTE))
                 .setMinResidency(new Duration(15, SECONDS))
                 .setReadCacheEnabled(true)
+                .setMaxRemoteMergeFanIn(12)
                 .setMinReadChunkSize(DataSize.of(4, MEGABYTE))
                 .setReadBufferPoolSize(DataSize.of(256, MEGABYTE))
                 .setWriteBufferPoolSize(DataSize.of(256, MEGABYTE)));
@@ -56,6 +57,7 @@ public class TestTieredSpillConfig
                 .put("spill.tier.min-remote-object-size", "16MB")
                 .put("spill.tier.min-residency", "1m")
                 .put("spill.tier.read-cache-enabled", "false")
+                .put("spill.remote.max-merge-fan-in", "6")
                 .put("spill.remote.min-read-chunk-size", "8MB")
                 .put("spill.remote.read-buffer-pool-size", "1GB")
                 .put("spill.remote.write-buffer-pool-size", "2GB")
@@ -68,6 +70,7 @@ public class TestTieredSpillConfig
                 .setMinRemoteObjectSize(DataSize.of(16, MEGABYTE))
                 .setMinResidency(new Duration(1, MINUTES))
                 .setReadCacheEnabled(false)
+                .setMaxRemoteMergeFanIn(6)
                 .setMinReadChunkSize(DataSize.of(8, MEGABYTE))
                 .setReadBufferPoolSize(DataSize.of(1, GIGABYTE))
                 .setWriteBufferPoolSize(DataSize.of(2, GIGABYTE));
