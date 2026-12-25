@@ -74,6 +74,7 @@ import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
+import static io.trino.execution.v2.spill.DiskTier.SPILL_HOT;
 import static io.trino.execution.v2.spill.LocalSpillStorage.MAX_BUFFER_BYTES;
 import static io.trino.execution.v2.spill.LocalSpillStorage.bufferSize;
 import static io.trino.execution.v2.spill.LocalSpillStorage.checkRange;
@@ -117,13 +118,14 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// that is given up, because a write or the commit failed or the run was aborted
 /// first, stops counting before it is deleted.
 ///
-/// The [NodeDiskManager] decides when local disk has to be freed. Then the
-/// [LocalRunReclaimer] picks runs for the [RunUploader], and evicts those that
-/// have an object. A [RemoteObject] goes to the [SpillObjectDeleter] once no run
-/// needs it. The [SpillFrameCodec] turns pages into frames and back. One
-/// [SpillBufferPool] limits the memory of remote reads, and another that of
-/// direct remote writes. Runs that are read more than once are read from remote
-/// storage in blocks that the [RemoteBlockCache] keeps on local disk.
+/// The [NodeDiskManager] decides when local disk has to be freed, and in which
+/// [DiskTier] first. Then the [LocalRunReclaimer] of that tier picks runs for
+/// the [RunUploader], and evicts those that have an object. A [RemoteObject]
+/// goes to the [SpillObjectDeleter] once no run needs it. The [SpillFrameCodec]
+/// turns pages into frames and back. One [SpillBufferPool] limits the memory of
+/// remote reads, and another that of direct remote writes. Runs that are read
+/// more than once are read from remote storage in blocks that the
+/// [RemoteBlockCache] keeps on local disk.
 ///
 /// Drivers wait for IO, for local disk space, and for memory from the write
 /// buffer pool, through their context. Closing a reader or writer waits neither
@@ -158,6 +160,7 @@ public final class TieredSpillStorage
     private final long minReadChunkBytes;
     private final SpillBufferPool readBuffers;
     private final SpillBufferPool writeBuffers;
+    private final LocalSpillUsage localSpillUsage;
     private final RemoteSpillTracker remoteSpillSpace;
     private final SpillObjectDeleter deleter;
     private final boolean readCacheEnabled;
@@ -237,6 +240,7 @@ public final class TieredSpillStorage
         this.minReadChunkBytes = config.getMinReadChunkSize().toBytes();
         this.readBuffers = new SpillBufferPool(config.getReadBufferPoolSize().toBytes());
         this.writeBuffers = new SpillBufferPool(config.getWriteBufferPoolSize().toBytes());
+        this.localSpillUsage = new LocalSpillUsage(localSpillSpace);
         this.remoteSpillSpace = new RemoteSpillTracker(config.getMaxRemoteSpillPerNode(), config.getQueryMaxRemoteSpillPerNode());
         this.deleter = new SpillObjectDeleter(store, remoteExecutor, scheduler);
         this.readCacheEnabled = config.isReadCacheEnabled();
@@ -247,7 +251,9 @@ public final class TieredSpillStorage
         this.blockCache = new RemoteBlockCache(toIntExact(minReadChunkBytes), maxCacheBytes, disks, readBuffers, store::inputBufferFactor, remoteExecutor, ticker, stats);
         this.objects = new RemoteObjectWriter.Factory(store, cluster, remoteSpillSpace, deleter, blockCache, stats);
         this.uploader = new RunUploader(objects, remoteSpillSpace, config.getMaxConcurrentUploads(), minRemoteObjectBytes, remoteExecutor, ticker, stats);
-        diskManager.register(new LocalRunReclaimer(runs.values(), localSpillSpace, uploader, minRemoteObjectBytes, config.getMinResidency().roundTo(NANOSECONDS), ticker));
+        for (DiskTier tier : DiskTier.values()) {
+            diskManager.register(new LocalRunReclaimer(tier, runs.values(), localSpillUsage, uploader, minRemoteObjectBytes, config.getMinResidency().roundTo(NANOSECONDS), ticker));
+        }
     }
 
     @Managed
@@ -335,7 +341,7 @@ public final class TieredSpillStorage
         requireNonNull(hints, "hints is null");
         int buffer = bufferSize(bufferBytes);
         requireNonNull(context, "context is null");
-        RunIdentity identity = new RunIdentity(randomUUID().toString(), context.taskId(), types, compressionCodec, createRandomAesEncryptionKey(), hints.readPattern());
+        RunIdentity identity = new RunIdentity(randomUUID().toString(), context.taskId(), types, compressionCodec, createRandomAesEncryptionKey(), hints.readPattern(), SPILL_HOT);
         SpillPageFramer framer = frameCodec(identity).createPageFramer();
 
         TieredRunOutput output = new TieredRunOutput(identity, hints, context);
@@ -585,7 +591,8 @@ public final class TieredSpillStorage
                 types,
                 descriptor.compressionCodec(),
                 deserializeAesEncryptionKey(descriptor.encryptionKey()),
-                readPattern);
+                readPattern,
+                SPILL_HOT);
         // The run may be attached where it was written, or more than once, so it needs a new id.
         SpillRunHandle handle = new SpillRunHandle(randomUUID().toString(), descriptor.rowCount(), descriptor.uncompressedBytes(), descriptor.diskBytes(), descriptor.maxFrameBytes());
         RemoteObject object = RemoteObject.attached(descriptor.remoteKey(), descriptor.remoteObjectLength(), descriptor.bundled(), mode == AttachMode.EXCLUSIVE, deleter, blockCache);

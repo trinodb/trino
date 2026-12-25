@@ -15,24 +15,22 @@ package io.trino.execution.v2.spill;
 
 import com.google.common.base.Ticker;
 import com.google.errorprone.annotations.ThreadSafe;
-import io.trino.spiller.SpillSpaceTracker;
 
 import java.util.Collection;
 import java.util.List;
 import java.util.function.Predicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.trino.execution.v2.spill.DiskTier.SPILL_HOT;
 import static io.trino.execution.v2.spill.ReclaimUrgency.EMERGENCY;
 import static io.trino.execution.v2.spill.ReclaimUrgency.ROUTINE;
 import static java.lang.Math.max;
 import static java.util.Comparator.comparingDouble;
 import static java.util.Objects.requireNonNull;
 
-/// Gives local disk back to the [NodeDiskManager] by uploading sealed runs, and
-/// by evicting the runs that are uploaded. Large and old runs go first: they
-/// free the most space per request, and new runs are often deleted soon. Small
-/// or new runs are not uploaded at all until an emergency.
+/// Gives local disk back to the [NodeDiskManager] by uploading the sealed runs
+/// of one tier, and by evicting those that are uploaded. Large and old runs go
+/// first: they free the most space per request, and new runs are often deleted
+/// soon. Small or new runs are not uploaded at all until an emergency.
 ///
 /// A run that someone reads is left alone, because its file could not go away
 /// before the reader is done. Runs with no local file have nothing to give back.
@@ -40,18 +38,20 @@ import static java.util.Objects.requireNonNull;
 final class LocalRunReclaimer
         implements DiskConsumer
 {
+    private final DiskTier tier;
     private final Collection<TieredRun> runs;
-    private final SpillSpaceTracker localSpillSpace;
+    private final LocalSpillUsage usage;
     private final RunUploader uploader;
     private final long minRemoteObjectBytes;
     private final long minResidencyNanos;
     private final Ticker ticker;
 
-    /// `runs` is a live view of the sealed runs, which may change at any time.
-    LocalRunReclaimer(Collection<TieredRun> runs, SpillSpaceTracker localSpillSpace, RunUploader uploader, long minRemoteObjectBytes, long minResidencyNanos, Ticker ticker)
+    /// `runs` is a live view of the sealed runs of all tiers, which may change at any time.
+    LocalRunReclaimer(DiskTier tier, Collection<TieredRun> runs, LocalSpillUsage usage, RunUploader uploader, long minRemoteObjectBytes, long minResidencyNanos, Ticker ticker)
     {
+        this.tier = requireNonNull(tier, "tier is null");
         this.runs = requireNonNull(runs, "runs is null");
-        this.localSpillSpace = requireNonNull(localSpillSpace, "localSpillSpace is null");
+        this.usage = requireNonNull(usage, "usage is null");
         this.uploader = requireNonNull(uploader, "uploader is null");
         this.minRemoteObjectBytes = minRemoteObjectBytes;
         this.minResidencyNanos = minResidencyNanos;
@@ -61,14 +61,14 @@ final class LocalRunReclaimer
     @Override
     public DiskTier tier()
     {
-        return SPILL_HOT;
+        return tier;
     }
 
-    /// All spill of the node, so the budget also sees unsealed runs and stock's spill.
+    /// All spill of the tier, so the budget also sees what is not sealed yet.
     @Override
     public long usedBytes()
     {
-        return localSpillSpace.getCurrentBytes();
+        return usage.usedBytes(tier);
     }
 
     @Override
@@ -76,7 +76,7 @@ final class LocalRunReclaimer
     {
         long bytes = 0;
         for (TieredRun run : runs) {
-            if (run.isLocalFileUploading() || (urgency == ROUTINE && run.isTiered())) {
+            if (run.identity().tier() == tier && (run.isLocalFileUploading() || (urgency == ROUTINE && run.isTiered()))) {
                 bytes += run.diskBytes();
             }
         }
@@ -113,6 +113,7 @@ final class LocalRunReclaimer
     private List<TieredRun> largestAndOldestFirst(Predicate<TieredRun> predicate, long nowNanos)
     {
         return runs.stream()
+                .filter(run -> run.identity().tier() == tier)
                 .filter(predicate)
                 .sorted(comparingDouble((TieredRun run) -> (double) run.diskBytes() * max(nowNanos - run.sealedNanos(), 1)).reversed())
                 .collect(toImmutableList());
