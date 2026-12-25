@@ -292,6 +292,12 @@
 
         <dependency>
             <groupId>io.trino</groupId>
+            <artifactId>trino-spill-filesystem</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>io.trino</groupId>
             <artifactId>trino-spooling-filesystem</artifactId>
             <scope>test</scope>
         </dependency>
