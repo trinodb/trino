@@ -43,7 +43,8 @@ public interface OutputBuffer
     BufferState getState();
 
     /**
-     * Get the memory utilization percentage.
+     * Get the utilization as a fraction of the memory limit, or in a buffer that spills, of the limit for
+     * output that is being written.
      */
     double getUtilization();
 
@@ -144,7 +145,7 @@ public interface OutputBuffer
 
     /**
      * Returns {@code true} if this buffer writes data to external storage,
-     * {@code false} if data stays in-memory within the cluster.
+     * {@code false} if clients get all data from this worker.
      */
     boolean usesExternalStorage();
 }

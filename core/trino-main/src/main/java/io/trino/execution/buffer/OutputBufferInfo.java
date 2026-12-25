@@ -38,6 +38,10 @@ public record OutputBufferInfo(
 {
     public static final String BUFFER_FULL_TIME_METRIC_NAME = "outputBufferFullTime";
     public static final String MEMORY_BLOCKED_TIME_METRIC_NAME = "outputBufferMemoryBlockedTime";
+    public static final String MEMORY_READ_BYTES_METRIC_NAME = "outputBufferMemoryReadBytes";
+    public static final String SPILLED_BYTES_METRIC_NAME = "outputBufferSpilledBytes";
+    public static final String SPILLED_READ_BYTES_METRIC_NAME = "outputBufferSpilledReadBytes";
+    public static final String SPILLED_SEGMENTS_METRIC_NAME = "outputBufferSpilledSegments";
 
     public OutputBufferInfo
     {

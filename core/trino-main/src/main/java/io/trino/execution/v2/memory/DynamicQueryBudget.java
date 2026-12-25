@@ -94,8 +94,8 @@ public final class DynamicQueryBudget
         void reclaimFinished(long bytesFreed);
     }
 
-    /// Records a reclaim target for one registered owner and wakes its
-    /// driver. Any thread may call it; it never runs the reclaim.
+    /// Asks one registered owner to reclaim, by waking its driver or by handing
+    /// the work to an executor. Any thread may call it; it never runs the reclaim.
     @FunctionalInterface
     public interface ReclaimSignal
     {
