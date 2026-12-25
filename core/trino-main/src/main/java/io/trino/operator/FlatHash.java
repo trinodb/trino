@@ -24,7 +24,6 @@ import java.util.Arrays;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
@@ -64,6 +63,7 @@ public final class FlatHash
     private final UpdateMemory checkMemoryReservation;
 
     private final boolean cacheHashValue;
+    private final boolean usesSharedPointer;
     private final int variableWidthOffset;
     private final int fixedValueOffset;
 
@@ -84,16 +84,19 @@ public final class FlatHash
         // every column takes at least one byte
         checkArgument(flatHashStrategy.getTotalFlatFixedLength() > 0, "flatHashStrategy has no columns");
         this.checkMemoryReservation = requireNonNull(checkMemoryReservation, "checkMemoryReservation is null");
-        boolean hasVariableData = flatHashStrategy.isAnyVariableWidth();
+        boolean hasVariableData = flatHashStrategy.usesVariableWidthData();
         this.variableWidthData = hasVariableData ? new AppendOnlyVariableWidthData() : null;
         this.cacheHashValue = cacheHashValue;
+        this.usesSharedPointer = flatHashStrategy.usesSharedPointer();
 
         // the record is laid out as follows:
         // 1. optional raw hash (long)
-        // 2. optional variable width pointer (int chunkIndex, int chunkOffset)
-        // 3. fixed data for each type
+        // 2. optional variable width pointer (int chunkIndex, int chunkOffset), shared by all variable width types that are
+        //    not a FlatStringSlot
+        // 3. fixed data for each type; in a key with few varchar or varbinary columns, each of them is a FlatStringSlot with
+        //    its own pointer, and otherwise a FlatStringLength
         this.variableWidthOffset = cacheHashValue ? Long.BYTES : 0;
-        this.fixedValueOffset = variableWidthOffset + (hasVariableData ? AppendOnlyVariableWidthData.POINTER_SIZE : 0);
+        this.fixedValueOffset = variableWidthOffset + (usesSharedPointer ? AppendOnlyVariableWidthData.POINTER_SIZE : 0);
         this.records = new FixedSizeRecords(fixedValueOffset + flatHashStrategy.getTotalFlatFixedLength());
         this.slabFirstChunks = hasVariableData ? new int[1] : null;
 
@@ -112,6 +115,7 @@ public final class FlatHash
         this.records = other.records.copy();
         this.slabFirstChunks = other.slabFirstChunks == null ? null : other.slabFirstChunks.clone();
         this.cacheHashValue = other.cacheHashValue;
+        this.usesSharedPointer = other.usesSharedPointer;
         this.variableWidthOffset = other.variableWidthOffset;
         this.fixedValueOffset = other.fixedValueOffset;
         this.capacity = other.capacity;
@@ -175,17 +179,11 @@ public final class FlatHash
         }
         byte[] variableWidthChunk = null;
         int variableChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             variableWidthChunk = variableWidthData.getChunk(slab, fixedRecordOffset + variableWidthOffset);
             variableChunkOffset = getChunkOffset(slab, fixedRecordOffset + variableWidthOffset);
         }
-        try {
-            return flatHashStrategy.hash(slab, fixedRecordOffset + fixedValueOffset, variableWidthChunk, variableChunkOffset);
-        }
-        catch (Throwable throwable) {
-            throwIfUnchecked(throwable);
-            throw new RuntimeException(throwable);
-        }
+        return flatHashStrategy.hash(slab, fixedRecordOffset + fixedValueOffset, variableWidthData, variableWidthChunk, variableChunkOffset);
     }
 
     public void appendTo(int groupId, BlockBuilder[] blockBuilders)
@@ -197,7 +195,7 @@ public final class FlatHash
 
         byte[] variableWidthChunk = null;
         int variableChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             variableWidthChunk = variableWidthData.getChunk(fixedSizeRecords, recordOffset + variableWidthOffset);
             variableChunkOffset = getChunkOffset(fixedSizeRecords, recordOffset + variableWidthOffset);
         }
@@ -205,6 +203,7 @@ public final class FlatHash
         flatHashStrategy.readFlat(
                 fixedSizeRecords,
                 recordOffset + fixedValueOffset,
+                variableWidthData,
                 variableWidthChunk,
                 variableChunkOffset,
                 blockBuilders);
@@ -378,7 +377,7 @@ public final class FlatHash
 
         byte[] variableWidthChunk = null;
         int variableWidthChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             int variableWidthSize = flatHashStrategy.getTotalVariableWidth(blocks, position);
             variableWidthChunk = variableWidthData.allocate(slab, fixedRecordOffset + variableWidthOffset, variableWidthSize);
             variableWidthChunkOffset = getChunkOffset(slab, fixedRecordOffset + variableWidthOffset);
@@ -389,6 +388,7 @@ public final class FlatHash
                 position,
                 slab,
                 fixedRecordOffset + fixedValueOffset,
+                variableWidthData,
                 variableWidthChunk,
                 variableWidthChunkOffset);
 
@@ -460,7 +460,7 @@ public final class FlatHash
 
         byte[] variableWidthChunk = null;
         int variableWidthChunkOffset = 0;
-        if (variableWidthData != null) {
+        if (usesSharedPointer) {
             variableWidthChunk = variableWidthData.getChunk(slab, fixedRecordsOffset + variableWidthOffset);
             variableWidthChunkOffset = getChunkOffset(slab, fixedRecordsOffset + variableWidthOffset);
         }
@@ -468,6 +468,7 @@ public final class FlatHash
         return flatHashStrategy.valueIdentical(
                 slab,
                 fixedRecordsOffset + fixedValueOffset,
+                variableWidthData,
                 variableWidthChunk,
                 variableWidthChunkOffset,
                 rightBlocks,

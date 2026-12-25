@@ -43,6 +43,7 @@ import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.operator.GroupByHash.shouldCacheHashValue;
 import static io.trino.operator.UpdateMemory.NOOP;
@@ -348,7 +349,7 @@ public class TestGroupByHash
 
         PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
         int groupId = 0;
-        // the first slab of FlatGroupByHash holds 16,384 records of 21 bytes
+        // the first slab of FlatGroupByHash holds 16,384 records of 24 bytes
         for (; groupId < 16_384; groupId++) {
             groupByHash.appendValuesTo(groupId, pageBuilder);
             pageBuilder.declarePosition();
@@ -703,10 +704,26 @@ public class TestGroupByHash
     @Test
     public void testLowCardinalityDictionariesGetGroupIds()
     {
+        // The 24 possible dictionary combinations are within the low cardinality threshold
+        testLowCardinalityDictionariesGetGroupIds(
+                BIGINT,
+                createLongsBlock(0L),
+                BlockAssertions.createLongDictionaryBlock(0, 100, 2),
+                BlockAssertions.createLongDictionaryBlock(0, 100, 3));
+        // too many strings for each to have a slot
+        testLowCardinalityDictionariesGetGroupIds(
+                VARCHAR,
+                createStringsBlock("longer than 12 bytes"),
+                BlockAssertions.createStringDictionaryBlock(0, 100, 2),
+                BlockAssertions.createStringDictionaryBlock(9, 100, 3));
+    }
+
+    private static void testLowCardinalityDictionariesGetGroupIds(Type type, Block value, Block dictionaryBlock, Block otherDictionaryBlock)
+    {
         // Compare group ids results from page with dictionaries and RLE (processed via low cardinality work) and the same page processed normally
         GroupByHash groupByHash = createGroupByHash(
                 TEST_SESSION,
-                ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT),
+                ImmutableList.of(type, type, type, type, type),
                 false,
                 100,
                 new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())),
@@ -714,21 +731,16 @@ public class TestGroupByHash
 
         GroupByHash lowCardinalityGroupByHash = createGroupByHash(
                 TEST_SESSION,
-                ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT),
+                ImmutableList.of(type, type, type, type, type),
                 false,
                 100,
                 new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())),
                 NOOP);
-        Block rleBlock = BlockAssertions.createRepeatedValuesBlock(0, 100);
-        Block flatSameValueBlock = new LongArrayBlock(100, Optional.empty(), new long[100]);
-        Block block1 = BlockAssertions.createLongDictionaryBlock(0, 100, 2);
-        Block block2 = BlockAssertions.createLongDictionaryBlock(0, 100, 2);
-        Block block3 = BlockAssertions.createLongDictionaryBlock(0, 100, 2);
-        Block block4 = BlockAssertions.createLongDictionaryBlock(0, 100, 3);
-        // The 24 possible dictionary combinations are within the low cardinality threshold
+        Block rleBlock = RunLengthEncodedBlock.create(value, 100);
+        Block flatSameValueBlock = value.copyPositions(new int[100], 0, 100);
 
-        Page lowCardinalityPage = new Page(block1, block2, block3, block4, rleBlock);
-        Page page = new Page(block1, block2, block3, block4, flatSameValueBlock);
+        Page lowCardinalityPage = new Page(dictionaryBlock, dictionaryBlock, dictionaryBlock, otherDictionaryBlock, rleBlock);
+        Page page = new Page(dictionaryBlock, dictionaryBlock, dictionaryBlock, otherDictionaryBlock, flatSameValueBlock);
 
         Work<int[]> lowCardinalityWork = lowCardinalityGroupByHash.getGroupIds(lowCardinalityPage);
         assertThat(lowCardinalityWork).isInstanceOf(FlatGroupByHash.GetLowCardinalityDictionaryGroupIdsWork.class);

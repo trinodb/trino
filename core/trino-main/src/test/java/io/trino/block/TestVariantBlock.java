@@ -19,6 +19,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.array.BlockBigArray;
 import io.trino.array.ReferenceCountMap;
+import io.trino.operator.AppendOnlyVariableWidthData;
 import io.trino.operator.FlatHashStrategy;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Bitmap;
@@ -410,20 +411,21 @@ class TestVariantBlock
                 assertThat(((Variant) VARIANT.getObject(shredded, position)).toObject()).isEqualTo(((Variant) VARIANT.getObject(unshredded, position)).toObject());
             }
 
+            AppendOnlyVariableWidthData variableWidthData = new AppendOnlyVariableWidthData();
             byte[] fixedChunk = new byte[FLAT_HASH_STRATEGY.getTotalFlatFixedLength()];
             byte[] variableChunk = new byte[variableWidth];
-            FLAT_HASH_STRATEGY.writeFlat(shreddedBlocks, position, fixedChunk, 0, variableChunk, 0);
+            FLAT_HASH_STRATEGY.writeFlat(shreddedBlocks, position, fixedChunk, 0, variableWidthData, variableChunk, 0);
             if (sameBytes) {
                 assertThat(variableWidth).isEqualTo(FLAT_HASH_STRATEGY.getTotalVariableWidth(unshreddedBlocks, position));
                 byte[] expectedFixedChunk = new byte[FLAT_HASH_STRATEGY.getTotalFlatFixedLength()];
                 byte[] expectedVariableChunk = new byte[variableWidth];
-                FLAT_HASH_STRATEGY.writeFlat(unshreddedBlocks, position, expectedFixedChunk, 0, expectedVariableChunk, 0);
+                FLAT_HASH_STRATEGY.writeFlat(unshreddedBlocks, position, expectedFixedChunk, 0, variableWidthData, expectedVariableChunk, 0);
                 assertThat(fixedChunk).isEqualTo(expectedFixedChunk);
                 assertThat(variableChunk).isEqualTo(expectedVariableChunk);
             }
             // A variant holding NaN is not identical to itself, so compare with the unshredded block instead of expecting true
-            assertThat(FLAT_HASH_STRATEGY.valueIdentical(fixedChunk, 0, variableChunk, 0, shreddedBlocks, position))
-                    .isEqualTo(FLAT_HASH_STRATEGY.valueIdentical(fixedChunk, 0, variableChunk, 0, unshreddedBlocks, position));
+            assertThat(FLAT_HASH_STRATEGY.valueIdentical(fixedChunk, 0, variableWidthData, variableChunk, 0, shreddedBlocks, position))
+                    .isEqualTo(FLAT_HASH_STRATEGY.valueIdentical(fixedChunk, 0, variableWidthData, variableChunk, 0, unshreddedBlocks, position));
         }
     }
 
