@@ -25,6 +25,7 @@ import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.RollbackAction;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
@@ -92,6 +93,9 @@ final class TestIcebergPageSink
     private static final Schema SCHEMA = new Schema(
             Types.NestedField.optional(1, "part", Types.LongType.get()),
             Types.NestedField.optional(2, "val", Types.LongType.get()));
+    private static final Schema VARIANT_SCHEMA = new Schema(
+            Types.NestedField.optional(1, "part", Types.LongType.get()),
+            Types.NestedField.optional(2, "val", Types.VariantType.get()));
     private static final PartitionSpec PARTITIONED_SPEC = PartitionSpec.builderFor(SCHEMA).identity("part").build();
     private static final List<IcebergColumnHandle> COLUMNS = ImmutableList.of(
             new IcebergColumnHandle(ColumnIdentity.primitiveColumnIdentity(1, "part"), BIGINT, ImmutableList.of(), BIGINT, false, Optional.empty()),
@@ -208,6 +212,41 @@ final class TestIcebergPageSink
         assertThat(finishFuture.get(5, SECONDS)).hasSize(1);
         assertThat(commitThread.get()).isSameAs(driverThread);
         assertThat(asyncSubmissions.get()).isZero();
+    }
+
+    @Test
+    void testChosenVariantShreddingClosesSynchronouslyOnDriverThread()
+    {
+        // Choosing the columns takes much memory and CPU time when the file is closed
+        assertThat(closesSynchronously(VARIANT_SCHEMA, VariantShreddingMode.AUTO)).isTrue();
+        assertThat(closesSynchronously(VARIANT_SCHEMA, VariantShreddingMode.PRESERVE)).isFalse();
+        assertThat(closesSynchronously(VARIANT_SCHEMA, VariantShreddingMode.DISABLED)).isFalse();
+        assertThat(closesSynchronously(SCHEMA, VariantShreddingMode.AUTO)).isFalse();
+    }
+
+    private static boolean closesSynchronously(Schema schema, VariantShreddingMode mode)
+    {
+        AtomicInteger asyncSubmissions = new AtomicInteger();
+        Executor countingAsyncExecutor = task -> {
+            asyncSubmissions.incrementAndGet();
+            task.run();
+        };
+        ConnectorSession session = TestingConnectorSession.builder()
+                .setPropertyMetadata(new IcebergSessionProperties(
+                        new IcebergConfig(),
+                        new IcebergEncryptionConfig(),
+                        new OrcReaderConfig(),
+                        new OrcWriterConfig(),
+                        new ParquetReaderConfig(),
+                        new ParquetWriterConfig()).getSessionProperties())
+                .setPropertyValues(ImmutableMap.of("parquet_variant_shredding_mode", mode.name()))
+                .build();
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 12, () -> {}));
+
+        IcebergPageSink sink = createPageSink(schema, PartitionSpec.unpartitioned(), factory, DataSize.of(100, MEGABYTE), ImmutableList.of(), countingAsyncExecutor, session, PARQUET);
+        sink.appendPage(page(new long[] {1, 2}));
+        assertThat(sink.finish()).isCompleted();
+        return asyncSubmissions.get() == 0;
     }
 
     @Test
@@ -478,8 +517,21 @@ final class TestIcebergPageSink
             ConnectorSession session,
             IcebergFileFormat fileFormat)
     {
+        return createPageSink(SCHEMA, spec, writerFactory, targetMaxFileSize, sortFields, writerCloseExecutor, session, fileFormat);
+    }
+
+    private static IcebergPageSink createPageSink(
+            Schema schema,
+            PartitionSpec spec,
+            IcebergFileWriterFactory writerFactory,
+            DataSize targetMaxFileSize,
+            List<TrinoSortField> sortFields,
+            Executor writerCloseExecutor,
+            ConnectorSession session,
+            IcebergFileFormat fileFormat)
+    {
         return new IcebergPageSink(
-                SCHEMA,
+                schema,
                 spec,
                 LocationProviders.locationsFor("memory:///table", ImmutableMap.of()),
                 new DefaultIcebergFileNameProvider(),

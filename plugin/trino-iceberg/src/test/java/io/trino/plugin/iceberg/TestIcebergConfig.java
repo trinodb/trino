@@ -35,6 +35,8 @@ import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
 import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.parquet.writer.VariantShreddingMode.AUTO;
+import static io.trino.parquet.writer.VariantShreddingMode.PRESERVE;
 import static io.trino.plugin.hive.HiveCompressionOption.ZSTD;
 import static io.trino.plugin.iceberg.CatalogType.GLUE;
 import static io.trino.plugin.iceberg.CatalogType.HIVE_METASTORE;
@@ -103,7 +105,8 @@ public class TestIcebergConfig
                 .setParquetFooterCacheMemoryMaxSize(DataSize.of(10, MEGABYTE))
                 .setParquetPrefetchEnabled(false)
                 .setParquetPrefetchMaxSize(DataSize.of(32, MEGABYTE))
-                .setDomainCompactionThreshold(1000));
+                .setDomainCompactionThreshold(1000)
+                .setParquetVariantShreddingMode(PRESERVE));
     }
 
     @Test
@@ -160,6 +163,7 @@ public class TestIcebergConfig
                 .put("iceberg.parquet-prefetch.enabled", "true")
                 .put("iceberg.parquet-prefetch.max-size", "64MB")
                 .put("iceberg.domain-compaction-threshold", "10000")
+                .put("iceberg.parquet-variant-shredding-mode", "AUTO")
                 .buildOrThrow();
 
         IcebergConfig expected = new IcebergConfig()
@@ -212,7 +216,8 @@ public class TestIcebergConfig
                 .setParquetFooterCacheMemoryMaxSize(DataSize.of(42, MEGABYTE))
                 .setParquetPrefetchEnabled(true)
                 .setParquetPrefetchMaxSize(DataSize.of(64, MEGABYTE))
-                .setDomainCompactionThreshold(10000);
+                .setDomainCompactionThreshold(10000)
+                .setParquetVariantShreddingMode(AUTO);
 
         assertFullMapping(properties, expected);
     }
