@@ -203,6 +203,10 @@ public final class ParquetTypeUtils
 
     public static long getShortDecimalValue(byte[] bytes)
     {
+        if (bytes.length > Long.BYTES) {
+            // Writers may pad the value, for example to the 16 bytes used for long decimals
+            return new BigInteger(bytes).longValueExact();
+        }
         return getShortDecimalValue(bytes, 0, bytes.length);
     }
 
