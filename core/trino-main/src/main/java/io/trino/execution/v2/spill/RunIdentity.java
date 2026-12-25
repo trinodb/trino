@@ -27,8 +27,9 @@ import java.util.List;
 import static java.util.Objects.requireNonNull;
 
 /// What a run is, from before its first byte until it is deleted, wherever its
-/// bytes are. The run id is the one its frames are bound to.
-record RunIdentity(String runId, TaskId taskId, List<Type> types, CompressionCodec compressionCodec, SecretKey encryptionKey, ReadPattern readPattern)
+/// bytes are. The run id is the one its frames are bound to. The tier is the one
+/// the run belongs to while it has a local file.
+record RunIdentity(String runId, TaskId taskId, List<Type> types, CompressionCodec compressionCodec, SecretKey encryptionKey, ReadPattern readPattern, DiskTier tier)
 {
     RunIdentity
     {
@@ -38,6 +39,7 @@ record RunIdentity(String runId, TaskId taskId, List<Type> types, CompressionCod
         requireNonNull(compressionCodec, "compressionCodec is null");
         requireNonNull(encryptionKey, "encryptionKey is null");
         requireNonNull(readPattern, "readPattern is null");
+        requireNonNull(tier, "tier is null");
     }
 
     QueryId queryId()
