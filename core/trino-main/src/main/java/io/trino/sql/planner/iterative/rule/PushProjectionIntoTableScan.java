@@ -127,6 +127,57 @@ public class PushProjectionIntoTableScan
             return Result.empty();
         }
 
+        Optional<PushedProjections> result = pushProjections(plannerContext, scalarStatsCalculator, tableScan, connectorPartialProjections, context);
+        if (result.isEmpty()) {
+            return Result.empty();
+        }
+        List<Expression> newPartialProjections = result.get().projections();
+
+        // Map internal node references to new partial projections
+        ImmutableMap.Builder<NodeRef<Expression>, Expression> nodesToNewPartialProjectionsBuilder = ImmutableMap.builder();
+        for (int i = 0; i < nodesForPartialProjections.size(); i++) {
+            nodesToNewPartialProjectionsBuilder.put(nodesForPartialProjections.get(i), newPartialProjections.get(i));
+        }
+        Map<NodeRef<Expression>, Expression> nodesToNewPartialProjections = nodesToNewPartialProjectionsBuilder.buildOrThrow();
+
+        // Stitch partial translations to form new complete projections
+        Assignments.Builder newProjectionAssignments = Assignments.builder();
+        project.getAssignments().entrySet().forEach(entry -> {
+            newProjectionAssignments.put(entry.getKey(), replaceExpression(entry.getValue(), nodesToNewPartialProjections));
+        });
+
+        return Result.ofPlanNode(new ProjectNode(context.getIdAllocator().getNextId(), result.get().tableScan(), newProjectionAssignments.build()));
+    }
+
+    /**
+     * Returns whether every use of a column in the expression is inside one of the translated expressions.
+     */
+    private static boolean coversColumnUses(Set<NodeRef<Expression>> translated, Expression expression, TableScanNode tableScan)
+    {
+        if (translated.contains(NodeRef.of(expression))) {
+            return true;
+        }
+        if (expression instanceof Reference reference && tableScan.getAssignments().containsKey(Symbol.from(reference))) {
+            return false;
+        }
+        return expression.children().stream().allMatch(child -> coversColumnUses(translated, child, tableScan));
+    }
+
+    /**
+     * Offers the projections to the connector.
+     *
+     * @return the new table scan, and the expressions over its outputs that replace the projections, in the same order.
+     *         Empty if the connector does not accept them.
+     */
+    static Optional<PushedProjections> pushProjections(
+            PlannerContext plannerContext,
+            ScalarStatsCalculator scalarStatsCalculator,
+            TableScanNode tableScan,
+            List<ConnectorExpression> connectorPartialProjections,
+            Context context)
+    {
+        Session session = context.getSession();
+
         Map<String, Symbol> inputVariableMappings = tableScan.getAssignments().keySet().stream()
                 .collect(toImmutableMap(Symbol::name, identity()));
         Map<String, ColumnHandle> assignments = inputVariableMappings.entrySet().stream()
@@ -135,7 +186,7 @@ public class PushProjectionIntoTableScan
         Optional<ProjectionApplicationResult<TableHandle>> result = plannerContext.getMetadata().applyProjection(session, tableScan.getTable(), connectorPartialProjections, assignments);
 
         if (result.isEmpty()) {
-            return Result.empty();
+            return Optional.empty();
         }
 
         List<ConnectorExpression> newConnectorPartialProjections = result.get().getProjections();
@@ -166,19 +217,6 @@ public class PushProjectionIntoTableScan
                 })
                 .collect(toImmutableList());
 
-        // Map internal node references to new partial projections
-        ImmutableMap.Builder<NodeRef<Expression>, Expression> nodesToNewPartialProjectionsBuilder = ImmutableMap.builder();
-        for (int i = 0; i < nodesForPartialProjections.size(); i++) {
-            nodesToNewPartialProjectionsBuilder.put(nodesForPartialProjections.get(i), newPartialProjections.get(i));
-        }
-        Map<NodeRef<Expression>, Expression> nodesToNewPartialProjections = nodesToNewPartialProjectionsBuilder.buildOrThrow();
-
-        // Stitch partial translations to form new complete projections
-        Assignments.Builder newProjectionAssignments = Assignments.builder();
-        project.getAssignments().entrySet().forEach(entry -> {
-            newProjectionAssignments.put(entry.getKey(), replaceExpression(entry.getValue(), nodesToNewPartialProjections));
-        });
-
         Optional<PlanNodeStatsEstimate> newStatistics = tableScan.getStatistics().map(statistics -> {
             PlanNodeStatsEstimate.Builder builder = PlanNodeStatsEstimate.builder();
             builder.setOutputRowCount(statistics.getOutputRowCount());
@@ -197,41 +235,26 @@ public class PushProjectionIntoTableScan
             return builder.build();
         });
 
-        verifyTablePartitioning(context, tableScan, result.get().getHandle());
-        return Result.ofPlanNode(
-                new ProjectNode(
-                        context.getIdAllocator().getNextId(),
-                        new TableScanNode(
-                                tableScan.getId(),
-                                result.get().getHandle(),
-                                newScanOutputs,
-                                newScanAssignments,
-                                TupleDomain.all(),
-                                newStatistics,
-                                tableScan.isUpdateTarget(),
-                                tableScan.getUseConnectorNodePartitioning()),
-                        newProjectionAssignments.build()));
-    }
-
-    /**
-     * Returns whether every use of a column in the expression is inside one of the translated expressions.
-     */
-    private static boolean coversColumnUses(Set<NodeRef<Expression>> translated, Expression expression, TableScanNode tableScan)
-    {
-        if (translated.contains(NodeRef.of(expression))) {
-            return true;
-        }
-        if (expression instanceof Reference reference && tableScan.getAssignments().containsKey(Symbol.from(reference))) {
-            return false;
-        }
-        return expression.children().stream().allMatch(child -> coversColumnUses(translated, child, tableScan));
+        verifyTablePartitioning(plannerContext, context, tableScan, result.get().getHandle());
+        return Optional.of(new PushedProjections(
+                new TableScanNode(
+                        tableScan.getId(),
+                        result.get().getHandle(),
+                        newScanOutputs,
+                        newScanAssignments,
+                        TupleDomain.all(),
+                        newStatistics,
+                        tableScan.isUpdateTarget(),
+                        tableScan.getUseConnectorNodePartitioning()),
+                newPartialProjections));
     }
 
     // PushProjectionIntoTableScan might be executed after AddExchanges and DetermineTableScanNodePartitioning.
     // In that case, table scan node partitioning (if present) was used to fragment plan with ExchangeNodes.
     // Therefore table scan node partitioning should not change after AddExchanges is executed since it would
     // make plan with ExchangeNodes invalid.
-    private void verifyTablePartitioning(
+    private static void verifyTablePartitioning(
+            PlannerContext plannerContext,
             Context context,
             TableScanNode oldTableScan,
             TableHandle newTable)
@@ -243,5 +266,14 @@ public class PushProjectionIntoTableScan
         Optional<TablePartitioning> oldTablePartitioning = plannerContext.getMetadata().getTableProperties(context.getSession(), oldTableScan.getTable()).getTablePartitioning();
         Optional<TablePartitioning> newTablePartitioning = plannerContext.getMetadata().getTableProperties(context.getSession(), newTable).getTablePartitioning();
         verify(newTablePartitioning.equals(oldTablePartitioning), "Partitioning must not change after projection is pushed down");
+    }
+
+    record PushedProjections(TableScanNode tableScan, List<Expression> projections)
+    {
+        PushedProjections
+        {
+            requireNonNull(tableScan, "tableScan is null");
+            projections = ImmutableList.copyOf(projections);
+        }
     }
 }

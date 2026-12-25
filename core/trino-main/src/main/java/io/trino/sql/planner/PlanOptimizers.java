@@ -188,6 +188,7 @@ import io.trino.sql.planner.iterative.rule.PushTopNIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughOuterJoin;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughProject;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughUnion;
+import io.trino.sql.planner.iterative.rule.PushVariantPathsIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushdownFilterIntoRowNumber;
 import io.trino.sql.planner.iterative.rule.PushdownFilterIntoWindow;
 import io.trino.sql.planner.iterative.rule.PushdownLimitIntoRowNumber;
@@ -646,6 +647,7 @@ public class PlanOptimizers
                 .addAll(columnPruningRules)
                 .addAll(projectionPushdownRules)
                 .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
+                .add(new PushVariantPathsIntoTableScan(plannerContext, scalarStatsCalculator))
                 .add(new RemoveRedundantIdentityProjections())
                 .add(new PushLimitIntoTableScan(metadata))
                 .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
@@ -680,6 +682,7 @@ public class PlanOptimizers
                 ImmutableSet.<Rule<?>>builder()
                         .addAll(projectionPushdownRules)
                         .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
+                        .add(new PushVariantPathsIntoTableScan(plannerContext, scalarStatsCalculator))
                         .build());
 
         builder.add(
@@ -717,6 +720,7 @@ public class PlanOptimizers
                                 .addAll(simplifyOptimizerRules)
                                 .addAll(projectionPushdownRules)
                                 .add(new PushProjectionIntoTableScan(plannerContext, scalarStatsCalculator))
+                                .add(new PushVariantPathsIntoTableScan(plannerContext, scalarStatsCalculator))
                                 .build()),
                 // Projection pushdown rules may push reducing projections (e.g. dereferences) below filters for potential
                 // pushdown into the connectors. We invoke PredicatePushdown and PushPredicateIntoTableScan after this

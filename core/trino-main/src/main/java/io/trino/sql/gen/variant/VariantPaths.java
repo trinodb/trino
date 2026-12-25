@@ -245,6 +245,14 @@ public final class VariantPaths
         return expression instanceof Cast cast && matchPath(cast.expression()).isPresent();
     }
 
+    /// Returns the variant column if the expression is one of its fields, which is a chain of subscripts with constant names.
+    public static Optional<Symbol> findVariantFieldColumn(Expression expression)
+    {
+        return matchPath(expression)
+                .filter(field -> !field.fieldNames().isEmpty())
+                .map(FieldChain::column);
+    }
+
     /// What an expression does with a field of a variant.
     sealed interface FieldUse
     {
