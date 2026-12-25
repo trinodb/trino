@@ -23,6 +23,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.BufferPartition.ReleasedPages;
@@ -41,6 +42,7 @@ import io.trino.execution.v2.spill.SpillRunDescriptor;
 import io.trino.execution.v2.spill.SpillRunHandle;
 import io.trino.execution.v2.spill.SpillSegmentStore.SpilledSegment;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.plugin.base.util.Lazy;
@@ -89,6 +91,7 @@ import static io.trino.execution.buffer.BufferState.FAILED;
 import static io.trino.execution.buffer.BufferState.FINISHED;
 import static io.trino.execution.buffer.BufferState.FLUSHING;
 import static io.trino.execution.buffer.BufferState.NO_MORE_BUFFERS;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
 import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_READ_BYTES_METRIC_NAME;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_BYTES_METRIC_NAME;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_READ_BYTES_METRIC_NAME;
@@ -103,6 +106,7 @@ import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Comparator.comparingInt;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /// An output buffer for several consumers that may wait for each other, such as
 /// the build and the probe side of one join. The producer must not wait for any
@@ -198,6 +202,8 @@ public class SpillableMultiConsumerOutputBuffer
     @GuardedBy("this")
     @Nullable
     private SettableFuture<Void> spillBacklog;
+    // changes together with spillBacklog, and is read without the lock
+    private volatile BacklogTime backlogTime = new BacklogTime(0, OptionalLong.empty());
     // Memory ran out while something was being written, so everything has to be spilled when that has ended.
     @GuardedBy("this")
     private boolean spillAfterWrites;
@@ -349,7 +355,9 @@ public class SpillableMultiConsumerOutputBuffer
         else {
             totalBufferedPages = bufferInfos.stream().mapToLong(PipelinedBufferInfo::bufferedPages).sum();
         }
+        // The memory manager never reports a full buffer, so all of the buffer full time is waiting for writes.
         Metrics spillMetrics = new Metrics(ImmutableMap.of(
+                BUFFER_FULL_TIME_METRIC_NAME, new DurationTiming(new Duration(backlogTime.nanos(), NANOSECONDS)),
                 MEMORY_READ_BYTES_METRIC_NAME, new LongCount(totalMemoryReadBytes.sum()),
                 SPILLED_BYTES_METRIC_NAME, new LongCount(totalSpilledBytes.sum()),
                 SPILLED_READ_BYTES_METRIC_NAME, new LongCount(totalSpilledReadBytes.sum()),
@@ -489,12 +497,23 @@ public class SpillableMultiConsumerOutputBuffer
                 if (!closed && inFlightSpillBytes.get() >= maxInFlightSpillBytes) {
                     if (spillBacklog == null) {
                         spillBacklog = SettableFuture.create();
+                        backlogTime = backlogTime.start();
                     }
                     return spillBacklog;
                 }
             }
         }
         return memoryManager.getBufferBlockedFuture();
+    }
+
+    @GuardedBy("this")
+    private void endBacklog(Effects effects)
+    {
+        if (spillBacklog != null) {
+            effects.endedBacklog = spillBacklog;
+            spillBacklog = null;
+            backlogTime = backlogTime.end();
+        }
     }
 
     /// Adds the pages to one partition. Each call takes the next partition.
@@ -959,8 +978,7 @@ public class SpillableMultiConsumerOutputBuffer
             residentBytes.set(0);
             neededBytes.set(0);
             neededPages.set(0);
-            effects.endedBacklog = spillBacklog;
-            spillBacklog = null;
+            endBacklog(effects);
             spillAfterWrites = false;
             // Closing the memory manager releases all memory, also when the memory accounting of the task has ended.
             effects.releasedBytes = 0;
@@ -1162,8 +1180,7 @@ public class SpillableMultiConsumerOutputBuffer
         Effects effects = new Effects();
         synchronized (this) {
             if (inFlightSpillBytes.addAndGet(-write.bytes) < maxInFlightSpillBytes) {
-                effects.endedBacklog = spillBacklog;
-                spillBacklog = null;
+                endBacklog(effects);
             }
             write.pages = null;
             if (closed) {
@@ -1500,6 +1517,28 @@ public class SpillableMultiConsumerOutputBuffer
     /// @param outputLoss why pages are lost that a consumer needs, which fails the buffer
     /// @param spillEverything whether pages waited for this, because memory ran out
     private record WriteEnd(Effects effects, long freedBytes, @Nullable Throwable outputLoss, boolean spillEverything) {}
+
+    /// How long the producer has waited for writes.
+    private record BacklogTime(long endedNanos, OptionalLong startNanos)
+    {
+        public BacklogTime start()
+        {
+            return new BacklogTime(endedNanos, OptionalLong.of(System.nanoTime()));
+        }
+
+        public BacklogTime end()
+        {
+            return new BacklogTime(nanos(), OptionalLong.empty());
+        }
+
+        public long nanos()
+        {
+            if (startNanos.isEmpty()) {
+                return endedNanos;
+            }
+            return endedNanos + (System.nanoTime() - startNanos.orElseThrow());
+        }
+    }
 
     /// What a step under the lock leaves to do after it.
     private final class Effects

@@ -19,6 +19,7 @@ import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Multiset;
 import com.google.common.collect.Streams;
 import com.google.errorprone.annotations.FormatMethod;
 import io.airlift.json.JsonCodec;
@@ -42,6 +43,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableHandle;
 import io.trino.plugin.base.metrics.DistributionSnapshot;
 import io.trino.plugin.base.metrics.DurationTiming;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.server.DynamicFilterService.DynamicFilterDomainStats;
 import io.trino.spi.NodeVersion;
@@ -161,12 +163,14 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableMultiset.toImmutableMultiset;
 import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctNanos;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
 import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_BLOCKED_TIME_METRIC_NAME;
+import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_BYTES_METRIC_NAME;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.LanguageFunctionManager.isInlineFunction;
@@ -437,6 +441,10 @@ public class PlanPrinter
                 queryStats.getExecutionTime().convertToMostSuccinctTimeUnit(),
                 queryStats.getFinishingTime().convertToMostSuccinctTimeUnit()));
 
+        Multiset<PlanFragmentId> consumers = countConsumers(stages.stream()
+                .map(StageInfo::plan)
+                .filter(Objects::nonNull)
+                .collect(toImmutableList()));
         for (StageInfo stageInfo : stages) {
             if (stageInfo.plan() == null) {
                 continue;
@@ -446,6 +454,7 @@ public class PlanPrinter
                     dynamicFilterDomainStats,
                     valuePrinter,
                     stageInfo.plan(),
+                    consumers.count(stageInfo.plan().getId()),
                     Optional.of(stageInfo),
                     Optional.of(aggregatedStats),
                     verbose,
@@ -461,12 +470,15 @@ public class PlanPrinter
         ValuePrinter valuePrinter = new ValuePrinter(metadata, functionManager, session);
         StringBuilder builder = new StringBuilder();
         builder.append(format("Trino version: %s\n", version));
-        for (PlanFragment fragment : plan.getAllFragments()) {
+        List<PlanFragment> fragments = plan.getAllFragments();
+        Multiset<PlanFragmentId> consumers = countConsumers(fragments);
+        for (PlanFragment fragment : fragments) {
             builder.append(formatFragment(
                     tableInfoSupplier,
                     ImmutableMap.of(),
                     valuePrinter,
                     fragment,
+                    consumers.count(fragment.getId()),
                     Optional.empty(),
                     Optional.empty(),
                     verbose,
@@ -476,11 +488,23 @@ public class PlanPrinter
         return builder.toString();
     }
 
+    /**
+     * Counts the remote sources that read each fragment.
+     */
+    private static Multiset<PlanFragmentId> countConsumers(List<PlanFragment> fragments)
+    {
+        return fragments.stream()
+                .flatMap(fragment -> fragment.getRemoteSourceNodes().stream())
+                .flatMap(remoteSource -> remoteSource.getSourceFragmentIds().stream())
+                .collect(toImmutableMultiset());
+    }
+
     private static String formatFragment(
             Function<TableScanNode, TableInfo> tableInfoSupplier,
             Map<DynamicFilterId, DynamicFilterDomainStats> dynamicFilterDomainStats,
             ValuePrinter valuePrinter,
             PlanFragment fragment,
+            int consumerCount,
             Optional<StageInfo> stageInfo,
             Optional<Map<PlanNodeId, PlanNodeStats>> planNodeStats,
             boolean verbose,
@@ -521,6 +545,10 @@ public class PlanPrinter
                             stageStats.getPeakUserMemoryReservation().succinct(),
                             tasks.size(),
                             maxPeakTaskMemoryUsage.succinct()));
+            if (stageStats.getOutputBufferMetrics().getMetrics().get(SPILLED_BYTES_METRIC_NAME) instanceof LongCount spilledBytes && spilledBytes.getTotal() > 0) {
+                builder.append(indentString(1))
+                        .append(format("Spilled output: %s\n", succinctBytes(spilledBytes.getTotal())));
+            }
             Optional<DistributionSnapshot> outputBufferUtilization = stageInfo.get().stageStats().getOutputBufferUtilization();
             if (verbose && outputBufferUtilization.isPresent()) {
                 Metrics outputBufferMetrics = stageInfo.get().stageStats().getOutputBufferMetrics();
@@ -594,6 +622,9 @@ public class PlanPrinter
                     "Output partitioning: %s [%s]\n",
                     anonymizer.anonymize(partitioningScheme.getPartitioning().getHandle()),
                     Joiner.on(", ").join(arguments)));
+        }
+        if (consumerCount > 1) {
+            builder.append(format("%sOutput consumers: %s\n", indentString(1), consumerCount));
         }
         partitioningScheme.getPartitionCount().ifPresent(partitionCount -> builder.append(format("%sOutput partition count: %s\n", indentString(1), partitionCount)));
         fragment.getPartitionCount().ifPresent(partitionCount -> builder.append(format("%sInput partition count: %s\n", indentString(1), partitionCount)));

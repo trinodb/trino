@@ -311,6 +311,18 @@ final class TestSpilledSharedFragments
     }
 
     @Test
+    void testExplainAnalyze()
+    {
+        @Language("SQL") String sql =
+                """
+                EXPLAIN ANALYZE
+                WITH t AS (SELECT partkey, comment FROM lineitem)
+                SELECT max(a.comment), max(b.comment) FROM t a JOIN t b ON a.partkey = b.partkey
+                """;
+        assertThat((String) computeScalar(sql)).containsOnlyOnce("Spilled output: ");
+    }
+
+    @Test
     void testDynamicFilterStatistics()
     {
         @Language("SQL") String sql =

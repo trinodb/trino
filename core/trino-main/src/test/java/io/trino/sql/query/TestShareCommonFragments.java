@@ -248,10 +248,17 @@ public class TestShareCommonFragments
     }
 
     @Test
+    public void testExplain()
+    {
+        assertThat((String) assertions.execute(shared, "EXPLAIN " + SELF_JOIN).getOnlyValue()).containsOnlyOnce("Output consumers: 2");
+        assertThat((String) assertions.execute(notShared, "EXPLAIN " + SELF_JOIN).getOnlyValue()).doesNotContain("Output consumers");
+    }
+
+    @Test
     public void testExplainAnalyze()
     {
         String plan = (String) assertions.execute(shared, "EXPLAIN ANALYZE " + SELF_JOIN).getOnlyValue();
-        assertThat(plan).contains("Fragment");
+        assertThat(plan).containsOnlyOnce("Output consumers: 2");
         // the shared fragment is printed once, and read by the two remote sources of the join
         assertThat(fragmentCount(plan)).isEqualTo(fragmentCount(shared, SELF_JOIN));
         assertThat(fragmentCount(plan)).isLessThan(fragmentCount(notShared, SELF_JOIN));
