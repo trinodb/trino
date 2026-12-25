@@ -257,6 +257,7 @@ Local deployment, in `docker/cdata/`:
 | `bin/validate.sh` | Read-only validation of a running catalog |
 | `bin/registry.py` | Catalog templates and the inventory from the driver registry |
 | `bin/salesforce_mock_data.py` | Adds mock accounts, contacts and opportunities to a Salesforce test organization, and deletes them with `--delete` |
+| `bin/salesforce_custom_objects.py` | Creates three custom objects in a Salesforce test organization, with mock records |
 | `Makefile` | `start`, `dev`, `image`, `logs`, `stop` |
 | `catalog/zendesk.properties` | The `zendesk` catalog definition |
 | `.env` | Your values, including secrets. Ignored by git. Create it locally; it is not in the repo |
