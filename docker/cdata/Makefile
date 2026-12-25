@@ -22,6 +22,11 @@ VERSION := $(shell sed -n 's:.*<version>\(.*-SNAPSHOT\)</version>.*:\1:p' $(REPO
 BASE_IMAGE ?= trino-with-cdata:local
 WORKBENCH_IMAGE ?= trino-with-cdata:workbench
 
+# Modules trino-main is compiled against. They are copied from the local Maven repository together with it,
+# because a newer trino-main does not start with the older ones of BASE_IMAGE
+SERVER_LIBS := trino-array trino-cache trino-client trino-geospatial-toolkit trino-grammar trino-json trino-matching \
+	trino-memory-context trino-parser trino-plugin-toolkit trino-server-main trino-spi
+
 # Number of workers to start next to the coordinator
 WORKERS ?= 0
 # Catalog checked by validate, and where its report is written
@@ -64,16 +69,21 @@ logs:
 # Built together with -pl, Maven takes them from their target/classes folders, which a plugin cannot be packaged from.
 image:
 	cd "$(WEBAPP)" && bun install --frozen-lockfile && bun run build
+	rm -rf .workbench && mkdir -p .workbench/lib
 	docker run --rm -v "$(REPO)":/w -v trino-cdata-m2:/root/.m2 -w /w eclipse-temurin:25-jdk bash -c \
 		'apt-get update -qq >/dev/null && apt-get install -y -qq git >/dev/null && git config --global --add safe.directory /w && \
 		rm -rf core/trino-web-ui/target/classes/webapp && \
 		for module in core/trino-web-ui core/trino-main plugin/trino-cdata plugin/trino-databricks plugin/trino-snowflake; do \
 			./mvnw -nsu -B -q -f $$module/pom.xml package -Dmaven.test.skip=true -Dair.check.skip-all=true -Dskip.bun -Dskip.installbun || exit 1; \
-		done'
-	rm -rf .workbench && mkdir .workbench
+		done && \
+		for module in $(SERVER_LIBS); do \
+			cp /root/.m2/repository/io/trino/$$module/$(VERSION)/$$module-$(VERSION).jar docker/cdata/.workbench/lib/io.trino_$$module-$(VERSION).jar || exit 1; \
+		done && \
+		classfile=$$(ls /root/.m2/repository/io/airlift/classfile/*/classfile-*.jar | grep -v sources | sort -V | tail -1) && \
+		cp "$$classfile" docker/cdata/.workbench/lib/io.airlift_$$(basename "$$classfile")'
 	cp "$(REPO)/core/trino-main/target/trino-main-$(VERSION).jar" "$(REPO)/core/trino-web-ui/target/trino-web-ui-$(VERSION).jar" "$(REPO)/plugin/trino-cdata/target/trino-cdata-$(VERSION).jar" .workbench/
 	for plugin in databricks snowflake; do unzip -q "$(REPO)/plugin/trino-$$plugin/target/trino-$$plugin-$(VERSION).zip" -d .workbench && mv ".workbench/trino-$$plugin-$(VERSION)" ".workbench/$$plugin" || exit 1; done
-	printf 'FROM %s\nCOPY --chown=trino:trino trino-main-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-main-$(VERSION).jar\nCOPY --chown=trino:trino trino-web-ui-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-web-ui-$(VERSION).jar\nCOPY --chown=trino:trino trino-cdata-$(VERSION).jar /usr/lib/trino/plugin/cdata/trino-cdata-$(VERSION).jar\nCOPY --chown=trino:trino databricks/ /usr/lib/trino/plugin/databricks/\nCOPY --chown=trino:trino snowflake/ /usr/lib/trino/plugin/snowflake/\nRUN printf "%%s\\n" --add-opens=java.base/java.nio=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow >> /etc/trino/jvm.config\n' "$(BASE_IMAGE)" \
+	printf 'FROM %s\nCOPY --chown=trino:trino lib/ /usr/lib/trino/lib/\nCOPY --chown=trino:trino trino-main-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-main-$(VERSION).jar\nCOPY --chown=trino:trino trino-web-ui-$(VERSION).jar /usr/lib/trino/lib/io.trino_trino-web-ui-$(VERSION).jar\nCOPY --chown=trino:trino trino-cdata-$(VERSION).jar /usr/lib/trino/plugin/cdata/trino-cdata-$(VERSION).jar\nCOPY --chown=trino:trino databricks/ /usr/lib/trino/plugin/databricks/\nCOPY --chown=trino:trino snowflake/ /usr/lib/trino/plugin/snowflake/\nRUN printf "%%s\\n" --add-opens=java.base/java.nio=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow >> /etc/trino/jvm.config\n' "$(BASE_IMAGE)" \
 		| docker build -t "$(WORKBENCH_IMAGE)" -f - .workbench
 	rm -rf .workbench
 
