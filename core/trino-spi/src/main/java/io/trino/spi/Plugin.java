@@ -27,6 +27,7 @@ import io.trino.spi.security.HeaderAuthenticatorFactory;
 import io.trino.spi.security.PasswordAuthenticatorFactory;
 import io.trino.spi.security.SystemAccessControlFactory;
 import io.trino.spi.session.SessionPropertyConfigurationManagerFactory;
+import io.trino.spi.spill.SpillObjectStoreFactory;
 import io.trino.spi.spool.SpoolingManagerFactory;
 import io.trino.spi.type.ParametricType;
 import io.trino.spi.type.Type;
@@ -117,6 +118,11 @@ public interface Plugin
     }
 
     default Iterable<SpoolingManagerFactory> getSpoolingManagerFactories()
+    {
+        return List.of();
+    }
+
+    default Iterable<SpillObjectStoreFactory> getSpillObjectStoreFactories()
     {
         return List.of();
     }
