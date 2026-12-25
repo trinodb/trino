@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -77,7 +78,7 @@ public class ExpressionCompiler
             OptionalInt initialBatchSize)
     {
         Optional<Supplier<PageFilter>> filterFunctionSupplier = Optional.empty();
-        Function<Expression, Supplier<PageFilter>> pageFilterCompiler = expression -> pageFunctionCompiler.compileFilter(expression, layout, charVarcharCoercion, classNameSuffix);
+        BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler = (expression, filterLayout) -> pageFunctionCompiler.compileFilter(expression, filterLayout, charVarcharCoercion, classNameSuffix);
         Optional<Supplier<FilterEvaluator>> columnarFilterEvaluatorSupplier = createColumnarFilterEvaluator(
                 charVarcharCoercion,
                 columnarFilterEvaluationEnabled,
@@ -87,7 +88,7 @@ public class ExpressionCompiler
                 pageFilterCompiler,
                 filterReorderingEnabled);
         if (columnarFilterEvaluatorSupplier.isEmpty()) {
-            filterFunctionSupplier = filter.map(pageFilterCompiler);
+            filterFunctionSupplier = filter.map(expression -> pageFilterCompiler.apply(expression, layout));
         }
 
         List<Supplier<PageProjection>> pageProjectionSuppliers = projections.stream()

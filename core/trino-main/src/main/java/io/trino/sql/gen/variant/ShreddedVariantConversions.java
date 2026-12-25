@@ -21,8 +21,21 @@ import io.trino.spi.type.RealType;
 import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Variant;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
 
-/// The casts from `VARIANT` that can be converted to a cast from the type of a shredded column.
+import java.util.Optional;
+
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.UuidType.UUID;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.util.variant.VariantUtil.asBigint;
+
+/// The casts and constants of `VARIANT` that can be converted to the type of a shredded column.
 final class ShreddedVariantConversions
 {
     private ShreddedVariantConversions() {}
@@ -48,6 +61,56 @@ final class ShreddedVariantConversions
             case DecimalType source -> targetType instanceof DecimalType target &&
                     target.getScale() >= source.getScale() &&
                     target.getPrecision() - target.getScale() >= source.getPrecision() - source.getScale();
+            default -> false;
+        };
+    }
+
+    /// Returns the constant that a shredded value is equal to exactly when the variant that holds it is equal to the given
+    /// variant, or empty if there is no such constant.
+    static Optional<Constant> toShreddedConstant(Variant value, Type shreddedType)
+    {
+        Optional<Constant> constant = switch (value.basicType()) {
+            case SHORT_STRING -> Optional.of(new Constant(VARCHAR, value.getString()));
+            case PRIMITIVE -> switch (value.primitiveType()) {
+                case STRING -> Optional.of(new Constant(VARCHAR, value.getString()));
+                case BOOLEAN_TRUE, BOOLEAN_FALSE -> Optional.of(new Constant(BOOLEAN, value.getBoolean()));
+                // Integers of different widths are equal if they have the same value
+                case INT8, INT16, INT32, INT64 -> Optional.of(asBigint(value))
+                        .filter(integer -> isInRange(integer, shreddedType))
+                        .map(integer -> new Constant(shreddedType, integer));
+                case DOUBLE -> Optional.of(new Constant(DOUBLE, value.getDouble()));
+                case DATE -> Optional.of(new Constant(DATE, (long) value.getDate()));
+                case TIMESTAMP_NTZ_MICROS -> Optional.of(new Constant(TIMESTAMP_MICROS, value.getTimestampMicros()));
+                case UUID -> Optional.of(new Constant(UUID, value.getUuidSlice()));
+                default -> Optional.empty();
+            };
+            case OBJECT, ARRAY -> Optional.empty();
+        };
+        return constant.filter(typedConstant -> typedConstant.type().equals(shreddedType));
+    }
+
+    /// Returns the integer constant as a constant of a narrower integer type, or empty if the narrower type can not hold it.
+    static Optional<Constant> narrowInteger(Expression expression, Type narrowType)
+    {
+        if (expression instanceof Constant(Type type, Long value) && isIntegerType(type) && isInRange(value, narrowType)) {
+            return Optional.of(new Constant(narrowType, value));
+        }
+        return Optional.empty();
+    }
+
+    static boolean isIntegerType(Type type)
+    {
+        return type instanceof TinyintType || type instanceof SmallintType || type instanceof IntegerType || type instanceof BigintType;
+    }
+
+    /// Returns whether the type is an integer type that can hold the value.
+    private static boolean isInRange(long value, Type type)
+    {
+        return switch (type) {
+            case TinyintType _ -> value == (byte) value;
+            case SmallintType _ -> value == (short) value;
+            case IntegerType _ -> value == (int) value;
+            case BigintType _ -> true;
             default -> false;
         };
     }

@@ -16,6 +16,8 @@ package io.trino.sql.gen.columnar;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.Type;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Logical;
@@ -32,8 +34,10 @@ import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.gen.columnar.SameColumnRange.fuseTerms;
 import static io.trino.sql.gen.columnar.SameColumnRange.isFusedRange;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.field;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
@@ -138,6 +142,27 @@ public class TestSameColumnRange
         Expression secondUpper = comparison(LESS_THAN, A, constant(20));
         assertThat(fuseTerms(ImmutableList.of(A_LOWER, A_UPPER, secondUpper)))
                 .containsExactly(Logical.and(A_LOWER, A_UPPER), secondUpper);
+    }
+
+    @Test
+    public void testVariantFieldBounds()
+    {
+        Expression lower = comparison(GREATER_THAN_OR_EQUAL, variantField(BIGINT), constant(1));
+        Expression upper = comparison(LESS_THAN, variantField(BIGINT), constant(10));
+
+        // two bounds are already evaluated together
+        assertThat(fuseTerms(ImmutableList.of(lower, upper))).containsExactly(lower, upper);
+        assertThat(isFusedRange(Logical.and(lower, upper))).isFalse();
+        assertThat(fuseTerms(ImmutableList.of(upper, A_EQUAL, lower))).containsExactly(Logical.and(lower, upper), A_EQUAL);
+
+        // bounds of casts to different types are not on the same column
+        Expression integerUpper = comparison(LESS_THAN, variantField(INTEGER), new Constant(INTEGER, 10L));
+        assertThat(fuseTerms(ImmutableList.of(lower, A_EQUAL, integerUpper))).containsExactly(lower, A_EQUAL, integerUpper);
+    }
+
+    private static Expression variantField(Type castType)
+    {
+        return new Cast(field(new Reference(VARIANT, "v"), "a"), castType);
     }
 
     @Test

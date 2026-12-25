@@ -31,7 +31,7 @@ import io.trino.type.CharVarcharCoercion;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Function;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
@@ -51,7 +51,8 @@ public sealed interface FilterEvaluator
                 PageBoundsFilterEvaluator,
                 PageFilterEvaluator,
                 SelectAllEvaluator,
-                SelectNoneEvaluator
+                SelectNoneEvaluator,
+                ShreddedVariantFilterEvaluator
 {
     SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page);
 
@@ -70,13 +71,15 @@ public sealed interface FilterEvaluator
             Optional<Expression> filter,
             Map<Symbol, Integer> layout,
             ColumnarFilterCompiler columnarFilterCompiler,
-            Function<Expression, Supplier<PageFilter>> pageFilterCompiler,
+            BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler,
             boolean filterReorderingEnabled)
     {
-        if (columnarFilterEvaluationEnabled && filter.isPresent()) {
-            return ColumnarFilterEvaluators.createColumnarFilterEvaluator(charVarcharCoercion, filter.get(), layout, columnarFilterCompiler, Optional.of(pageFilterCompiler), filterReorderingEnabled, false);
+        if (!columnarFilterEvaluationEnabled || filter.isEmpty()) {
+            return Optional.empty();
         }
-        return Optional.empty();
+        FallbackFilterCompiler fallbackCompiler = FallbackFilterCompiler.withShreddedVariants(charVarcharCoercion, columnarFilterCompiler, pageFilterCompiler, layout, filterReorderingEnabled);
+        return ColumnarFilterEvaluators.createColumnarFilterEvaluator(charVarcharCoercion, filter.get(), layout, columnarFilterCompiler, Optional.of(fallbackCompiler), filterReorderingEnabled, false)
+                .or(() -> fallbackCompiler.compileShreddedVariantFilter(filter.get()));
     }
 
     // Returns empty unless the whole expression can be evaluated columnarly.
