@@ -339,6 +339,30 @@ public class TestParquetWriter
         }
     }
 
+    /// The reader keeps the case of names in a struct that looks like a shredded variant
+    @Test
+    public void testValidateStructLikeVariant()
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(rowType(field("metadata", VARBINARY), field("typed_value", rowType(field("ItemId", BIGINT)))));
+        List<String> names = ImmutableList.of("Item");
+        ParquetSchemaConverter schema = new ParquetSchemaConverter(types, names, false, false);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        ParquetWriter writer = new ParquetWriter(
+                output,
+                schema.getMessageType(),
+                schema.getPrimitiveTypes(),
+                ParquetWriterOptions.builder().build(),
+                CompressionCodec.SNAPPY,
+                "test-version",
+                Optional.of(DateTimeZone.UTC),
+                Optional.of(new ParquetWriteValidationBuilder(types, names)));
+        try (writer) {
+            writer.write(new Page(types.getFirst().createNullBlock()));
+        }
+        writer.validate(new TestingParquetDataSource(Slices.wrappedBuffer(output.toByteArray()), ParquetReaderOptions.defaultOptions()));
+    }
+
     @Test
     public void testValidateOffsetIndexBatchesReads()
             throws IOException

@@ -17,27 +17,41 @@ import com.google.common.io.BaseEncoding;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.metadata.ParquetMetadata;
 import org.apache.parquet.column.statistics.BinaryStatistics;
 import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroup;
 import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.SchemaElement;
 import org.apache.parquet.format.Statistics;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.apache.parquet.format.Util.writeFileMetaData;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
@@ -84,6 +98,40 @@ public class TestMetadataReader
                     .isInstanceOf(IOException.class)
                     .hasMessage("Cannot read Parquet file metadata: Truncated Parquet footer");
         }
+    }
+
+    /// Column names are not case-sensitive in Trino, but the keys of the objects in a shredded variant are.
+    @Test
+    public void testCaseOfColumnNames(@TempDir Path directory)
+            throws IOException
+    {
+        MessageType schema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group Annotated (VARIANT(1)) { optional binary metadata; optional group typed_value { optional group UserId { optional int32 typed_value; } } }
+                  optional group NotAnnotated { optional binary metadata; optional binary value; optional group typed_value { optional group UserId { optional int32 typed_value; } } }
+                  optional group OtherType { optional binary metadata (STRING); optional group typed_value { optional int32 UserId; } }
+                  optional group OtherName { optional binary metadata; optional binary Value; optional group typed_value { optional int32 UserId; } }
+                }
+                """);
+        MessageType expectedSchema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group annotated (VARIANT(1)) { optional binary metadata; optional group typed_value { optional group UserId { optional int32 typed_value; } } }
+                  optional group notannotated { optional binary metadata; optional binary value; optional group typed_value { optional group UserId { optional int32 typed_value; } } }
+                  optional group othertype { optional binary metadata (STRING); optional group typed_value { optional int32 userid; } }
+                  optional group othername { optional binary metadata; optional binary value; optional group typed_value { optional int32 userid; } }
+                }
+                """);
+        Path file = directory.resolve("file.parquet");
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file)).withType(schema).build()) {
+            writer.write(new SimpleGroup(schema));
+        }
+
+        ParquetMetadata metadata = MetadataReader.readFooter(new TestingParquetDataSource(wrappedBuffer(Files.readAllBytes(file)), ParquetReaderOptions.defaultOptions()), Optional.empty());
+        assertThat(metadata.getFileMetaData().getSchema()).isEqualTo(expectedSchema);
+        assertThat(getOnlyElement(metadata.getBlocks()).columns().stream().map(column -> column.getPath().toArray()))
+                .containsExactlyElementsOf(expectedSchema.getPaths());
     }
 
     @Test
