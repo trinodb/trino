@@ -34,6 +34,7 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.NodeRef;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.ConnectorExpressionTranslator;
 import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.Symbol;
@@ -48,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
@@ -118,6 +120,12 @@ public class PushProjectionIntoTableScan
 
         List<NodeRef<Expression>> nodesForPartialProjections = ImmutableList.copyOf(partialTranslations.keySet());
         List<ConnectorExpression> connectorPartialProjections = ImmutableList.copyOf(partialTranslations.values());
+
+        // The connector would not know about a column that only an untranslatable lambda uses, and could drop it or return only the
+        // parts of it that the other projections use
+        if (!project.getAssignments().expressions().stream().allMatch(expression -> coversColumnUses(partialTranslations.keySet(), expression, tableScan))) {
+            return Result.empty();
+        }
 
         Map<String, Symbol> inputVariableMappings = tableScan.getAssignments().keySet().stream()
                 .collect(toImmutableMap(Symbol::name, identity()));
@@ -203,6 +211,20 @@ public class PushProjectionIntoTableScan
                                 tableScan.isUpdateTarget(),
                                 tableScan.getUseConnectorNodePartitioning()),
                         newProjectionAssignments.build()));
+    }
+
+    /**
+     * Returns whether every use of a column in the expression is inside one of the translated expressions.
+     */
+    private static boolean coversColumnUses(Set<NodeRef<Expression>> translated, Expression expression, TableScanNode tableScan)
+    {
+        if (translated.contains(NodeRef.of(expression))) {
+            return true;
+        }
+        if (expression instanceof Reference reference && tableScan.getAssignments().containsKey(Symbol.from(reference))) {
+            return false;
+        }
+        return expression.children().stream().allMatch(child -> coversColumnUses(translated, child, tableScan));
     }
 
     // PushProjectionIntoTableScan might be executed after AddExchanges and DetermineTableScanNodePartitioning.
