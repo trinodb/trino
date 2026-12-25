@@ -37,7 +37,6 @@ import static io.trino.operator.FlatHash.sumExact;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
 
-// This implementation assumes arrays used in the hash are always a power of 2
 public class FlatGroupByHash
         implements GroupByHash
 {
@@ -331,9 +330,7 @@ public class FlatGroupByHash
                 }
 
                 hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
-                for (int i = 0; i < batchSize; i++) {
-                    flatHash.putIfAbsent(blocks, lastPosition + i, hashes[i]);
-                }
+                flatHash.putIfAbsent(blocks, lastPosition, batchSize, hashes);
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;
@@ -510,9 +507,7 @@ public class FlatGroupByHash
                 }
 
                 hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
-                for (int i = 0, position = lastPosition; i < batchSize; i++, position++) {
-                    groupIds[position] = flatHash.putIfAbsent(blocks, position, hashes[i]);
-                }
+                flatHash.putIfAbsent(blocks, lastPosition, batchSize, hashes, groupIds);
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;

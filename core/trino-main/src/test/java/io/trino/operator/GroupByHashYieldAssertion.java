@@ -230,10 +230,8 @@ public final class GroupByHashYieldAssertion
             return capacity * (long) (Long.BYTES * 1.75 + Integer.BYTES);
         }
 
-        @SuppressWarnings("OverlyComplexArithmeticExpression")
-        int sizePerEntry = Byte.BYTES + // control byte
-                Integer.BYTES; // hashPosition to groupId
-        return (long) capacity * sizePerEntry;
+        // the directory of FlatHash has a control byte and an int group id for each slot
+        return (long) capacity * (Byte.BYTES + Integer.BYTES);
     }
 
     public record GroupByHashYieldResult(int yieldCount, long maxReservedBytes, List<Page> output)
