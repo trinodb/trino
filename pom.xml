@@ -2198,6 +2198,14 @@
                 <version>2.7</version>
             </dependency>
 
+            <!-- each platform has its own jar with the same classes, so the class path can hold only one of them -->
+            <dependency>
+                <groupId>software.amazon.cryptools</groupId>
+                <artifactId>AmazonCorrettoCryptoProvider</artifactId>
+                <version>2.6.0</version>
+                <classifier>linux-aarch_64</classifier>
+            </dependency>
+
             <dependency>
                 <groupId>io.confluent</groupId>
                 <artifactId>kafka-protobuf-provider</artifactId>

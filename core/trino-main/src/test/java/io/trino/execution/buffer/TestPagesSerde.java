@@ -13,6 +13,7 @@
  */
 package io.trino.execution.buffer;
 
+import com.amazon.corretto.crypto.provider.AmazonCorrettoCryptoProvider;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.compress.v3.Compressor;
@@ -45,8 +46,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
+import java.security.GeneralSecurityException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -54,6 +58,8 @@ import java.util.Random;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static com.google.common.base.StandardSystemProperty.OS_ARCH;
+import static com.google.common.base.StandardSystemProperty.OS_NAME;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.concat;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
@@ -64,12 +70,15 @@ import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE;
+import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NAME;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NONCE_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_TAG_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_POSITION_COUNT_OFFSET;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET;
+import static io.trino.execution.buffer.PagesSerdeUtil.createPageCipher;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPageUncompressedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.readPages;
@@ -83,6 +92,8 @@ import static io.trino.testing.PlanTester.TESTING_BLOCK_ENCODING_MANAGER;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.util.Ciphers.createRandomAesEncryptionKey;
 import static java.util.Collections.nCopies;
+import static javax.crypto.Cipher.DECRYPT_MODE;
+import static javax.crypto.Cipher.ENCRYPT_MODE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -579,6 +590,43 @@ public class TestPagesSerde
                 .isInstanceOf(TrinoException.class)
                 .hasMessageContaining("Encrypted page was not read through its last chunk")
                 .hasFieldOrPropertyWithValue("errorCode", CORRUPT_PAGE.toErrorCode());
+    }
+
+    @Test
+    public void testPageCipherInteroperatesWithJdkCipher()
+            throws GeneralSecurityException
+    {
+        Cipher jdkCipher = Cipher.getInstance(SERIALIZED_PAGE_CIPHER_NAME);
+        assertThat(jdkCipher.getProvider()).isNotInstanceOf(AmazonCorrettoCryptoProvider.class);
+        Cipher pageCipher = createPageCipher();
+        if ("Linux".equals(OS_NAME.value()) && "aarch64".equals(OS_ARCH.value()) && "SunJCE".equals(jdkCipher.getProvider().getName())) {
+            assertThat(pageCipher.getProvider())
+                    .as("page cipher provider (native library loading error: %s)", AmazonCorrettoCryptoProvider.INSTANCE.getLoadingError())
+                    .isSameAs(AmazonCorrettoCryptoProvider.INSTANCE);
+        }
+        else {
+            assertThat(pageCipher.getProvider()).isSameAs(jdkCipher.getProvider());
+        }
+
+        // ARM and x86 nodes of a cluster encrypt with different ciphers, so each must read the pages of the other
+        SecretKey key = createRandomAesEncryptionKey();
+        Random random = new Random(42);
+        byte[] nonce = Slices.random(SERIALIZED_PAGE_CIPHER_NONCE_SIZE, random).getBytes();
+        byte[] associatedData = Slices.random(SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE, random).getBytes();
+        byte[] plaintext = Slices.random(64 * 1024 + 7, random).getBytes();
+        byte[] pageCiphertext = crypt(pageCipher, ENCRYPT_MODE, key, nonce, associatedData, plaintext);
+        byte[] jdkCiphertext = crypt(jdkCipher, ENCRYPT_MODE, key, nonce, associatedData, plaintext);
+        assertThat(pageCiphertext).isEqualTo(jdkCiphertext);
+        assertThat(crypt(pageCipher, DECRYPT_MODE, key, nonce, associatedData, jdkCiphertext)).isEqualTo(plaintext);
+        assertThat(crypt(jdkCipher, DECRYPT_MODE, key, nonce, associatedData, pageCiphertext)).isEqualTo(plaintext);
+    }
+
+    private static byte[] crypt(Cipher cipher, int mode, SecretKey key, byte[] nonce, byte[] associatedData, byte[] input)
+            throws GeneralSecurityException
+    {
+        cipher.init(mode, key, new GCMParameterSpec(SERIALIZED_PAGE_CIPHER_TAG_SIZE * Byte.SIZE, nonce));
+        cipher.updateAAD(associatedData);
+        return cipher.doFinal(input);
     }
 
     private static Page createIncompressiblePage(int length)
