@@ -139,7 +139,7 @@ public class ParquetTestUtils
         return createParquetWriter(outputStream, writerOptions, schemaConverter.getMessageType(), schemaConverter.getPrimitiveTypes(), compression);
     }
 
-    private static ParquetWriter createParquetWriter(OutputStream outputStream, ParquetWriterOptions writerOptions, MessageType messageType, Map<List<String>, Type> primitiveTypes, CompressionCodec compression)
+    public static ParquetWriter createParquetWriter(OutputStream outputStream, ParquetWriterOptions writerOptions, MessageType messageType, Map<List<String>, Type> primitiveTypes, CompressionCodec compression)
     {
         return new ParquetWriter(
                 outputStream,
