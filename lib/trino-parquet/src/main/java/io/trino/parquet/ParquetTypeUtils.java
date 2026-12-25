@@ -181,7 +181,8 @@ public final class ParquetTypeUtils
     {
         for (int i = 0; i < groupColumnIO.getChildrenCount(); i++) {
             ColumnIO child = groupColumnIO.getChild(i);
-            if (child.getType().getId().intValue() == columnId) {
+            // A field without an ID, such as one the Iceberg name mapping does not list, cannot match
+            if (child.getType().getId() != null && child.getType().getId().intValue() == columnId) {
                 return child;
             }
         }
