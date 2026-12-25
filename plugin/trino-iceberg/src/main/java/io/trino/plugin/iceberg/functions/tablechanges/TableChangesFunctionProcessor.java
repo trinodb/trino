@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg.functions.tablechanges;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.plugin.iceberg.IcebergColumnHandle;
 import io.trino.plugin.iceberg.IcebergPageSourceProvider;
 import io.trino.plugin.iceberg.IcebergTableCredentials;
@@ -130,6 +131,7 @@ public class TableChangesFunctionProcessor
                 ImmutableList.of(),
                 DynamicFilter.EMPTY,
                 TupleDomain.all(),
+                ImmutableSet.of(),
                 TupleDomain.all(),
                 split.path(),
                 split.start(),

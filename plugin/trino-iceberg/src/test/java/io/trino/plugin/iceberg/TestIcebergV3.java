@@ -127,6 +127,8 @@ import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.geometryType;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -2166,6 +2168,43 @@ public class TestIcebergV3
                 assertEqualsIgnoreOrder(computeActual(sql), computeActual(wholeVariant, sql), sql);
             }
         }
+    }
+
+    @Test
+    void testSkipRowGroupsByVariantField()
+    {
+        try (TestTable table = newTrinoTable("test_skip_variant_row_groups_", "(v VARIANT) WITH (parquet_variant_shredding_mode = 'AUTO')")) {
+            String insert = "INSERT INTO " + table.getName() + " SELECT CAST(MAP(ARRAY['a'], ARRAY[%s]) AS VARIANT) FROM UNNEST(sequence(1, 1000)) AS t(x)";
+            // The first two files have a narrower type than the predicate
+            assertUpdate(insert.formatted("CAST(x AS integer)"), 1000);
+            assertUpdate(insert.formatted("CAST(9500 + x AS integer)"), 1000);
+            assertUpdate(insert.formatted("20000 + x"), 1000);
+            // The matching value does not have the type of the shredded field
+            assertUpdate(insert.formatted("IF(x = 7, CAST(DOUBLE '10005' AS VARIANT), CAST(x AS VARIANT))"), 1000);
+            assertThat(parquetFiles(table.getName()).stream()
+                    .map(metadata -> metadata.getFileMetaData().getSchema().getType("v", "typed_value", "a", "typed_value").asPrimitiveType().getPrimitiveTypeName()))
+                    .containsExactlyInAnyOrder(INT32, INT32, INT64, INT64);
+
+            for (String predicate : List.of(
+                    "CAST(v['a'] AS bigint) = 10005",
+                    "TRY_CAST(v['a'] AS bigint) = 10005",
+                    "10004 < CAST(v['a'] AS bigint) AND 10006 > CAST(v['a'] AS bigint)",
+                    "CAST(v['a'] AS bigint) BETWEEN 10005 AND 10005",
+                    "CAST(v['a'] AS bigint) IN (10005, 20000)")) {
+                assertPhysicalInputPositions("SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE " + predicate, "VALUES BIGINT '10005', BIGINT '10005'", 2000);
+            }
+            // The type of the predicate is not the type of the shredded fields
+            assertPhysicalInputPositions("SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE CAST(v['a'] AS double) = 10005", "VALUES BIGINT '10005', BIGINT '10005'", 4000);
+        }
+    }
+
+    private void assertPhysicalInputPositions(String sql, String expectedValues, long expectedPositions)
+    {
+        assertQueryStats(
+                getSession(),
+                sql,
+                stats -> assertThat(stats.getPhysicalInputPositions()).as(sql).isEqualTo(expectedPositions),
+                results -> assertThat(results.getMaterializedRows()).as(sql).isEqualTo(computeActual(expectedValues).getMaterializedRows()));
     }
 
     private long getPhysicalInputBytes(QueryId queryId)

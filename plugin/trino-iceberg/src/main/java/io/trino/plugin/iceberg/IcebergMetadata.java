@@ -408,6 +408,7 @@ import static io.trino.plugin.iceberg.TableType.DATA;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergType;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
+import static io.trino.plugin.iceberg.VariantExpressions.extractVariantPredicates;
 import static io.trino.plugin.iceberg.VariantExpressions.pruneVariantColumns;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ADD_FILES;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ADD_FILES_FROM_TABLE;
@@ -840,6 +841,7 @@ public class IcebergMetadata
                 formatVersion(table),
                 TupleDomain.all(),
                 TupleDomain.all(),
+                ImmutableSet.of(),
                 OptionalLong.empty(),
                 ImmutableSet.of(),
                 Optional.ofNullable(tableProperties.get(TableProperties.DEFAULT_NAME_MAPPING)),
@@ -3963,7 +3965,7 @@ public class IcebergMetadata
         if (table.getLimit().isPresent() && table.getLimit().orElseThrow() <= limit) {
             return Optional.empty();
         }
-        if (!table.getUnenforcedPredicate().isAll()) {
+        if (!table.getUnenforcedPredicate().isAll() || !table.getVariantPredicates().isEmpty()) {
             return Optional.empty();
         }
 
@@ -3979,6 +3981,7 @@ public class IcebergMetadata
                 table.getFormatVersion(),
                 table.getUnenforcedPredicate(), // known to be ALL
                 table.getEnforcedPredicate(),
+                table.getVariantPredicates(), // known to be empty
                 OptionalLong.of(limit),
                 table.getProjectedColumns(),
                 table.getNameMappingJson(),
@@ -4064,8 +4067,14 @@ public class IcebergMetadata
                                 .map(IcebergColumnHandle::withoutVariantPaths))
                 .collect(toImmutableSet());
 
+        Set<VariantPredicate> newVariantPredicates = VariantPredicate.intersect(ImmutableSet.<VariantPredicate>builder()
+                .addAll(table.getVariantPredicates())
+                .addAll(extractVariantPredicates(constraint.getExpression(), assignments))
+                .build());
+
         if (newEnforcedConstraint.equals(table.getEnforcedPredicate())
                 && newUnenforcedConstraint.equals(table.getUnenforcedPredicate())
+                && newVariantPredicates.equals(table.getVariantPredicates())
                 && newConstraintColumns.equals(table.getConstraintColumns())) {
             return Optional.empty();
         }
@@ -4083,6 +4092,7 @@ public class IcebergMetadata
                         table.getFormatVersion(),
                         newUnenforcedConstraint,
                         newEnforcedConstraint,
+                        newVariantPredicates,
                         table.getLimit(),
                         table.getProjectedColumns(),
                         table.getNameMappingJson(),
@@ -4261,6 +4271,7 @@ public class IcebergMetadata
                 originalHandle.getUnenforcedPredicate(),
                 // Skip $file_modified_time in cache key as the statistics do not depend on it
                 originalHandle.getEnforcedPredicate().filter((column, _) -> FILE_MODIFIED_TIME.getId() != column.getId()),
+                ImmutableSet.of(), // variantPredicates do not affect stats
                 OptionalLong.empty(), // limit is currently not included in stats and is not enforced by the connector
                 ImmutableSet.of(), // projectedColumns are used to request statistics only for the required columns, but are not part of cache key
                 originalHandle.getNameMappingJson(),

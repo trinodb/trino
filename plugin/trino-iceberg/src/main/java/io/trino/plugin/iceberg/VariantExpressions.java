@@ -25,6 +25,10 @@ import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.FunctionName;
 import io.trino.spi.expression.Lambda;
 import io.trino.spi.expression.Variable;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
 import java.util.ArrayList;
@@ -34,17 +38,38 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.plugin.base.expression.ConnectorExpressions.extractConjuncts;
 import static io.trino.plugin.iceberg.VariantPath.removeNestedPaths;
+import static io.trino.spi.expression.StandardFunctions.ARRAY_CONSTRUCTOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.BETWEEN_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.CAST_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.EQUAL_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.GREATER_THAN_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.IN_PREDICATE_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.TRY_CAST_FUNCTION_NAME;
+import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Objects.requireNonNull;
 
-/// Finds the fields of variant columns that expressions use.
+/// Finds the fields of variant columns that expressions use, and the conditions on them.
 final class VariantExpressions
 {
     /// The SPI has no constant for the name that the engine gives to `v['a']`
     private static final FunctionName SUBSCRIPT_FUNCTION_NAME = new FunctionName("$operator$subscript");
+
+    /// The function with the same result when the arguments are in the other order
+    private static final Map<FunctionName, FunctionName> FLIPPED_COMPARISONS = ImmutableMap.of(
+            EQUAL_OPERATOR_FUNCTION_NAME, EQUAL_OPERATOR_FUNCTION_NAME,
+            LESS_THAN_OPERATOR_FUNCTION_NAME, GREATER_THAN_OPERATOR_FUNCTION_NAME,
+            LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME,
+            GREATER_THAN_OPERATOR_FUNCTION_NAME, LESS_THAN_OPERATOR_FUNCTION_NAME,
+            GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME, LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME);
 
     private VariantExpressions() {}
 
@@ -63,6 +88,86 @@ final class VariantExpressions
             }
             return column.withVariantPaths(removeNestedPaths(paths));
         }));
+    }
+
+    /// Finds the comparisons of variant fields with constants in the conjuncts of the expression. The expression is only true for
+    /// rows that match all of them, but can be false for these rows too.
+    static Set<VariantPredicate> extractVariantPredicates(ConnectorExpression expression, Map<String, ColumnHandle> assignments)
+    {
+        return extractConjuncts(expression).stream()
+                .flatMap(conjunct -> extractVariantPredicate(conjunct, assignments).stream())
+                .collect(toImmutableSet());
+    }
+
+    private static Optional<VariantPredicate> extractVariantPredicate(ConnectorExpression expression, Map<String, ColumnHandle> assignments)
+    {
+        if (!(expression instanceof Call call) || call.getArguments().size() < 2) {
+            return Optional.empty();
+        }
+        FunctionName function = call.getFunctionName();
+        List<ConnectorExpression> arguments = call.getArguments();
+        if (FLIPPED_COMPARISONS.containsKey(function) && arguments.getFirst() instanceof Constant) {
+            function = FLIPPED_COMPARISONS.get(function);
+            arguments = arguments.reversed();
+        }
+
+        // The value is compared after a cast, because there is no order between variants. The predicate is only used for values that
+        // already have the type of the cast, or a narrower integer type, so TRY_CAST has the same result as CAST.
+        if (!(arguments.getFirst() instanceof Call cast)
+                || !(cast.getFunctionName().equals(CAST_FUNCTION_NAME) || cast.getFunctionName().equals(TRY_CAST_FUNCTION_NAME))
+                || cast.getArguments().size() != 1
+                || !cast.getType().isOrderable()) {
+            return Optional.empty();
+        }
+        Optional<VariantField> field = matchVariantField(cast.getArguments().getFirst(), assignments);
+        if (field.isEmpty()) {
+            return Optional.empty();
+        }
+        return extractValues(cast.getType(), function, arguments.subList(1, arguments.size()))
+                .map(values -> new VariantPredicate(field.get().column().withoutVariantPaths(), field.get().path(), Domain.create(values, false)));
+    }
+
+    private static Optional<ValueSet> extractValues(Type type, FunctionName function, List<ConnectorExpression> operands)
+    {
+        if (function.equals(IN_PREDICATE_FUNCTION_NAME)) {
+            if (!(operands.getFirst() instanceof Call array) || !array.getFunctionName().equals(ARRAY_CONSTRUCTOR_FUNCTION_NAME)) {
+                return Optional.empty();
+            }
+            operands = array.getArguments();
+        }
+        List<Object> constants = operands.stream()
+                .filter(operand -> operand instanceof Constant constant && isComparableConstant(type, constant))
+                .map(operand -> ((Constant) operand).getValue())
+                .collect(toImmutableList());
+        if (constants.isEmpty() || constants.size() < operands.size()) {
+            return Optional.empty();
+        }
+        Object first = constants.getFirst();
+        if (function.equals(EQUAL_OPERATOR_FUNCTION_NAME) || function.equals(IN_PREDICATE_FUNCTION_NAME)) {
+            return Optional.of(ValueSet.copyOf(type, constants));
+        }
+        if (function.equals(LESS_THAN_OPERATOR_FUNCTION_NAME)) {
+            return Optional.of(ValueSet.ofRanges(Range.lessThan(type, first)));
+        }
+        if (function.equals(LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME)) {
+            return Optional.of(ValueSet.ofRanges(Range.lessThanOrEqual(type, first)));
+        }
+        if (function.equals(GREATER_THAN_OPERATOR_FUNCTION_NAME)) {
+            return Optional.of(ValueSet.ofRanges(Range.greaterThan(type, first)));
+        }
+        if (function.equals(GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME)) {
+            return Optional.of(ValueSet.ofRanges(Range.greaterThanOrEqual(type, first)));
+        }
+        if (function.equals(BETWEEN_FUNCTION_NAME)) {
+            return Optional.of(ValueSet.ofRanges(Range.greaterThanOrEqual(type, first))
+                    .intersect(ValueSet.ofRanges(Range.lessThanOrEqual(type, constants.getLast()))));
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isComparableConstant(Type type, Constant constant)
+    {
+        return constant.getType().equals(type) && constant.getValue() != null && !isFloatingPointNaN(type, constant.getValue());
     }
 
     private static boolean isPrunable(IcebergColumnHandle column)

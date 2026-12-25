@@ -2588,8 +2588,9 @@ before re-analyzing.
 (iceberg-shredded-variant)=
 ### Shredded `VARIANT` columns
 
-Queries can read some fields of a `VARIANT` column without reading the others.
-This applies to Parquet files in which the column is shredded, which means that some of its fields are
+Queries can read some fields of a `VARIANT` column without reading the others,
+and skip data that cannot match a filter on a field. This applies to Parquet
+files in which the column is shredded, which means that some of its fields are
 stored in separate typed columns. Trino writes such files depending on the
 `iceberg.parquet-variant-shredding-mode` configuration property, and reads
 shredded files from any writer.
@@ -2609,7 +2610,21 @@ To read whole columns in all queries, set the
 `iceberg.projection-pushdown-enabled` configuration property or the
 `projection_pushdown_enabled` catalog session property to `false`.
 
-The output of `EXPLAIN` shows the fields that are read next to the column.
+A filter skips row groups and pages if it compares a field with constants, such
+as `CAST(v['a'] AS BIGINT) = 5`:
+
+- The field must have a cast with `CAST` or `TRY_CAST`.
+- The comparison must be `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`. Several
+  comparisons can be combined with `AND`, but not with `OR`.
+- The type of the cast must be the type of the shredded field in the file, or a
+  wider integer type.
+- A row group is always read if the field, or an object around it, has a value
+  that does not have the shredded type.
+
+The output of `EXPLAIN` shows the fields that are read next to the column, and
+the filters that can skip data next to the table. To ignore the statistics in
+Parquet files, set the `parquet_ignore_statistics` catalog session property to
+`true`.
 
 (iceberg-table-redirection)=
 ### Table redirection
