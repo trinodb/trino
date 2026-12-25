@@ -44,6 +44,7 @@ import io.trino.eventlistener.EventListenerModule;
 import io.trino.exchange.ExchangeManagerModule;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.resourcegroups.ResourceGroupManager;
+import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
 import io.trino.execution.warnings.WarningCollectorModule;
 import io.trino.node.Announcer;
 import io.trino.node.NodeManagerModule;
@@ -148,6 +149,7 @@ public class Server
             injector.getInstance(GroupProviderManager.class).loadConfiguredGroupProvider();
             injector.getInstance(ExchangeManagerRegistry.class).loadExchangeManager();
             injector.getInstance(SpoolingManagerRegistry.class).loadSpoolingManager();
+            injector.getInstance(SpillObjectStoreRegistry.class).loadSpillObjectStore();
             injector.getInstance(CertificateAuthenticatorManager.class).loadCertificateAuthenticator();
             injector.getInstance(Key.get(new TypeLiteral<Optional<HeaderAuthenticatorManager>>() {}))
                     .ifPresent(HeaderAuthenticatorManager::loadHeaderAuthenticator);

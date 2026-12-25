@@ -80,7 +80,9 @@ import io.trino.execution.v2.control.V2WorkerTaskHost;
 import io.trino.execution.v2.control.WorkerChannels;
 import io.trino.execution.v2.control.WorkerControlService;
 import io.trino.execution.v2.spill.LocalSpillStorage;
+import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
 import io.trino.execution.v2.spill.SpillStorage;
+import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.jsonpath.ir.IrJsonPath;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.LocalMemoryManagerExporter;
@@ -549,6 +551,8 @@ public class ServerMainModule
         newExporter(binder).export(SpillerStats.class).withGeneratedName();
         binder.bind(LocalSpillManager.class).in(Scopes.SINGLETON);
         configBinder(binder).bindConfig(NodeSpillConfig.class);
+        configBinder(binder).bindConfig(TieredSpillConfig.class);
+        binder.bind(SpillObjectStoreRegistry.class).in(Scopes.SINGLETON);
 
         // Disk space
         binder.bind(DiskSpaceManager.class).to(LocalDiskSpaceManager.class).in(Scopes.SINGLETON);

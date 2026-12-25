@@ -87,6 +87,8 @@ import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.scheduler.StableHostAddressProvider;
 import io.trino.execution.scheduler.StableHostAddressProviderConfig;
 import io.trino.execution.scheduler.UniformNodeSelectorFactory;
+import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
+import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.jsonpath.ir.IrJsonPath;
 import io.trino.memory.MemoryManagerConfig;
@@ -554,6 +556,7 @@ public class PlanTester
                 new HandleResolver(),
                 exchangeManagerRegistry,
                 spoolingManagerRegistry,
+                new SpillObjectStoreRegistry(new TieredSpillConfig(), noop(), noopTracer(), secretsResolver),
                 cacheManagerRegistry);
 
         catalogManager.registerGlobalSystemConnector(globalSystemConnector);

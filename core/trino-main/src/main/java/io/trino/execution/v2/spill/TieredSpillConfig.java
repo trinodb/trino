@@ -28,6 +28,8 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TieredSpillConfig
 {
+    private boolean enabled;
+
     private DataSize maxRemoteSpillPerNode = DataSize.of(1, TERABYTE);
     private DataSize queryMaxRemoteSpillPerNode = DataSize.of(1, TERABYTE);
 
@@ -41,6 +43,19 @@ public class TieredSpillConfig
     private DataSize minReadChunkSize = DataSize.of(4, MEGABYTE);
     private DataSize readBufferPoolSize = DataSize.of(256, MEGABYTE);
     private DataSize writeBufferPoolSize = DataSize.of(256, MEGABYTE);
+
+    public boolean isEnabled()
+    {
+        return enabled;
+    }
+
+    @Config("spill.tier.enabled")
+    @ConfigDescription("Move spill that supports it to the object storage configured in etc/spill-storage.properties when local disk runs short or is not configured")
+    public TieredSpillConfig setEnabled(boolean enabled)
+    {
+        this.enabled = enabled;
+        return this;
+    }
 
     @NotNull
     public DataSize getMaxRemoteSpillPerNode()

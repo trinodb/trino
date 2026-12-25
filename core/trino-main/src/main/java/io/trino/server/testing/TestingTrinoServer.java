@@ -63,6 +63,7 @@ import io.trino.execution.QueryManager;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.resourcegroups.InternalResourceGroupManager;
+import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
 import io.trino.memory.ClusterMemoryManager;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.metadata.CatalogManager;
@@ -228,6 +229,7 @@ public class TestingTrinoServer
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final CacheManagerRegistry cacheManagerRegistry;
     private final SpoolingManagerRegistry spoolingManagerRegistry;
+    private final SpillObjectStoreRegistry spillObjectStoreRegistry;
 
     public static class TestShutdownAction
             implements ShutdownAction
@@ -479,6 +481,7 @@ public class TestingTrinoServer
         exchangeManagerRegistry = injector.getInstance(ExchangeManagerRegistry.class);
         cacheManagerRegistry = injector.getInstance(CacheManagerRegistry.class);
         spoolingManagerRegistry = injector.getInstance(SpoolingManagerRegistry.class);
+        spillObjectStoreRegistry = injector.getInstance(SpillObjectStoreRegistry.class);
 
         systemAccessControlConfiguration.ifPresentOrElse(
                 configuration -> {
@@ -588,6 +591,11 @@ public class TestingTrinoServer
     public void loadSpoolingManager(String name, Map<String, String> properties)
     {
         spoolingManagerRegistry.loadSpoolingManager(name, properties);
+    }
+
+    public void loadSpillObjectStore(String name, Map<String, String> properties)
+    {
+        spillObjectStoreRegistry.loadSpillObjectStore(name, properties);
     }
 
     public Path getBaseDataDir()
