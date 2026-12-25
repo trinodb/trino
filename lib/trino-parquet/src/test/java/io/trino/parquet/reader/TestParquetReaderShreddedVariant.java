@@ -24,6 +24,7 @@ import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
@@ -58,6 +59,7 @@ import org.apache.parquet.example.data.Group;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.apache.parquet.schema.Type.Repetition;
@@ -84,6 +86,7 @@ import java.util.stream.IntStream;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
+import static io.trino.block.ShreddedVariantTesting.FIELD_NAMES;
 import static io.trino.block.ShreddedVariantTesting.assertNotConverted;
 import static io.trino.block.ShreddedVariantTesting.createVariantBlock;
 import static io.trino.block.ShreddedVariantTesting.randomFileSchema;
@@ -95,6 +98,7 @@ import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.createVariantGroup;
 import static io.trino.parquet.ParquetTestUtils.getShreddedVariants;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
+import static io.trino.parquet.ParquetVariantUtils.pruneVariantType;
 import static io.trino.parquet.reader.ShreddedVariantGroups.toParquetType;
 import static io.trino.parquet.reader.ShreddedVariantGroups.writeVariant;
 import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.shredVariantType;
@@ -110,6 +114,7 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.type.JsonType.JSON;
+import static io.trino.type.VariantOperators.dereference;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.listType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.mapType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.stringType;
@@ -137,15 +142,19 @@ class TestParquetReaderShreddedVariant
     void testReadRandomVariants()
     {
         int skippedRows = 0;
+        int prunedFiles = 0;
         for (int seed = 0; seed < 200; seed++) {
             try {
                 skippedRows += assertReadRandomVariants(new Random(seed));
+                // Reads the file that is written for the seed
+                prunedFiles += assertReadPrunedVariants(new Random(seed)) ? 1 : 0;
             }
             catch (Throwable e) {
                 throw new AssertionError("Failed for seed " + seed, e);
             }
         }
         assertThat(skippedRows).isPositive();
+        assertThat(prunedFiles).isGreaterThan(50);
     }
 
     /// Returns the number of rows that the reader skipped because of the predicate.
@@ -218,6 +227,99 @@ class TestParquetReaderShreddedVariant
         List<Integer> rows = readRows(dataSource, options, predicate, random, true, values, completeMetadata, page -> assertShredded(page, Optional.of(fileSchema)));
         assertThat(rows).containsAll(IntStream.rangeClosed(firstRow, lastRow).boxed().toList());
         return rowCount - rows.size();
+    }
+
+    /// Verifies that random paths have the same result for a variant that is only read for these paths and for the whole variant.
+    /// Returns whether the file has columns that are not needed for the paths.
+    private boolean assertReadPrunedVariants(Random random)
+            throws IOException
+    {
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(random.nextInt(1, 100))
+                .build();
+        ParquetDataSource dataSource = dataSource(directory.resolve("random.parquet"), options);
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        GroupType variant = metadata.getFileMetaData().getSchema().getType("v").asGroupType();
+
+        List<List<String>> paths = new ArrayList<>();
+        for (int i = random.nextInt(1, 4); i > 0; i--) {
+            paths.add(randomPath(random, variant));
+        }
+        GroupType pruned = pruneVariantType(dataSource.getId(), variant, paths);
+
+        List<List<Object>> expected = new ArrayList<>();
+        List<List<Object>> actual = new ArrayList<>();
+        MessageType fullSchema = new MessageType("schema", variant);
+        MessageType prunedSchema = new MessageType("schema", pruned);
+        readVariants(dataSource, metadata, options, fullSchema, block -> evaluatePaths(block, paths, expected));
+        readVariants(dataSource, metadata, options, prunedSchema, block -> evaluatePaths(block, paths, actual));
+        assertThat(actual).as("%s in %s", paths, variant).containsExactlyElementsOf(expected);
+        return prunedSchema.getPaths().size() < fullSchema.getPaths().size();
+    }
+
+    /// Returns the names of nested objects, which are normally fields of the shredded type.
+    private static List<String> randomPath(Random random, GroupType group)
+    {
+        List<String> path = new ArrayList<>();
+        do {
+            boolean isObject = group != null && group.containsField("typed_value") && !group.getType("typed_value").isPrimitive() && group.getType("typed_value").getLogicalTypeAnnotation() == null;
+            if (isObject && random.nextInt(4) != 0) {
+                GroupType object = group.getType("typed_value").asGroupType();
+                group = object.getType(random.nextInt(object.getFieldCount())).asGroupType();
+                path.add(group.getName());
+            }
+            else {
+                group = null;
+                path.add(FIELD_NAMES.get(random.nextInt(FIELD_NAMES.size())).toStringUtf8());
+            }
+        }
+        while (random.nextBoolean());
+        return path;
+    }
+
+    private static void readVariants(ParquetDataSource dataSource, ParquetMetadata metadata, ParquetReaderOptions options, MessageType requestedSchema, Consumer<VariantBlock> consumer)
+            throws IOException
+    {
+        try (ParquetReader reader = createParquetReader(dataSource, metadata, requestedSchema, options, ImmutableList.of(VARIANT), ImmutableList.of("v"))) {
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                consumer.accept((VariantBlock) page.getBlock(0));
+            }
+        }
+    }
+
+    /// Adds the result of every path for each row, which is a value or an error.
+    private static void evaluatePaths(VariantBlock block, List<List<String>> paths, List<List<Object>> results)
+    {
+        for (int position = 0; position < block.getPositionCount(); position++) {
+            List<Object> result = new ArrayList<>();
+            for (List<String> path : paths) {
+                result.add(evaluatePath(block, position, path));
+            }
+            results.add(result);
+        }
+    }
+
+    private static Object evaluatePath(VariantBlock block, int position, List<String> path)
+    {
+        if (block.isNull(position)) {
+            return null;
+        }
+        try {
+            Variant value = dereference(block, position, utf8Slice(path.getFirst()));
+            for (String fieldName : path.subList(1, path.size())) {
+                if (value == null) {
+                    return null;
+                }
+                value = dereference(value, utf8Slice(fieldName));
+            }
+            if (value == null) {
+                return null;
+            }
+            return Optional.ofNullable(value.toObject());
+        }
+        catch (TrinoException e) {
+            return e.getMessage();
+        }
     }
 
     @Test

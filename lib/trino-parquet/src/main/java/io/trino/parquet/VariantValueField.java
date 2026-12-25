@@ -23,6 +23,7 @@ import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
 import java.util.List;
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static java.util.Objects.requireNonNull;
 
 /// The columns for one value of a variant: the root value, a shredded object field, or a shredded array element. The value
@@ -77,6 +78,12 @@ public sealed interface VariantValueField
             requireNonNull(schema, "schema is null");
             requireNonNull(untypedValue, "untypedValue is null");
             fields = ImmutableList.copyOf(fields);
+        }
+
+        public Optional<VariantValueField> field(String name)
+        {
+            int index = schema.fieldIndex(utf8Slice(name));
+            return index < 0 ? Optional.empty() : Optional.of(fields.get(index));
         }
     }
 

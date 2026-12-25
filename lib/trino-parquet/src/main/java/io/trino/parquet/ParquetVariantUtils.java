@@ -14,6 +14,7 @@
 package io.trino.parquet;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.trino.parquet.VariantValueField.TypedArrayField;
 import io.trino.parquet.VariantValueField.TypedObjectField;
@@ -22,10 +23,12 @@ import io.trino.parquet.VariantValueField.UntypedField;
 import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
 import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
+import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
 import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.GroupColumnIO;
 import org.apache.parquet.io.PrimitiveColumnIO;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
@@ -35,14 +38,20 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.StringLogicalTypeAnnotati
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.TreeMap;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableListMultimap.toImmutableListMultimap;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -62,6 +71,8 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
+import static java.util.Comparator.comparingInt;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REPEATED;
@@ -92,6 +103,102 @@ public final class ParquetVariantUtils
                 variant.getType().getRepetition() != OPTIONAL,
                 metadata.orElseThrow(),
                 constructValueField(dataSourceId, variant, true));
+    }
+
+    /// Returns the type of a variant column without the shredded fields that are not on any of the paths. A path is a list of nested
+    /// object field names. The variants that are read with this type have the same value for every path as the whole variants.
+    ///
+    /// A value on a path can be in the shredded field, or in the untyped value of any object around it, so all of these are kept.
+    /// The type is returned unchanged if it is not a valid shredding, so that reading the column fails.
+    public static GroupType pruneVariantType(ParquetDataSourceId dataSourceId, GroupType variant, Collection<List<String>> paths)
+    {
+        checkArgument(!paths.isEmpty(), "paths is empty");
+        return parseValueField(dataSourceId, variant)
+                .map(value -> pruneFields(variant, value, paths))
+                .orElse(variant);
+    }
+
+    private static GroupType pruneFields(GroupType group, VariantValueField value, Collection<List<String>> paths)
+    {
+        // A path into a value that is not a shredded object is an error if the value exists, and the error has its type
+        if (!(value instanceof TypedObjectField object) || paths.stream().anyMatch(List::isEmpty)) {
+            return group;
+        }
+        ListMultimap<String, List<String>> pathsByField = paths.stream()
+                .collect(toImmutableListMultimap(List::getFirst, path -> path.subList(1, path.size())));
+        GroupType objectType = group.getType(TYPED_VALUE).asGroupType();
+        List<org.apache.parquet.schema.Type> fields = objectType.getFields().stream()
+                .filter(field -> pathsByField.containsKey(field.getName()))
+                .map(field -> pruneFields(field.asGroupType(), object.field(field.getName()).orElseThrow(), pathsByField.get(field.getName())))
+                .collect(toImmutableList());
+        if (fields.isEmpty()) {
+            // The levels of any column in the object distinguish an object without the field from a value that is not an object
+            fields = ImmutableList.of(keepCheapestField(objectType, object));
+        }
+        return replaceTypedValue(group, objectType.withNewFields(fields));
+    }
+
+    private static GroupType keepCheapestField(GroupType objectType, TypedObjectField object)
+    {
+        org.apache.parquet.schema.Type cheapestField = objectType.getFields().stream()
+                .min(comparingInt(field -> estimateCheapestColumnCost(object.field(field.getName()).orElseThrow())))
+                .orElseThrow();
+        return keepCheapestColumn(cheapestField.asGroupType(), object.field(cheapestField.getName()).orElseThrow());
+    }
+
+    private static GroupType keepCheapestColumn(GroupType group, VariantValueField value)
+    {
+        if (value.untypedValue().isPresent()) {
+            return group.withNewFields(group.getType(VALUE));
+        }
+        return switch (value) {
+            case UntypedField _, TypedPrimitiveField _ -> group;
+            case TypedObjectField object -> {
+                GroupType objectType = group.getType(TYPED_VALUE).asGroupType();
+                yield replaceTypedValue(group, objectType.withNewFields(keepCheapestField(objectType, object)));
+            }
+            case TypedArrayField array -> {
+                GroupType arrayType = group.getType(TYPED_VALUE).asGroupType();
+                GroupType list = arrayType.getType(0).asGroupType();
+                yield replaceTypedValue(group, arrayType.withNewFields(list.withNewFields(keepCheapestColumn(list.getType(0).asGroupType(), array.element()))));
+            }
+        };
+    }
+
+    /// Orders the columns that [#keepCheapestColumn] keeps by their likely size.
+    private static int estimateCheapestColumnCost(VariantValueField value)
+    {
+        return switch (value) {
+            case UntypedField _ -> 2;
+            // The untyped value next to a typed value is normally null
+            case VariantValueField _ when value.untypedValue().isPresent() -> 0;
+            case TypedPrimitiveField primitive -> primitive.schema().typedValueType() instanceof FixedWidthType ? 1 : 2;
+            case TypedObjectField object -> object.fields().stream()
+                    .mapToInt(ParquetVariantUtils::estimateCheapestColumnCost)
+                    .min()
+                    .orElseThrow();
+            // A column in an array has a value for every element
+            case TypedArrayField _ -> 3;
+        };
+    }
+
+    private static GroupType replaceTypedValue(GroupType group, GroupType typedValue)
+    {
+        return group.withNewFields(group.getFields().stream()
+                .map(field -> field.getName().equals(TYPED_VALUE) ? typedValue : field)
+                .collect(toImmutableList()));
+    }
+
+    /// Parses the type of a variant column of a file, or returns empty if it is not valid.
+    private static Optional<VariantValueField> parseValueField(ParquetDataSourceId dataSourceId, GroupType variant)
+    {
+        MessageType schema = new MessageType("schema", variant);
+        try {
+            return Optional.of(constructVariantField(dataSourceId, VARIANT, getColumnIO(schema, schema).getChild(0)).getValue());
+        }
+        catch (ParquetCorruptionException _) {
+            return Optional.empty();
+        }
     }
 
     private static VariantValueField constructValueField(ParquetDataSourceId dataSourceId, GroupColumnIO group, boolean root)
