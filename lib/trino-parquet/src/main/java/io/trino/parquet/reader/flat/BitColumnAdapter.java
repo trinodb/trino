@@ -68,6 +68,13 @@ public class BitColumnAdapter
     }
 
     @Override
+    public void copyScatteredValues(BitBuffer source, int sourceIndex, BitBuffer destination, int destinationIndex, long validBits, int length)
+    {
+        // ignore as unpackNullValues is overridden
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void unpackNullValues(BitBuffer source, BitBuffer destination, long[] valueIsValid, int destOffset, int nonNullCount, int totalValuesCount)
     {
         // Bit buffers are zero-initialized, so an all-null range needs no value writes.

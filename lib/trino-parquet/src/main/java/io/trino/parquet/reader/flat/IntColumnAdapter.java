@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.parquet.reader.flat.ColumnAdapter.checkValidityWord;
 import static java.lang.Math.toIntExact;
 
 public class IntColumnAdapter
@@ -55,6 +56,24 @@ public class IntColumnAdapter
     public void copyValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex, destination, destinationIndex, length);
+    }
+
+    @Override
+    public void copyScatteredValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, long validBits, int length)
+    {
+        checkValidityWord(validBits, length);
+        int validCount = Long.bitCount(validBits);
+        if (validCount * 2 <= length) {
+            for (int i = 0; i < validCount; i++) {
+                destination[destinationIndex + Long.numberOfTrailingZeros(validBits)] = source[sourceIndex + i];
+                validBits &= validBits - 1;
+            }
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            destination[destinationIndex + i] = source[sourceIndex];
+            sourceIndex += (int) (validBits >>> i) & 1;
+        }
     }
 
     @Override

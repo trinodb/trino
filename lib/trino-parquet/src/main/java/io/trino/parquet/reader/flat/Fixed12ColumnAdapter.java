@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.parquet.reader.flat.ColumnAdapter.checkValidityWord;
 
 public class Fixed12ColumnAdapter
         implements ColumnAdapter<int[]>
@@ -56,6 +57,30 @@ public class Fixed12ColumnAdapter
     public void copyValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex * 3, destination, destinationIndex * 3, length * 3);
+    }
+
+    @Override
+    public void copyScatteredValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, long validBits, int length)
+    {
+        checkValidityWord(validBits, length);
+        int validCount = Long.bitCount(validBits);
+        if (validCount * 2 <= length) {
+            for (int i = 0; i < validCount; i++) {
+                int sourceOffset = (sourceIndex + i) * 3;
+                int destinationOffset = (destinationIndex + Long.numberOfTrailingZeros(validBits)) * 3;
+                destination[destinationOffset] = source[sourceOffset];
+                destination[destinationOffset + 1] = source[sourceOffset + 1];
+                destination[destinationOffset + 2] = source[sourceOffset + 2];
+                validBits &= validBits - 1;
+            }
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            destination[(destinationIndex + i) * 3] = source[sourceIndex * 3];
+            destination[((destinationIndex + i) * 3) + 1] = source[(sourceIndex * 3) + 1];
+            destination[((destinationIndex + i) * 3) + 2] = source[(sourceIndex * 3) + 2];
+            sourceIndex += (int) (validBits >>> i) & 1;
+        }
     }
 
     @Override
