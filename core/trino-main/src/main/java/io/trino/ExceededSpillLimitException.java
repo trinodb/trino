@@ -32,6 +32,16 @@ public class ExceededSpillLimitException
         return new ExceededSpillLimitException(format("Query exceeded per-query local spill limit of %s", maxSpill));
     }
 
+    public static ExceededSpillLimitException exceededRemoteLimit(DataSize maxSpill)
+    {
+        return new ExceededSpillLimitException(format("Query exceeded remote spill limit of %s", maxSpill));
+    }
+
+    public static ExceededSpillLimitException exceededPerQueryRemoteLimit(DataSize maxSpill)
+    {
+        return new ExceededSpillLimitException(format("Query exceeded per-query remote spill limit of %s", maxSpill));
+    }
+
     private ExceededSpillLimitException(String message)
     {
         super(EXCEEDED_SPILL_LIMIT, message);
