@@ -25,9 +25,9 @@ FROM ${TRINO_IMAGE}
 COPY --chown=trino:trino drivers/ /usr/lib/trino/plugin/cdata/
 COPY --chown=trino:trino catalog/ /etc/trino/catalog/
 
-# A Databricks or Snowflake catalog needs its plugin, which only images built by `make image` have.
+# A Databricks, Salesforce or Snowflake catalog needs its plugin, which only images built by `make image` have.
 # Without the plugin the catalog is left out, so that the other catalogs still start.
-RUN for plugin in databricks snowflake; do \
+RUN for plugin in databricks salesforce snowflake; do \
         test -d /usr/lib/trino/plugin/$plugin || { grep -l "^connector.name=$plugin" /etc/trino/catalog/*.properties | xargs -r rm -f; }; \
     done
 

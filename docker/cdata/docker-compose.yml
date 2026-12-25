@@ -22,6 +22,10 @@ services:
       SNOWFLAKE_PASSWORD: ${SNOWFLAKE_PASSWORD:-}
       SNOWFLAKE_DATABASE: ${SNOWFLAKE_DATABASE:-}
       SNOWFLAKE_WAREHOUSE: ${SNOWFLAKE_WAREHOUSE:-}
+      # catalog/salesforce.properties reads these. The placeholders let the catalog load when .env does not set them: its queries then fail
+      SALESFORCE_INSTANCE_URL: ${SALESFORCE_INSTANCE_URL:-https://not-configured.my.salesforce.com}
+      SALESFORCE_CLIENT_ID: ${SALESFORCE_CLIENT_ID:-not-configured}
+      SALESFORCE_CLIENT_SECRET: ${SALESFORCE_CLIENT_SECRET:-not-configured}
     volumes:
       # keeps OAuth tokens refreshed by a driver across restarts (OAuthSettingsLocation)
       - cdata-oauth:/data/trino/cdata
