@@ -85,7 +85,18 @@ final class TileFailures
                 }
                 result.setValues(operand.storage(), results, 0);
             }
-            case INT128 -> throw new UnsupportedOperationException();
+            case INT128 -> {
+                long[] values = operand.longs();
+                long[] results = new long[2 * length];
+                long replacementHigh = values[offset + 2 * neededRow];
+                long replacementLow = values[offset + 2 * neededRow + 1];
+                for (int row = 0; row < length; row++) {
+                    long mask = -((needed[row >>> 6] >>> row) & 1);
+                    results[2 * row] = replacementHigh ^ ((values[offset + 2 * row] ^ replacementHigh) & mask);
+                    results[2 * row + 1] = replacementLow ^ ((values[offset + 2 * row + 1] ^ replacementLow) & mask);
+                }
+                result.setValues(operand.storage(), results, 0);
+            }
         }
         return result;
     }

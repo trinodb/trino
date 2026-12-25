@@ -20,6 +20,7 @@ import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 
 import java.util.Arrays;
@@ -36,7 +37,7 @@ enum TileStorage
 {
     INT,
     LONG,
-    /// Two elements for each value. Only results can have this storage, because no kernel reads its values.
+    /// Two elements for each value, the high and low half in that order.
     INT128,
     /// An int for each value, which is -1 for true, and 0 for false and null, so a condition is a mask that needs no null check.
     /// These registers start at the first element. Blocks have a bit for each value, so booleans are converted when they are
@@ -76,20 +77,29 @@ enum TileStorage
         };
     }
 
-    public Object allocateFilled(int rows, long value)
+    /// @param value an [Int128] for [#INT128], and a `Long` for the others
+    public Object allocateFilled(int rows, Object value)
     {
         return switch (this) {
             case INT, BOOLEAN -> {
                 int[] values = new int[rows];
-                Arrays.fill(values, toIntExact(value));
+                Arrays.fill(values, toIntExact((long) value));
                 yield values;
             }
             case LONG -> {
                 long[] values = new long[rows];
-                Arrays.fill(values, value);
+                Arrays.fill(values, (long) value);
                 yield values;
             }
-            case INT128 -> throw new UnsupportedOperationException();
+            case INT128 -> {
+                Int128 int128 = (Int128) value;
+                long[] values = new long[rows * elementsPerValue()];
+                for (int row = 0; row < rows; row++) {
+                    values[2 * row] = int128.getHigh();
+                    values[2 * row + 1] = int128.getLow();
+                }
+                yield values;
+            }
         };
     }
 
