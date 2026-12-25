@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.parquet.Field;
 import io.trino.parquet.GroupField;
+import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.plugin.iceberg.IcebergParquetColumnIOConverter.FieldContext;
@@ -44,8 +45,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class TestIcebergParquetProjection
 {
+    private static final ParquetDataSourceId DATA_SOURCE_ID = new ParquetDataSourceId("test");
+
     @Test
     void testNestedDefaultReusesProjectedParquetSibling()
+            throws Exception
     {
         Types.NestedField payload = optional(2, "payload", Types.BinaryType.get());
         Types.NestedField key = optional(3, "k", Types.IntegerType.get());
@@ -73,6 +77,7 @@ class TestIcebergParquetProjection
         MessageColumnIO columnIO = getColumnIO(fileParquetSchema, projection.requestedSchema());
         IcebergColumnHandle baseColumn = bases.get(5);
         GroupField rootField = (GroupField) IcebergParquetColumnIOConverter.constructField(
+                        DATA_SOURCE_ID,
                         new FieldContext(baseColumn.getType(), baseColumn.getColumnIdentity()),
                         columnIO.getChild("root"),
                         projection.presenceColumns())
@@ -87,6 +92,7 @@ class TestIcebergParquetProjection
 
     @Test
     void testNestedDefaultDoesNotReadUnusedPresenceCandidate()
+            throws Exception
     {
         Types.NestedField flag = optional(2, "flag", Types.BooleanType.get());
         Types.NestedField key = optional(3, "k", Types.IntegerType.get());
@@ -115,6 +121,7 @@ class TestIcebergParquetProjection
         MessageColumnIO columnIO = getColumnIO(fileParquetSchema, projection.requestedSchema());
         IcebergColumnHandle baseColumn = bases.get(1);
         GroupField metaField = (GroupField) IcebergParquetColumnIOConverter.constructField(
+                        DATA_SOURCE_ID,
                         new FieldContext(baseColumn.getType(), baseColumn.getColumnIdentity()),
                         columnIO.getChild("meta"),
                         projection.presenceColumns())
@@ -128,6 +135,7 @@ class TestIcebergParquetProjection
 
     @Test
     void testNestedDefaultReusesProjectedVariantSibling()
+            throws Exception
     {
         Types.NestedField payload = optional(2, "payload", Types.BinaryType.get());
         Types.NestedField variant = optional(3, "v", Types.VariantType.get());
@@ -151,6 +159,7 @@ class TestIcebergParquetProjection
         MessageColumnIO columnIO = getColumnIO(fileParquetSchema, projection.requestedSchema());
         IcebergColumnHandle baseColumn = bases.get(1);
         GroupField metaField = (GroupField) IcebergParquetColumnIOConverter.constructField(
+                        DATA_SOURCE_ID,
                         new FieldContext(baseColumn.getType(), baseColumn.getColumnIdentity()),
                         columnIO.getChild("meta"),
                         projection.presenceColumns())
@@ -228,6 +237,7 @@ class TestIcebergParquetProjection
 
     @Test
     void testNestedDefaultWithUnmappedDroppedParquetChild()
+            throws Exception
     {
         // Simulate a Parquet file with NameMapping where a dropped child has no Iceberg field ID.
         GroupType metaGroup = org.apache.parquet.schema.Types.optionalGroup()
@@ -254,6 +264,7 @@ class TestIcebergParquetProjection
         MessageColumnIO columnIO = getColumnIO(fileParquetSchema, requested);
         IcebergColumnHandle baseColumn = bases.get(1);
         Field field = IcebergParquetColumnIOConverter.constructField(
+                        DATA_SOURCE_ID,
                         new FieldContext(baseColumn.getType(), baseColumn.getColumnIdentity()),
                         columnIO.getChild("meta"),
                         projection.presenceColumns())

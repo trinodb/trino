@@ -39,6 +39,11 @@ import io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder;
 import io.trino.parquet.PresenceField;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.VariantField;
+import io.trino.parquet.VariantValueField;
+import io.trino.parquet.VariantValueField.TypedArrayField;
+import io.trino.parquet.VariantValueField.TypedObjectField;
+import io.trino.parquet.VariantValueField.TypedPrimitiveField;
+import io.trino.parquet.VariantValueField.UntypedField;
 import io.trino.parquet.crypto.FileDecryptionContext;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
@@ -46,7 +51,7 @@ import io.trino.parquet.metadata.IndexReference;
 import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.FilteredOffsetIndex.OffsetRange;
-import io.trino.parquet.spark.Variant;
+import io.trino.parquet.reader.VariantColumnReader.Positions;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
 import io.trino.spi.block.ArrayBlock;
@@ -56,6 +61,12 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShreddedVariantNode;
+import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
+import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
+import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
+import io.trino.spi.block.ShreddedVariantNode.UntypedNode;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariantBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metric;
@@ -66,6 +77,7 @@ import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Variant;
 import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.filter2.compat.FilterCompat;
@@ -108,6 +120,11 @@ import static io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder.creat
 import static io.trino.parquet.reader.ColumnReaderFactory.isFlatColumn;
 import static io.trino.parquet.reader.ListColumnReader.calculateCollectionOffsets;
 import static io.trino.parquet.reader.PageReader.createPageReader;
+import static io.trino.parquet.reader.VariantColumnReader.calculateArrayOffsets;
+import static io.trino.parquet.reader.VariantColumnReader.calculateContainerPresence;
+import static io.trino.parquet.reader.VariantColumnReader.calculatePresence;
+import static io.trino.parquet.reader.VariantColumnReader.containsLevel;
+import static io.trino.parquet.reader.VariantColumnReader.countPositions;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VariantType.VARIANT;
@@ -1179,8 +1196,11 @@ public class ParquetReader
     private ColumnChunk readVariant(VariantField field)
             throws IOException
     {
-        ColumnChunk metadataChunk = readColumnChunk(field.getMetadata());
-        ColumnChunk valueChunk = readColumnChunk(field.getValue());
+        ColumnChunk metadataChunk = readPrimitive(field.getMetadata());
+        // Some writers make the metadata optional, but every variant must have it
+        if (!field.getMetadata().isRequired() && containsLevel(metadataChunk.getDefinitionLevels(), field.getDefinitionLevel())) {
+            throw new ParquetCorruptionException(dataSource.getId(), "Variant column %s has a row without metadata", variantColumnName(field));
+        }
 
         StructColumnReader.RowBlockPositions variantPositions = StructColumnReader.calculateStructOffsets(
                 field,
@@ -1191,15 +1211,172 @@ public class ParquetReader
 
         // if isNull is present, we need to convert the blocks to not-null-suppressed blocks
         Block metadataBlock = metadataChunk.getBlock();
-        Block valueBlock = valueChunk.getBlock();
         if (valueIsValid.isPresent()) {
-            long[] variantIsValid = valueIsValid.orElseThrow();
-            metadataBlock = toNotNullSupressedBlock(positionsCount, variantIsValid, metadataBlock);
-            valueBlock = toNotNullSupressedBlock(positionsCount, variantIsValid, valueBlock);
+            metadataBlock = toVariantMetadata(positionsCount, valueIsValid.orElseThrow(), metadataBlock);
         }
 
-        Block variantBlock = VariantBlock.create(positionsCount, metadataBlock, valueBlock, valueIsValid);
+        Block variantBlock;
+        if (field.getValue() instanceof UntypedField(PrimitiveField valueField)) {
+            ColumnChunk valueChunk = readPrimitive(valueField);
+            Block valueBlock = valueChunk.getBlock();
+            // The variant is present, but its value is not
+            if (!valueField.isRequired() && containsLevel(valueChunk.getDefinitionLevels(), valueField.getDefinitionLevel() - 1)) {
+                valueBlock = nullToVariantNull(valueBlock);
+            }
+            if (valueIsValid.isPresent()) {
+                valueBlock = toNotNullSupressedBlock(positionsCount, valueIsValid.orElseThrow(), valueBlock);
+            }
+            variantBlock = VariantBlock.create(positionsCount, metadataBlock, valueBlock, valueIsValid);
+        }
+        else {
+            Positions positions = new Positions(
+                    field.getRepetitionLevel(),
+                    field.isRequired() ? field.getDefinitionLevel() : field.getDefinitionLevel() - 1,
+                    field.getDefinitionLevel());
+            try {
+                ShreddedVariantNode shreddedRoot = readVariantValue(field.getValue(), positions).node();
+                variantBlock = VariantBlock.createShredded(
+                        positionsCount,
+                        metadataBlock,
+                        field.getValue().schema(),
+                        shreddedRoot,
+                        valueIsValid);
+            }
+            catch (IllegalArgumentException e) {
+                throw new ParquetCorruptionException(e, dataSource.getId(), "Invalid shredded variant column %s: %s", variantColumnName(field), e.getMessage());
+            }
+        }
         return new ColumnChunk(variantBlock, metadataChunk.getDefinitionLevels(), metadataChunk.getRepetitionLevels());
+    }
+
+    private static String variantColumnName(VariantField field)
+    {
+        String[] metadataPath = field.getMetadata().getDescriptor().getPath();
+        return String.join(".", Arrays.copyOf(metadataPath, metadataPath.length - 1));
+    }
+
+    /// Adds a position for every null variant. The metadata of a null variant is never read, so it can be the one of another variant.
+    private static Block toVariantMetadata(int positionCount, long[] variantIsValid, Block metadata)
+    {
+        return switch (metadata) {
+            case RunLengthEncodedBlock rle -> RunLengthEncodedBlock.create(rle.getValue(), positionCount);
+            case DictionaryBlock dictionary -> addPositions(positionCount, variantIsValid, dictionary, dictionary.getDictionary(), 0);
+            case ValueBlock _ -> toNotNullSupressedBlock(positionCount, variantIsValid, metadata);
+        };
+    }
+
+    /// A value that is missing where one is required must be read as Variant null.
+    private static Block nullToVariantNull(Block valueBlock)
+    {
+        if (valueBlock instanceof RunLengthEncodedBlock rle) {
+            return RunLengthEncodedBlock.create(nullToVariantNull(rle.getValue()), rle.getPositionCount());
+        }
+        if (valueBlock instanceof DictionaryBlock dictionaryBlock) {
+            return dictionaryBlock.createProjection(nullToVariantNull(dictionaryBlock.getDictionary()));
+        }
+        BlockBuilder blockBuilder = VARBINARY.createBlockBuilder(null, valueBlock.getPositionCount());
+        for (int position = 0; position < valueBlock.getPositionCount(); position++) {
+            VARBINARY.writeSlice(blockBuilder, valueBlock.isNull(position) ? Variant.NULL_VALUE.data() : VARBINARY.getSlice(valueBlock, position));
+        }
+        return blockBuilder.build();
+    }
+
+    /// The levels are from any of the columns that hold the value. They show at which positions the objects and arrays around
+    /// the value are present, and where the elements of these arrays start.
+    private record VariantValueChunk(ShreddedVariantNode node, int[] definitionLevels, int[] repetitionLevels) {}
+
+    private VariantValueChunk readVariantValue(VariantValueField field, Positions positions)
+            throws IOException
+    {
+        return switch (field) {
+            case UntypedField(PrimitiveField untypedField) -> {
+                ColumnChunk untypedChunk = readPrimitive(untypedField);
+                yield new VariantValueChunk(
+                        new UntypedNode(toVariantPositions(untypedField, untypedChunk, positions)),
+                        untypedChunk.getDefinitionLevels(),
+                        untypedChunk.getRepetitionLevels());
+            }
+            case TypedPrimitiveField primitiveField -> {
+                Optional<Block> untypedValues = readUntypedValues(primitiveField, positions);
+                ColumnChunk typedChunk = readPrimitive(primitiveField.typedValue());
+                yield new VariantValueChunk(
+                        new PrimitiveNode(untypedValues, toVariantPositions(primitiveField.typedValue(), typedChunk, positions)),
+                        typedChunk.getDefinitionLevels(),
+                        typedChunk.getRepetitionLevels());
+            }
+            case TypedObjectField objectField -> readVariantObject(objectField, readUntypedValues(objectField, positions), positions);
+            case TypedArrayField arrayField -> readVariantArray(arrayField, readUntypedValues(arrayField, positions), positions);
+        };
+    }
+
+    /// Returns the untyped values of a field with typed columns, or empty if this batch does not have any. Filters and projections
+    /// are faster without untyped values, so this does not make them look for a value in every batch.
+    private Optional<Block> readUntypedValues(VariantValueField field, Positions positions)
+            throws IOException
+    {
+        if (field.untypedValue().isEmpty()) {
+            return Optional.empty();
+        }
+        PrimitiveField untypedField = field.untypedValue().orElseThrow();
+        ColumnChunk untypedChunk = readPrimitive(untypedField);
+        if (!containsLevel(untypedChunk.getDefinitionLevels(), untypedField.getDefinitionLevel())) {
+            return Optional.empty();
+        }
+        return Optional.of(toVariantPositions(untypedField, untypedChunk, positions));
+    }
+
+    private VariantValueChunk readVariantObject(TypedObjectField field, Optional<Block> untypedValues, Positions positions)
+            throws IOException
+    {
+        Positions fieldPositions = positions.withParentDefinitionLevel(field.definitionLevel());
+        ShreddedVariantNode[] fieldNodes = new ShreddedVariantNode[field.fields().size()];
+        int[] definitionLevels = null;
+        int[] repetitionLevels = null;
+        for (int i = 0; i < fieldNodes.length; i++) {
+            VariantValueChunk fieldChunk = readVariantValue(field.fields().get(i), fieldPositions);
+            fieldNodes[i] = fieldChunk.node();
+            // The levels of all fields agree on where the object is present, so prefer the ones that are not below an array
+            if (definitionLevels == null || fieldChunk.definitionLevels().length < definitionLevels.length) {
+                definitionLevels = fieldChunk.definitionLevels();
+                repetitionLevels = fieldChunk.repetitionLevels();
+            }
+        }
+        int positionCount = countPositions(positions, definitionLevels, repetitionLevels);
+        long[] objectIsPresent = calculateContainerPresence(positions, field.definitionLevel(), positionCount, definitionLevels, repetitionLevels);
+        return new VariantValueChunk(new ObjectNode(positionCount, untypedValues, Optional.ofNullable(objectIsPresent), fieldNodes), definitionLevels, repetitionLevels);
+    }
+
+    private VariantValueChunk readVariantArray(TypedArrayField field, Optional<Block> untypedValues, Positions positions)
+            throws IOException
+    {
+        VariantValueChunk elementChunk = readVariantValue(
+                field.element(),
+                new Positions(positions.repetitionLevel() + 1, field.elementDefinitionLevel(), field.elementDefinitionLevel()));
+        int[] definitionLevels = elementChunk.definitionLevels();
+        int[] repetitionLevels = elementChunk.repetitionLevels();
+
+        int positionCount = countPositions(positions, definitionLevels, repetitionLevels);
+        long[] arrayIsPresent = calculateContainerPresence(positions, field.definitionLevel(), positionCount, definitionLevels, repetitionLevels);
+        int[] offsets = calculateArrayOffsets(positions, field.definitionLevel(), positionCount, definitionLevels, repetitionLevels);
+        return new VariantValueChunk(new ArrayNode(positionCount, untypedValues, Optional.ofNullable(arrayIsPresent), offsets, elementChunk.node()), definitionLevels, repetitionLevels);
+    }
+
+    /// Adds nulls for the positions where the variant is null or an object around the value is missing, because the column
+    /// chunk does not have a position there.
+    private static Block toVariantPositions(PrimitiveField field, ColumnChunk columnChunk, Positions positions)
+    {
+        int[] definitionLevels = columnChunk.getDefinitionLevels();
+        int[] repetitionLevels = columnChunk.getRepetitionLevels();
+        Block block = columnChunk.getBlock();
+        int positionCount = countPositions(positions, definitionLevels, repetitionLevels);
+        if (block.getPositionCount() == positionCount) {
+            return block;
+        }
+        int blockDefinitionLevel = field.isRequired() ? field.getDefinitionLevel() : field.getDefinitionLevel() - 1;
+        return toNotNullSupressedBlock(
+                positionCount,
+                calculatePresence(positions, blockDefinitionLevel, positionCount, definitionLevels, repetitionLevels),
+                block);
     }
 
     private ColumnChunk readVariantAsJson(VariantField field)
@@ -1208,28 +1385,31 @@ public class ParquetReader
         // The field renders the variant to JSON text, so the column is the JSON type; build its
         // block through that type rather than VARCHAR, since JSON is backed by its own block.
         Type jsonType = field.getType();
-        ColumnChunk metadataChunk = readColumnChunk(field.getMetadata());
+        ColumnChunk variantChunk = readVariant(field);
+        VariantBlock variantBlock = (VariantBlock) variantChunk.getBlock();
+        // For a shredded variant, these are the reconstructed binary values
+        Block metadataBlock = variantBlock.getMetadata();
+        Block valueBlock = variantBlock.getValues();
 
-        int positionCount = metadataChunk.getBlock().getPositionCount();
-        BlockBuilder variantBlock = jsonType.createBlockBuilder(null, max(1, positionCount));
-        ColumnChunk valueChunk = readColumnChunk(field.getValue());
+        int positionCount = variantBlock.getPositionCount();
+        BlockBuilder jsonBlock = jsonType.createBlockBuilder(null, max(1, positionCount));
         for (int position = 0; position < positionCount; position++) {
-            Slice metadata = VARBINARY.getSlice(metadataChunk.getBlock(), position);
-            if (metadata.length() == 0) {
-                variantBlock.appendNull();
+            if (variantBlock.isNull(position)) {
+                jsonBlock.appendNull();
                 continue;
             }
-            Slice value = VARBINARY.getSlice(valueChunk.getBlock(), position);
+            Slice metadata = VARBINARY.getSlice(metadataBlock, position);
+            Slice value = VARBINARY.getSlice(valueBlock, position);
             String json;
             try {
-                json = new Variant(value.getBytes(), metadata.getBytes()).toJson(zoneId);
+                json = new io.trino.parquet.spark.Variant(value.getBytes(), metadata.getBytes()).toJson(zoneId);
             }
             catch (IllegalArgumentException e) {
                 throw new ParquetCorruptionException(e, dataSource.getId(), "Malformed variant at position %s", position);
             }
-            jsonType.writeSlice(variantBlock, utf8Slice(json));
+            jsonType.writeSlice(jsonBlock, utf8Slice(json));
         }
-        return new ColumnChunk(variantBlock.build(), metadataChunk.getDefinitionLevels(), metadataChunk.getRepetitionLevels());
+        return new ColumnChunk(jsonBlock.build(), variantChunk.getDefinitionLevels(), variantChunk.getRepetitionLevels());
     }
 
     private ColumnChunk readArray(GroupField field)
@@ -1304,6 +1484,19 @@ public class ParquetReader
 
     private static Block toNotNullSupressedBlock(int positionCount, long[] rowIsValid, Block fieldBlock)
     {
+        if (fieldBlock instanceof RunLengthEncodedBlock rle && rle.hasNull()) {
+            return RunLengthEncodedBlock.create(rle.getValue(), positionCount);
+        }
+        if (fieldBlock instanceof DictionaryBlock dictionaryBlock) {
+            ValueBlock dictionary = dictionaryBlock.getDictionary();
+            int nullId = findNullId(dictionary);
+            if (nullId == -1) {
+                nullId = dictionary.getPositionCount();
+                dictionary = dictionary.copyWithAppendedNull();
+            }
+            return addPositions(positionCount, rowIsValid, dictionaryBlock, dictionary, nullId);
+        }
+
         // find a existing position in the block that is null
         int nullIndex = -1;
         if (fieldBlock.mayHaveNull()) {
@@ -1333,6 +1526,38 @@ public class ParquetReader
             }
         }
         return DictionaryBlock.create(positionCount, fieldBlock, dictionaryIds);
+    }
+
+    private static int findNullId(ValueBlock dictionary)
+    {
+        if (!dictionary.mayHaveNull()) {
+            return -1;
+        }
+        // The column readers add the null at the end
+        for (int id = dictionary.getPositionCount() - 1; id >= 0; id--) {
+            if (dictionary.isNull(id)) {
+                return id;
+            }
+        }
+        return -1;
+    }
+
+    /// Adds a position with the missing id for every position that is not valid. The other positions keep their ids, so the new
+    /// dictionary must have the same values for them.
+    private static Block addPositions(int positionCount, long[] isValid, DictionaryBlock block, ValueBlock newDictionary, int missingId)
+    {
+        int[] ids = new int[positionCount];
+        int blockPosition = 0;
+        for (int position = 0; position < positionCount; position++) {
+            if (isSet(isValid, 0, position)) {
+                ids[position] = block.getId(blockPosition);
+                blockPosition++;
+            }
+            else {
+                ids[position] = missingId;
+            }
+        }
+        return DictionaryBlock.create(positionCount, newDictionary, ids);
     }
 
     @Nullable
@@ -1565,8 +1790,19 @@ public class ParquetReader
                     .forEach(child -> parseField(child, primitiveFields));
         }
         else if (field instanceof VariantField variantField) {
-            parseField(variantField.getValue(), primitiveFields);
             parseField(variantField.getMetadata(), primitiveFields);
+            parseVariantValueField(variantField.getValue(), primitiveFields);
+        }
+    }
+
+    private static void parseVariantValueField(VariantValueField field, Map<Integer, PrimitiveField> primitiveFields)
+    {
+        field.untypedValue().ifPresent(untypedValue -> parseField(untypedValue, primitiveFields));
+        switch (field) {
+            case UntypedField _ -> {}
+            case TypedPrimitiveField primitiveField -> parseField(primitiveField.typedValue(), primitiveFields);
+            case TypedObjectField objectField -> objectField.fields().forEach(child -> parseVariantValueField(child, primitiveFields));
+            case TypedArrayField arrayField -> parseVariantValueField(arrayField.element(), primitiveFields);
         }
     }
 

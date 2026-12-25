@@ -212,6 +212,7 @@ public class ParquetTestUtils
             columnFields.add(new Column(
                     messageColumnIO.getName(),
                     constructField(
+                            input.getId(),
                             types.get(i),
                             lookupColumnByName(messageColumnIO, columnNames.get(i)))
                             .orElseThrow()));

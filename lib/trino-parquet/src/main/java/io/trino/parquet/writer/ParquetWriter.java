@@ -288,6 +288,7 @@ public class ParquetWriter
             columnFields.add(new Column(
                     messageColumnIO.getName(),
                     constructField(
+                            input.getId(),
                             writeValidation.getTypes().get(i),
                             lookupColumnByName(messageColumnIO, writeValidation.getColumnNames().get(i)))
                             .orElseThrow()));

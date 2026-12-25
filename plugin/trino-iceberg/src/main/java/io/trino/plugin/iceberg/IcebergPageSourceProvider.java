@@ -1315,6 +1315,7 @@ public class IcebergPageSourceProvider
                         IcebergColumnHandle rowIdColumn = IcebergColumnHandle.rowIdColumnHandle();
                         String parquetFieldName = requireNonNull(parquetIdToFieldName.get(rowIdColumn.getId())).getName();
                         Optional<Field> field = IcebergParquetColumnIOConverter.constructField(
+                                dataSource.getId(),
                                 new FieldContext(rowIdColumn.getType(), rowIdColumn.getColumnIdentity()),
                                 messageColumnIO.getChild(parquetFieldName));
                         if (field.isPresent()) {
@@ -1359,6 +1360,7 @@ public class IcebergPageSourceProvider
 
                         // The top level columns are already mapped by name/id appropriately.
                         Optional<Field> field = IcebergParquetColumnIOConverter.constructField(
+                                dataSource.getId(),
                                 new FieldContext(baseColumn.getType(), baseColumn.getColumnIdentity()),
                                 messageColumnIO.getChild(parquetFieldName),
                                 presenceColumns);
