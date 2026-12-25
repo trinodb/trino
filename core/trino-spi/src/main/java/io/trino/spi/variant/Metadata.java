@@ -101,7 +101,7 @@ public final class Metadata
         checkArgument(dictionarySize >= 0, "Negative dictionary size: " + dictionarySize);
 
         // compute dictionaryStart = offsetsBase + (dictionarySize + 1) * offsetSize
-        long dictionaryStart = 1 + (long) offsetSize + (long) (dictionarySize + 1) * offsetSize;
+        long dictionaryStart = 1 + (long) offsetSize + (dictionarySize + 1L) * offsetSize;
         checkArgument(dictionaryStart <= metadata.length(), "metadata is too short for dictionary offsets");
 
         // At this point:
@@ -115,7 +115,7 @@ public final class Metadata
         // - last offset == dictionary length
 
         if (dictionarySize == 0) {
-            metadata = EMPTY_METADATA_SLICE;
+            return new Metadata(EMPTY_METADATA_SLICE, metadataIsSorted(header), 0, 1);
         }
         return new Metadata(metadata, metadataIsSorted(header), dictionarySize, offsetSize);
     }

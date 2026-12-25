@@ -65,6 +65,7 @@ class TestMetadata
         assertThatThrownBy(() -> EMPTY_METADATA.get(0)).isInstanceOf(IndexOutOfBoundsException.class);
 
         EMPTY_METADATA.validateFully();
+        Metadata.from(wrappedBuffer(new byte[] {Header.metadataHeader(false, 2), 0x00, 0x00, 0x00, 0x00})).validateFully();
 
         // double check compatibility with Iceberg serialization
         assertThat(serializeIcebergVariantMetadata(Variants.emptyMetadata())).isEqualTo(SERIALIZED_EMPTY_METADATA);
@@ -103,6 +104,15 @@ class TestMetadata
         assertThatThrownBy(() -> Metadata.of(List.of(utf8Slice("apple"), utf8Slice("apple"))))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("duplicate field name: apple");
+    }
+
+    @Test
+    void testDictionarySizeBeyondMetadataRejected()
+    {
+        // 4-byte offsets and the largest dictionary size an offset can hold
+        assertThatThrownBy(() -> Metadata.from(wrappedBuffer(new byte[] {Header.metadataHeader(false, 4), (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x7F})))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("metadata is too short for dictionary offsets");
     }
 
     @Test

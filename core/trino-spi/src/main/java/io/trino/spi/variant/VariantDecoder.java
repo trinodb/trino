@@ -223,11 +223,11 @@ public final class VariantDecoder
         if (relativeOffset < 0) {
             throw new IllegalStateException("Corrupt " + kind + " offset: " + relativeOffset);
         }
-        int elementStart = valuesStart + relativeOffset;
-        if (elementStart < valuesStart || elementStart > endOffset) {
-            throw new IndexOutOfBoundsException("Corrupt %s offset %d exceeds value end %d".formatted(kind, elementStart, endOffset));
+        long elementStart = (long) valuesStart + relativeOffset;
+        if (elementStart >= endOffset) {
+            throw new IndexOutOfBoundsException("Corrupt %s offset %d is not before value end %d".formatted(kind, elementStart, endOffset));
         }
-        return elementStart;
+        return (int) elementStart;
     }
 
     private static int arraySize(Slice data, int offset, int endOffset, byte header)
@@ -515,21 +515,7 @@ public final class VariantDecoder
     /// @throws IndexOutOfBoundsException if {@code index} is out of range
     public static int getArrayElementOffset(Slice data, int offset, int index)
     {
-        byte header = data.getByte(offset);
-        checkState(getBasicType(header) == ARRAY, () -> "Expected ARRAY but got " + getBasicType(header));
-        boolean large = arrayIsLarge(header);
-        int offsetSize = arrayFieldOffsetSize(header);
-        int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        checkState(count >= 0, () -> "Corrupt array count: " + count);
-        checkIndex(index, count);
-
-        int offsetsStart = offset + 1 + (large ? 4 : 1);
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        int relativeOffset = readOffset(data, offsetsStart + index * offsetSize, offsetSize);
-        checkState(relativeOffset >= 0, () -> "Corrupt array element offset: " + relativeOffset);
-        int start = valuesStart + relativeOffset;
-        checkState(start >= valuesStart, () -> "Corrupt array element offset: " + relativeOffset);
-        return start;
+        return decodeArray(data, offset).elementOffset(index);
     }
 
     static Slice getArrayElementSlice(Slice data, int offset, int index)
@@ -571,28 +557,17 @@ public final class VariantDecoder
 
     private static int getObjectFieldOffset(Metadata metadata, Slice data, int offset, byte header, int fieldId, Slice fieldName)
     {
-        boolean large = objectIsLarge(header);
-        int idSize = objectFieldIdSize(header);
-        int offsetSize = objectFieldOffsetSize(header);
-        int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        checkState(count >= 0, () -> "Corrupt object field count: " + count);
-        if (count == 0) {
+        if (checkContainerCount(data, offset, data.length(), objectIsLarge(header), "object field") == 0) {
             return -1;
         }
-        int idsStart = offset + 1 + (large ? 4 : 1);
-        int offsetsStart = idsStart + count * idSize;
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
+        ObjectHeader object = decodeObjectHeader(data, offset, header);
         int fieldIndex = fieldId >= 0
-                ? findFieldIndex(fieldId, metadata, data, count, idsStart, idSize)
-                : findFieldIndex(fieldName, metadata, data, count, idsStart, idSize);
+                ? findFieldIndex(fieldId, metadata, data, object.count(), object.idsStart(), object.idSize())
+                : findFieldIndex(fieldName, metadata, data, object.count(), object.idsStart(), object.idSize());
         if (fieldIndex < 0) {
             return -1;
         }
-        int relativeOffset = readOffset(data, offsetsStart + fieldIndex * offsetSize, offsetSize);
-        checkState(relativeOffset >= 0, () -> "Corrupt object field offset: " + relativeOffset);
-        int start = valuesStart + relativeOffset;
-        checkState(start >= 0, () -> "Corrupt object field offset: " + start);
-        return start;
+        return object.valueOffset(fieldIndex);
     }
 
     private static PrimitiveType primitiveTypeOrNull(byte header)
@@ -620,14 +595,20 @@ public final class VariantDecoder
     {
         byte header = data.getByte(offset);
         checkState(getBasicType(header) == OBJECT, () -> "Expected OBJECT but got " + getBasicType(header));
+        return decodeObjectHeader(data, offset, header);
+    }
+
+    private static ObjectHeader decodeObjectHeader(Slice data, int offset, byte header)
+    {
         boolean large = objectIsLarge(header);
         int idSize = objectFieldIdSize(header);
         int offsetSize = objectFieldOffsetSize(header);
-        int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        checkState(count >= 0, () -> "Corrupt object field count: " + count);
-        int idsStart = offset + 1 + (large ? 4 : 1);
+        int endOffset = data.length();
+        int headerPrefix = 1 + (large ? 4 : 1);
+        int count = checkContainerCount(data, offset, endOffset, large, "object field");
+        int valuesStart = checkObjectValuesStart(data, offset, endOffset, headerPrefix, count, idSize, offsetSize);
+        int idsStart = offset + headerPrefix;
         int offsetsStart = idsStart + count * idSize;
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
         return new ObjectHeader(data, count, idSize, offsetSize, idsStart, offsetsStart, valuesStart);
     }
 
@@ -656,7 +637,13 @@ public final class VariantDecoder
         public int valueOffset(int position)
         {
             checkIndex(position, count);
-            return valuesStart + readOffset(data, offsetsStart + position * offsetSize, offsetSize);
+            int relativeOffset = readOffset(data, offsetsStart + position * offsetSize, offsetSize);
+            return checkElementOffset(valuesStart, relativeOffset, valuesStart + totalValuesSize(), "object field");
+        }
+
+        private int totalValuesSize()
+        {
+            return readOffset(data, offsetsStart + count * offsetSize, offsetSize);
         }
     }
 
@@ -695,10 +682,11 @@ public final class VariantDecoder
             boolean large = arrayIsLarge(header);
             int offsetSize = arrayFieldOffsetSize(header);
 
-            int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-            checkState(count >= 0, () -> "Corrupt array count: " + count);
-            int offsetsStart = offset + 1 + (large ? 4 : 1);
-            int valuesStart = offsetsStart + (count + 1) * offsetSize;
+            int endOffset = data.length();
+            int headerPrefix = 1 + (large ? 4 : 1);
+            int count = checkContainerCount(data, offset, endOffset, large, "array");
+            int valuesStart = checkArrayValuesStart(data, offset, endOffset, headerPrefix, count, offsetSize);
+            int offsetsStart = offset + headerPrefix;
 
             return new ArrayLayout(data, offset, count, offsetSize, offsetsStart, valuesStart);
         }
@@ -723,19 +711,24 @@ public final class VariantDecoder
         int elementStart(int index)
         {
             int relativeOffset = readOffset(data, offsetsStart + index * offsetSize, offsetSize);
-            checkState(relativeOffset >= 0, () -> "Corrupt array element offset: " + relativeOffset);
-            int start = valuesStart + relativeOffset;
-            checkState(start >= valuesStart, () -> "Corrupt array element offset: " + relativeOffset);
-            return start;
+            return checkElementOffset(valuesStart, relativeOffset, valuesStart + totalValuesSize(), "array element");
         }
 
         int elementEnd(int index)
         {
             int relativeOffset = readOffset(data, offsetsStart + (index + 1) * offsetSize, offsetSize);
             checkState(relativeOffset >= 0, () -> "Corrupt array element end offset: " + relativeOffset);
-            int end = valuesStart + relativeOffset;
-            checkState(end >= valuesStart, () -> "Corrupt array element end offset: " + relativeOffset);
-            return end;
+            long end = (long) valuesStart + relativeOffset;
+            int valuesEnd = valuesStart + totalValuesSize();
+            if (end > valuesEnd) {
+                throw new IndexOutOfBoundsException("Corrupt array element end offset %d exceeds value end %d".formatted(end, valuesEnd));
+            }
+            return (int) end;
+        }
+
+        private int totalValuesSize()
+        {
+            return readOffset(data, offsetsStart + count * offsetSize, offsetSize);
         }
     }
 
@@ -753,23 +746,23 @@ public final class VariantDecoder
     {
         static ObjectLayout decode(Slice data, int offset, byte header)
         {
-            boolean large = objectIsLarge(header);
-            int idSize = objectFieldIdSize(header);
-            int offsetSize = objectFieldOffsetSize(header);
-
-            int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-            checkState(count >= 0, () -> "Corrupt object field count: " + count);
-            int idsStart = offset + 1 + (large ? 4 : 1);
-            int offsetsStart = idsStart + count * idSize;
-            int valuesStart = offsetsStart + (count + 1) * offsetSize;
+            ObjectHeader object = decodeObjectHeader(data, offset, header);
+            int count = object.count();
+            int idSize = object.idSize();
+            int offsetSize = object.offsetSize();
+            int idsStart = object.idsStart();
+            int offsetsStart = object.offsetsStart();
+            int valuesStart = object.valuesStart();
             if (count == 0) {
                 return new ObjectLayout(data, count, idSize, offsetSize, idsStart, offsetsStart, valuesStart, new int[0], new int[0]);
             }
 
+            int totalValuesSize = object.totalValuesSize();
             int[] valueOffsets = new int[count];
             int[] valueLengths = new int[count];
             for (int index = 0; index < count; index++) {
                 valueOffsets[index] = readOffset(data, offsetsStart + index * offsetSize, offsetSize);
+                checkElementOffset(valuesStart, valueOffsets[index], valuesStart + totalValuesSize, "object field");
             }
 
             // Object encodings store field IDs in name order and store value start offsets,
@@ -783,10 +776,13 @@ public final class VariantDecoder
             }
             Arrays.sort(sortedOffsetIndexPairs);
 
-            for (int index = count - 1, nextOffset = readOffset(data, offsetsStart + count * offsetSize, offsetSize); index >= 0; index--) {
+            for (int index = count - 1, nextOffset = totalValuesSize; index >= 0; index--) {
                 long pair = sortedOffsetIndexPairs[index];
                 int start = (int) (pair >>> Integer.SIZE);
                 int originalIndex = (int) pair;
+                if (start == nextOffset) {
+                    throw new IllegalStateException("Corrupt object field offset %d is shared by more than one field".formatted(start));
+                }
                 valueLengths[originalIndex] = nextOffset - start;
                 nextOffset = start;
             }

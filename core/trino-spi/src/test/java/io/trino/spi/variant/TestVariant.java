@@ -49,6 +49,7 @@ import java.util.stream.IntStream;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.spi.variant.Header.arrayFieldOffsetSize;
+import static io.trino.spi.variant.Header.arrayHeader;
 import static io.trino.spi.variant.Header.arrayIsLarge;
 import static io.trino.spi.variant.Header.metadataHeader;
 import static io.trino.spi.variant.Header.objectFieldIdSize;
@@ -1414,6 +1415,112 @@ class TestVariant
     }
 
     @Test
+    void testDecodeRejectsTruncatedContainers()
+    {
+        // A 4-byte count far beyond the data, a count of 0 without its final offset, and a total values size past the data
+        Metadata metadata = Metadata.of(List.of(utf8Slice("a")));
+        byte nullValue = primitiveHeader(PrimitiveType.NULL);
+        List<Slice> objects = List.of(
+                wrappedBuffer(objectHeader(1, 1, true), (byte) 0, (byte) 0, (byte) 0, (byte) 1),
+                wrappedBuffer(objectHeader(1, 1, false), (byte) 0),
+                wrappedBuffer(objectHeader(1, 1, false), (byte) 1, (byte) 0, (byte) 0, (byte) 5, nullValue));
+        for (Slice object : objects) {
+            assertThatThrownBy(() -> VariantDecoder.decode(object, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> VariantDecoder.decodeObjectHeader(object, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        }
+        assertThatThrownBy(() -> VariantDecoder.decode(objects.getFirst(), 0)).hasMessageStartingWith("Object header end ");
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, objects.getFirst(), 0, 0)).hasMessageStartingWith("Object header end ");
+        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, objects.getFirst(), 0, utf8Slice("a"))).hasMessageStartingWith("Object header end ");
+
+        List<Slice> arrays = List.of(
+                wrappedBuffer(arrayHeader(1, true), (byte) 0, (byte) 0, (byte) 0, (byte) 1),
+                wrappedBuffer(arrayHeader(1, false), (byte) 0),
+                wrappedBuffer(arrayHeader(1, false), (byte) 1, (byte) 0, (byte) 5, nullValue));
+        for (Slice array : arrays) {
+            assertThatThrownBy(() -> VariantDecoder.decode(array, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> VariantDecoder.decodeArray(array, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        }
+        assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(arrays.getFirst(), 0, 0)).hasMessageStartingWith("Array header end ");
+    }
+
+    @Test
+    void testDecodeRejectsOffsetsOutsideValue()
+    {
+        Metadata metadata = Metadata.of(List.of(utf8Slice("a")));
+        assertThat(VariantDecoder.getObjectFieldOffset(metadata, singleNullObject(0), 0, 0)).isEqualTo(11);
+        assertThat(VariantDecoder.getArrayElementOffset(singleNullArray(0), 0, 0)).isEqualTo(10);
+        assertThat(VariantDecoder.decodeArray(singleNullArray(0), 0).elementEndOffset(0)).isEqualTo(11);
+
+        for (int fieldOffset : new int[] {-1, 1, 2, Integer.MAX_VALUE}) {
+            Slice object = singleNullObject(fieldOffset);
+            Slice array = singleNullArray(fieldOffset);
+            Class<? extends RuntimeException> expected = fieldOffset < 0 ? IllegalStateException.class : IndexOutOfBoundsException.class;
+            assertThatThrownBy(() -> VariantDecoder.decode(object, 0))
+                    .isInstanceOf(expected)
+                    .hasMessageStartingWith("Corrupt object field offset");
+            assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, object, 0, 0))
+                    .isInstanceOf(expected)
+                    .hasMessageStartingWith("Corrupt object field offset");
+            assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, object, 0, utf8Slice("a")))
+                    .isInstanceOf(expected)
+                    .hasMessageStartingWith("Corrupt object field offset");
+            assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(array, 0, 0))
+                    .isInstanceOf(expected)
+                    .hasMessageStartingWith("Corrupt array element offset");
+        }
+
+        // The first of two elements ends past the end of the value, inside the trailing bytes
+        Slice array = Slices.allocate(16);
+        array.setByte(0, arrayHeader(1, false));
+        array.setByte(1, 2);
+        array.setByte(2, 0);
+        array.setByte(3, 9);
+        array.setByte(4, 1);
+        array.setByte(5, primitiveHeader(PrimitiveType.NULL));
+        assertThatThrownBy(() -> VariantDecoder.decodeArray(array, 0).elementEndOffset(0))
+                .isInstanceOf(IndexOutOfBoundsException.class)
+                .hasMessage("Corrupt array element end offset 14 exceeds value end 6");
+    }
+
+    @Test
+    void testDecodeRejectsSharedObjectFieldOffsets()
+    {
+        // Two fields whose values both start at offset 0
+        byte nullValue = primitiveHeader(PrimitiveType.NULL);
+        Slice object = wrappedBuffer(objectHeader(1, 1, false), (byte) 2, (byte) 0, (byte) 1, (byte) 0, (byte) 0, (byte) 2, nullValue, nullValue);
+        assertThatThrownBy(() -> VariantDecoder.decode(object, 0))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Corrupt object field offset 0 is shared by more than one field");
+    }
+
+    // Object with one field (id 0) holding a NULL value, followed by two trailing bytes,
+    // so the end of the value (12) is before the end of the data (14)
+    private static Slice singleNullObject(int fieldOffset)
+    {
+        Slice object = Slices.allocate(14);
+        object.setByte(0, objectHeader(1, 4, false));
+        object.setByte(1, 1);
+        object.setByte(2, 0);
+        object.setInt(3, fieldOffset);
+        object.setInt(7, 1);
+        object.setByte(11, primitiveHeader(PrimitiveType.NULL));
+        return object;
+    }
+
+    // Array with one NULL element, followed by two trailing bytes,
+    // so the end of the value (11) is before the end of the data (13)
+    private static Slice singleNullArray(int elementOffset)
+    {
+        Slice array = Slices.allocate(13);
+        array.setByte(0, arrayHeader(4, false));
+        array.setByte(1, 1);
+        array.setInt(2, elementOffset);
+        array.setInt(6, 1);
+        array.setByte(10, primitiveHeader(PrimitiveType.NULL));
+        return array;
+    }
+
+    @Test
     void testOffsetBasedScalarReaders()
     {
         LocalDate date = LocalDate.of(2025, 3, 14);
@@ -1786,19 +1893,6 @@ class TestVariant
         int emojiFieldOffset = VariantDecoder.getObjectFieldOffset(wrappedOffSpec.metadata(), wrappedOffSpec.data(), offSpecElementOffset, utf8Slice("\uD83D\uDE00"));
         assertThat(emojiFieldOffset).isPositive();
         assertThat(VariantDecoder.getStringUtf8(wrappedOffSpec.data(), emojiFieldOffset)).isEqualTo("a");
-
-        // Corrupt 4-byte negative field offset must throw rather than looking like a missing field
-        Metadata singleFieldMetadata = Metadata.of(List.of(utf8Slice("a")));
-        Slice corruptOffsetObject = Slices.allocate(1 + 1 + 1 + 2 * 4);
-        corruptOffsetObject.setByte(0, objectHeader(1, 4, false));
-        corruptOffsetObject.setByte(1, 1); // count = 1
-        corruptOffsetObject.setByte(2, 0); // fieldId = 0
-        corruptOffsetObject.setInt(3, -1); // corrupt negative offset
-        corruptOffsetObject.setInt(7, 0);
-        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(singleFieldMetadata, corruptOffsetObject, 0, utf8Slice("a")))
-                .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(singleFieldMetadata, corruptOffsetObject, 0, 0))
-                .isInstanceOf(IllegalStateException.class);
 
         assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, data, 0, -1)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, data, 0, metadata.dictionarySize())).isInstanceOf(IllegalArgumentException.class);
