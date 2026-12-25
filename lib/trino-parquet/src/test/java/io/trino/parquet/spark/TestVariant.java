@@ -20,6 +20,7 @@ import java.time.ZoneOffset;
 
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestVariant
 {
@@ -51,6 +52,8 @@ final class TestVariant
         assertVariantToJson(new byte[] {48, -88, -34, 22, -20, 19, -116, 3, 0}, new byte[] {1, 0, 0}, "\"2001-08-22 01:02:03.321+00:00\"");
         assertVariantToJson(new byte[] {52, 64, -34, -104, 21, -22, -73, 5, 0}, new byte[] {1, 0, 0}, "\"2021-01-02 12:34:56.123456\"");
         assertVariantToJson(new byte[] {3, 1, 0, 2, 12, 1}, new byte[] {1, 0, 0}, "[1]");
+        assertVariantToJson(new byte[] {3, 0, 0}, new byte[] {1, 0, 0}, "[]");
+        assertVariantToJson(new byte[] {2, 0, 0}, new byte[] {1, 0, 0}, "{}");
         assertVariantToJson(new byte[] {2, 2, 0, 1, 0, 2, 4, 12, 1, 12, 2}, new byte[] {1, 2, 0, 4, 8, 107, 101, 121, 49, 107, 101, 121, 50}, "{\"key1\":1,\"key2\":2}");
         assertVariantToJson(new byte[] {2, 1, 0, 0, 2, 12, 1}, new byte[] {1, 1, 0, 1, 120}, "{\"x\":1}");
     }
@@ -74,14 +77,67 @@ final class TestVariant
     void testVariantToJsonNullValue()
     {
         assertVariantToJson(new byte[] {2, 1, 0, 0, 1, 0}, new byte[] {1, 1, 0, 3, 99, 111, 108}, "{\"col\":null}");
-        assertVariantToJson(new byte[] {2, 1, 0, 0, 2, 0}, new byte[] {1, 1, 0, 5, 97, 114, 114, 97, 121}, "{\"array\":null}");
-        assertVariantToJson(new byte[] {2, 1, 0, 0, 2, 0}, new byte[] {1, 1, 0, 3, 109, 97, 112}, "{\"map\":null}");
-        assertVariantToJson(new byte[] {2, 1, 0, 0, 2, 0}, new byte[] {1, 1, 0, 6, 115, 116, 114, 117, 99, 116}, "{\"struct\":null}");
+        assertVariantToJson(new byte[] {2, 1, 0, 0, 1, 0}, new byte[] {1, 1, 0, 5, 97, 114, 114, 97, 121}, "{\"array\":null}");
+        assertVariantToJson(new byte[] {2, 1, 0, 0, 1, 0}, new byte[] {1, 1, 0, 3, 109, 97, 112}, "{\"map\":null}");
+        assertVariantToJson(new byte[] {2, 1, 0, 0, 1, 0}, new byte[] {1, 1, 0, 6, 115, 116, 114, 117, 99, 116}, "{\"struct\":null}");
+    }
+
+    @Test
+    void testVariantToJsonNestedObjectWithValuesOutOfOrder()
+    {
+        // The fields are listed in key order, but the value of "b" is stored before the value of "a"
+        assertVariantToJson(
+                new byte[] {2, 2, 0, 1, 7, 0, 16, 2, 1, 2, 0, 2, 12, 3, 3, 2, 0, 2, 4, 12, 1, 12, 2},
+                new byte[] {1, 3, 0, 1, 2, 3, 97, 98, 99},
+                "{\"a\":[1,2],\"b\":{\"c\":3}}");
+    }
+
+    @Test
+    void testVariantToJsonCorruptArray()
+    {
+        byte[] metadata = {1, 0, 0};
+        // elements share one value
+        assertMalformedVariant(new byte[] {3, 2, 0, 0, 1, 0}, metadata);
+        // the first element is larger than its slot
+        assertMalformedVariant(new byte[] {3, 2, 0, 1, 3, 12, 1, 0}, metadata);
+        // the values size exceeds the value
+        assertMalformedVariant(new byte[] {3, 1, 0, 5, 0}, metadata);
+        // the element count overflows the header size computation
+        assertMalformedVariant(new byte[] {31, -1, -1, -1, 63, 0, 0, 0, 0, 0, 0, 0, 0}, metadata);
+    }
+
+    @Test
+    void testVariantToJsonCorruptObject()
+    {
+        // fields share one value
+        assertMalformedVariant(new byte[] {2, 2, 0, 1, 0, 0, 1, 0}, new byte[] {1, 2, 0, 1, 2, 97, 98});
+        // the field offset is at the end of the values
+        assertMalformedVariant(new byte[] {2, 1, 0, 1, 1, 0, 0}, new byte[] {1, 1, 0, 1, 97});
+        // the field is larger than the values
+        assertMalformedVariant(new byte[] {2, 1, 0, 0, 1, 12, 1}, new byte[] {1, 1, 0, 1, 97});
+        // the field count overflows the header size computation
+        assertMalformedVariant(new byte[] {126, -1, -1, -1, 63, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, new byte[] {1, 1, 0, 1, 97});
+        // the metadata dictionary size overflows the key position computation
+        assertMalformedVariant(new byte[] {2, 1, 0, 0, 1, 0}, new byte[] {-63, 0, 0, 0, 64, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0});
+    }
+
+    @Test
+    void testVariantToJsonTruncatedValue()
+    {
+        // a decimal header without its scale and digits
+        assertMalformedVariant(new byte[] {32}, new byte[] {1, 0, 0});
     }
 
     private static void assertVariantToJson(byte[] value, byte[] metadata, @Language("JSON") String expectedJson)
     {
         assertThat(new Variant(value, metadata).toJson(UTC))
                 .isEqualTo(expectedJson);
+    }
+
+    private static void assertMalformedVariant(byte[] value, byte[] metadata)
+    {
+        assertThatThrownBy(() -> new Variant(value, metadata).toJson(UTC))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith("Malformed variant");
     }
 }

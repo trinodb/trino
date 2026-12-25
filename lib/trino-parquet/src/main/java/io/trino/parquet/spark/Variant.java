@@ -30,6 +30,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.spark.VariantUtil.SIZE_LIMIT;
 import static io.trino.parquet.spark.VariantUtil.VERSION;
 import static io.trino.parquet.spark.VariantUtil.VERSION_MASK;
+import static io.trino.parquet.spark.VariantUtil.getArrayElementPosition;
 import static io.trino.parquet.spark.VariantUtil.getBinary;
 import static io.trino.parquet.spark.VariantUtil.getBoolean;
 import static io.trino.parquet.spark.VariantUtil.getDecimal;
@@ -37,11 +38,15 @@ import static io.trino.parquet.spark.VariantUtil.getDouble;
 import static io.trino.parquet.spark.VariantUtil.getFloat;
 import static io.trino.parquet.spark.VariantUtil.getLong;
 import static io.trino.parquet.spark.VariantUtil.getMetadataKey;
+import static io.trino.parquet.spark.VariantUtil.getObjectFieldSize;
 import static io.trino.parquet.spark.VariantUtil.getString;
 import static io.trino.parquet.spark.VariantUtil.getType;
+import static io.trino.parquet.spark.VariantUtil.getValuesSize;
 import static io.trino.parquet.spark.VariantUtil.handleArray;
 import static io.trino.parquet.spark.VariantUtil.handleObject;
+import static io.trino.parquet.spark.VariantUtil.malformedVariant;
 import static io.trino.parquet.spark.VariantUtil.readUnsigned;
+import static io.trino.parquet.spark.VariantUtil.valueSize;
 import static io.trino.plugin.base.util.JsonUtils.jsonFactory;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_TIME;
@@ -91,6 +96,8 @@ public final class Variant
     // Stringify the variant in JSON format.
     public String toJson(ZoneId zoneId)
     {
+        // Each nested value is checked against its slot as it is read, and the root value must fit in the value bytes
+        valueSize(value, position);
         StringBuilder json = new StringBuilder();
         toJsonImpl(value, metadata, position, json, zoneId);
         return json.toString();
@@ -112,22 +119,30 @@ public final class Variant
             case TIMESTAMP_NTZ -> appendQuoted(json, TIMESTAMP_NTZ_FORMATTER.format(microsToInstant(getLong(value, position)).atZone(ZoneOffset.UTC)));
             case ARRAY -> handleArray(value, position, (size, offsetSize, offsetStart, dataStart) -> {
                 json.append('[');
+                int valuesSize = getValuesSize(value, size, offsetSize, offsetStart);
                 for (int i = 0; i < size; ++i) {
-                    int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
-                    int elementPos = dataStart + offset;
+                    int elementPosition = getArrayElementPosition(value, offsetSize, offsetStart, dataStart, valuesSize, i);
                     if (i != 0) {
                         json.append(',');
                     }
-                    toJsonImpl(value, metadata, elementPos, json, zoneId);
+                    toJsonImpl(value, metadata, elementPosition, json, zoneId);
                 }
                 json.append(']');
                 return null;
             });
             case OBJECT -> handleObject(value, position, (size, idSize, offsetSize, idStart, offsetStart, dataStart) -> {
                 json.append('{');
+                int valuesSize = getValuesSize(value, size, offsetSize, offsetStart);
+                // Field values may be stored in any order, but never share bytes, so their sizes add up to at most the values size
+                int remainingSize = valuesSize;
                 for (int i = 0; i < size; ++i) {
                     int id = readUnsigned(value, idStart + idSize * i, idSize);
                     int offset = readUnsigned(value, offsetStart + offsetSize * i, offsetSize);
+                    int fieldSize = getObjectFieldSize(value, dataStart, valuesSize, offset);
+                    if (fieldSize > remainingSize) {
+                        throw malformedVariant("object field %s of size %s exceeds the remaining values size %s".formatted(i, fieldSize, remainingSize));
+                    }
+                    remainingSize -= fieldSize;
                     int elementPosition = dataStart + offset;
                     if (i != 0) {
                         json.append(',');
