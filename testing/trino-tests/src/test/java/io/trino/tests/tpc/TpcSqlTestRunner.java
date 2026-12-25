@@ -14,6 +14,7 @@
 package io.trino.tests.tpc;
 
 import com.google.common.io.Resources;
+import io.trino.Session;
 import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.spi.Plugin;
 import io.trino.spi.type.BigintType;
@@ -109,20 +110,33 @@ final class TpcSqlTestRunner
     static void run(QueryRunner queryRunner, String testCase)
             throws IOException
     {
-        String resourcePrefix = "sql-tests/testcases/" + testCase;
-        String query = Resources.toString(getResource(resourcePrefix + ".sql"), UTF_8);
-        ResultDescriptor expected = readResultDescriptor(resourcePrefix + ".result");
+        run(queryRunner, queryRunner.getDefaultSession(), testCase);
+    }
 
+    static void run(QueryRunner queryRunner, Session session, String testCase)
+            throws IOException
+    {
+        String resourcePrefix = "sql-tests/testcases/" + testCase;
+        ResultDescriptor expected = readResultDescriptor(resourcePrefix + ".result");
+        List<String> statements = readStatements(testCase);
+
+        for (String statement : statements.subList(0, statements.size() - 1)) {
+            queryRunner.execute(session, statement);
+        }
+        assertResult(testCase, expected, queryRunner.execute(session, statements.getLast()));
+    }
+
+    static List<String> readStatements(String testCase)
+            throws IOException
+    {
+        String resource = "sql-tests/testcases/" + testCase + ".sql";
+        String query = Resources.toString(getResource(resource), UTF_8);
         List<String> statements = QUERY_SPLITTER.splitAsStream(removeDescriptor(query))
                 .map(String::trim)
                 .filter(statement -> !statement.isEmpty())
                 .toList();
-        assertThat(statements).as("SQL statements for %s", resourcePrefix).isNotEmpty();
-
-        for (String statement : statements.subList(0, statements.size() - 1)) {
-            queryRunner.execute(statement);
-        }
-        assertResult(testCase, expected, queryRunner.execute(statements.getLast()));
+        assertThat(statements).as("SQL statements for %s", resource).isNotEmpty();
+        return statements;
     }
 
     private static String removeDescriptor(String query)
