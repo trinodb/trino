@@ -29,6 +29,7 @@ import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.testing.services.junit.SequentialMethods;
 import org.apache.hadoop.conf.Configuration;
@@ -631,6 +632,28 @@ public final class TestParquetEncryption
         }
     }
 
+    @Test
+    void encryptedColumnIndexPruning()
+            throws IOException
+    {
+        File file = createTempFile("pme-column-index", ".parquet").toFile();
+        file.deleteOnExit();
+
+        writeSingleColumnFile(file, /*compressed*/ false, /*encryptFooter*/ true, /*columnEncryptedWithFooterKey*/ false, Optional.empty(), () -> range(0, 1000), OptionalInt.empty(), OptionalInt.empty());
+
+        List<Integer> values = readSingleColumnFile(
+                file,
+                new TestingKeyRetriever(Optional.of(KEY_FOOT), Optional.of(KEY_AGE), Optional.empty()),
+                /*checkFooterIntegrity*/ true,
+                Optional.empty(),
+                Domain.multipleValues(INTEGER, List.of(350L, 750L)));
+
+        // the pages before, between, and after the matching pages are skipped
+        assertThat(values)
+                .contains(350, 750)
+                .doesNotContain(0, 550, 999);
+    }
+
     /**
      * Single‑column writer with knobs.
      */
@@ -878,6 +901,17 @@ public final class TestParquetEncryption
             Optional<byte[]> aadPrefix)
             throws IOException
     {
+        return readSingleColumnFile(file, keyRetriever, checkFooterIntegrity, aadPrefix, Domain.all(INTEGER));
+    }
+
+    private static List<Integer> readSingleColumnFile(
+            File file,
+            DecryptionKeyRetriever keyRetriever,
+            boolean checkFooterIntegrity,
+            Optional<byte[]> aadPrefix,
+            Domain ageDomain)
+            throws IOException
+    {
         ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.builder().build());
 
         FileDecryptionProperties.Builder properties = FileDecryptionProperties
@@ -897,7 +931,7 @@ public final class TestParquetEncryption
         Map<List<String>, ColumnDescriptor> byPath = ImmutableMap.of(
                 ImmutableList.of("age"), descriptor);
 
-        TupleDomain<ColumnDescriptor> domain = TupleDomain.all();
+        TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(ImmutableMap.of(descriptor, ageDomain));
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 domain, ImmutableList.of(descriptor), UTC);
 

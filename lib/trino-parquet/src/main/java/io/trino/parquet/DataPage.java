@@ -44,6 +44,9 @@ public abstract sealed class DataPage
         return valueCount;
     }
 
+    /**
+     * @return the position of this page among all data pages of its column chunk, including the pages skipped with a column index
+     */
     public int getPageIndex()
     {
         return pageIndex;

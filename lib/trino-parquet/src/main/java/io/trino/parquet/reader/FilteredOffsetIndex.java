@@ -69,6 +69,12 @@ class FilteredOffsetIndex
     }
 
     @Override
+    public int getPageOrdinal(int pageIndex)
+    {
+        return offsetIndex.getPageOrdinal(indexMap[pageIndex]);
+    }
+
+    @Override
     public long getFirstRowIndex(int pageIndex)
     {
         return offsetIndex.getFirstRowIndex(indexMap[pageIndex]);
