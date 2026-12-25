@@ -27,6 +27,8 @@ import io.airlift.classfile.HiddenClassDefiner;
 import io.airlift.classfile.StandardClassDefiner;
 import io.airlift.classfile.tool.ClassFileDiagnostics;
 import io.airlift.log.Logger;
+import io.trino.spi.block.ValueBlock;
+import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
 import java.io.IOException;
@@ -152,6 +154,18 @@ public final class CompilerUtils
             // fall through to Object.class
         }
         return Object.class;
+    }
+
+    /**
+     * The class of the value blocks of the type, or {@link ValueBlock} if a generated class cannot load that class.
+     */
+    public static Class<? extends ValueBlock> accessibleValueBlockClass(Type type)
+    {
+        Class<? extends ValueBlock> valueBlockClass = type.getValueBlockType();
+        if (accessibleType(valueBlockClass) != valueBlockClass) {
+            return ValueBlock.class;
+        }
+        return valueBlockClass;
     }
 
     static boolean isPublicAccessible(Class<?> type)

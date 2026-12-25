@@ -34,6 +34,7 @@ import io.trino.operator.scalar.CombineHashFunction;
 import io.trino.spi.BlocksHashFactory;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.weakref.jmx.Managed;
@@ -41,37 +42,44 @@ import org.weakref.jmx.Nested;
 
 import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.classfile.BytecodeExpressions.boundConstant;
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
 import static io.airlift.classfile.BytecodeExpressions.constantFalse;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantLong;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
 import static io.airlift.classfile.BytecodeExpressions.constantTrue;
 import static io.airlift.classfile.BytecodeExpressions.inlineIf;
 import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
 import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.DescriptorUtils.methodType;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.HashGenerator.INITIAL_HASH_VALUE;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
-import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.BLOCK_BUILDER;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.TypeUtils.NULL_HASH_CODE;
+import static io.trino.util.CompilerUtils.accessibleValueBlockClass;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
 import static io.trino.util.CompilerUtils.makeClassDesc;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 import static java.util.Objects.requireNonNull;
 
 public final class FlatHashStrategyCompiler
@@ -129,10 +137,10 @@ public final class FlatHashStrategyCompiler
                     fixedOffset,
                     fixedOffset + 1,
                     typeOperators.getReadValueOperator(type, simpleConvention(BLOCK_BUILDER, FLAT)),
-                    typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, BLOCK_POSITION_NOT_NULL)),
-                    typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, BLOCK_POSITION_NOT_NULL)),
+                    typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, VALUE_BLOCK_POSITION_NOT_NULL)),
+                    typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, VALUE_BLOCK_POSITION_NOT_NULL)),
                     typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, FLAT)),
-                    typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL))));
+                    typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL))));
             fixedOffset += 1 + type.getFlatFixedSize();
         }
         List<FieldRun> fieldRuns = partitionIntoRuns(keyFields);
@@ -187,24 +195,38 @@ public final class FlatHashStrategyCompiler
         }
 
         Variable variableWidth = body.declare("variableWidth", constantLong(0));
+        Map<Type, MethodDefinition> variableWidthMethods = new HashMap<>();
         emitChannelRuns(
                 body,
                 fieldRuns,
                 run -> run.first().type().isFlatVariableWidth(),
-                (keyField, channel) -> totalVariableWidthField(keyField.type(), blocks.getElement(channel), position, variableWidth));
+                (keyField, channel) -> {
+                    MethodDefinition variableWidthMethod = variableWidthMethods.computeIfAbsent(keyField.type(), type -> generateVariableWidthMethod(definition, type, variableWidthMethods.size()));
+                    return block(variableWidth.set(variableWidth.add(invokeStatic(variableWidthMethod, blocks.getElement(channel), position))));
+                });
         body.ret(invokeStatic(Math.class, "toIntExact", int.class, variableWidth));
     }
 
-    private static CodeBlock totalVariableWidthField(Type type, BytecodeExpression inputBlock, Parameter position, Variable variableWidth)
+    private static MethodDefinition generateVariableWidthMethod(ClassDefinition definition, Type type, int typeId)
     {
-        CodeBlock.Builder field = blockBuilder();
-        Variable block = field.declare("block", inputBlock);
-        field.append(IfStatement.builder()
-                .condition(block.invoke("isNull", boolean.class, position).not())
-                .then(block(variableWidth.set(variableWidth.add(
-                        boundConstant(type, Type.class).invoke("getFlatVariableWidthSize", int.class, block, position).cast(long.class)))))
+        Parameter block = arg("block", Block.class);
+        Parameter position = arg("position", int.class);
+        MethodDefinition method = definition.method("getVariableWidthType" + typeId, long.class, block, position)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
+        ValuePosition value = resolveValuePosition(body, type, block, position);
+
+        // if (valueBlock.isNull(valuePosition)) {
+        //     return 0;
+        // }
+        body.append(IfStatement.builder()
+                .condition(value.isNull())
+                .then(constantLong(0).ret())
                 .build());
-        return field.build();
+        body.ret(boundConstant(type, Type.class)
+                .invoke("getFlatVariableWidthSize", methodType(int.class, Block.class, int.class), value.valueBlock(), value.valuePosition())
+                .cast(long.class));
+        return method;
     }
 
     private static void generateReadFlat(ClassDefinition definition, List<FieldRun> fieldRuns)
@@ -276,56 +298,71 @@ public final class FlatHashStrategyCompiler
                 .access(PUBLIC);
         CodeBlock.Builder body = method.body();
         Variable currentVariableOffset = body.declare("currentVariableOffset", variableOffset);
+        Map<Type, MethodDefinition> writeFlatMethods = new HashMap<>();
         emitOffsetRuns(
                 body,
                 fieldRuns,
                 fixedOffset,
-                (keyField, channel, fieldFixedOffset, fieldIsNullOffset) -> writeFlatField(
-                        keyField,
-                        fieldFixedOffset,
-                        fieldIsNullOffset,
-                        blocks.getElement(channel),
-                        position,
-                        fixedChunk,
-                        variableChunk,
-                        currentVariableOffset));
+                (keyField, channel, fieldFixedOffset, fieldIsNullOffset) -> {
+                    MethodDefinition writeFlatMethod = writeFlatMethods.computeIfAbsent(keyField.type(), _ -> generateWriteFlatMethod(definition, keyField, writeFlatMethods.size()));
+                    return block(currentVariableOffset.set(invokeStatic(
+                            writeFlatMethod,
+                            blocks.getElement(channel),
+                            position,
+                            fixedChunk,
+                            fieldFixedOffset,
+                            fieldIsNullOffset,
+                            variableChunk,
+                            currentVariableOffset)));
+                });
         body.ret();
     }
 
-    private static CodeBlock writeFlatField(
-            KeyField keyField,
-            BytecodeExpression fieldFixedOffset,
-            BytecodeExpression fieldIsNullOffset,
-            BytecodeExpression inputBlock,
-            Parameter position,
-            Parameter fixedChunk,
-            Parameter variableChunk,
-            Variable variableOffset)
+    private static MethodDefinition generateWriteFlatMethod(ClassDefinition definition, KeyField keyField, int typeId)
     {
-        CodeBlock.Builder field = blockBuilder();
-        Variable block = field.declare("block", inputBlock);
-        CodeBlock.Builder writeNonNullFlat = blockBuilder()
-                .append(fixedChunk.setElement(fieldIsNullOffset, constantInt(0).cast(byte.class)))
-                .append(boundMethodHandle(keyField.writeFlatMethod()).invoke(
-                        block,
-                        position,
-                        fixedChunk,
-                        fieldFixedOffset,
-                        variableChunk,
-                        variableOffset));
+        Parameter block = arg("block", Block.class);
+        Parameter position = arg("position", int.class);
+        Parameter fixedChunk = arg("fixedChunk", byte[].class);
+        Parameter fieldFixedOffset = arg("fieldFixedOffset", int.class);
+        Parameter fieldIsNullOffset = arg("fieldIsNullOffset", int.class);
+        Parameter variableChunk = arg("variableChunk", byte[].class);
+        Parameter variableOffset = arg("variableOffset", int.class);
+        MethodDefinition method = definition.method("writeFlatType" + typeId, int.class, block, position, fixedChunk, fieldFixedOffset, fieldIsNullOffset, variableChunk, variableOffset)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
+        ValuePosition value = resolveValuePosition(body, keyField.type(), block, position);
+
+        // if (valueBlock.isNull(valuePosition)) {
+        //     fixedChunk[fieldIsNullOffset] = 1;
+        //     return variableOffset;
+        // }
+        body.append(IfStatement.builder()
+                .condition(value.isNull())
+                .then(block(
+                        fixedChunk.setElement(fieldIsNullOffset, constantInt(1).cast(byte.class)),
+                        variableOffset.ret()))
+                .build());
+
+        body.append(fixedChunk.setElement(fieldIsNullOffset, constantInt(0).cast(byte.class)));
+        body.append(boundMethodHandle(keyField.writeFlatMethod()).invoke(
+                value.valueBlock(),
+                value.valuePosition(),
+                fixedChunk,
+                fieldFixedOffset,
+                variableChunk,
+                variableOffset));
         if (keyField.type().isFlatVariableWidth()) {
-            writeNonNullFlat.append(variableOffset.set(variableOffset.add(boundConstant(keyField.type(), Type.class).invoke(
+            // return variableOffset + type.getFlatVariableWidthLength(fixedChunk, fieldFixedOffset);
+            body.ret(variableOffset.add(boundConstant(keyField.type(), Type.class).invoke(
                     "getFlatVariableWidthLength",
                     int.class,
                     fixedChunk,
-                    fieldFixedOffset))));
+                    fieldFixedOffset)));
         }
-        field.append(IfStatement.builder()
-                .condition(block.invoke("isNull", boolean.class, position))
-                .then(block(fixedChunk.setElement(fieldIsNullOffset, constantInt(1).cast(byte.class))))
-                .otherwise(writeNonNullFlat.build())
-                .build());
-        return field.build();
+        else {
+            body.ret(variableOffset);
+        }
+        return method;
     }
 
     private static void generateIdenticalMethod(ClassDefinition definition, List<FieldRun> fieldRuns)
@@ -342,24 +379,37 @@ public final class FlatHashStrategyCompiler
         Variable currentVariableChunkOffset = body.declare(
                 "currentVariableChunkOffset",
                 invokeStatic(FlatHashStrategyCompiler.class, "checkVariableWidthOffsetArgument", int.class, leftVariableChunkOffset));
+        // identical methods are generated once per type and take the field offsets as
+        // arguments, so runs of same-typed fields share a single helper
+        Map<Type, MethodDefinition> identicalMethods = new HashMap<>();
         emitOffsetRuns(
                 body,
                 fieldRuns,
                 leftFixedOffset,
-                (keyField, channel, fieldFixedOffset, fieldIsNullOffset) -> identicalField(
-                        keyField,
-                        fieldFixedOffset,
-                        fieldIsNullOffset,
-                        rightBlocks.getElement(channel),
-                        leftFixedChunk,
-                        leftVariableChunk,
-                        currentVariableChunkOffset,
-                        rightPosition));
+                (keyField, channel, fieldFixedOffset, fieldIsNullOffset) -> {
+                    MethodDefinition identicalMethod = identicalMethods.computeIfAbsent(keyField.type(), type -> {
+                        if (type.isFlatVariableWidth()) {
+                            return generateVariableWidthIdenticalMethod(definition, keyField, identicalMethods.size());
+                        }
+                        return generateFixedWidthIdenticalMethod(definition, keyField, identicalMethods.size());
+                    });
+                    return identicalField(
+                            keyField,
+                            identicalMethod,
+                            fieldFixedOffset,
+                            fieldIsNullOffset,
+                            rightBlocks.getElement(channel),
+                            leftFixedChunk,
+                            leftVariableChunk,
+                            currentVariableChunkOffset,
+                            rightPosition);
+                });
         body.ret(constantTrue());
     }
 
     private static CodeBlock identicalField(
             KeyField keyField,
+            MethodDefinition identicalMethod,
             BytecodeExpression fieldFixedOffset,
             BytecodeExpression fieldIsNullOffset,
             BytecodeExpression inputBlock,
@@ -368,45 +418,130 @@ public final class FlatHashStrategyCompiler
             Variable variableChunkOffset,
             Parameter rightPosition)
     {
-        CodeBlock.Builder identical = blockBuilder();
-        Variable rightBlock = identical.declare("rightBlock", inputBlock);
-        Variable leftIsNull = identical.declare("leftIsNull", leftFixedChunk.getElement(fieldIsNullOffset).cast(int.class).notEqual(constantInt(0)));
-        Variable rightIsNull = identical.declare("rightIsNull", rightBlock.invoke("isNull", boolean.class, rightPosition));
-
-        CodeBlock.Builder compareNonNull = blockBuilder();
-        compareNonNull.append(IfStatement.builder()
-                .condition(boundMethodHandle(keyField.identicalFlatBlockMethod()).invoke(
-                                leftFixedChunk,
-                                fieldFixedOffset,
-                                leftVariableChunk,
-                                variableChunkOffset,
-                                rightBlock,
-                                rightPosition)
-                        .not())
-                .then(block(constantFalse().ret()))
-                .build());
+        // variable width identical methods take leftVariableChunk and variableChunkOffset arguments, while
+        // fixed width types omit those arguments entirely. Variable width methods return -1 for false, otherwise
+        // they return the current variableWidthOffset which will be >= 0
         if (keyField.type().isFlatVariableWidth()) {
-            compareNonNull.append(variableChunkOffset.set(variableChunkOffset.add(boundConstant(keyField.type(), Type.class).invoke(
-                    "getFlatVariableWidthLength",
-                    int.class,
-                    leftFixedChunk,
-                    fieldFixedOffset))));
+            return block(
+                    // variableChunkOffset = identicalMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, variableChunkOffset, inputBlock, rightPosition)
+                    variableChunkOffset.set(invokeStatic(identicalMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, variableChunkOffset, inputBlock, rightPosition)),
+                    // if (variableChunkOffset < 0) {
+                    //    return false;
+                    // }
+                    IfStatement.builder()
+                            .condition(variableChunkOffset.lessThan(constantInt(0)))
+                            .then(constantFalse().ret())
+                            .build());
         }
+        // if (!identicalMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, inputBlock, rightPosition)) {
+        //   return false;
+        // }
+        return block(IfStatement.builder()
+                .condition(invokeStatic(identicalMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, inputBlock, rightPosition).not())
+                .then(constantFalse().ret())
+                .build());
+    }
 
-        identical.append(IfStatement.builder()
+    private static MethodDefinition generateFixedWidthIdenticalMethod(ClassDefinition definition, KeyField keyField, int typeId)
+    {
+        checkArgument(!keyField.type().isFlatVariableWidth(), "type is not fixed width");
+
+        Parameter leftFixedChunk = arg("leftFixedChunk", byte[].class);
+        Parameter fieldFixedOffset = arg("fieldFixedOffset", int.class);
+        Parameter fieldIsNullOffset = arg("fieldIsNullOffset", int.class);
+        Parameter rightBlock = arg("rightBlock", Block.class);
+        Parameter rightPosition = arg("rightPosition", int.class);
+        MethodDefinition method = definition.method("valueIdenticalType" + typeId, boolean.class, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, rightBlock, rightPosition)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
+
+        Variable leftIsNull = body.declare("leftIsNull", leftFixedChunk.getElement(fieldIsNullOffset).cast(int.class).notEqual(constantInt(0)));
+        ValuePosition right = resolveValuePosition(body, keyField.type(), rightBlock, rightPosition);
+        Variable rightIsNull = body.declare("rightIsNull", right.isNull());
+
+        // if (leftIsNull) {
+        //     return rightIsNull;
+        // }
+        body.append(IfStatement.builder()
                 .condition(leftIsNull)
-                .then(block(IfStatement.builder()
-                        .condition(rightIsNull.not())
-                        .then(block(constantFalse().ret()))
-                        .build()))
-                .otherwise(block(IfStatement.builder()
-                        .condition(rightIsNull)
-                        .then(block(constantFalse().ret()))
-                        .otherwise(compareNonNull.build())
-                        .build()))
+                .then(rightIsNull.ret())
                 .build());
 
-        return identical.build();
+        // if (rightIsNull) {
+        //     return false;
+        // }
+        body.append(IfStatement.builder()
+                .condition(rightIsNull)
+                .then(constantFalse().ret())
+                .build());
+
+        body.ret(boundMethodHandle(keyField.identicalFlatBlockMethod()).invoke(
+                leftFixedChunk,
+                fieldFixedOffset,
+                constantNull(byte[].class),
+                constantInt(0),
+                right.valueBlock(),
+                right.valuePosition()));
+        return method;
+    }
+
+    private static MethodDefinition generateVariableWidthIdenticalMethod(ClassDefinition definition, KeyField keyField, int typeId)
+    {
+        checkArgument(keyField.type().isFlatVariableWidth(), "type is not variable width");
+
+        Parameter leftFixedChunk = arg("leftFixedChunk", byte[].class);
+        Parameter fieldFixedOffset = arg("fieldFixedOffset", int.class);
+        Parameter fieldIsNullOffset = arg("fieldIsNullOffset", int.class);
+        Parameter leftVariableChunk = arg("leftVariableChunk", byte[].class);
+        Parameter leftVariableChunkOffset = arg("leftVariableChunkOffset", int.class);
+        Parameter rightBlock = arg("rightBlock", Block.class);
+        Parameter rightPosition = arg("rightPosition", int.class);
+        MethodDefinition method = definition.method("valueIdenticalType" + typeId, int.class, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset, rightBlock, rightPosition)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
+
+        Variable leftIsNull = body.declare("leftIsNull", leftFixedChunk.getElement(fieldIsNullOffset).cast(int.class).notEqual(constantInt(0)));
+        ValuePosition right = resolveValuePosition(body, keyField.type(), rightBlock, rightPosition);
+        Variable rightIsNull = body.declare("rightIsNull", right.isNull());
+
+        // if (leftIsNull) {
+        //    return rightIsNull ? leftVariableChunkOffset : -1;
+        // }
+        body.append(IfStatement.builder()
+                .condition(leftIsNull)
+                .then(inlineIf(rightIsNull, leftVariableChunkOffset, constantInt(-1)).ret())
+                .build());
+
+        // if (rightIsNull) {
+        //     return -1;
+        // }
+        body.append(IfStatement.builder()
+                .condition(rightIsNull)
+                .then(constantInt(-1).ret())
+                .build());
+
+        // if (identical(leftFixedChunk, fieldFixedOffset, leftVariableChunk, leftVariableOffset, rightValueBlock, rightValuePosition)) {
+        //   return leftVariableOffset + type.getFlatVariableWidthLength(leftFixedChunk, fieldFixedOffset);
+        // }
+        // else {
+        //   return -1;
+        // }
+        body.append(IfStatement.builder()
+                .condition(boundMethodHandle(keyField.identicalFlatBlockMethod()).invoke(
+                        leftFixedChunk,
+                        fieldFixedOffset,
+                        leftVariableChunk,
+                        leftVariableChunkOffset,
+                        right.valueBlock(),
+                        right.valuePosition()))
+                .then(leftVariableChunkOffset.add(boundConstant(keyField.type(), Type.class).invoke(
+                        "getFlatVariableWidthLength",
+                        int.class,
+                        leftFixedChunk,
+                        fieldFixedOffset)).ret())
+                .otherwise(constantInt(-1).ret())
+                .build());
+        return method;
     }
 
     private static void generateHashBlock(ClassDefinition definition, List<FieldRun> fieldRuns)
@@ -418,24 +553,36 @@ public final class FlatHashStrategyCompiler
         CodeBlock.Builder body = method.body();
 
         Variable result = body.declare("result", constantLong(INITIAL_HASH_VALUE));
+        Map<Type, MethodDefinition> hashBlockMethods = new HashMap<>();
         emitChannelRuns(
                 body,
                 fieldRuns,
                 _ -> true,
-                (keyField, channel) -> hashBlockField(keyField, blocks.getElement(channel), position, result));
+                (keyField, channel) -> {
+                    MethodDefinition hashBlockMethod = hashBlockMethods.computeIfAbsent(keyField.type(), _ -> generateHashBlockMethod(definition, keyField, hashBlockMethods.size()));
+                    return block(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, invokeStatic(hashBlockMethod, blocks.getElement(channel), position))));
+                });
         body.ret(result);
     }
 
-    private static CodeBlock hashBlockField(KeyField keyField, BytecodeExpression inputBlock, Parameter position, Variable result)
+    private static MethodDefinition generateHashBlockMethod(ClassDefinition definition, KeyField keyField, int typeId)
     {
-        CodeBlock.Builder field = blockBuilder();
-        Variable block = field.declare("block", inputBlock);
-        Variable hash = field.declare("hash", inlineIf(
-                block.invoke("isNull", boolean.class, position),
-                constantLong(NULL_HASH_CODE),
-                boundMethodHandle(keyField.hashBlockMethod()).invoke(block, position)));
-        field.append(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, hash)));
-        return field.build();
+        Parameter block = arg("block", Block.class);
+        Parameter position = arg("position", int.class);
+        MethodDefinition method = definition.method("hashBlockType" + typeId, long.class, block, position)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
+        ValuePosition value = resolveValuePosition(body, keyField.type(), block, position);
+
+        // if (valueBlock.isNull(valuePosition)) {
+        //     return NULL_HASH_CODE;
+        // }
+        body.append(IfStatement.builder()
+                .condition(value.isNull())
+                .then(constantLong(NULL_HASH_CODE).ret())
+                .build());
+        body.ret(boundMethodHandle(keyField.hashBlockMethod()).invoke(value.valueBlock(), value.valuePosition()));
+        return method;
     }
 
     private static void generateHashFlat(ClassDefinition definition, List<FieldRun> fieldRuns)
@@ -495,6 +642,46 @@ public final class FlatHashStrategyCompiler
                 .build());
         field.append(result.set(invokeStatic(CombineHashFunction.class, "getHash", long.class, result, hash)));
         return field.build();
+    }
+
+    /**
+     * Declares variables for the value block and position that hold the value of {@code block} at {@code position}, and
+     * appends the code that sets them. A dictionary or run length encoded block is resolved to its value block. If
+     * generated code can load the class of the value blocks of the type, the value block variable has that class, so calls on
+     * it can be inlined. Otherwise it is a {@link ValueBlock}.
+     */
+    private static ValuePosition resolveValuePosition(CodeBlock.Builder body, Type type, Parameter block, Parameter position)
+    {
+        Class<? extends ValueBlock> valueBlockClass = accessibleValueBlockClass(type);
+        Variable valueBlock = body.declare(valueBlockClass, "valueBlock");
+        Variable valuePosition = body.declare(int.class, "valuePosition");
+
+        // if (block instanceof LongArrayBlock) {
+        //     valueBlock = (LongArrayBlock) block;
+        //     valuePosition = position;
+        // }
+        // else {
+        //     valueBlock = (LongArrayBlock) block.getUnderlyingValueBlock();
+        //     valuePosition = block.getUnderlyingValuePosition(position);
+        // }
+        body.append(IfStatement.builder()
+                .condition(block.instanceOf(valueBlockClass))
+                .then(block(
+                        valueBlock.set(block.cast(valueBlockClass)),
+                        valuePosition.set(position)))
+                .otherwise(block(
+                        valueBlock.set(block.invoke("getUnderlyingValueBlock", ValueBlock.class).cast(valueBlockClass)),
+                        valuePosition.set(block.invoke("getUnderlyingValuePosition", int.class, position))))
+                .build());
+        return new ValuePosition(valueBlock, valuePosition);
+    }
+
+    private record ValuePosition(Variable valueBlock, Variable valuePosition)
+    {
+        BytecodeExpression isNull()
+        {
+            return valueBlock.invoke("isNull", boolean.class, valuePosition);
+        }
     }
 
     private static void emitChannelRuns(

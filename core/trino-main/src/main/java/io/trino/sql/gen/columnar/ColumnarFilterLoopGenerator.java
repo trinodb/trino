@@ -64,7 +64,7 @@ import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
-import static io.trino.util.CompilerUtils.accessibleType;
+import static io.trino.util.CompilerUtils.accessibleValueBlockClass;
 import static java.lang.reflect.AccessFlag.PRIVATE;
 import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
@@ -139,16 +139,6 @@ final class ColumnarFilterLoopGenerator
     {
         Type type = reference.type();
         return new InputChannel(fieldOf(reference, layout), type, accessibleValueBlockClass(type), RawBlockKind.forType(type), nullChecked);
-    }
-
-    // A value block class the generated class cannot load is read through ValueBlock
-    private static Class<? extends ValueBlock> accessibleValueBlockClass(Type type)
-    {
-        Class<? extends ValueBlock> valueBlockClass = type.getValueBlockType();
-        if (accessibleType(valueBlockClass) != valueBlockClass) {
-            return ValueBlock.class;
-        }
-        return valueBlockClass;
     }
 
     static boolean supportsRawRead(Type type)
