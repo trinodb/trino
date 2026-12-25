@@ -14,6 +14,8 @@
 package io.trino.execution.v2.spill;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.log.Logger;
+import io.trino.ExceededSpillLimitException;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.WorkProcessor;
@@ -57,12 +59,19 @@ import static java.util.Objects.requireNonNull;
 ///  - The final merge emits, so the caller funds it from its own allocation
 ///    on the query budget, and holds no ticket while it pulls pages.
 ///
+/// A pass merges no more remote runs than the storage asks for. Local runs do
+/// not count. The caller sizes the final merge without knowing which runs are
+/// remote, so when there are too many, the final merge first runs passes of its
+/// own, as far as its budget and the spill limits allow.
+///
 /// The caller stops funding a phase once it returns, or for the final merge
 /// once [#nextPage()] returns null or [#close()] returns. The merger owns its
 /// runs: it deletes each run once merged, and close deletes any it still holds.
 public final class SortedRunMerger
         implements UncheckedCloseable
 {
+    private static final Logger log = Logger.get(SortedRunMerger.class);
+
     // The serialized pages below are for local storage, which does not report them. Tiered storage does, so they count
     // twice there.
 
@@ -206,14 +215,98 @@ public final class SortedRunMerger
         checkState(runs.size() > finalFanIn, "%s runs already fit a final merge of %s", runs.size(), finalFanIn);
         checkArgument(budgetBytes >= minPassBytes(storage), "%s bytes cannot fund a merge pass of %s bytes", budgetBytes, minPassBytes(storage));
         // TODO: size the fan-in from the readers these runs need, so many small runs take fewer passes
-        int fanIn = clamp((budgetBytes - bytesPerWriter(storage)) / bytesPerReader(storage), 2, maxFanIn);
-        // Merge just enough runs that every later pass is full and the last one leaves finalFanIn runs.
-        int batchSize = 2 + (runs.size() - finalFanIn - 1) % (fanIn - 1);
-        List<SpillRunHandle> batch = runs.stream()
+        int fanIn = passFanIn(budgetBytes, maxFanIn);
+        List<SpillRunHandle> batch = nextBatch(runs, finalFanIn, fanIn);
+        int maxRemoteFanIn = maxRemoteFanIn();
+        List<SpillRunHandle> limitedBatch = limitRemoteRuns(batch, maxRemoteFanIn);
+        if (limitedBatch.size() < batch.size()) {
+            batch = limitedBatch;
+            if (batch.size() == maxRemoteFanIn) {
+                // Local runs do not make this pass any wider, so plan for passes that are all limited.
+                batch = nextBatch(runs, finalFanIn, maxRemoteFanIn);
+            }
+        }
+        mergePass(batch);
+    }
+
+    private int maxRemoteFanIn()
+    {
+        // Every pass has to leave fewer runs.
+        return max(2, storage.maxRemoteMergeFanIn());
+    }
+
+    /// The runs before the one that is one remote run too many.
+    private List<SpillRunHandle> limitRemoteRuns(List<SpillRunHandle> batch, int maxRemoteRuns)
+    {
+        int remoteRuns = 0;
+        for (int i = 0; i < batch.size(); i++) {
+            if (storage.isRemote(batch.get(i))) {
+                remoteRuns++;
+                if (remoteRuns > maxRemoteRuns) {
+                    return batch.subList(0, i);
+                }
+            }
+        }
+        return batch;
+    }
+
+    /// Leave no more remote runs than the final merge should read, as far as the
+    /// budget and the spill limits allow. Every pass leaves fewer runs, so this
+    /// ends even when the runs it writes are remote too, or others become remote
+    /// meanwhile.
+    private void mergeExcessRemoteRuns(boolean inMemoryInput, long budgetBytes)
+    {
+        if (budgetBytes < minPassBytes(storage)) {
+            return;
+        }
+        int maxRemoteFanIn = maxRemoteFanIn();
+        while (true) {
+            List<SpillRunHandle> remoteRuns = runs.stream()
+                    .filter(storage::isRemote)
+                    .collect(toImmutableList());
+            if (remoteRuns.size() <= maxRemoteFanIn) {
+                return;
+            }
+            List<SpillRunHandle> batch = nextBatch(remoteRuns, maxRemoteFanIn, passFanIn(budgetBytes, min(maxFanIn, maxRemoteFanIn)));
+            long batchReaderBytes = batch.stream().mapToLong(this::perReaderBytes).sum();
+            if (finalMergeBytes(inMemoryInput) - batchReaderBytes + bytesPerReader(storage) > budgetBytes) {
+                // Tiny runs get by with less than the reader of the run that would replace them.
+                return;
+            }
+            // Reclaims may run here, but not during the pass. It has a writer
+            // open, and a reclaim that opens another one could wait for memory
+            // that this one holds.
+            context.checkpoint();
+            try (UncheckedCloseable _ = context.control().enterHeadroom()) {
+                mergePass(batch);
+            }
+            catch (ExceededSpillLimitException e) {
+                // The final merge needs no spill space to read the runs as they are.
+                log.debug(e, "No spill space to merge %s of %s remote runs before the final merge", batch.size(), remoteRuns.size());
+                return;
+            }
+        }
+    }
+
+    private int passFanIn(long budgetBytes, int limit)
+    {
+        return clamp((budgetBytes - bytesPerWriter(storage)) / bytesPerReader(storage), 2, limit);
+    }
+
+    /// The smallest runs, and just enough of them that every later pass is full
+    /// and the last one leaves `targetCount` runs.
+    private static List<SpillRunHandle> nextBatch(List<SpillRunHandle> runs, int targetCount, int fanIn)
+    {
+        int batchSize = 2 + (runs.size() - targetCount - 1) % (fanIn - 1);
+        return runs.stream()
                 .sorted(comparingLong(SpillRunHandle::diskBytes))
                 .limit(batchSize)
                 .collect(toImmutableList());
+    }
 
+    /// Merge the runs into one new run and delete them.
+    private void mergePass(List<SpillRunHandle> batch)
+    {
         // Readers and the writer settle their IO before the caller stops funding the pass.
         try (UncheckedCloser closer = UncheckedCloser.create()) {
             List<SpillRunReader> readers = new ArrayList<>(batch.size());
@@ -244,13 +337,14 @@ public final class SortedRunMerger
     /// is absent when everything spilled, within `budgetBytes` of at least
     /// [#finalMergeBytes(boolean)] for the remaining runs and that input. A lone
     /// run with nothing in memory is already sorted, so its pages pass straight
-    /// through.
+    /// through. This may first wait for passes over remote runs.
     public void startFinalMerge(Optional<Iterator<Page>> sortedInMemory, long budgetBytes)
     {
         checkState(!closed && !finalMergeStarted, "Merger is closed or in its final merge");
         requireNonNull(sortedInMemory, "sortedInMemory is null");
         checkArgument(budgetBytes >= finalMergeBytes(sortedInMemory.isPresent()), "%s bytes cannot fund a final merge of %s runs", budgetBytes, runs.size());
         finalMergeStarted = true;
+        mergeExcessRemoteRuns(sortedInMemory.isPresent(), budgetBytes);
         unspillStartNanos = System.nanoTime();
         for (SpillRunHandle run : runs) {
             finalReaders.add(storage.openRun(run, types, readerBufferBytes(run), context));

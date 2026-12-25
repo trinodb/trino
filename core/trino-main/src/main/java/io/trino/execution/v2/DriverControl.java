@@ -152,14 +152,16 @@ public interface DriverControl
         return false;
     }
 
-    /// Whether this driver thread currently holds a maintenance headroom ticket.
+    /// Whether this driver thread is in a scope of [#enterHeadroom].
     default boolean isHoldingHeadroom()
     {
         return false;
     }
 
-    /// Mark this driver thread as holding a maintenance headroom ticket until
-    /// the returned handle closes. Nested entry is forbidden.
+    /// Until the returned handle closes, keep reclaims away from this driver
+    /// thread, and let it wait only for spill. For work on a maintenance headroom
+    /// ticket, and for a merge that writes a run on the operator's own allocation.
+    /// Nested entry is forbidden.
     default UncheckedCloseable enterHeadroom()
     {
         return () -> {};

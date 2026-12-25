@@ -34,8 +34,8 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 /// `bufferBytes`, next to the [#writerSerdeBufferBytes] or
 /// [#readerSerdeBufferBytes] of its pages. The caller funds both until
 /// `close()` returns: from a maintenance headroom ticket when writing a run or
-/// merging runs into a run, and from its own query allocation when a final
-/// merge emits output.
+/// merging runs into a run, and from its own query allocation for a final
+/// merge, which may merge runs into a run before it emits output.
 public interface SpillStorage
 {
     /// The memory a writer needs, next to its IO buffers, to serialize, compress
@@ -74,6 +74,12 @@ public interface SpillStorage
 
     /// Whether reading the run now goes to remote storage.
     boolean isRemote(SpillRunHandle handle);
+
+    /// How many remote runs one merge should read at a time, next to any number
+    /// of local ones. At least two, because a merge needs that many. A remote
+    /// reader needs larger buffers than its caller funds, and gets them only while
+    /// there are few of them.
+    int maxRemoteMergeFanIn();
 
     /// Wait, on the driver through `context`, until the run is in remote
     /// storage, and return what another worker needs to read it. From then on

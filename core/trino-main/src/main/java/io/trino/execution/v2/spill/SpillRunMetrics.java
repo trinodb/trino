@@ -30,9 +30,10 @@ import static java.util.Objects.requireNonNull;
 /// its own metrics. The stock counters keep stock's names and meaning: a spill
 /// moves operator state into a run, an unspill reads runs back in the final
 /// merge, re-aggregation, or a join's replay, and both count uncompressed page
-/// bytes. The other counters measure disk traffic, including intermediate merge
-/// passes (sort/window) and recursive re-bucketing passes (hash aggregation).
-/// All calls run on the driver thread.
+/// bytes. The other counters measure traffic with the storage of the runs, local
+/// or remote, including merge passes before the final merge (sort/window) and
+/// recursive re-bucketing passes (hash aggregation). All calls run on the driver
+/// thread.
 public final class SpillRunMetrics
 {
     @VisibleForTesting
@@ -104,13 +105,13 @@ public final class SpillRunMetrics
         diskBytesWritten += run.diskBytes();
     }
 
-    /// The operator read a sealed run back from disk.
+    /// The operator read a sealed run back from storage.
     public void recordRunRead(SpillRunHandle run)
     {
         diskBytesRead += run.diskBytes();
     }
 
-    /// The operator read `bytes` of compressed spill data from disk.
+    /// The operator read `bytes` of compressed spill data from storage.
     public void recordDiskBytesRead(long bytes)
     {
         diskBytesRead += bytes;
