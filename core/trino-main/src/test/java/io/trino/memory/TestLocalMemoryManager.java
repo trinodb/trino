@@ -18,6 +18,7 @@ import io.airlift.units.DataSize;
 import io.trino.FeaturesConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
+import io.trino.execution.v2.spill.TieredSpillConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -45,15 +46,17 @@ public class TestLocalMemoryManager
 
     @ParameterizedTest
     @CsvSource({
-            "false, false, false",
-            "false, true,  false",
-            "true,  false, false",
-            "true,  true,  true",
+            "false, false, false, false",
+            "false, true,  true,  false",
+            "true,  false, false, false",
+            "true,  true,  false, true",
+            "true,  false, true,  true",
     })
-    public void testStartupHeadroomCarveOutPolicy(boolean v2Enabled, boolean spillPathsConfigured, boolean expectEagerCarve)
+    public void testStartupHeadroomCarveOutPolicy(boolean v2Enabled, boolean spillPathsConfigured, boolean tieredSpillEnabled, boolean expectEagerCarve)
     {
         TaskManagerConfig taskManagerConfig = new TaskManagerConfig().setV2ExecutionEnabled(v2Enabled);
         FeaturesConfig featuresConfig = spillPathsConfigured ? spillPathsConfig() : new FeaturesConfig();
+        TieredSpillConfig tieredSpillConfig = new TieredSpillConfig().setEnabled(tieredSpillEnabled);
 
         // Below 2.56 GiB pool: 10% rule applies when carved eagerly
         NodeMemoryConfig smallConfig = new NodeMemoryConfig()
@@ -62,7 +65,7 @@ public class TestLocalMemoryManager
         long smallAvailable = DataSize.of(1, GIGABYTE).toBytes();
         long smallTotalPool = smallAvailable - DataSize.of(200, MEGABYTE).toBytes();
         long smallExpected = expectEagerCarve ? smallTotalPool / 10 : 0;
-        LocalMemoryManager smallManager = new LocalMemoryManager(smallConfig, taskManagerConfig, featuresConfig, smallAvailable);
+        LocalMemoryManager smallManager = new LocalMemoryManager(smallConfig, taskManagerConfig, featuresConfig, tieredSpillConfig, smallAvailable);
         assertThat(smallManager.getMaintenanceHeadroom().maxBytes()).isEqualTo(smallExpected);
         assertThat(smallManager.getMemoryPool().getMaxBytes()).isEqualTo(smallTotalPool - smallExpected);
         assertThat(smallManager.getMemoryPool().getFreeBytes()).isEqualTo(smallManager.getMemoryPool().getMaxBytes());
@@ -78,7 +81,7 @@ public class TestLocalMemoryManager
         long largeAvailable = DataSize.of(10, GIGABYTE).toBytes();
         long largeTotalPool = largeAvailable - DataSize.of(1, GIGABYTE).toBytes();
         long largeExpected = expectEagerCarve ? DataSize.of(256, MEGABYTE).toBytes() : 0;
-        LocalMemoryManager largeManager = new LocalMemoryManager(largeConfig, taskManagerConfig, featuresConfig, largeAvailable);
+        LocalMemoryManager largeManager = new LocalMemoryManager(largeConfig, taskManagerConfig, featuresConfig, tieredSpillConfig, largeAvailable);
         assertThat(largeManager.getMaintenanceHeadroom().maxBytes()).isEqualTo(largeExpected);
         assertThat(largeManager.getMemoryPool().getMaxBytes()).isEqualTo(largeTotalPool - largeExpected);
     }
@@ -108,7 +111,7 @@ public class TestLocalMemoryManager
                 .setHeapHeadroom("200MB")
                 .setMaxQueryMemoryPerNode("400MB")
                 .setMaintenanceHeadroom(DataSize.ofBytes(0));
-        LocalMemoryManager disabled = new LocalMemoryManager(disabledConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), available);
+        LocalMemoryManager disabled = new LocalMemoryManager(disabledConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), new TieredSpillConfig(), available);
         assertThat(disabled.getMaintenanceHeadroom().maxBytes()).isEqualTo(0);
         assertThat(disabled.getMemoryPool().getMaxBytes()).isEqualTo(totalPool);
 
@@ -142,7 +145,7 @@ public class TestLocalMemoryManager
         NodeMemoryConfig tightConfig = new NodeMemoryConfig()
                 .setHeapHeadroom("300MB")
                 .setMaxQueryMemoryPerNode(DataSize.ofBytes(totalPool).toString());
-        LocalMemoryManager eagerTight = new LocalMemoryManager(tightConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), available);
+        LocalMemoryManager eagerTight = new LocalMemoryManager(tightConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), new TieredSpillConfig(), available);
         assertThat(eagerTight.getMaintenanceHeadroom().maxBytes()).isEqualTo(0);
         assertThat(eagerTight.getMemoryPool().getMaxBytes()).isEqualTo(totalPool);
 
@@ -151,7 +154,7 @@ public class TestLocalMemoryManager
         NodeMemoryConfig narrowConfig = new NodeMemoryConfig()
                 .setHeapHeadroom("300MB")
                 .setMaxQueryMemoryPerNode(DataSize.ofBytes(totalPool - slack).toString());
-        LocalMemoryManager narrow = new LocalMemoryManager(narrowConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), available);
+        LocalMemoryManager narrow = new LocalMemoryManager(narrowConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), spillPathsConfig(), new TieredSpillConfig(), available);
         assertThat(narrow.getMaintenanceHeadroom().maxBytes()).isEqualTo(slack);
         assertThat(narrow.getMemoryPool().getMaxBytes()).isEqualTo(totalPool - slack);
     }

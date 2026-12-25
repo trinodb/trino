@@ -41,6 +41,7 @@ import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
+import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.NodeMemoryConfig;
@@ -266,7 +267,7 @@ final class TestV2TaskPlanning
             if (spillPathsConfigured) {
                 featuresConfig.setSpillerSpillPaths(ImmutableList.of("/tmp/spill"));
             }
-            var memoryManager = new LocalMemoryManager(nodeMemoryConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), featuresConfig, DataSize.of(100, MEGABYTE).toBytes());
+            var memoryManager = new LocalMemoryManager(nodeMemoryConfig, new TaskManagerConfig().setV2ExecutionEnabled(true), featuresConfig, new TieredSpillConfig(), DataSize.of(100, MEGABYTE).toBytes());
 
             Session session = testSessionBuilder(v2SessionPropertyManager())
                     .setQueryId(new QueryId("q_" + v2Enabled + "_" + spillEnabled + "_" + spillPathsConfigured + "_" + headroomSetting))
@@ -405,6 +406,7 @@ final class TestV2TaskPlanning
                     nodeMemoryConfig,
                     new TaskManagerConfig().setV2ExecutionEnabled(true),
                     new FeaturesConfig().setSpillerSpillPaths(ImmutableList.of("/tmp/spill")),
+                    new TieredSpillConfig(),
                     DataSize.of(100, MEGABYTE).toBytes());
             var query = new QueryContext(
                     session.getQueryId(),

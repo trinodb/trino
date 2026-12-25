@@ -57,6 +57,7 @@ import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
+import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.context.LocalMemoryContext;
@@ -1031,6 +1032,7 @@ public class TestLocalDirectExchangeClient
                 new LocalSpillManager(new NodeSpillConfig()),
                 new NodeSpillConfig(),
                 new FeaturesConfig(),
+                new TieredSpillConfig(),
                 new TestingGcMonitor(),
                 noopTracer(),
                 exchangeManagerRegistry,

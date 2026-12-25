@@ -86,7 +86,7 @@ public class NodeMemoryConfig
     }
 
     @Config("experimental.v2-maintenance-headroom")
-    @ConfigDescription("Memory carved out of the node memory pool for V2 spill writes, compaction and run merges. Ignored when experimental.v2-execution-enabled is false. When unset and spill paths are configured, the smallest of 256MB, 10% of the pool and the pool minus query.max-memory-per-node is carved instead")
+    @ConfigDescription("Memory carved out of the node memory pool for V2 spill writes, compaction and run merges. Ignored when experimental.v2-execution-enabled is false. When unset and spill paths are configured or tiered spill is enabled, the smallest of 256MB, 10% of the pool and the pool minus query.max-memory-per-node is carved instead")
     public NodeMemoryConfig setMaintenanceHeadroom(DataSize maintenanceHeadroom)
     {
         this.maintenanceHeadroom = Optional.ofNullable(maintenanceHeadroom);

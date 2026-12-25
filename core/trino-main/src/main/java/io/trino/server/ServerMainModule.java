@@ -83,6 +83,7 @@ import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.execution.v2.spill.TieredSpillConfig;
+import io.trino.execution.v2.spill.TieredSpillModule;
 import io.trino.jsonpath.ir.IrJsonPath;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.LocalMemoryManagerExporter;
@@ -349,7 +350,12 @@ public class ServerMainModule
         if (taskManagerConfig.isV2ExecutionEnabled()) {
             binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
             binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
-            newOptionalBinder(binder, SpillStorage.class).setBinding().to(LocalSpillStorage.class).in(Scopes.SINGLETON);
+            if (buildConfigObject(TieredSpillConfig.class).isEnabled()) {
+                install(new TieredSpillModule());
+            }
+            else {
+                newOptionalBinder(binder, SpillStorage.class).setBinding().to(LocalSpillStorage.class).in(Scopes.SINGLETON);
+            }
             newSetBinder(binder, SystemSessionPropertiesProvider.class).addBinding().to(V2SessionProperties.class).in(Scopes.SINGLETON);
 
             // V2 control plane: every node hosts tasks for the control sessions of the coordinator
