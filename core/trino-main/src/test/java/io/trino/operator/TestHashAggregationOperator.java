@@ -82,6 +82,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -120,6 +121,7 @@ import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -611,6 +613,7 @@ public class TestHashAggregationOperator
     {
         testMemoryReservationYield(VARCHAR);
         testMemoryReservationYield(BIGINT);
+        testMemoryReservationYield(DATE);
     }
 
     private void testMemoryReservationYield(Type type)
@@ -781,8 +784,8 @@ public class TestHashAggregationOperator
     {
         // estimate the number of entries required to create 1.5 pages of results
         // See InMemoryHashAggregationBuilder.buildTypes()
-        int fixedWidthSize = SIZE_OF_LONG + SIZE_OF_LONG +  // Used by BigintGroupByHash, see BigintGroupByHash.TYPES_WITH_RAW_HASH
-                SIZE_OF_LONG + SIZE_OF_DOUBLE;              // Used by COUNT and LONG_AVERAGE aggregators;
+        int fixedWidthSize = SIZE_OF_LONG +     // Used by LongGroupByHash
+                SIZE_OF_LONG + SIZE_OF_DOUBLE;  // Used by COUNT and LONG_AVERAGE aggregators
         int multiSlicePositionCount = (int) (1.5 * PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES / fixedWidthSize);
 
         List<Integer> hashChannels = Ints.asList(1);
@@ -905,12 +908,14 @@ public class TestHashAggregationOperator
                 fusedAggregationCompiler,
                 Optional.empty());
 
-        // the look-back over this dictionary exceeds the partial limit, but a flush would not free it
+        // the look-back over this dictionary exceeds the partial limit, but would soon be rebuilt after a flush
         Block dictionary = createLongSequenceBlock(0, 200_000);
+        // the second page has enough rows to start the look-back
+        int[] ids = IntStream.range(0, 25_000).map(position -> position % 3).toArray();
         try (Operator operator = operatorFactory.createOperator(createDriverContext())) {
             for (int page = 0; page < 3; page++) {
                 assertThat(operator.needsInput()).isTrue();
-                operator.addInput(new Page(DictionaryBlock.create(4, dictionary, new int[] {0, 1, 2, 1})));
+                operator.addInput(new Page(DictionaryBlock.create(ids.length, dictionary, ids)));
                 assertThat(operator.getOutput()).isNull();
             }
             // the look-back is still reserved

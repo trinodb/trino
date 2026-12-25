@@ -21,33 +21,51 @@ import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.PageIndexer;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.DictionaryId;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlock;
-import io.trino.spi.type.BigintType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.testing.TestingSession;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.trino.SystemSessionProperties.DICTIONARY_AGGREGATION;
+import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.block.BlockAssertions.createTypedLongsBlock;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.operator.GroupByHash.shouldCacheHashValue;
+import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
 import static io.trino.operator.UpdateMemory.NOOP;
+import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,14 +75,14 @@ public class TestGroupByHash
 {
     private static final int MAX_GROUP_ID = 500;
     private static final Session TEST_SESSION = TestingSession.testSessionBuilder().build();
-    private static final int BIGINT_EXPECTED_REHASH = 20;
+    private static final int LONG_EXPECTED_REHASH = 20;
     // the first rehash moves from the initial capacity to 2048, which has room for a batch of 1024, and the last one moves
     // to 2048 * 1024, which is 1 initial rehash + 10 additional rehashes
     private static final int VARCHAR_EXPECTED_REHASH = 11;
 
     private enum GroupByHashType
     {
-        BIGINT, FLAT;
+        LONG, FLAT;
 
         public GroupByHash createGroupByHash()
         {
@@ -74,9 +92,9 @@ public class TestGroupByHash
         public GroupByHash createGroupByHash(int expectedSize, UpdateMemory updateMemory)
         {
             return switch (this) {
-                case BIGINT -> new BigintGroupByHash(expectedSize, updateMemory);
+                case LONG -> new LongGroupByHash(BIGINT, expectedSize, true, updateMemory);
                 case FLAT -> new FlatGroupByHash(
-                        ImmutableList.of(BigintType.BIGINT),
+                        ImmutableList.of(BIGINT),
                         false,
                         expectedSize,
                         true,
@@ -130,7 +148,7 @@ public class TestGroupByHash
                 assertThat(work).isInstanceOf(FlatGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
             }
             else {
-                assertThat(work).isInstanceOf(BigintGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
+                assertThat(work).isInstanceOf(LongGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
             }
             work.process();
             int[] groupIds = work.getResult();
@@ -263,6 +281,211 @@ public class TestGroupByHash
     }
 
     @Test
+    public void testLongKeyTypes()
+    {
+        assertLongKeyType(BIGINT, Long.MIN_VALUE, Long.MAX_VALUE);
+        assertLongKeyType(INTEGER, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        assertLongKeyType(DATE, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        assertLongKeyType(SMALLINT, Short.MIN_VALUE, Short.MAX_VALUE);
+        assertLongKeyType(TINYINT, Byte.MIN_VALUE, Byte.MAX_VALUE);
+        assertLongKeyType(createDecimalType(18, 2), -999_999_999_999_999_999L, 999_999_999_999_999_999L);
+
+        for (Type type : ImmutableList.of(createDecimalType(19, 2), DOUBLE, REAL)) {
+            assertThatThrownBy(() -> new LongGroupByHash(type, 1, false, NOOP))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Unsupported type: " + type);
+        }
+    }
+
+    private static void assertLongKeyType(Type type, long minValue, long maxValue)
+    {
+        Set<Long> values = new LinkedHashSet<>(ImmutableList.of(0L, minValue, maxValue));
+        for (long i = 1; i <= 2_000; i++) {
+            // multiples of 2^40 differ only in bits that a weak hash ignores
+            LongStream.of(i, -i, i << 40)
+                    .filter(value -> value >= minValue && value <= maxValue)
+                    .forEach(values::add);
+        }
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, values.size() + 2);
+        // the keys are regions of larger blocks, so they do not start at the beginning of the array
+        type.writeLong(blockBuilder, maxValue);
+        values.forEach(value -> type.writeLong(blockBuilder, value));
+        ValueBlock nonNullKeys = blockBuilder.buildValueBlock().getRegion(1, values.size());
+        assertThat(nonNullKeys.getValidityBitmap()).isEmpty();
+        // null is a different group than zero
+        blockBuilder.appendNull();
+        Block keys = blockBuilder.build().getRegion(1, values.size() + 1);
+        int keyCount = keys.getPositionCount();
+        int[] expectedGroupIds = IntStream.range(0, keyCount).toArray();
+
+        GroupByHash groupByHash = createLongGroupByHash(type);
+
+        // group ids are assigned in the order the keys are first seen, and do not change as the table grows
+        int half = keyCount / 2;
+        assertThat(getGroupIds(groupByHash, new Page(keys.getRegion(0, half)))).isEqualTo(Arrays.copyOf(expectedGroupIds, half));
+        int initialCapacity = groupByHash.getCapacity();
+        GroupByHash copy = groupByHash.copy();
+        assertThat(getGroupIds(groupByHash, new Page(keys.getRegion(half, keyCount - half)))).isEqualTo(Arrays.copyOfRange(expectedGroupIds, half, keyCount));
+        assertThat(getGroupIds(groupByHash, new Page(keys))).isEqualTo(expectedGroupIds);
+        // a page is read in batches, and tinyint has too few keys to fill one without repeating them
+        int[] repeatedKeys = IntStream.range(0, 3_000).map(position -> position % keyCount).toArray();
+        assertThat(getGroupIds(groupByHash, new Page(keys.copyPositions(repeatedKeys, 0, repeatedKeys.length)))).isEqualTo(repeatedKeys);
+        assertThat(groupByHash.getGroupCount()).isEqualTo(keyCount);
+
+        // adding a page has its own loops, and so does a block without nulls
+        GroupByHash added = createLongGroupByHash(type);
+        assertThat(added.addPage(new Page(nonNullKeys.getRegion(0, half))).process()).isTrue();
+        assertThat(added.addPage(new Page(keys)).process()).isTrue();
+        assertThat(added.addPage(new Page(nonNullKeys)).process()).isTrue();
+        assertThat(added.getGroupCount()).isEqualTo(keyCount);
+        assertThat(getGroupIds(added, new Page(nonNullKeys))).isEqualTo(Arrays.copyOf(expectedGroupIds, keyCount - 1));
+        assertThat(getGroupIds(added, new Page(keys))).isEqualTo(expectedGroupIds);
+
+        // the copy has only the groups that existed when it was made
+        assertThat(copy.getGroupCount()).isEqualTo(half);
+        assertThat(copy.getCapacity()).isEqualTo(initialCapacity);
+        assertThat(getGroupIds(copy, new Page(DictionaryBlock.create(keyCount, keys, expectedGroupIds)))).isEqualTo(expectedGroupIds);
+
+        // null is the first group, followed by zero, which is what the table has as the key of the null group
+        Block nullAndZero = keys.copyPositions(new int[] {keyCount - 1, 0}, 0, 2);
+        GroupByHash nullFirst = createLongGroupByHash(type);
+        assertThat(nullFirst.addPage(new Page(RunLengthEncodedBlock.create(nullAndZero.getSingleValueBlock(0), 10))).process()).isTrue();
+        assertThat(nullFirst.getGroupCount()).isEqualTo(1);
+        assertThat(nullFirst.addPage(new Page(DictionaryBlock.create(4, nullAndZero, new int[] {0, 1, 1, 0}))).process()).isTrue();
+        GroupByHash nullFirstCopy = nullFirst.copy();
+        for (GroupByHash hash : ImmutableList.of(nullFirst, nullFirstCopy)) {
+            assertThat(getGroupIds(hash, new Page(nullAndZero))).containsExactly(0, 1);
+            // the null group stays the first as the table grows
+            int[] groupIds = getGroupIds(hash, new Page(keys));
+            assertThat(groupIds).isEqualTo(IntStream.range(0, keyCount).map(position -> (position + 1) % keyCount).toArray());
+            assertGroups(hash, type, keys.copyPositions(IntStream.range(0, keyCount).map(groupId -> (groupId + keyCount - 1) % keyCount).toArray(), 0, keyCount));
+        }
+
+        // the hash must match the one used to partition and to merge spilled groups
+        InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(ImmutableList.of(type), new NullSafeHashCompiler(new TypeOperators()));
+        for (int groupId = 0; groupId < keyCount; groupId++) {
+            assertThat(groupByHash.getRawHash(groupId)).isEqualTo(hashGenerator.hashPosition(groupId, new Page(keys)));
+        }
+
+        long sizeBeforeOutput = groupByHash.getEstimatedSize();
+        groupByHash.startReleasingOutput();
+        assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeBeforeOutput);
+        assertThatThrownBy(() -> groupByHash.addPage(new Page(keys)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("already releasing output");
+
+        assertGroups(groupByHash, type, keys);
+    }
+
+    private static void assertGroups(GroupByHash groupByHash, Type type, Block expected)
+    {
+        int groupCount = groupByHash.getGroupCount();
+        PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            pageBuilder.declarePosition();
+            groupByHash.appendValuesTo(groupId, pageBuilder);
+        }
+        Block output = pageBuilder.build().getBlock(0);
+        assertThat(output).isInstanceOf(expected.getClass());
+        BlockAssertions.assertBlockEquals(type, output, expected);
+    }
+
+    @Test
+    public void testLongDictionaryLookBack()
+    {
+        Session dictionaryAggregation = Session.builder(TEST_SESSION)
+                .setSystemProperty(DICTIONARY_AGGREGATION, "true")
+                .build();
+        for (Type type : ImmutableList.of(BIGINT, INTEGER, SMALLINT, TINYINT, DATE, createDecimalType(18, 2))) {
+            for (boolean addPage : new boolean[] {false, true}) {
+                // a dictionary is small up to half of the page
+                assertLongDictionaryLookBack(TEST_SESSION, type, 100, addPage, true);
+                assertLongDictionaryLookBack(TEST_SESSION, type, 99, addPage, false);
+                assertLongDictionaryLookBack(dictionaryAggregation, type, 99, addPage, true);
+            }
+        }
+
+        // small pages over a large dictionary start the look-back once it has at most four entries for each of their rows
+        GroupByHash groupByHash = createLongGroupByHash(BIGINT);
+        groupByHash = assertLookBackStartsOnPage(groupByHash, createLongSequenceBlock(0, 120), 3);
+        assertLookBackStartsOnPage(groupByHash, createLongSequenceBlock(0, 121), 4);
+    }
+
+    private static GroupByHash assertLookBackStartsOnPage(GroupByHash groupByHash, Block dictionary, int expectedPage)
+    {
+        Page page = new Page(DictionaryBlock.create(10, dictionary, new int[10]));
+        for (int pageNumber = 1; pageNumber <= expectedPage + 1; pageNumber++) {
+            assertThat(groupByHash.addPage(page).process()).isTrue();
+            assertLookBack(groupByHash, dictionary, pageNumber >= expectedPage);
+            // a page without a dictionary does not end the run of pages
+            assertThat(groupByHash.addPage(new Page(dictionary.getRegion(0, 1))).process()).isTrue();
+            assertLookBack(groupByHash, dictionary, pageNumber >= expectedPage);
+            // a copy continues where the original is
+            groupByHash = groupByHash.copy();
+        }
+        return groupByHash;
+    }
+
+    private static void assertLongDictionaryLookBack(Session session, Type type, int positionCount, boolean addPage, boolean expectedForNewDictionary)
+    {
+        // different dictionaries can share a source id
+        DictionaryId sourceId = randomDictionaryId();
+        // null is a different group than zero
+        ValueBlock first = createTypedLongsBlock(type, IntStream.range(0, 50).mapToObj(id -> id == 0 ? null : (Long) (id - 1L)).toList());
+        ValueBlock second = createTypedLongsBlock(type, LongStream.range(50, 100).boxed().toList());
+        int[] ids = IntStream.range(0, positionCount).map(position -> position % 50).toArray();
+        // the pages are regions of larger blocks, so their ids do not start at the beginning of the array
+        int[] rawIds = IntStream.concat(IntStream.of(49), IntStream.of(ids)).toArray();
+        Page firstPage = new Page(DictionaryBlock.createProjectedDictionaryBlock(rawIds.length, first, rawIds, sourceId).getRegion(1, positionCount));
+        Page secondPage = new Page(DictionaryBlock.createProjectedDictionaryBlock(rawIds.length, second, rawIds, sourceId).getRegion(1, positionCount));
+
+        GroupByHash groupByHash = createLongGroupByHash(session, type);
+        processPage(groupByHash, firstPage, addPage, ids);
+        assertLookBack(groupByHash, first, expectedForNewDictionary);
+        // the next page with the same dictionary uses the look-back, since the dictionary is not large
+        processPage(groupByHash, firstPage, addPage, ids);
+        assertLookBack(groupByHash, first, true);
+
+        processPage(groupByHash, secondPage, addPage, IntStream.of(ids).map(id -> id + 50).toArray());
+        assertLookBack(groupByHash, second, expectedForNewDictionary);
+        assertThat(getGroupIds(groupByHash, new Page(second))).isEqualTo(IntStream.range(50, 100).toArray());
+    }
+
+    private static void processPage(GroupByHash groupByHash, Page page, boolean addPage, int[] expectedGroupIds)
+    {
+        if (addPage) {
+            assertThat(groupByHash.addPage(page).process()).isTrue();
+        }
+        else {
+            assertThat(getGroupIds(groupByHash, page)).isEqualTo(expectedGroupIds);
+        }
+    }
+
+    private static void assertLookBack(GroupByHash groupByHash, Block dictionary, boolean expected)
+    {
+        // a look-back keeps the dictionary and a group id for each entry
+        long lookBackSize = groupByHash.getDictionaryLookBackSizeInBytes();
+        if (expected) {
+            assertThat(lookBackSize).isGreaterThanOrEqualTo(dictionary.getRetainedSizeInBytes() + sizeOfIntArray(dictionary.getPositionCount()));
+        }
+        else {
+            assertThat(lookBackSize).isZero();
+        }
+    }
+
+    private static GroupByHash createLongGroupByHash(Type type)
+    {
+        return createLongGroupByHash(TEST_SESSION, type);
+    }
+
+    private static GroupByHash createLongGroupByHash(Session session, Type type)
+    {
+        GroupByHash groupByHash = createGroupByHash(session, ImmutableList.of(type), false, 1, new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())), NOOP);
+        assertThat(groupByHash).isInstanceOf(LongGroupByHash.class);
+        return groupByHash;
+    }
+
+    @Test
     public void testForceRehash()
     {
         for (GroupByHashType groupByHashType : GroupByHashType.values()) {
@@ -318,7 +541,7 @@ public class TestGroupByHash
         groupByHash.addPage(new Page(valuesBlock)).process();
 
         // assert we call update memory twice every time we rehash; the rehash count = log2(length / FILL_RATIO)
-        assertThat(rehashCount.get()).isEqualTo(2 * BIGINT_EXPECTED_REHASH);
+        assertThat(rehashCount.get()).isEqualTo(2 * LONG_EXPECTED_REHASH);
     }
 
     @Test
@@ -381,7 +604,8 @@ public class TestGroupByHash
         // Create a page with positionCount >> expected size of groupByHash
         int length = 1_000_000;
         testMemoryReservationYield(VARCHAR, createStringSequenceBlock(0, length), length, VARCHAR_EXPECTED_REHASH);
-        testMemoryReservationYield(BIGINT, createLongSequenceBlock(0, length), length, BIGINT_EXPECTED_REHASH);
+        testMemoryReservationYield(BIGINT, createLongSequenceBlock(0, length), length, LONG_EXPECTED_REHASH);
+        testMemoryReservationYield(INTEGER, createIntsBlock(IntStream.range(0, length).boxed().toList()), length, LONG_EXPECTED_REHASH);
     }
 
     private static void testMemoryReservationYield(Type type, Block valuesBlock, int length, int expectedRehash)
@@ -473,52 +697,103 @@ public class TestGroupByHash
     }
 
     @Test
-    public void testRefusedGrowthReleasedWithOutput()
+    public void testFullTableFinishesKnownDictionaryEntries()
     {
-        // FlatGroupByHash checks capacity before inserting, so only the bigint hash can finish a page after a refused growth
-        GroupByHash groupByHash = new BigintGroupByHash(1, () -> false);
-        long emptySize = groupByHash.getEstimatedSize();
+        AtomicInteger memoryRequests = new AtomicInteger();
+        GroupByHash groupByHash = new LongGroupByHash(BIGINT, 3, false, () -> {
+            memoryRequests.incrementAndGet();
+            return false;
+        });
 
-        // the first value reaches maxFill, which asks to grow and is refused, but the page is done
-        Work<int[]> work = groupByHash.getGroupIds(new Page(RunLengthEncodedBlock.create(createLongsBlock(42L), 10_000)));
-        assertThat(work.process()).isTrue();
-        work.getResult();
-        assertThat(groupByHash.getEstimatedSize()).isGreaterThan(emptySize);
+        // the third position fills the table, and after that every entry is known
+        int[] ids = {0, 1, 2, 0, 1, 2};
+        Page page = new Page(DictionaryBlock.create(ids.length, createLongSequenceBlock(0, 3), ids));
+        assertThat(getGroupIds(groupByHash, page)).isEqualTo(ids);
+        assertThat(getGroupIds(groupByHash, page)).isEqualTo(ids);
+        assertThat(memoryRequests).hasValue(0);
 
-        // a hash releasing its output no longer grows, so it is charged only for what it keeps
+        long sizeBeforeGrowth = groupByHash.getEstimatedSize();
+        assertThat(groupByHash.addPage(new Page(createLongsBlock(3L))).process()).isFalse();
+        assertThat(groupByHash.getEstimatedSize()).isGreaterThan(sizeBeforeGrowth);
+        // the output does not need the memory that is reserved for the refused growth
         groupByHash.startReleasingOutput();
-        assertThat(groupByHash.getEstimatedSize()).isEqualTo(emptySize);
+        assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeBeforeGrowth);
     }
 
     @Test
     public void testDictionaryChargedOnce()
     {
+        int[] ids = IntStream.range(0, 1_500).toArray();
+        for (GroupByHashType groupByHashType : GroupByHashType.values()) {
+            assertDictionaryChargedOnce(
+                    dictionary -> measurePageCharges(groupByHashType, new Page(DictionaryBlock.create(ids.length, dictionary, ids)), true),
+                    true);
+        }
+
+        // by default, the long hash copies the keys of a large dictionary, and uses the look-back only when the last page had it too
+        // and it is not too large for the rows of both pages
+        Function<UpdateMemory, GroupByHash> longGroupByHash = updateMemory -> new LongGroupByHash(BIGINT, 1, false, updateMemory);
+        assertDictionaryChargedOnce(
+                dictionary -> measurePageCharges(longGroupByHash, new Page(DictionaryBlock.create(ids.length, dictionary, ids)), true),
+                false);
+        assertDictionaryChargedOnce(
+                dictionary -> measurePageCharges(
+                        longGroupByHash,
+                        ImmutableList.of(new Page(DictionaryBlock.create(2, dictionary, new int[2]))),
+                        new Page(DictionaryBlock.create(ids.length, dictionary, ids)),
+                        true),
+                true);
+
+        // the dictionary and the copied keys are charged only until the page is done
+        Block dictionary = createLongSequenceBlock(0, 10_000);
+        Block dictionaryKeys = DictionaryBlock.create(ids.length, dictionary, ids);
+        PageCharges copied = measurePageCharges(longGroupByHash, new Page(dictionaryKeys), true);
+        PageCharges flat = measurePageCharges(longGroupByHash, new Page(dictionary.copyRegion(0, ids.length)), true);
+        assertThat(copied.whileWaiting() - flat.whileWaiting()).isEqualTo(dictionaryKeys.getRetainedSizeInBytes());
+        assertThat(copied.whenDone()).isEqualTo(flat.whenDone());
+    }
+
+    private static void assertDictionaryChargedOnce(Function<Block, PageCharges> measureDictionary, boolean lookBack)
+    {
         Block backingBlock = createLongSequenceBlock(0, 1_000_000);
-        Block compactDictionary = createLongSequenceBlock(0, 1_000);
+        Block compactDictionary = createLongSequenceBlock(0, 1_500);
         // a small region shares, and so retains, its block's whole backing array
-        Block largeDictionary = backingBlock.getRegion(0, 1_000);
+        Block largeDictionary = backingBlock.getRegion(0, 1_500);
         // the same backing block, with dictionary entries the page does not use
         Block widerDictionary = backingBlock.getRegion(0, 2_000);
         long dictionarySizeDifference = largeDictionary.getRetainedSizeInBytes() - compactDictionary.getRetainedSizeInBytes();
-        int[] ids = IntStream.range(0, 1_000).toArray();
-        for (GroupByHashType groupByHashType : GroupByHashType.values()) {
-            PageCharges compact = measurePageCharges(groupByHashType, new Page(DictionaryBlock.create(ids.length, compactDictionary, ids)), true);
-            PageCharges large = measurePageCharges(groupByHashType, new Page(DictionaryBlock.create(ids.length, largeDictionary, ids)), true);
-            PageCharges wider = measurePageCharges(groupByHashType, new Page(DictionaryBlock.create(ids.length, widerDictionary, ids)), true);
+        PageCharges compact = measureDictionary.apply(compactDictionary);
+        PageCharges large = measureDictionary.apply(largeDictionary);
+        PageCharges wider = measureDictionary.apply(widerDictionary);
 
-            // while waiting, the dictionary is charged once: the page in progress excludes the dictionary the look-back holds
-            assertThat(large.whileWaiting() - compact.whileWaiting()).isEqualTo(dictionarySizeDifference);
-            // the hash keeps the dictionary of the page to look up later pages that share it
-            assertThat(large.whenDone() - compact.whenDone()).isEqualTo(dictionarySizeDifference);
-            // along with a group id slot for every dictionary entry
-            assertThat(wider.whenDone() - large.whenDone()).isEqualTo(sizeOfIntArray(2_000) - sizeOfIntArray(1_000));
-        }
+        // while waiting, the dictionary is charged once: the page in progress excludes the dictionary a look-back holds
+        assertThat(large.whileWaiting() - compact.whileWaiting()).isEqualTo(dictionarySizeDifference);
+        // the look-back keeps the dictionary of the page to look up later pages that share it
+        assertThat(large.whenDone() - compact.whenDone()).isEqualTo(lookBack ? dictionarySizeDifference : 0);
+        // it is the part that would soon be rebuilt after a flush
+        assertThat(large.lookBackWhenDone() - compact.lookBackWhenDone()).isEqualTo(lookBack ? dictionarySizeDifference : 0);
+        // the look-back has a group id slot for every dictionary entry
+        assertThat(wider.whenDone() - large.whenDone()).isEqualTo(lookBack ? sizeOfIntArray(2_000) - sizeOfIntArray(1_500) : 0);
     }
 
     private static PageCharges measurePageCharges(GroupByHashType groupByHashType, Page page, boolean getGroupIds)
     {
-        var memoryAvailable = new AtomicBoolean();
-        var groupByHash = groupByHashType.createGroupByHash(1, memoryAvailable::get);
+        return measurePageCharges(updateMemory -> groupByHashType.createGroupByHash(1, updateMemory), page, getGroupIds);
+    }
+
+    private static PageCharges measurePageCharges(Function<UpdateMemory, GroupByHash> groupByHashFactory, Page page, boolean getGroupIds)
+    {
+        return measurePageCharges(groupByHashFactory, ImmutableList.of(), page, getGroupIds);
+    }
+
+    private static PageCharges measurePageCharges(Function<UpdateMemory, GroupByHash> groupByHashFactory, List<Page> previousPages, Page page, boolean getGroupIds)
+    {
+        var memoryAvailable = new AtomicBoolean(true);
+        var groupByHash = groupByHashFactory.apply(memoryAvailable::get);
+        for (Page previousPage : previousPages) {
+            assertThat(groupByHash.addPage(previousPage).process()).isTrue();
+        }
+        memoryAvailable.set(false);
 
         // the page outgrows the table, which reports its size and waits for memory
         Work<?> work = getGroupIds ? groupByHash.getGroupIds(page) : groupByHash.addPage(page);
@@ -527,13 +802,20 @@ public class TestGroupByHash
 
         memoryAvailable.set(true);
         assertThat(work.process()).isTrue();
+        Object groupIds = getGroupIds ? work.getResult() : null;
+        PageCharges charges = new PageCharges(whileWaiting, groupByHash.getEstimatedSize(), groupByHash.getDictionaryLookBackSizeInBytes());
         if (getGroupIds) {
-            work.getResult();
+            // the page has the same groups when it does not wait
+            assertThat(getGroupIds(groupByHash, page)).isEqualTo(groupIds);
         }
-        return new PageCharges(whileWaiting, groupByHash.getEstimatedSize());
+
+        // there are no later pages to look up once the output starts
+        groupByHash.startReleasingOutput();
+        assertThat(groupByHash.getDictionaryLookBackSizeInBytes()).isZero();
+        return charges;
     }
 
-    private record PageCharges(long whileWaiting, long whenDone) {}
+    private record PageCharges(long whileWaiting, long whenDone, long lookBackWhenDone) {}
 
     @Test
     public void testEncodedInputReleasedWhenDone()
@@ -645,7 +927,7 @@ public class TestGroupByHash
 
             // assert there is not anything missing
             assertThat(dictionaryLength).isEqualTo(groupByHash.getGroupCount());
-            assertThat(dictionaryLength).isEqualTo(getGroupIdsWork.getResult().length);
+            assertThat(getGroupIdsWork.getResult()).isEqualTo(ids);
             // assert we yield for every 3 rehashes
             // currentQuota is essentially the count we have successfully rehashed multiplied by 2 (as updateMemory is called twice per rehash)
             // rehash count is the same as above
@@ -658,18 +940,19 @@ public class TestGroupByHash
     public void testPageIndexerNullFillsTable()
     {
         FlatHashStrategyCompiler hashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators()));
-        int positionCount = 100;
-        int[] ids = IntStream.range(0, positionCount).toArray();
+        int keyCount = 100;
+        // the page has every key twice, so the table remembers the group ids of the dictionary entries
+        int[] ids = IntStream.range(0, 2 * keyCount).map(position -> position % keyCount).toArray();
         // at some of these positions, null is the group that fills the table
-        for (int nullPosition = 0; nullPosition < positionCount; nullPosition++) {
-            Long[] values = LongStream.range(0, positionCount).boxed().toArray(Long[]::new);
+        for (int nullPosition = 0; nullPosition < keyCount; nullPosition++) {
+            Long[] values = LongStream.range(0, keyCount).boxed().toArray(Long[]::new);
             values[nullPosition] = null;
-            Page page = new Page(DictionaryBlock.create(positionCount, createLongsBlock(values), ids));
+            Page page = new Page(DictionaryBlock.create(ids.length, createLongsBlock(values), ids));
 
             // the page indexer of a partitioned write does not wait for memory, so it must index the whole page at once
             PageIndexer pageIndexer = new GroupByHashPageIndexer(ImmutableList.of(BIGINT), hashStrategyCompiler);
             assertThat(pageIndexer.indexPage(page)).isEqualTo(ids);
-            assertThat(pageIndexer.getMaxIndex()).isEqualTo(positionCount - 1);
+            assertThat(pageIndexer.getMaxIndex()).isEqualTo(keyCount - 1);
         }
     }
 
@@ -805,11 +1088,11 @@ public class TestGroupByHash
         Block bigintHugeDictionaryBlock = BlockAssertions.createLongDictionaryBlock(1, 500000, 66000); // Above Short.MAX_VALUE
 
         Page singleBigintPage = new Page(bigintBlock);
-        assertGroupByHashWork(singleBigintPage, ImmutableList.of(BIGINT), BigintGroupByHash.GetGroupIdsWork.class);
+        assertGroupByHashWork(singleBigintPage, ImmutableList.of(BIGINT), LongGroupByHash.GetGroupIdsWork.class);
         Page singleBigintDictionaryPage = new Page(bigintDictionaryBlock);
-        assertGroupByHashWork(singleBigintDictionaryPage, ImmutableList.of(BIGINT), BigintGroupByHash.GetDictionaryGroupIdsWork.class);
+        assertGroupByHashWork(singleBigintDictionaryPage, ImmutableList.of(BIGINT), LongGroupByHash.GetDictionaryGroupIdsWork.class);
         Page singleBigintRlePage = new Page(bigintRleBlock);
-        assertGroupByHashWork(singleBigintRlePage, ImmutableList.of(BIGINT), BigintGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
+        assertGroupByHashWork(singleBigintRlePage, ImmutableList.of(BIGINT), LongGroupByHash.GetRunLengthEncodedGroupIdsWork.class);
         Page singleVarcharPage = new Page(varcharBlock);
         assertGroupByHashWork(singleVarcharPage, ImmutableList.of(VARCHAR), FlatGroupByHash.GetNonDictionaryGroupIdsWork.class);
         Page singleVarcharDictionaryPage = new Page(varcharDictionaryBlock);
