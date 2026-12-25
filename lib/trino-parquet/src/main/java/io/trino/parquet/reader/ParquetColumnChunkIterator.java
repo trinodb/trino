@@ -152,12 +152,12 @@ public final class ParquetColumnChunkIterator
                 }
                 case DATA_PAGE -> {
                     checkPageOffset(pageOffset, OptionalInt.empty());
-                    result = readDataPageV1(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), dataPageCount);
+                    result = readDataPageV1(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), getDataPageOrdinal());
                     ++dataPageCount;
                 }
                 case DATA_PAGE_V2 -> {
                     checkPageOffset(pageOffset, OptionalInt.of(pageHeader.getData_page_header_v2().getNum_rows()));
-                    result = readDataPageV2(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), dataPageCount);
+                    result = readDataPageV2(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), getDataPageOrdinal());
                     ++dataPageCount;
                 }
                 default -> {
@@ -247,7 +247,7 @@ public final class ParquetColumnChunkIterator
         checkState(decryptionContext.isPresent());
 
         if (dataPageHeaderAad != null) {
-            AesCipherUtils.quickUpdatePageAAD(dataPageHeaderAad, dataPageCount);
+            AesCipherUtils.quickUpdatePageAAD(dataPageHeaderAad, getDataPageOrdinal());
             return dataPageHeaderAad;
         }
 
@@ -256,8 +256,14 @@ public final class ParquetColumnChunkIterator
                 ModuleType.DataPageHeader,
                 metadata.getRowGroupOrdinal(),
                 metadata.getColumnOrdinal(),
-                dataPageCount);
+                getDataPageOrdinal());
         return dataPageHeaderAad;
+    }
+
+    // The offset index has only the pages to read, but a page is encrypted with its position among all data pages of the column chunk
+    private int getDataPageOrdinal()
+    {
+        return offsetIndex == null ? dataPageCount : offsetIndex.getPageOrdinal(dataPageCount);
     }
 
     private byte[] getDictionaryPageHeaderAAD()
