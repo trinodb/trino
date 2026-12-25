@@ -279,7 +279,7 @@ public class HudiPageSourceProvider
                     ImmutableList.of(parquetPredicate),
                     Optional.empty(),
                     parquetMetadata.getDecryptionContext());
-            return createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
+            return createParquetPageSource(dataSourceId, columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
         }
         catch (IOException | RuntimeException e) {
             try {

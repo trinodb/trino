@@ -19,6 +19,8 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.parquet.Column;
+import io.trino.parquet.ParquetCorruptionException;
+import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
@@ -114,7 +116,7 @@ public class RedshiftPageSourceProvider
         MessageColumnIO messageColumn = getColumnIO(fileSchema, fileSchema);
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, fileSchema);
         DateTimeZone timeZone = DateTimeZone.UTC;
-        List<Column> fields = fields(columns, messageColumn);
+        List<Column> fields = fields(dataSource.getId(), columns, messageColumn);
         long nextStart = 0;
         ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
         for (BlockMetadata block : parquetMetadata.getBlocks()) {
@@ -136,12 +138,13 @@ public class RedshiftPageSourceProvider
                 Optional.empty());
     }
 
-    private static List<Column> fields(List<ColumnHandle> columns, MessageColumnIO messageColumn)
+    private static List<Column> fields(ParquetDataSourceId dataSourceId, List<ColumnHandle> columns, MessageColumnIO messageColumn)
+            throws ParquetCorruptionException
     {
         ImmutableList.Builder<Column> parquetColumnFieldsBuilder = ImmutableList.builder();
         for (ColumnHandle column : columns) {
             JdbcColumnHandle jdbcColumn = (JdbcColumnHandle) column;
-            constructField(jdbcColumn.getColumnType(), lookupColumnByName(messageColumn, jdbcColumn.getColumnName()))
+            constructField(dataSourceId, jdbcColumn.getColumnType(), lookupColumnByName(messageColumn, jdbcColumn.getColumnName()))
                     .ifPresent(field -> parquetColumnFieldsBuilder.add(new Column(jdbcColumn.getColumnName(), field)));
         }
 

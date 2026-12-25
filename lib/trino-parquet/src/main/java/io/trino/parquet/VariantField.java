@@ -21,24 +21,24 @@ import static java.util.Objects.requireNonNull;
 public class VariantField
         extends Field
 {
-    private final Field value;
-    private final Field metadata;
+    private final PrimitiveField metadata;
+    private final VariantValueField value;
 
-    public VariantField(Type type, int repetitionLevel, int definitionLevel, boolean required, Field value, Field metadata)
+    public VariantField(Type type, int repetitionLevel, int definitionLevel, boolean required, PrimitiveField metadata, VariantValueField value)
     {
         super(type, repetitionLevel, definitionLevel, required);
-        this.value = requireNonNull(value, "value is null");
         this.metadata = requireNonNull(metadata, "metadata is null");
+        this.value = requireNonNull(value, "value is null");
     }
 
-    public Field getValue()
-    {
-        return value;
-    }
-
-    public Field getMetadata()
+    public PrimitiveField getMetadata()
     {
         return metadata;
+    }
+
+    public VariantValueField getValue()
+    {
+        return value;
     }
 
     @Override
@@ -49,8 +49,8 @@ public class VariantField
                 .add("repetitionLevel", getRepetitionLevel())
                 .add("definitionLevel", getDefinitionLevel())
                 .add("required", isRequired())
+                .add("metadata", metadata)
                 .add("value", value)
-                .add("metadata", getMetadata())
                 .toString();
     }
 }

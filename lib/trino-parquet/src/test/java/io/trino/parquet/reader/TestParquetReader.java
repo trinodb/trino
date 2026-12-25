@@ -602,7 +602,7 @@ public class TestParquetReader
         MessageColumnIO messageColumnIO = getColumnIO(fileSchema, fileSchema);
         ImmutableList.Builder<Column> columnFields = ImmutableList.builder();
         for (int i = 0; i < types.size(); i++) {
-            columnFields.add(new Column(columnNames.get(i), constructField(types.get(i), lookupColumnByName(messageColumnIO, columnNames.get(i))).orElseThrow()));
+            columnFields.add(new Column(columnNames.get(i), constructField(dataSource.getId(), types.get(i), lookupColumnByName(messageColumnIO, columnNames.get(i))).orElseThrow()));
         }
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, fileSchema);
         List<TupleDomain<ColumnDescriptor>> parquetTupleDomains = disjuncts.stream()
