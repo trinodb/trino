@@ -44,13 +44,13 @@ import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeUtil.ESTIMATED_AES_CIPHER_RETAINED_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE;
-import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NAME;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NONCE_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_TAG_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_BLOCK_MASK;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET;
+import static io.trino.execution.buffer.PagesSerdeUtil.createPageCipher;
 import static io.trino.execution.buffer.PagesSerdeUtil.updateEncryptedChunkAssociatedData;
 import static io.trino.execution.buffer.PagesSerdeUtil.writeRawPage;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
@@ -170,7 +170,7 @@ public class CompressingEncryptingPageSerializer
             }
             if (encryptionKey.isPresent()) {
                 try {
-                    cipher = Optional.of(Cipher.getInstance(SERIALIZED_PAGE_CIPHER_NAME));
+                    cipher = Optional.of(createPageCipher());
                 }
                 catch (GeneralSecurityException e) {
                     throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to create cipher: " + e.getMessage(), e);

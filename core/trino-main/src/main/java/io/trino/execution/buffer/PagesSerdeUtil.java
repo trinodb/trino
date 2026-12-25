@@ -13,7 +13,9 @@
  */
 package io.trino.execution.buffer;
 
+import com.amazon.corretto.crypto.provider.AmazonCorrettoCryptoProvider;
 import com.google.common.collect.AbstractIterator;
+import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
@@ -29,10 +31,15 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.security.GeneralSecurityException;
+import java.security.Provider;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.StandardSystemProperty.OS_ARCH;
+import static com.google.common.base.StandardSystemProperty.OS_NAME;
 import static com.google.common.base.Verify.verify;
 import static io.trino.block.BlockSerdeUtil.readBlock;
 import static io.trino.block.BlockSerdeUtil.writeBlock;
@@ -41,6 +48,8 @@ import static java.util.Objects.requireNonNull;
 
 public final class PagesSerdeUtil
 {
+    private static final Logger log = Logger.get(PagesSerdeUtil.class);
+
     private PagesSerdeUtil() {}
 
     static final int SERIALIZED_PAGE_POSITION_COUNT_OFFSET = 0;
@@ -124,6 +133,63 @@ public final class PagesSerdeUtil
     public static int getSerializedPageUncompressedSizeInBytes(Slice serializedPage)
     {
         return serializedPage.getInt(SERIALIZED_PAGE_UNCOMPRESSED_SIZE_OFFSET);
+    }
+
+    /**
+     * Creates the AES-GCM cipher for pages. On Linux ARM it is, where available, the cipher of the Amazon Corretto Crypto Provider,
+     * because the cipher of the JDK decrypts slowly there. The provider is not registered with the JDK, so only
+     * page encryption uses it, and its native library loads only when the first encrypted page serde is created.
+     */
+    static Cipher createPageCipher()
+            throws GeneralSecurityException
+    {
+        Optional<Provider> provider = PageCipherProviderHolder.PROVIDER;
+        if (provider.isPresent()) {
+            return Cipher.getInstance(SERIALIZED_PAGE_CIPHER_NAME, provider.get());
+        }
+        return Cipher.getInstance(SERIALIZED_PAGE_CIPHER_NAME);
+    }
+
+    private static final class PageCipherProviderHolder
+    {
+        private static final Optional<Provider> PROVIDER = choosePageCipherProvider();
+
+        private static Optional<Provider> choosePageCipherProvider()
+        {
+            // the native library in the server is built only for Linux on ARM
+            if (!"Linux".equals(OS_NAME.value()) || !"aarch64".equals(OS_ARCH.value())) {
+                log.info("Page encryption uses the AES-GCM cipher of the JDK");
+                return Optional.empty();
+            }
+            String jdkProviderName;
+            try {
+                jdkProviderName = Cipher.getInstance(SERIALIZED_PAGE_CIPHER_NAME).getProvider().getName();
+            }
+            catch (GeneralSecurityException | RuntimeException e) {
+                // creating the page cipher reports the failure of the JDK cipher
+                return Optional.empty();
+            }
+            // respect a FIPS or other provider configured for the JDK
+            if (!"SunJCE".equals(jdkProviderName)) {
+                log.info("Page encryption uses the AES-GCM cipher of %s, the provider configured for the JDK", jdkProviderName);
+                return Optional.empty();
+            }
+            try {
+                AmazonCorrettoCryptoProvider nativeProvider = AmazonCorrettoCryptoProvider.INSTANCE;
+                if (nativeProvider.getLoadingError() != null) {
+                    log.warn(nativeProvider.getLoadingError(), "Page encryption uses the AES-GCM cipher of the JDK, because the native library of the Amazon Corretto Crypto Provider failed to load");
+                    return Optional.empty();
+                }
+                // creating a cipher fails if the self-tests of the provider fail
+                Cipher.getInstance(SERIALIZED_PAGE_CIPHER_NAME, nativeProvider);
+                log.info("Page encryption uses the native AES-GCM cipher of %s", nativeProvider.getName());
+                return Optional.of(nativeProvider);
+            }
+            catch (GeneralSecurityException | RuntimeException | LinkageError e) {
+                log.warn(e, "Page encryption uses the AES-GCM cipher of the JDK, because the native cipher of the Amazon Corretto Crypto Provider failed");
+                return Optional.empty();
+            }
+        }
     }
 
     /**
