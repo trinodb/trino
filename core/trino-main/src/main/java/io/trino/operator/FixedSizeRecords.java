@@ -26,6 +26,7 @@ import static java.lang.Math.addExact;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
+import static java.util.Objects.checkIndex;
 
 /**
  * Rows of one fixed record size in {@code byte[]} slabs, addressed by a dense row id. Every full slab holds a power of
@@ -55,6 +56,8 @@ public final class FixedSizeRecords
     // rows slab 0 can hold; less than rowsPerSlab while slab 0 is still growing
     private int firstSlabRows;
     private int rowCount;
+    // rows that fit in the slabs allocated so far
+    private int rowCapacity;
     private long slabsRetainedSizeInBytes;
 
     public FixedSizeRecords(int recordSize)
@@ -64,6 +67,26 @@ public final class FixedSizeRecords
         this.rowsPerSlab = 1 << shift;
         this.mask = rowsPerSlab - 1;
         this.fullSlabLength = multiplyExact(rowsPerSlab, recordSize);
+    }
+
+    private FixedSizeRecords(FixedSizeRecords other)
+    {
+        this.recordSize = other.recordSize;
+        this.shift = other.shift;
+        this.mask = other.mask;
+        this.rowsPerSlab = other.rowsPerSlab;
+        this.fullSlabLength = other.fullSlabLength;
+        this.slabs = other.slabs.clone();
+        for (int i = 0; i < slabs.length; i++) {
+            if (slabs[i] != null) {
+                slabs[i] = slabs[i].clone();
+            }
+        }
+        this.slabCount = other.slabCount;
+        this.firstSlabRows = other.firstSlabRows;
+        this.rowCount = other.rowCount;
+        this.rowCapacity = other.rowCapacity;
+        this.slabsRetainedSizeInBytes = other.slabsRetainedSizeInBytes;
     }
 
     /**
@@ -122,6 +145,19 @@ public final class FixedSizeRecords
     }
 
     /**
+     * Appends one zeroed row and returns its row id.
+     */
+    public int appendRow()
+    {
+        int row = rowCount;
+        if (row < rowCapacity) {
+            rowCount = row + 1;
+            return row;
+        }
+        return appendRows(1);
+    }
+
+    /**
      * Appends {@code count} zeroed rows and returns the row id of the first.
      */
     public int appendRows(int count)
@@ -149,6 +185,7 @@ public final class FixedSizeRecords
             slabs[slabCount++] = slab;
             slabsRetainedSizeInBytes = addExact(slabsRetainedSizeInBytes, sizeOfByteArray(slab.length));
         }
+        rowCapacity = slabCount == 1 ? firstSlabRows : slabCount << shift;
         int firstRow = rowCount;
         rowCount = (int) newRowCount;
         return firstRow;
@@ -173,6 +210,19 @@ public final class FixedSizeRecords
     }
 
     /**
+     * Drops one slab, for an owner that is done with its rows and appends no more. The other rows keep their row ids.
+     * A slab can be dropped only once.
+     */
+    public void releaseSlab(int slabIndex)
+    {
+        checkIndex(slabIndex, slabCount);
+        byte[] slab = slabs[slabIndex];
+        checkState(slab != null, "slab already released: %s", slabIndex);
+        slabs[slabIndex] = null;
+        slabsRetainedSizeInBytes -= sizeOfByteArray(slab.length);
+    }
+
+    /**
      * Drops every slab and the slab array.
      */
     public void release()
@@ -181,6 +231,12 @@ public final class FixedSizeRecords
         slabCount = 0;
         firstSlabRows = 0;
         rowCount = 0;
+        rowCapacity = 0;
         slabsRetainedSizeInBytes = 0;
+    }
+
+    public FixedSizeRecords copy()
+    {
+        return new FixedSizeRecords(this);
     }
 }

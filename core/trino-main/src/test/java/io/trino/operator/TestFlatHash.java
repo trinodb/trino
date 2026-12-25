@@ -25,14 +25,17 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
 
+import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static it.unimi.dsi.fastutil.HashCommon.invMix;
 import static java.lang.Math.min;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestFlatHash
 {
@@ -101,6 +104,42 @@ public class TestFlatHash
     }
 
     @Test
+    public void testReleaseWhileProducingOutput()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        FlatHash flatHash = createFlatHash(types, false, 1);
+        int recordSize = AppendOnlyVariableWidthData.POINTER_SIZE + COMPILER.getFlatHashStrategy(types).getTotalFlatFixedLength();
+        int recordsPerSlab = 1 << FixedSizeRecords.slabShift(recordSize);
+        int groupCount = recordsPerSlab * 5 / 2;
+
+        // the first string of each slab is empty, so its record does not point to a variable width chunk
+        String[] strings = IntStream.range(0, groupCount)
+                .mapToObj(groupId -> groupId % recordsPerSlab == 0 ? "" : "%0100d".formatted(groupId))
+                .toArray(String[]::new);
+        Block[] blocks = {createLongSequenceBlock(0, groupCount), createStringsBlock(strings)};
+        for (int position = 0; position < groupCount; position++) {
+            flatHash.putIfAbsent(blocks, position);
+        }
+
+        flatHash.startReleasingOutput();
+        BlockBuilder[] blockBuilders = {BIGINT.createFixedSizeBlockBuilder(groupCount), VARCHAR.createBlockBuilder(null, groupCount)};
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            long sizeBefore = flatHash.getEstimatedSize();
+            flatHash.appendTo(groupId, blockBuilders);
+            long releasedBytes = sizeBefore - flatHash.getEstimatedSize();
+            if (groupId > 0 && groupId % recordsPerSlab == 0) {
+                // the previous slab, and at least half of the strings of its records
+                assertThat(releasedBytes).isGreaterThan(recordsPerSlab * (recordSize + 50L));
+            }
+            else {
+                assertThat(releasedBytes).isZero();
+            }
+        }
+        assertBlockEquals(BIGINT, blockBuilders[0].build(), blocks[0]);
+        assertBlockEquals(VARCHAR, blockBuilders[1].build(), blocks[1]);
+    }
+
+    @Test
     public void testCopyIsIndependent()
     {
         Block[] blocks = {createLongSequenceBlock(0, 12), createStringSequenceBlock(0, 12)};
@@ -126,6 +165,16 @@ public class TestFlatHash
         }
         assertGroup(original, 10, 10, "10");
         assertGroup(copy, 10, 11, "11");
+    }
+
+    @Test
+    public void testKeyWithoutColumns()
+    {
+        for (boolean cacheHashValue : new boolean[] {false, true}) {
+            assertThatThrownBy(() -> createFlatHash(ImmutableList.of(), cacheHashValue, 1))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("flatHashStrategy has no columns");
+        }
     }
 
     private static void assertGroup(FlatHash flatHash, int groupId, long expectedLong, String expectedString)

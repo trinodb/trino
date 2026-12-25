@@ -24,6 +24,7 @@ import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.operator.FixedSizeRecords.MAX_SLAB_BYTES;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestFixedSizeRecords
 {
@@ -70,5 +71,43 @@ public class TestFixedSizeRecords
         assertThat(records.appendRows(1)).isZero();
         // slab 0 starts small again
         assertThat(records.slabs()[0].length).isEqualTo(64 * 24);
+    }
+
+    @Test
+    public void testAppendRowCopyAndReleaseSlab()
+    {
+        // three slabs, of 16,384 rows each
+        int rowCount = 40_000;
+        FixedSizeRecords records = new FixedSizeRecords(24);
+        for (int row = 0; row < rowCount; row++) {
+            assertThat(records.appendRow()).isEqualTo(row);
+            assertThat((int) INT_HANDLE.get(records.slab(row), records.offset(row))).isZero();
+            INT_HANDLE.set(records.slab(row), records.offset(row), row);
+        }
+
+        FixedSizeRecords copy = records.copy();
+        long retainedSize = records.retainedSizeInBytes();
+        assertThat(copy.retainedSizeInBytes()).isEqualTo(retainedSize);
+        assertThat(copy.appendRow()).isEqualTo(rowCount);
+        assertThat(records.appendRow()).isEqualTo(rowCount);
+        INT_HANDLE.set(copy.slab(rowCount), copy.offset(rowCount), -1);
+        assertThat((int) INT_HANDLE.get(records.slab(rowCount), records.offset(rowCount))).isZero();
+
+        records.releaseSlab(0);
+        assertThat(records.slab(0)).isNull();
+        assertThat(records.retainedSizeInBytes()).isEqualTo(retainedSize - sizeOfByteArray(16_384 * 24));
+        assertThatThrownBy(() -> records.releaseSlab(0))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("slab already released: 0");
+        // the array of slabs has room for a fourth one
+        assertThat(records.slabs().length).isEqualTo(4);
+        assertThatThrownBy(() -> records.releaseSlab(3))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        for (int row = 0; row < rowCount; row++) {
+            if (row >= 16_384) {
+                assertThat((int) INT_HANDLE.get(records.slab(row), records.offset(row))).isEqualTo(row);
+            }
+            assertThat((int) INT_HANDLE.get(copy.slab(row), copy.offset(row))).isEqualTo(row);
+        }
     }
 }

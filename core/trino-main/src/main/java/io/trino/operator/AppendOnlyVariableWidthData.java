@@ -193,9 +193,16 @@ public final class AppendOnlyVariableWidthData
         return chunks.get(chunkIndex);
     }
 
-    public void freeChunksBefore(byte[] pointer, int pointerOffset)
+    /**
+     * The index of the chunk that allocations go to until it is full. No later allocation goes to an earlier chunk.
+     */
+    public int openChunkIndex()
     {
-        int chunkIndex = getChunkIndex(pointer, pointerOffset);
+        return max(chunks.size() - 1, 0);
+    }
+
+    public void freeChunksBefore(int chunkIndex)
+    {
         if (chunks.isEmpty()) {
             verify(chunkIndex == 0);
             return;

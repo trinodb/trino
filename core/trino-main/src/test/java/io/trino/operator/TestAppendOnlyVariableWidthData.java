@@ -13,13 +13,18 @@
  */
 package io.trino.operator;
 
+import com.google.common.base.VerifyException;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.trino.operator.AppendOnlyVariableWidthData.MAX_CHUNK_SIZE;
 import static io.trino.operator.AppendOnlyVariableWidthData.POINTER_SIZE;
 import static io.trino.operator.AppendOnlyVariableWidthData.getChunkOffset;
+import static java.lang.Math.max;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestAppendOnlyVariableWidthData
 {
@@ -78,5 +83,37 @@ public class TestAppendOnlyVariableWidthData
         assertThat(getChunkOffset(pointer, 0)).isZero();
         assertThat(data.getRetainedSizeBytes()).isGreaterThan(emptyRetainedSize);
         assertThat(data.getFreeBytes()).isZero();
+    }
+
+    @Test
+    public void testFreeChunksBefore()
+    {
+        AppendOnlyVariableWidthData data = new AppendOnlyVariableWidthData();
+        long emptyRetainedSize = data.getRetainedSizeBytes();
+        assertThat(data.openChunkIndex()).isZero();
+        data.freeChunksBefore(0);
+        assertThat(data.getRetainedSizeBytes()).isEqualTo(emptyRetainedSize);
+        assertThatThrownBy(() -> data.freeChunksBefore(1)).isInstanceOf(VerifyException.class);
+
+        // each region is as large as a chunk can be, and so has its own
+        byte[] pointer = new byte[POINTER_SIZE];
+        for (int chunkIndex = 0; chunkIndex < 4; chunkIndex++) {
+            data.allocate(pointer, 0, MAX_CHUNK_SIZE);
+            assertThat(data.openChunkIndex()).isEqualTo(chunkIndex);
+        }
+        long retainedSize = data.getRetainedSizeBytes();
+        assertThatThrownBy(() -> data.freeChunksBefore(-1)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> data.freeChunksBefore(4)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(data.getRetainedSizeBytes()).isEqualTo(retainedSize);
+
+        // the open chunk is always kept, and chunks that are free already are not counted again
+        int freedChunks = 0;
+        for (int chunkIndex : new int[] {0, 2, 2, 1, 3, 3}) {
+            data.freeChunksBefore(chunkIndex);
+            freedChunks = max(freedChunks, chunkIndex);
+            assertThat(data.getRetainedSizeBytes()).isEqualTo(retainedSize - freedChunks * sizeOfByteArray(MAX_CHUNK_SIZE));
+        }
+        assertThat(data.openChunkIndex()).isEqualTo(3);
+        assertThat(data.getChunk(pointer, 0)).hasSize(MAX_CHUNK_SIZE);
     }
 }
