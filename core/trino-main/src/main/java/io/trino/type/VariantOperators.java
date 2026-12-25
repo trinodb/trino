@@ -17,6 +17,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.json.Json;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
 import io.trino.spi.block.VariantBlock;
 import io.trino.spi.function.BlockIndex;
 import io.trino.spi.function.BlockPosition;
@@ -70,6 +71,14 @@ public final class VariantOperators
             @BlockIndex int position,
             @SqlType(StandardTypes.BIGINT) long index)
     {
+        if (block.isShredded()) {
+            Variant value = block.getVariant(position);
+            if (value.basicType() == Header.BasicType.ARRAY) {
+                checkArrayIndex(index, value.getArrayLength());
+                checkComplete(value);
+            }
+            return dereference(value, index);
+        }
         Slice valueSlice = block.getRawValueSlice();
         int offset = block.getValueOffset(position);
         int length = block.getValueLength(position);
@@ -134,6 +143,9 @@ public final class VariantOperators
             @BlockIndex int position,
             @SqlType(StandardTypes.VARCHAR) Slice fieldName)
     {
+        if (block.isShredded()) {
+            return dereferenceShredded(block, position, fieldName);
+        }
         Slice valueSlice = block.getRawValueSlice();
         int offset = block.getValueOffset(position);
         int length = block.getValueLength(position);
@@ -160,6 +172,24 @@ public final class VariantOperators
         }
         int fieldSize = VariantDecoder.valueSize(valueSlice, fieldStart, valueEnd - fieldStart);
         return Variant.from(metadata, valueSlice.slice(fieldStart, fieldSize));
+    }
+
+    private static Variant dereferenceShredded(VariantBlock block, int position, Slice fieldName)
+    {
+        if (block.getShreddedRoot() instanceof ObjectNode objectNode && objectNode.hasTypedValue(position)) {
+            return block.getShreddedObjectField(position, fieldName).orElse(null);
+        }
+        Variant value = block.getVariant(position);
+        if (value.basicType() == Header.BasicType.OBJECT && value.getObjectFieldCount() > 0) {
+            checkComplete(value);
+        }
+        return dereference(value, fieldName);
+    }
+
+    /// Verifies that a row of a shredded block fits in its bytes, as the raw read of an unshredded block does
+    private static void checkComplete(Variant value)
+    {
+        VariantDecoder.valueSize(value.data(), 0, value.data().length());
     }
 
     private static String variantTypeName(Variant value)
@@ -258,6 +288,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToBoolean(block.getVariant(position));
+        }
         return VariantUtil.asBoolean(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asBoolean));
     }
 
@@ -283,6 +316,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToTinyint(block.getVariant(position));
+        }
         return VariantUtil.asTinyint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asTinyint));
     }
 
@@ -308,6 +344,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToSmallint(block.getVariant(position));
+        }
         return VariantUtil.asSmallint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asSmallint));
     }
 
@@ -333,6 +372,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToInteger(block.getVariant(position));
+        }
         return VariantUtil.asInteger(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asInteger));
     }
 
@@ -358,6 +400,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToBigint(block.getVariant(position));
+        }
         return VariantUtil.asBigint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asBigint));
     }
 
@@ -383,6 +428,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToReal(block.getVariant(position));
+        }
         return VariantUtil.asReal(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asReal));
     }
 
@@ -409,6 +457,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToDouble(block.getVariant(position));
+        }
         return VariantUtil.asDouble(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asDouble));
     }
 
@@ -434,6 +485,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToVarchar(block.getVariant(position));
+        }
         return VariantUtil.asVarchar(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asVarchar));
     }
 
@@ -460,6 +514,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToVarbinary(block.getVariant(position));
+        }
         return VariantUtil.asVarbinary(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asVarbinary));
     }
 
@@ -485,6 +542,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToDate(block.getVariant(position));
+        }
         return VariantUtil.asDate(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asDate));
     }
 
@@ -510,6 +570,9 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            return castToUuid(block.getVariant(position));
+        }
         return VariantUtil.asUuid(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asUuid));
     }
 
@@ -537,6 +600,11 @@ public final class VariantOperators
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            Variant value = block.getVariant(position);
+            checkComplete(value);
+            return castToJson(value);
+        }
         Slice valueSlice = block.getRawValueSlice();
         int offset = block.getValueOffset(position);
         int length = block.getValueLength(position);
@@ -580,6 +648,9 @@ public final class VariantOperators
                 @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
                 @BlockIndex int position)
         {
+            if (block.isShredded()) {
+                return castToTime(precision, block.getVariant(position));
+            }
             return VariantUtil.asTime(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asTime), precision);
         }
     }
@@ -618,6 +689,9 @@ public final class VariantOperators
                 @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
                 @BlockIndex int position)
         {
+            if (block.isShredded()) {
+                return castToShortTimestamp(precision, block.getVariant(position));
+            }
             return VariantUtil.asShortTimestamp(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asShortTimestamp), precision);
         }
 
@@ -637,6 +711,9 @@ public final class VariantOperators
                 @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
                 @BlockIndex int position)
         {
+            if (block.isShredded()) {
+                return castToLongTimestamp(precision, block.getVariant(position));
+            }
             return VariantUtil.asLongTimestamp(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asLongTimestamp), precision);
         }
     }
@@ -682,6 +759,9 @@ public final class VariantOperators
                 @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
                 @BlockIndex int position)
         {
+            if (block.isShredded()) {
+                return castToShortTimestampWithTimeZone(precision, block.getVariant(position));
+            }
             return VariantUtil.asShortTimestampWithTimeZone(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asShortTimestampWithTimeZone), precision);
         }
 
@@ -701,6 +781,9 @@ public final class VariantOperators
                 @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
                 @BlockIndex int position)
         {
+            if (block.isShredded()) {
+                return castToLongTimestampWithTimeZone(precision, block.getVariant(position));
+            }
             return VariantUtil.asLongTimestampWithTimeZone(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asLongTimestampWithTimeZone), precision);
         }
     }
