@@ -42,6 +42,16 @@ public class DictionaryAwarePageProjection
     // The projected dictionary that is itself a dictionary, which is copied when another page shares its input dictionary
     private DictionaryBlock lastNestedOutputDictionary;
 
+    /// Returns a projection that evaluates each value of a dictionary once, or the given projection if it can not do that.
+    public static PageProjection makeDictionaryAware(PageProjection projection, Function<DictionaryBlock, DictionaryId> sourceIdFunction)
+    {
+        // input projections preserve the encoding of their input on their own
+        if (projection.getInputChannels().size() == 1 && projection.isDeterministic() && !(projection instanceof InputPageProjection)) {
+            return new DictionaryAwarePageProjection(projection, sourceIdFunction);
+        }
+        return projection;
+    }
+
     public DictionaryAwarePageProjection(PageProjection projection, Function<DictionaryBlock, DictionaryId> sourceIdFunction)
     {
         this.projection = requireNonNull(projection, "projection is null");

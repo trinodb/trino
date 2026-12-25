@@ -49,6 +49,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.operator.WorkProcessor.ProcessState.finished;
 import static io.trino.operator.WorkProcessor.ProcessState.ofResult;
+import static io.trino.operator.project.DictionaryAwarePageProjection.makeDictionaryAware;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static java.lang.Math.max;
@@ -92,13 +93,7 @@ public class PageProcessor
         this.dynamicFilterSupplier = requireNonNull(dynamicFilterSupplier, "dynamicFilterSupplier is null");
         this.identityProjections = !projections.isEmpty() && projections.stream().allMatch(InputPageProjection.class::isInstance);
         this.projections = projections.stream()
-                .map(projection -> {
-                    // input projections preserve the encoding of their input on their own
-                    if (projection.getInputChannels().size() == 1 && projection.isDeterministic() && !(projection instanceof InputPageProjection)) {
-                        return new DictionaryAwarePageProjection(projection, dictionarySourceIdFunction);
-                    }
-                    return projection;
-                })
+                .map(projection -> makeDictionaryAware(projection, dictionarySourceIdFunction))
                 .collect(toImmutableList());
         this.projectionGroups = projectionGroups.stream()
                 .collect(toImmutableMap(group -> group.getProjectionIndexes().getFirst(), identity()));
