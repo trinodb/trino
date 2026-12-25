@@ -15,8 +15,10 @@ package io.trino.parquet.reader;
 
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
+import io.trino.parquet.PrefetchedSlice;
 import io.trino.parquet.crypto.ColumnDecryptionContext;
 import io.trino.parquet.crypto.FileDecryptionContext;
 import io.trino.parquet.crypto.ModuleType;
@@ -31,7 +33,9 @@ import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
@@ -44,6 +48,7 @@ import static io.trino.parquet.ParquetMetadataConverter.fromParquetColumnIndex;
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetOffsetIndex;
 import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
 import static io.trino.parquet.crypto.AesCipherUtils.createModuleAAD;
+import static java.util.Objects.requireNonNull;
 
 /**
  * Internal implementation of {@link ColumnIndexStore}.
@@ -65,9 +70,11 @@ public class TrinoColumnIndexStore
             BlockMetadata block,
             Set<ColumnPath> columnsRead,
             Set<ColumnPath> columnsFiltered,
-            Optional<FileDecryptionContext> decryptionContext)
+            Optional<FileDecryptionContext> decryptionContext,
+            Optional<PrefetchedSlice> prefetchedPageIndexes)
     {
-        indexes = memoize(() -> loadIndexes(dataSource, block, columnsRead, columnsFiltered, decryptionContext));
+        requireNonNull(prefetchedPageIndexes, "prefetchedPageIndexes is null");
+        indexes = memoize(() -> loadIndexes(dataSource, block, columnsRead, columnsFiltered, decryptionContext, prefetchedPageIndexes));
     }
 
     @Override
@@ -87,7 +94,8 @@ public class TrinoColumnIndexStore
             BlockMetadata block,
             Set<ColumnPath> columnsRead,
             Set<ColumnPath> columnsFiltered,
-            Optional<FileDecryptionContext> decryptionContext)
+            Optional<FileDecryptionContext> decryptionContext,
+            Optional<PrefetchedSlice> prefetchedPageIndexes)
     {
         if (columnsFiltered.isEmpty()) {
             return Optional.empty();
@@ -107,7 +115,9 @@ public class TrinoColumnIndexStore
                 hasColumnIndex = true;
             }
         }
-        return hasColumnIndex ? Optional.of(new TrinoColumnIndexStore(dataSource, block, columnsRead, columnsFiltered, decryptionContext)) : Optional.empty();
+        return hasColumnIndex
+                ? Optional.of(new TrinoColumnIndexStore(dataSource, block, columnsRead, columnsFiltered, decryptionContext, prefetchedPageIndexes))
+                : Optional.empty();
     }
 
     private static Indexes loadIndexes(
@@ -115,9 +125,11 @@ public class TrinoColumnIndexStore
             BlockMetadata block,
             Set<ColumnPath> columnsRead,
             Set<ColumnPath> columnsFiltered,
-            Optional<FileDecryptionContext> decryptionContext)
+            Optional<FileDecryptionContext> decryptionContext,
+            Optional<PrefetchedSlice> prefetchedPageIndexes)
     {
-        // Plan column and offset indexes together so adjacent byte ranges share a read.
+        Map<IndexKey, InputStream> inputs = new HashMap<>();
+        // Plan any column and offset indexes not covered by the prefetched tail together so adjacent byte ranges share a read.
         ImmutableListMultimap.Builder<IndexKey, DiskRange> ranges = ImmutableListMultimap.builder();
         Set<ColumnPath> seenPaths = new HashSet<>();
         for (ColumnChunkMetadata column : block.columns()) {
@@ -128,19 +140,34 @@ public class TrinoColumnIndexStore
             }
             IndexReference columnIndex = column.getColumnIndexReference();
             if (columnIndex != null && columnsFiltered.contains(path) && isMinMaxStatsSupported(column.getPrimitiveType())) {
-                ranges.put(new IndexKey(column, ModuleType.ColumnIndex), new DiskRange(columnIndex.getOffset(), columnIndex.getLength()));
+                IndexKey key = new IndexKey(column, ModuleType.ColumnIndex);
+                Optional<Slice> prefetched = prefetchedPageIndexes.flatMap(slice -> slice.slice(columnIndex.getOffset(), columnIndex.getLength()));
+                if (prefetched.isPresent()) {
+                    inputs.put(key, prefetched.get().getInput());
+                }
+                else {
+                    ranges.put(key, new DiskRange(columnIndex.getOffset(), columnIndex.getLength()));
+                }
             }
             IndexReference offsetIndex = column.getOffsetIndexReference();
             if (offsetIndex != null && columnsRead.contains(path)) {
-                ranges.put(new IndexKey(column, ModuleType.OffsetIndex), new DiskRange(offsetIndex.getOffset(), offsetIndex.getLength()));
+                IndexKey key = new IndexKey(column, ModuleType.OffsetIndex);
+                Optional<Slice> prefetched = prefetchedPageIndexes.flatMap(slice -> slice.slice(offsetIndex.getOffset(), offsetIndex.getLength()));
+                if (prefetched.isPresent()) {
+                    inputs.put(key, prefetched.get().getInput());
+                }
+                else {
+                    ranges.put(key, new DiskRange(offsetIndex.getOffset(), offsetIndex.getLength()));
+                }
             }
         }
 
         Map<IndexKey, ChunkedInputStream> streams = dataSource.planRead(ranges.build(), newSimpleAggregatedMemoryContext());
+        inputs.putAll(streams);
         try {
             ImmutableMap.Builder<ColumnPath, ColumnIndex> columnIndexes = ImmutableMap.builder();
             ImmutableMap.Builder<ColumnPath, OffsetIndex> offsetIndexes = ImmutableMap.builder();
-            for (var entry : streams.entrySet()) {
+            for (var entry : inputs.entrySet()) {
                 IndexKey key = entry.getKey();
                 ColumnChunkMetadata column = key.column();
                 ColumnPath path = column.getPath();

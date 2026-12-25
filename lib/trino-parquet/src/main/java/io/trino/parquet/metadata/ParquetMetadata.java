@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.PrefetchedSlice;
 import io.trino.parquet.crypto.AesCipherUtils;
 import io.trino.parquet.crypto.ColumnDecryptionContext;
 import io.trino.parquet.crypto.FileDecryptionContext;
@@ -74,8 +75,13 @@ public class ParquetMetadata
     private final ParquetDataSourceId dataSourceId;
     private final FileMetadata fileMetadata;
     private final Optional<FileDecryptionContext> decryptionContext;
+    private final Optional<PrefetchedSlice> prefetchedPageIndexes;
 
-    public ParquetMetadata(FileMetaData parquetMetadata, ParquetDataSourceId dataSourceId, Optional<FileDecryptionContext> decryptionContext)
+    public ParquetMetadata(
+            FileMetaData parquetMetadata,
+            ParquetDataSourceId dataSourceId,
+            Optional<FileDecryptionContext> decryptionContext,
+            Optional<PrefetchedSlice> prefetchedPageIndexes)
             throws ParquetCorruptionException
     {
         this.fileMetadata = new FileMetadata(
@@ -85,6 +91,7 @@ public class ParquetMetadata
         this.parquetMetadata = parquetMetadata;
         this.dataSourceId = requireNonNull(dataSourceId, "dataSourceId is null");
         this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
+        this.prefetchedPageIndexes = requireNonNull(prefetchedPageIndexes, "prefetchedPageIndexes is null");
     }
 
     public FileMetadata getFileMetaData()
@@ -95,6 +102,11 @@ public class ParquetMetadata
     public Optional<FileDecryptionContext> getDecryptionContext()
     {
         return decryptionContext;
+    }
+
+    public Optional<PrefetchedSlice> getPrefetchedPageIndexes()
+    {
+        return prefetchedPageIndexes;
     }
 
     @Override

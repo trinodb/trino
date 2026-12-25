@@ -199,7 +199,7 @@ public class TestParquetWriter
         BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
         ColumnChunkMetadata column = getOnlyElement(block.columns());
         Set<ColumnPath> paths = ImmutableSet.of(column.getPath());
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty(), Optional.empty());
         OffsetIndex offsets = indexes.getOffsetIndex(column.getPath());
         assertThat(offsets.getPageCount()).isEqualTo(3);
         long offset = column.getFirstDataPageOffset();
@@ -252,7 +252,7 @@ public class TestParquetWriter
                 ParquetReaderOptions.defaultOptions());
         BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
         ColumnPath path = getOnlyElement(block.columns()).getPath();
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty(), Optional.empty());
         OffsetIndex offsets = indexes.getOffsetIndex(path);
         assertThat(offsets.getPageCount()).isEqualTo(3);
         assertThat(offsets.getFirstRowIndex(1)).isEqualTo(100);
@@ -282,7 +282,7 @@ public class TestParquetWriter
         Set<ColumnPath> paths = block.columns().stream()
                 .map(ColumnChunkMetadata::getPath)
                 .collect(toImmutableSet());
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty(), Optional.empty());
         assertThat(paths).hasSize(2);
         for (ColumnPath path : paths) {
             OffsetIndex offsets = indexes.getOffsetIndex(path);
@@ -441,7 +441,7 @@ public class TestParquetWriter
         BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
         ColumnChunkMetadata column = getOnlyElement(block.columns());
         ColumnPath path = column.getPath();
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty(), Optional.empty());
         assertThat(indexes.getOffsetIndex(path).getPageCount()).isEqualTo(2);
         assertThat(indexes.getColumnIndex(path) == null).isEqualTo(hasNaN);
     }
@@ -1267,16 +1267,15 @@ public class TestParquetWriter
     {
         List<String> columnNames = ImmutableList.of("columnA", "columnB");
         List<Type> types = ImmutableList.of(type, type);
-        ParquetDataSource dataSource = new TestingParquetDataSource(
-                writeParquetFile(
-                        ParquetWriterOptions.builder()
-                                .setMaxBlockSize(DataSize.of(4, KILOBYTE))
-                                .setBloomFilterColumns(ImmutableSet.copyOf(columnNames))
-                                .build(),
-                        types,
-                        columnNames,
-                        generateInputPages(types, 100, data)),
-                ParquetReaderOptions.defaultOptions());
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setMaxBlockSize(DataSize.of(4, KILOBYTE))
+                        .setBloomFilterColumns(ImmutableSet.copyOf(columnNames))
+                        .build(),
+                types,
+                columnNames,
+                generateInputPages(types, 100, data));
+        ParquetDataSource dataSource = new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions());
 
         ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
         List<BlockMetadata> blocks = parquetMetadata.getBlocks();
@@ -1284,22 +1283,6 @@ public class TestParquetWriter
 
         ColumnChunkMetadata lastRowGroupLastColumn = blocks.getLast().columns().getLast();
         long expectedOffset = lastRowGroupLastColumn.getStartingPos() + lastRowGroupLastColumn.getTotalSize();
-        for (BlockMetadata block : blocks) {
-            for (ColumnChunkMetadata column : block.columns()) {
-                IndexReference index = column.getColumnIndexReference();
-                if (index != null) {
-                    assertThat(index.getOffset()).isEqualTo(expectedOffset);
-                    expectedOffset += index.getLength();
-                }
-            }
-        }
-        for (BlockMetadata block : blocks) {
-            for (ColumnChunkMetadata column : block.columns()) {
-                IndexReference index = column.getOffsetIndexReference();
-                assertThat(index.getOffset()).isEqualTo(expectedOffset);
-                expectedOffset += index.getLength();
-            }
-        }
         for (BlockMetadata block : blocks) {
             for (int i = 0; i < block.columns().size(); i++) {
                 ColumnChunkMetadata chunkMetaData = block.columns().get(i);
@@ -1314,6 +1297,22 @@ public class TestParquetWriter
                 expectedOffset += chunkMetaData.getBloomFilterLength();
             }
         }
+        for (BlockMetadata block : blocks) {
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getColumnIndexReference();
+                if (index != null) {
+                    assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                    expectedOffset += index.getLength();
+                }
+            }
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getOffsetIndexReference();
+                assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                expectedOffset += index.getLength();
+            }
+        }
+        int footerLength = file.getInt(file.length() - 8);
+        assertThat(expectedOffset).isEqualTo(file.length() - 8 - footerLength);
 
         int rowGroupCount = blocks.size();
         TupleDomain<String> predicate = TupleDomain.withColumnDomains(

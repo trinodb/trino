@@ -15,6 +15,8 @@ package io.trino.parquet.crypto;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.parquet.Column;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
@@ -26,6 +28,7 @@ import io.trino.parquet.reader.FileParquetDataSource;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
+import io.trino.parquet.reader.TrackingParquetDataSource;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.connector.SourcePage;
@@ -54,6 +57,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -628,6 +632,110 @@ public final class TestParquetEncryption
                     200,
                     ParquetReaderOptions.builder().build()))
                     .hasMessageMatching("(?s).*access.*column.*id.*|.*decrypt.*id.*|.*key.*id.*");
+        }
+    }
+
+    @ParameterizedTest(name = "encryptFooter={0}")
+    @CsvSource({"false", "true"})
+    void encryptedPageIndexesServedFromTailRead(boolean encryptFooter)
+            throws IOException
+    {
+        File file = createTempFile("pme-prefetched-page-index", ".parquet").toFile();
+        file.deleteOnExit();
+
+        // Values [0..499] and [1000..1499] leave a gap [500..999] inside row group min/max [0, 1499]
+        writeSingleColumnFile(
+                file,
+                false,
+                encryptFooter,
+                false,
+                Optional.empty(),
+                () -> ImmutableList.<Integer>builder()
+                        .addAll(range(0, 500))
+                        .addAll(range(1000, 1500))
+                        .build(),
+                OptionalInt.empty(),
+                OptionalInt.of(64));
+
+        Slice fileBytes = Slices.wrappedBuffer(Files.readAllBytes(file.toPath()));
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        TrackingParquetDataSource source = new TrackingParquetDataSource(fileBytes, options);
+
+        FileDecryptionProperties decryptionProperties = FileDecryptionProperties.builder()
+                .withKeyRetriever(new TestingKeyRetriever(Optional.of(KEY_FOOT), Optional.of(KEY_AGE), Optional.empty()))
+                .withCheckFooterIntegrity(true)
+                .build();
+
+        ParquetMetadata metadata = MetadataReader.readFooter(source, options, Optional.empty(), Optional.of(decryptionProperties));
+        assertThat(metadata.getPrefetchedPageIndexes()).isPresent();
+        assertThat(source.getRangeReads()).isEmpty();
+
+        ColumnDescriptor ageDescriptor = new ColumnDescriptor(
+                new String[] {"age"},
+                Types.required(PrimitiveType.PrimitiveTypeName.INT32).named("age"),
+                0,
+                0);
+
+        // Predicate in the gap [500..999]: row group stats keep it, encrypted ColumnIndex prunes it with zero range reads
+        TupleDomain<ColumnDescriptor> gapDomain = TupleDomain.withColumnDomains(ImmutableMap.of(ageDescriptor, singleValue(INTEGER, 750L)));
+        TupleDomainParquetPredicate gapPredicate = new TupleDomainParquetPredicate(gapDomain, ImmutableList.of(ageDescriptor), UTC);
+        List<RowGroupInfo> gapRowGroups = getFilteredRowGroups(
+                0,
+                source.getEstimatedSize(),
+                source,
+                metadata,
+                List.of(gapDomain),
+                List.of(gapPredicate),
+                ImmutableMap.of(ImmutableList.of("age"), ageDescriptor),
+                UTC,
+                200,
+                options);
+        assertThat(gapRowGroups).isEmpty();
+        assertThat(source.getRangeReads()).isEmpty();
+
+        // Predicate matching page 0: encrypted ColumnIndex and OffsetIndex are served from the prefetched tail without extra range reads
+        TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(ImmutableMap.of(ageDescriptor, singleValue(INTEGER, 0L)));
+        TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(domain, ImmutableList.of(ageDescriptor), UTC);
+        List<RowGroupInfo> rowGroups = getFilteredRowGroups(
+                0,
+                source.getEstimatedSize(),
+                source,
+                metadata,
+                List.of(domain),
+                List.of(predicate),
+                ImmutableMap.of(ImmutableList.of("age"), ageDescriptor),
+                UTC,
+                200,
+                options);
+
+        assertThat(rowGroups).hasSize(1);
+        assertThat(source.getRangeReads()).isEmpty();
+
+        PrimitiveField field = new PrimitiveField(INTEGER, true, ageDescriptor, 0);
+        try (ParquetReader reader = new ParquetReader(
+                Optional.ofNullable(metadata.getFileMetaData().getCreatedBy()),
+                List.of(new Column("age", field)),
+                false,
+                rowGroups,
+                source,
+                UTC,
+                newSimpleAggregatedMemoryContext(),
+                options,
+                RuntimeException::new,
+                List.of(predicate),
+                Optional.empty(),
+                metadata.getDecryptionContext())) {
+            List<Integer> values = new ArrayList<>();
+            SourcePage page = reader.nextPage();
+            while (page != null) {
+                Block block = page.getBlock(0);
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    values.add(INTEGER.getInt(block, i));
+                }
+                page = reader.nextPage();
+            }
+            assertThat(values).contains(0);
+            assertThat(values.size()).isLessThan(1000);
         }
     }
 

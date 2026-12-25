@@ -124,7 +124,7 @@ public class ParquetWriter
     private final Optional<ParquetWriteValidationBuilder> validationBuilder;
 
     private List<ColumnWriter> columnWriters;
-    private final List<PageIndexes> pageIndexes = new ArrayList<>();
+    private final List<List<PageIndexes>> rowGroupPageIndexes = new ArrayList<>();
     private long pageIndexRetainedBytes;
     private long bufferedPageIndexBytes;
     private int rows;
@@ -240,8 +240,9 @@ public class ParquetWriter
             columnWriters = ImmutableList.of();
             compressionBuffers.clear();
             fileMetaData = fileFooter.createFileMetadata();
-            writePageIndexes();
             writeBloomFilters(fileMetaData.getRow_groups(), bloomFilterGroups.build());
+            // Page indexes go right before the footer so the reader's footer tail read covers them
+            writePageIndexes();
             writeFooter();
         }
         estimatedBufferedBytes = 0;
@@ -302,7 +303,7 @@ public class ParquetWriter
             rowGroupInfoBuilder.add(new RowGroupInfo(
                     createPrunedColumnsMetadata(block, input.getId(), descriptorsByPath),
                     nextStart,
-                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), Optional.empty()))));
+                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), Optional.empty(), Optional.empty()))));
             nextStart += block.rowCount();
         }
         return new ParquetReader(
@@ -334,10 +335,17 @@ public class ParquetWriter
     // Parquet File Layout:
     //
     // MAGIC
-    // variable: Data
+    // variable: Data (row groups)
+    // variable: Bloom Filters (optional)
+    // variable: Page Indexes (optional, grouped per row group: column indexes then offset indexes)
     // variable: Metadata
     // 4 bytes: MetadataLength
     // MAGIC
+    //
+    // Unlike parquet-java (which writes all column indexes, all offset indexes, then Bloom filters),
+    // Bloom filters are written first so large filters do not push page indexes out of the reader's
+    // footer tail read, and page indexes are grouped per row group so a partial tail read is more
+    // likely to cover an entire row group.
     private void flush()
             throws IOException
     {
@@ -389,6 +397,7 @@ public class ParquetWriter
         }
 
         if (writerOption.isPageIndexEnabled()) {
+            ImmutableList.Builder<PageIndexes> rowGroupIndexes = ImmutableList.builderWithExpectedSize(bufferDataList.size());
             for (int i = 0; i < bufferDataList.size(); i++) {
                 BufferData bufferData = bufferDataList.get(i);
                 Slice columnIndex = Slices.EMPTY_SLICE;
@@ -400,10 +409,11 @@ public class ParquetWriter
                 DynamicSliceOutput output = new DynamicSliceOutput(64);
                 Util.writeOffsetIndex(toParquetOffsetIndex(bufferData.getOffsetIndexBuilder().build(bufferData.getMetaData().getData_page_offset())), output);
                 PageIndexes indexes = new PageIndexes(rowGroup.getColumns().get(i), columnIndex, output.slice());
-                pageIndexes.add(indexes);
+                rowGroupIndexes.add(indexes);
                 pageIndexRetainedBytes += indexes.retainedSize();
                 bufferedPageIndexBytes += (long) columnIndex.length() + output.size();
             }
+            rowGroupPageIndexes.add(rowGroupIndexes.build());
         }
 
         bloomFilterGroups.add(bufferDataList.stream().map(BufferData::getBloomFilter).collect(toImmutableList()));
@@ -427,19 +437,21 @@ public class ParquetWriter
 
     private void writePageIndexes()
     {
-        for (PageIndexes indexes : pageIndexes) {
-            if (indexes.columnIndex().length() > 0) {
-                indexes.chunk().setColumn_index_offset(outputStream.longSize());
-                indexes.chunk().setColumn_index_length(indexes.columnIndex().length());
-                outputStream.writeBytes(indexes.columnIndex());
+        for (List<PageIndexes> rowGroupIndexes : rowGroupPageIndexes) {
+            for (PageIndexes indexes : rowGroupIndexes) {
+                if (indexes.columnIndex().length() > 0) {
+                    indexes.chunk().setColumn_index_offset(outputStream.longSize());
+                    indexes.chunk().setColumn_index_length(indexes.columnIndex().length());
+                    outputStream.writeBytes(indexes.columnIndex());
+                }
+            }
+            for (PageIndexes indexes : rowGroupIndexes) {
+                indexes.chunk().setOffset_index_offset(outputStream.longSize());
+                indexes.chunk().setOffset_index_length(indexes.offsetIndex().length());
+                outputStream.writeBytes(indexes.offsetIndex());
             }
         }
-        for (PageIndexes indexes : pageIndexes) {
-            indexes.chunk().setOffset_index_offset(outputStream.longSize());
-            indexes.chunk().setOffset_index_length(indexes.offsetIndex().length());
-            outputStream.writeBytes(indexes.offsetIndex());
-        }
-        pageIndexes.clear();
+        rowGroupPageIndexes.clear();
         pageIndexRetainedBytes = 0;
         bufferedPageIndexBytes = 0;
     }
