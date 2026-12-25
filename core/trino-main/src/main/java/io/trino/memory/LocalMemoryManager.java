@@ -22,6 +22,7 @@ import io.airlift.units.DataSize;
 import io.trino.FeaturesConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
+import io.trino.execution.v2.spill.TieredSpillConfig;
 
 import java.lang.management.ManagementFactory;
 import java.util.Optional;
@@ -48,35 +49,36 @@ public final class LocalMemoryManager
             .memoizeWithExpiration(() -> clamp(((UnixOperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean()).getCpuLoad(), 0.0, 1.0), 5, TimeUnit.SECONDS);
 
     @Inject
-    public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, FeaturesConfig featuresConfig)
+    public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, FeaturesConfig featuresConfig, TieredSpillConfig tieredSpillConfig)
     {
-        this(config, taskManagerConfig, featuresConfig, Runtime.getRuntime().maxMemory());
+        this(config, taskManagerConfig, featuresConfig, tieredSpillConfig, Runtime.getRuntime().maxMemory());
     }
 
     @VisibleForTesting
     public LocalMemoryManager(NodeMemoryConfig config)
     {
-        this(config, new TaskManagerConfig(), new FeaturesConfig(), Runtime.getRuntime().maxMemory());
+        this(config, new TaskManagerConfig(), new FeaturesConfig(), new TieredSpillConfig(), Runtime.getRuntime().maxMemory());
     }
 
     @VisibleForTesting
     public LocalMemoryManager(NodeMemoryConfig config, long availableMemory)
     {
-        this(config, new TaskManagerConfig(), new FeaturesConfig(), availableMemory);
+        this(config, new TaskManagerConfig(), new FeaturesConfig(), new TieredSpillConfig(), availableMemory);
     }
 
     @VisibleForTesting
     public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, long availableMemory)
     {
-        this(config, taskManagerConfig, new FeaturesConfig(), availableMemory);
+        this(config, taskManagerConfig, new FeaturesConfig(), new TieredSpillConfig(), availableMemory);
     }
 
     @VisibleForTesting
-    public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, FeaturesConfig featuresConfig, long availableMemory)
+    public LocalMemoryManager(NodeMemoryConfig config, TaskManagerConfig taskManagerConfig, FeaturesConfig featuresConfig, TieredSpillConfig tieredSpillConfig, long availableMemory)
     {
         requireNonNull(config, "config is null");
         requireNonNull(taskManagerConfig, "taskManagerConfig is null");
         requireNonNull(featuresConfig, "featuresConfig is null");
+        requireNonNull(tieredSpillConfig, "tieredSpillConfig is null");
         validateHeapHeadroom(config, availableMemory);
         long totalPoolBytes = availableMemory - config.getHeapHeadroom().toBytes();
         verify(totalPoolBytes > 0, "memory pool size is 0");
@@ -107,13 +109,13 @@ public final class LocalMemoryManager
             memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes - headroomBytes));
             maintenanceHeadroom = headroomBytes == 0 ? MaintenanceHeadroom.NONE : new MaintenanceHeadroom(headroomBytes);
         }
-        else if (!featuresConfig.getSpillerSpillPaths().isEmpty()) {
+        else if (!featuresConfig.getSpillerSpillPaths().isEmpty() || tieredSpillConfig.isEnabled()) {
             long headroomBytes = defaultMaintenanceHeadroomBytes(totalPoolBytes, maxCarveBytes);
             memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes - headroomBytes));
             maintenanceHeadroom = headroomBytes == 0 ? MaintenanceHeadroom.NONE : new MaintenanceHeadroom(headroomBytes);
         }
         else {
-            // Without spill paths no V2 operator spills, so nothing would draw on the headroom
+            // Without spill paths or tiered spill no V2 operator spills, so nothing would draw on the headroom
             memoryPool = new MemoryPool(DataSize.ofBytes(totalPoolBytes));
             maintenanceHeadroom = MaintenanceHeadroom.NONE;
         }

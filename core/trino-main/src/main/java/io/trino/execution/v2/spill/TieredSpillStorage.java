@@ -19,8 +19,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.inject.Inject;
 import io.airlift.log.Logger;
+import io.airlift.node.NodeInfo;
 import io.trino.ExceededSpillLimitException;
+import io.trino.FeaturesConfig;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.CompressionCodec;
 import io.trino.execution.buffer.PagesSerdeFactory;
@@ -35,6 +38,8 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.spill.SpillObjectStore;
 import io.trino.spi.type.Type;
+import io.trino.spiller.LocalSpillManager;
+import io.trino.spiller.NodeSpillConfig;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.spiller.SpillerStats;
 import jakarta.annotation.Nullable;
@@ -62,7 +67,10 @@ import java.util.function.Predicate;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Maps.toMap;
+import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
 import static io.airlift.concurrent.MoreFutures.getDone;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
@@ -84,6 +92,8 @@ import static java.nio.file.StandardOpenOption.WRITE;
 import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static java.util.UUID.randomUUID;
+import static java.util.concurrent.Executors.newFixedThreadPool;
+import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
@@ -160,6 +170,35 @@ public final class TieredSpillStorage
     private final Map<TieredRunOutput, SpillRunWriter> writers = new ConcurrentHashMap<>();
     private final Map<TrackedInput, SpillRunReader> readers = new ConcurrentHashMap<>();
 
+    @Inject
+    public TieredSpillStorage(
+            SpillObjectStoreRegistry registry,
+            NodeInfo nodeInfo,
+            BlockEncodingSerde blockEncodingSerde,
+            SpillerStats spillerStats,
+            FeaturesConfig featuresConfig,
+            NodeSpillConfig nodeSpillConfig,
+            TieredSpillConfig config,
+            SpillDisks disks,
+            NodeDiskManager diskManager,
+            LocalSpillManager localSpillManager,
+            @ForTieredSpill ScheduledExecutorService scheduler)
+    {
+        this(new SpillObjectStoreBridge(registry),
+                nodeInfo.getEnvironment(),
+                blockEncodingSerde,
+                nodeSpillConfig.getSpillCompressionCodec(),
+                spillerStats,
+                config,
+                disks,
+                diskManager,
+                localSpillManager.getSpillSpaceTracker(),
+                listeningDecorator(newFixedThreadPool(featuresConfig.getSpillerThreads(), daemonThreadsNamed("v2-spill-io-%s"))),
+                listeningDecorator(newThreadPerTaskExecutor(virtualThreadsNamed("v2-spill-remote-io#v%s"))),
+                scheduler,
+                Ticker.systemTicker());
+    }
+
     /// The storage owns the two IO executors. It does not use the store until
     /// the first run needs it, so the store may still be loading.
     ///
@@ -167,6 +206,7 @@ public final class TieredSpillStorage
     /// @param localSpillSpace what the spill contexts of this node charge
     /// @param remoteExecutor runs each task on a thread that may block for long
     /// @param scheduler starts the retries of failed deletions
+    @VisibleForTesting
     public TieredSpillStorage(
             SpillObjectStore store,
             String cluster,

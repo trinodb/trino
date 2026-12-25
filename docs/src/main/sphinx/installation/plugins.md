@@ -281,7 +281,7 @@ included in the build and release process and the resulting the binary packages.
   - [](/connector/snowflake)
   - {download_gh}`snowflake`
 * - spill-filesystem
-  - File system support for [spill](/admin/spill)
+  - File system support for [](spill-object-storage)
   - {download_gh}`spill-filesystem`
 * - spooling-filesystem
   - Server side support for [](protocol-spooling)

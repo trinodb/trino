@@ -58,7 +58,7 @@ public class SqlTaskExecutionFactory
     private final Tracer tracer;
     private final boolean perOperatorCpuTimerEnabled;
     private final boolean cpuTimerEnabled;
-    private final boolean spillPathsConfigured;
+    private final boolean spillStorageConfigured;
     private final V2BudgetMode v2BudgetMode;
     private final Runnable onV2TaskBound;
 
@@ -69,7 +69,7 @@ public class SqlTaskExecutionFactory
             Optional<V2LocalExecutionPlanner> v2Planner,
             Tracer tracer,
             TaskManagerConfig config,
-            boolean spillPathsConfigured,
+            boolean spillStorageConfigured,
             V2BudgetMode v2BudgetMode,
             Runnable onV2TaskBound)
     {
@@ -80,7 +80,7 @@ public class SqlTaskExecutionFactory
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.perOperatorCpuTimerEnabled = config.isPerOperatorCpuTimerEnabled();
         this.cpuTimerEnabled = config.isTaskCpuTimerEnabled();
-        this.spillPathsConfigured = spillPathsConfigured;
+        this.spillStorageConfigured = spillStorageConfigured;
         this.v2BudgetMode = requireNonNull(v2BudgetMode, "v2BudgetMode is null");
         this.onV2TaskBound = requireNonNull(onV2TaskBound, "onV2TaskBound is null");
     }
@@ -215,7 +215,7 @@ public class SqlTaskExecutionFactory
             Runnable notifyStatusChanged)
     {
         V2LocalExecutionPlanner activeV2Planner = v2Planner.orElseThrow();
-        BudgetMode budgetMode = spillPathsConfigured && isSpillEnabled(session)
+        BudgetMode budgetMode = spillStorageConfigured && isSpillEnabled(session)
                 && queryContext.getMaintenanceHeadroom().maxTicketBytes() > 0
                 ? BudgetMode.SPILL_AT_BUDGET
                 : BudgetMode.FAIL_AT_BUDGET;

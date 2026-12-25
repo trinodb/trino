@@ -63,6 +63,7 @@ final class TestingSpillObjectStore
     record Read(String key, long offset, int length) {}
 
     private volatile boolean loaded = true;
+    private volatile Runnable onShutdown = () -> {};
     private volatile long outputBufferBytes;
     private volatile int inputBufferFactor;
 
@@ -102,6 +103,12 @@ final class TestingSpillObjectStore
     void setInputBufferFactor(int inputBufferFactor)
     {
         this.inputBufferFactor = inputBufferFactor;
+    }
+
+    /// Run this when the store is shut down.
+    void onShutdown(Runnable onShutdown)
+    {
+        this.onShutdown = onShutdown;
     }
 
     /// Fail this many of the next calls.
@@ -250,6 +257,12 @@ final class TestingSpillObjectStore
     {
         checkState(loaded, "Store is not loaded");
         return inputBufferFactor;
+    }
+
+    @Override
+    public void shutdown()
+    {
+        onShutdown.run();
     }
 
     private synchronized byte[] findObject(String key)

@@ -78,6 +78,116 @@ encryption is enabled, to account for the increase in latency of spilling.
 A query fails when it reads an encrypted spilled page that was corrupted or
 altered.
 
+(spill-object-storage)=
+## Spill to object storage
+
+Local disks limit how much a query can spill. On clusters with
+`experimental.v2-execution-enabled=true`, the parts of a query that support it can
+also keep spilled data in object storage. They write to local disk first, and
+Trino moves data to object storage when local spill gets close to
+`max-spill-per-node`, or its disks get close to
+`spiller-max-used-space-threshold`. On workers without a
+configured `spiller-spill-path`, they write to object storage directly.
+
+All other parts of a query only spill to local disk. When they have to spill on a
+worker without `spiller-spill-path`, the query fails with the error
+`No spill paths configured`. Configure `spiller-spill-path` unless you know that
+all of your queries that spill support object storage.
+
+To use object storage, add the following properties to [](config-properties) on
+all nodes:
+
+```properties
+spill-enabled=true
+spill.tier.enabled=true
+```
+
+Then create the file `etc/spill-storage.properties` on all nodes, with the
+location and connection properties of the object storage. The following example
+uses S3:
+
+```properties
+spill-storage.name=filesystem
+fs.s3.enabled=true
+fs.location=s3://example-bucket/spill/
+s3.region=us-east-1
+```
+
+- `spill-storage.name` must be `filesystem`.
+- `fs.location` is a directory only for spilled data, and must end with a slash.
+  Never share it with a catalog or anything else, because the rule to
+  [clean up object storage](spill-object-storage-cleanup) deletes everything in it.
+  Clusters with different values of `node.environment` can share a location.
+- Set one of `fs.s3.enabled`, `fs.azure.enabled`, or `fs.gcs.enabled` to `true`.
+  The location must start with `s3://`, `abfs://` or `abfss://`, or `gs://`
+  accordingly.
+- Configure the file system with the properties from
+  [](/object-storage/file-system-s3), [](/object-storage/file-system-azure), or
+  [](/object-storage/file-system-gcs). The properties `s3.security-mapping.enabled`
+  and `azure.multipart-write-enabled` are not supported for spill.
+
+Data that can move to object storage is always encrypted, also while it is on local
+disk, with a key for each spill file that only the cluster knows. The property
+`spill-encryption-enabled` has no effect on it. The limits and buffer sizes are
+described in [](prop-spill-object-storage).
+
+Joins are currently slow to read spilled data back from object storage. When a join
+spills, it writes the rows of the probe side in small files, and later reads each
+file once for each part of the build side. With a `task.concurrency` of 32, many of
+these reads fetch only about 16kB, and each is a request to the object storage.
+Provide enough local disk space for queries with large joins.
+
+(spill-object-storage-cleanup)=
+### Clean up object storage
+
+Trino deletes spilled data when the query no longer needs it. Data can remain when
+a node crashes, is killed, or loses access to the object storage, or when it stops
+while it still has many files to delete. Configure the object storage to expire
+objects under the location after a time that is longer than your longest query.
+For S3, also add a rule that deletes incomplete multipart uploads.
+
+On Azure with a hierarchical namespace, deleting an object leaves its empty
+directories behind, even when nothing fails. The expiration rule removes them, so
+these storage accounts always need it.
+
+(spill-object-storage-memory)=
+### Memory for uploads
+
+Each file that is being written to object storage needs memory for the data that
+is not uploaded yet. A node can write many spill files at the same time, so the
+defaults of the following properties are different from those for tables, to limit
+the memory for each file:
+
+:::{list-table} Upload properties in `etc/spill-storage.properties`
+:widths: 40, 20, 40
+:header-rows: 1
+
+* - Property
+  - Default for spill
+  - Memory for each file
+* - `s3.streaming.part-size`
+  - `16MB`
+  - `39MB`
+* - `s3.streaming.max-concurrent-uploads`
+  - `1`
+  - Adds the part size, rounded up to a multiple of 8MB, for each further upload
+* - `azure.write-block-size`
+  - `8MB`
+  - `17MB`
+* - `azure.max-write-concurrency`
+  - `1`
+  - Adds the block size for each further upload
+* - `gcs.write-block-size`
+  - `8MB`
+  - `8MB`
+:::
+
+S3 allows 10,000 parts for each object, so the default part size limits a spill
+file to 156GB. Azure allows 50,000 blocks, which is 390GB with the default block
+size. Increase the part size or block size if a query fails because it reaches
+this limit. For example, a part size of `32MB` allows spill files of 312GB, and
+requires 71MB of memory for each file.
+
 ## Supported operations
 
 Not all operations support spilling to disk, and each handles spilling

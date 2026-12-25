@@ -49,6 +49,7 @@ import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.v2.V2LocalExecutionPlanner;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Preparation;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
+import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
@@ -189,6 +190,7 @@ public class SqlTaskManager
             LocalSpillManager localSpillManager,
             NodeSpillConfig nodeSpillConfig,
             FeaturesConfig featuresConfig,
+            TieredSpillConfig tieredSpillConfig,
             GcMonitor gcMonitor,
             Tracer tracer,
             ExchangeManagerRegistry exchangeManagerRegistry,
@@ -208,7 +210,7 @@ public class SqlTaskManager
                 nodeMemoryConfig,
                 localSpillManager,
                 nodeSpillConfig,
-                !featuresConfig.getSpillerSpillPaths().isEmpty(),
+                !featuresConfig.getSpillerSpillPaths().isEmpty() || tieredSpillConfig.isEnabled(),
                 gcMonitor,
                 tracer,
                 exchangeManagerRegistry,
@@ -232,7 +234,7 @@ public class SqlTaskManager
             NodeMemoryConfig nodeMemoryConfig,
             LocalSpillManager localSpillManager,
             NodeSpillConfig nodeSpillConfig,
-            boolean spillPathsConfigured,
+            boolean spillStorageConfigured,
             GcMonitor gcMonitor,
             Tracer tracer,
             ExchangeManagerRegistry exchangeManagerRegistry,
@@ -270,7 +272,7 @@ public class SqlTaskManager
                 v2Planner,
                 tracer,
                 config,
-                spillPathsConfigured,
+                spillStorageConfigured,
                 nodeMemoryConfig.getV2BudgetMode(),
                 () -> v2TaskBoundListener.run());
 
