@@ -360,6 +360,10 @@ final class TestVariantBlockPositionOverloads
         catch (TrinoException e) {
             return e.getErrorCode() + ": " + e.getMessage();
         }
+        catch (IllegalArgumentException e) {
+            // A variant can hold timestamps that are out of range for the target type
+            return e.toString();
+        }
     }
 
     @Test
