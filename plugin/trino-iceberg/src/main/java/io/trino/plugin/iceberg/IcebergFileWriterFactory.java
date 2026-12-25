@@ -29,6 +29,7 @@ import io.trino.orc.OrcWriterOptions;
 import io.trino.orc.OrcWriterStats;
 import io.trino.orc.OutputStreamOrcDataSink;
 import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveCompressionOption;
@@ -121,6 +122,7 @@ public class IcebergFileWriterFactory
     private final OrcReaderOptions orcReaderOptions;
     private final OrcWriterOptions orcWriterOptions;
     private final DataSize parquetRowGroupSize;
+    private final VariantShreddingMode parquetVariantShreddingMode;
 
     @Inject
     public IcebergFileWriterFactory(
@@ -140,12 +142,21 @@ public class IcebergFileWriterFactory
         this.orcReaderOptions = orcReaderConfig.toOrcReaderOptions();
         this.orcWriterOptions = orcWriterConfig.toOrcWriterOptions();
         this.parquetRowGroupSize = parquetWriterConfig.getRowGroupSize();
+        this.parquetVariantShreddingMode = icebergConfig.getParquetVariantShreddingMode();
     }
 
     @Managed
     public OrcWriterStats getOrcWriterStats()
     {
         return orcWriterStats;
+    }
+
+    /// Returns the mode of the session, or else of the table, or else of the catalog.
+    public VariantShreddingMode getParquetVariantShreddingMode(ConnectorSession session, Map<String, String> storageProperties)
+    {
+        return IcebergSessionProperties.getParquetVariantShreddingMode(session)
+                .or(() -> IcebergUtil.getParquetVariantShreddingMode(storageProperties))
+                .orElse(parquetVariantShreddingMode);
     }
 
     public IcebergFileWriter createDataFileWriter(
@@ -215,6 +226,7 @@ public class IcebergFileWriterFactory
                     .setBloomFilterColumns(getParquetBloomFilterColumns(storageProperties))
                     .setDictionaryDisabledColumns(resolveParquetDictionaryDisabledColumns(icebergSchema, parquetSchema, dictionaryDisabledColumnNames))
                     .setUseDeltaLengthByteArrayEncoding(getParquetWriterDeltaLengthByteArrayEncodingEnabled(session))
+                    .setVariantShreddingMode(getParquetVariantShreddingMode(session, storageProperties))
                     .build();
 
             HiveCompressionCodec compressionCodec = getHiveCompressionCodec(PARQUET, storageProperties)
