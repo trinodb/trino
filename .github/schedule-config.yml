@@ -65,6 +65,7 @@
 - { modules: plugin/trino-iceberg, profile: floci }
 - { modules: plugin/trino-iceberg, profile: fte-tests }
 - { modules: plugin/trino-ignite }
+- { modules: plugin/trino-inference }
 - { modules: plugin/trino-kafka }
 - { modules: plugin/trino-lakehouse }
 - { modules: plugin/trino-mariadb }
