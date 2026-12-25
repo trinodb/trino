@@ -65,6 +65,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.intersection;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
@@ -89,6 +90,8 @@ import static java.util.Objects.requireNonNull;
  */
 public final class CommonFragmentDeduplicator
 {
+    // the default limit for output that is buffered in memory until its slowest consumer reads it
+    private static final DataSize DEFAULT_MAX_IN_MEMORY_OUTPUT_SIZE = DataSize.of(256, MEGABYTE);
     // dynamic filters are removed only from scans this many times smaller than the largest scan of a shared subtree
     private static final double SMALL_SCAN_RATIO = 10;
 
@@ -106,16 +109,24 @@ public final class CommonFragmentDeduplicator
     // kept fragment -> dynamic filters produced outside of it that every copy consumes in the same place
     private final Map<PlanFragmentId, Set<DynamicFilterId>> commonDynamicFilters = new HashMap<>();
 
-    // a shared output may be buffered until its slowest consumer reads it, e.g. when the consumers are the build and probe side of one join
-    private final double maxOutputSizeInBytes;
+    // A shared output may be buffered until its slowest consumer reads it, e.g. when the consumers are the build and probe side of one join.
+    // Without a limit, an output of unknown size is shared too.
+    private final Optional<DataSize> maxOutputSize;
 
-    private CommonFragmentDeduplicator(DataSize maxOutputSize)
+    private CommonFragmentDeduplicator(Optional<DataSize> maxOutputSize)
     {
-        this.maxOutputSizeInBytes = maxOutputSize.toBytes();
+        this.maxOutputSize = requireNonNull(maxOutputSize, "maxOutputSize is null");
     }
 
-    public static SubPlan deduplicate(SubPlan root, DataSize maxOutputSize)
+    /**
+     * @param maxOutputSize the configured limit for the estimated size of a shared output
+     * @param outputCanSpill whether shared output spills, so that it needs no limit unless one is configured
+     */
+    public static SubPlan deduplicate(SubPlan root, Optional<DataSize> maxOutputSize, boolean outputCanSpill)
     {
+        if (maxOutputSize.isEmpty() && !outputCanSpill) {
+            maxOutputSize = Optional.of(DEFAULT_MAX_IN_MEMORY_OUTPUT_SIZE);
+        }
         return new CommonFragmentDeduplicator(maxOutputSize).process(root);
     }
 
@@ -350,14 +361,21 @@ public final class CommonFragmentDeduplicator
         if (remoteSource.getOrderingScheme().isPresent()) {
             return false;
         }
-        // the shared output is not bounded by output buffer limits, so share only outputs that are known to be small
+        return maxOutputSize.isEmpty() || isOutputWithin(fragment, maxOutputSize.get());
+    }
+
+    /**
+     * Returns false if the size is unknown.
+     */
+    private static boolean isOutputWithin(PlanFragment fragment, DataSize maxSize)
+    {
         PlanNodeStatsEstimate estimate = fragment.getStatsAndCosts().getStats().get(fragment.getRoot().getId());
         // the estimated size of an output without columns is zero even if its row count is unknown
         if (estimate == null || estimate.isOutputRowCountUnknown()) {
             return false;
         }
         double outputSize = estimate.getOutputSizeInBytes(fragment.getRoot().getOutputSymbols());
-        return !isNaN(outputSize) && outputSize <= maxOutputSizeInBytes;
+        return !isNaN(outputSize) && outputSize <= maxSize.toBytes();
     }
 
     private boolean isCompatible(SubPlan subPlan, SubPlan candidate)

@@ -156,7 +156,7 @@ final class TestBloomDynamicFiltering
     {
         Session session = Session.builder(getSession())
                 .setSystemProperty(SHARE_COMMON_FRAGMENTS, "true")
-                // only fragments with a known output size are shared
+                // without spill, only fragments with a known output size are shared
                 .setSystemProperty(DEFAULT_FILTER_FACTOR_ENABLED, "true")
                 .build();
         // Both joins probe with the same rows, and the filter of the selective join does not hold for the other one. The

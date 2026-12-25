@@ -45,6 +45,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
 @TestInstance(PER_CLASS)
 @Execution(CONCURRENT)
+@Timeout(120)
 public class TestShareCommonFragments
 {
     private static final Pattern FRAGMENT = Pattern.compile("(?m)^Fragment \\d+");
@@ -80,7 +81,9 @@ public class TestShareCommonFragments
         // if the producer blocked on a full output buffer
         QueryRunner runner = new StandaloneQueryRunner(session, builder -> builder
                 .addProperty("sink.max-buffer-size", "1kB")
-                .addProperty("sink.max-broadcast-buffer-size", "1kB"));
+                .addProperty("sink.max-broadcast-buffer-size", "1kB")
+                .addProperty("driver.max-page-partitioning-buffer-size", "16kB")
+                .addProperty("exchange.max-buffer-size", "16kB"));
         runner.installPlugin(new TpchPlugin());
         runner.createCatalog(TEST_CATALOG_NAME, "tpch", ImmutableMap.of("tpch.splits-per-node", "4"));
         assertions = new QueryAssertions(runner);
@@ -255,7 +258,6 @@ public class TestShareCommonFragments
     }
 
     @Test
-    @Timeout(120)
     public void testEarlyTermination()
     {
         // the consumer finishes after the first row while the shared fragment still produces output
@@ -269,7 +271,6 @@ public class TestShareCommonFragments
     }
 
     @Test
-    @Timeout(120)
     public void testConsumerFailure()
     {
         // a consumer fails while the shared fragment still produces output

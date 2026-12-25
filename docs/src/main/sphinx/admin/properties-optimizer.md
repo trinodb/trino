@@ -309,18 +309,35 @@ copy also returns the same rows to every reference when the result of the
 expression is not fully determined, for example with `LIMIT` and no `ORDER BY`.
 
 Dynamic filters that only some of the copies use are not applied to the shared
-copy. Sharing is not applied when
-[fault-tolerant execution](/admin/fault-tolerant-execution) is enabled.
+copy. Copies are therefore not shared when each of them would lose dynamic filters
+on a large table. Copies are also not shared when their readers need the result
+partitioned in different ways, or when they contain lambda expressions. Sharing is
+not applied when [fault-tolerant execution](/admin/fault-tolerant-execution) is
+enabled.
 
 ## `optimizer.share-common-fragments-max-size`
 
 - **Type:** {ref}`prop-type-data-size`
-- **Default value:** `256MB`
+- **Default value:** None when shared results can be spilled, otherwise `256MB`
 - **Session property:** `share_common_fragments_max_size`
 
-The maximum estimated size of a shared result. The result is kept in memory
-until every reference has read it, also beyond `sink.max-buffer-size`, because
-the references can wait for each other, for example the build and the probe
-side of a join. A query with a shared result can therefore use more memory than
-without sharing when the estimate is too low. Results with an unknown or a
-larger estimated size are not shared.
+The maximum estimated size of a shared result. When there is a limit, results with
+a larger or an unknown estimated size are not shared. By default, there is no limit
+when shared results can be spilled. When this property is configured, the session
+property can change the limit but not remove it.
+
+With slow spill storage, sharing a table scan that returns a lot of data can be
+slower than reading the table again. Set a limit to avoid this.
+
+A shared result is kept until every reference has read it, because the references
+can wait for each other, for example the build and the probe side of a join. What
+exceeds `sink.max-buffer-size` is spilled when `spiller-spill-path` or
+[](spill-object-storage) is configured and `spillable-output-buffer.enabled` is
+`true`. The spilled data counts against the spill limits, and the query fails when
+neither local disk nor object storage can take more of it, as described in
+{doc}`properties-exchange`. The coordinator decides whether results can be spilled,
+so configure spilling and `spillable-output-buffer.enabled` on all nodes, including
+the coordinator.
+
+Without spilling, the whole result is kept in memory. A query with a shared result
+can then use more memory than without sharing when the estimate is too low.

@@ -640,8 +640,8 @@ public final class SystemSessionProperties
                         false),
                 dataSizeProperty(
                         SHARE_COMMON_FRAGMENTS_MAX_SIZE,
-                        "Maximum estimated output size of a fragment that is shared between consumers",
-                        optimizerConfig.getShareCommonFragmentsMaxSize(),
+                        "Maximum estimated output size of a fragment that is shared between consumers. By default there is no limit if the output can spill, and 256MB otherwise",
+                        optimizerConfig.getShareCommonFragmentsMaxSize().orElse(null),
                         false),
                 booleanProperty(
                         OPTIMIZE_TOP_N_RANKING,
@@ -1599,9 +1599,9 @@ public final class SystemSessionProperties
         return session.getSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.class);
     }
 
-    public static DataSize getShareCommonFragmentsMaxSize(Session session)
+    public static Optional<DataSize> getShareCommonFragmentsMaxSize(Session session)
     {
-        return session.getSystemProperty(SHARE_COMMON_FRAGMENTS_MAX_SIZE, DataSize.class);
+        return Optional.ofNullable(session.getSystemProperty(SHARE_COMMON_FRAGMENTS_MAX_SIZE, DataSize.class));
     }
 
     public static boolean isOptimizeTopNRanking(Session session)
