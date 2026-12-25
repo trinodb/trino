@@ -33,6 +33,7 @@ import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.util.Lazy;
 import io.trino.spi.Page;
@@ -48,6 +49,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -84,6 +86,7 @@ import static io.trino.execution.buffer.BufferTestUtils.createPage;
 import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
 import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_READ_BYTES_METRIC_NAME;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_BYTES_METRIC_NAME;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_READ_BYTES_METRIC_NAME;
@@ -236,6 +239,7 @@ final class TestSpillableMultiConsumerOutputBuffer
         buffer.enqueue(0, pages.subList(4, 6));
         assertThat(store.heldWrites()).isEqualTo(1);
         assertThat(buffer.isFull().isDone()).isTrue();
+        assertThat(bufferFullTime(buffer)).isZero();
         assertThat(buffer.getStatus().overutilized()).isTrue();
         buffer.enqueue(0, pages.subList(6, 8));
         assertThat(store.heldWrites()).isEqualTo(2);
@@ -250,6 +254,8 @@ final class TestSpillableMultiConsumerOutputBuffer
         store.releaseWrite();
         executor.run();
         assertThat(full.isDone()).isTrue();
+        Duration bufferFullTime = bufferFullTime(buffer);
+        assertThat(bufferFullTime).isPositive();
         assertThat(memory.reserved()).isEqualTo(6 * PAGE_BYTES);
         store.releaseWrite();
         executor.run();
@@ -266,6 +272,7 @@ final class TestSpillableMultiConsumerOutputBuffer
         }
         assertThat(memory.reserved()).isZero();
         assertMetrics(buffer, 8, 9, 0, 5);
+        assertThat(bufferFullTime(buffer)).isEqualTo(bufferFullTime);
 
         // Pages that arrive while one is written share a segment, instead of getting one each.
         SpillableMultiConsumerOutputBuffer largeBuffer = createBuffer(PARTITIONED, 1, 2, sizeOfPages(100), 10, 100);
@@ -1018,6 +1025,11 @@ final class TestSpillableMultiConsumerOutputBuffer
                 .containsEntry(SPILLED_BYTES_METRIC_NAME, new LongCount(spilledPages * PAGE_BYTES))
                 .containsEntry(SPILLED_READ_BYTES_METRIC_NAME, new LongCount(spilledReadPages * PAGE_BYTES))
                 .containsEntry(SPILLED_SEGMENTS_METRIC_NAME, new LongCount(spilledSegments));
+    }
+
+    private static Duration bufferFullTime(OutputBuffer buffer)
+    {
+        return ((DurationTiming) buffer.getInfo().metrics().orElseThrow().getMetrics().get(BUFFER_FULL_TIME_METRIC_NAME)).getDuration();
     }
 
     /// A client of the buffer, which asks for the pages after those it has acknowledged.

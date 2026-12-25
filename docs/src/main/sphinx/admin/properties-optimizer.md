@@ -308,6 +308,12 @@ such as `random()`, or table functions, such as `query`, are not shared. A share
 copy also returns the same rows to every reference when the result of the
 expression is not fully determined, for example with `LIMIT` and no `ORDER BY`.
 
+{doc}`/sql/explain` and {doc}`/sql/explain-analyze` show `Output consumers`, the
+number of consumers that read the result, for each fragment with a shared result.
+When no fragment has this line, nothing was shared. {doc}`/sql/explain-analyze`
+also shows how much of each shared result was spilled. The spilled data in the
+statistics of the query does not include these bytes.
+
 Dynamic filters that only some of the copies use are not applied to the shared
 copy. Copies are therefore not shared when each of them alone would read less of a
 large table, or when a large table without its filter would feed the build side of
