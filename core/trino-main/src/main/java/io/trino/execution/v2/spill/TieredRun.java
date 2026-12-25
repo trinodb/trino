@@ -15,6 +15,8 @@ package io.trino.execution.v2.spill;
 
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.spi.ErrorCodeSupplier;
+import io.trino.spi.TrinoException;
 import jakarta.annotation.Nullable;
 
 import java.util.Optional;
@@ -22,6 +24,7 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -31,9 +34,15 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 /// - local: a file, and no object
 /// - uploading: a file, and an upload that is queued or running. A failed
 ///   upload makes the run local again.
+/// - pending: neither a file nor an object, but an upload that has the bytes in
+///   memory. Small runs that are written remotely start here. The upload may
+///   wait for other runs, until someone needs this one.
 /// - tiered: a file and an object with the same bytes
-/// - remote: only an object. Runs that are written remotely start here, and
-///   evicting the file of a tiered run leads here.
+/// - remote: only an object. Large runs that are written remotely start here.
+///   Evicting the file of a tiered run leads here, and so does the upload of a
+///   pending one.
+/// - lost: nothing, because the upload of a pending run failed for good. Every
+///   use of the run fails with the cause.
 /// - deleted, from any of the others
 ///
 /// So a run never loses its file while it has no object. A local reader and
@@ -78,6 +87,9 @@ final class TieredRun
     @Nullable
     private RemoteLocation remote;
     @GuardedBy("this")
+    @Nullable
+    private Throwable lostCause;
+    @GuardedBy("this")
     private boolean deleted;
 
     private TieredRun(RunIdentity identity, SpillRunHandle handle, long sealedNanos, @Nullable LocalSpillFile localFile, @Nullable RemoteLocation remote)
@@ -94,6 +106,12 @@ final class TieredRun
     {
         requireNonNull(localFile, "localFile is null");
         return new TieredRun(identity, handle, sealedNanos, localFile, null);
+    }
+
+    /// A run whose bytes are in memory. It must get its upload before anyone else sees it.
+    static TieredRun pending(RunIdentity identity, SpillRunHandle handle, long sealedNanos)
+    {
+        return new TieredRun(identity, handle, sealedNanos, null, null);
     }
 
     /// Takes over a reference to the object.
@@ -160,10 +178,15 @@ final class TieredRun
         }
     }
 
-    /// Empty while the run has no object. Throws when the run is deleted.
+    /// Empty while the run has no object. A run that has no local file either
+    /// then has an upload to wait for. Throws when the run is deleted or lost.
     synchronized Optional<RemoteLocation> remoteLocation()
     {
         checkArgument(!deleted, "Spill run %s does not exist", handle.id());
+        if (lostCause != null) {
+            ErrorCodeSupplier errorCode = lostCause instanceof TrinoException failure ? failure::getErrorCode : GENERIC_INTERNAL_ERROR;
+            throw new TrinoException(errorCode, "Spill run %s was lost, because it could not be written to remote storage".formatted(handle.id()), lostCause);
+        }
         return Optional.ofNullable(remote);
     }
 
@@ -203,7 +226,7 @@ final class TieredRun
     /// Returns false when the run has an object already, or an upload, or nothing to upload anymore.
     synchronized boolean startUpload(RunUploader.Member upload)
     {
-        if (deleted || remote != null || this.upload != null) {
+        if (deleted || lostCause != null || remote != null || this.upload != null) {
             return false;
         }
         this.upload = upload;
@@ -224,14 +247,17 @@ final class TieredRun
     }
 
     /// End an upload that did not start copying.
-    synchronized void cancelUpload(RunUploader.Member upload)
+    synchronized void cancelUpload(RunUploader.Member upload, Throwable cause)
     {
         if (this.upload == upload) {
             this.upload = null;
+            if (localFile == null) {
+                lostCause = cause;
+            }
         }
     }
 
-    /// End the upload of a run that a remote spill limit has no room for.
+    /// End the upload of a local run that a remote spill limit has no room for.
     /// Whether there is room soon does not depend on how often this happens, so
     /// the wait stays short.
     synchronized void skipUpload(RunUploader.Member upload, long nowNanos)
@@ -242,9 +268,9 @@ final class TieredRun
         }
     }
 
-    synchronized void failUpload(RunUploader.Member upload, long nowNanos)
+    synchronized void failUpload(RunUploader.Member upload, Throwable cause, long nowNanos)
     {
-        cancelUpload(upload);
+        cancelUpload(upload, cause);
         uploadFailures++;
         nextUploadNanos = nowNanos + MILLISECONDS.toNanos(SpillObjectDeleter.retryDelayMillis(uploadFailures));
     }

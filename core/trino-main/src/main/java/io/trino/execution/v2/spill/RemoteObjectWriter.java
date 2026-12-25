@@ -30,7 +30,8 @@ import static java.util.Objects.requireNonNull;
 
 /// Writes one object and answers for its charge. The writer ends in [#commit],
 /// after which the object holds the charge, or in [#abandon], which leaves
-/// neither behind. The caller charges bytes before writing them, from any thread.
+/// neither behind. One that wrote nothing also ends when someone else takes over
+/// its [#charge]. The caller charges bytes before writing them, from any thread.
 /// The other calls must not overlap, and may block on the network.
 final class RemoteObjectWriter
 {

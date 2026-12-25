@@ -13,6 +13,7 @@
  */
 package io.trino.execution.v2.spill;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import io.trino.execution.v2.spill.SpillBufferPool.Lease;
@@ -33,7 +34,8 @@ import static java.util.Objects.requireNonNull;
 
 /// The remote end of a run that is being written. It keeps the bytes in memory
 /// until they reach the size floor. Then it opens the object and streams. A run
-/// that turns out smaller goes out as a whole when it is committed.
+/// that turns out smaller is handed over with [#takeStaged] instead, to share an
+/// object with others.
 ///
 /// The lease pays for the bytes staged here, for the chunk on its way to the
 /// output, and for what the open output buffers. Once the staged bytes are
@@ -41,9 +43,10 @@ import static java.util.Objects.requireNonNull;
 /// these exist, even when that is after the writer was closed, and never asks for
 /// another.
 ///
-/// The driver waits for the lease, charges bytes, starts the commit, and aborts.
-/// The writes, the commit, and abandoning an object that was started run on the
-/// remote IO executor, one at a time.
+/// The driver waits for the lease, charges bytes, takes over a run that stayed
+/// in memory, starts the commit, and aborts. The writes, the commit, and
+/// abandoning an object that was started run on the remote IO executor, one at a
+/// time.
 final class RemoteRunSink
 {
     private final RemoteObjectWriter object;
@@ -113,7 +116,24 @@ final class RemoteRunSink
         streaming = stagedBytes >= minObjectBytes;
     }
 
-    /// Finish the object of the run, on the remote executor.
+    /// Whether the whole run is still in memory once the writer is done.
+    boolean isStaged()
+    {
+        return !streaming;
+    }
+
+    /// Hand over the bytes of a run that is staged as a whole, and the part of
+    /// the lease that pays for them. The sink is done after that.
+    StagedBytes takeStaged()
+    {
+        checkState(!streaming, "Spill run is streaming");
+        lease.shrinkTo(stagedBytes);
+        StagedBytes taken = new StagedBytes(ImmutableList.copyOf(staged), lease);
+        staged.clear();
+        return taken;
+    }
+
+    /// Finish the object of a run that is not staged, on the remote executor.
     ListenableFuture<RemoteLocation> commit(ListeningExecutorService remoteExecutor)
     {
         ListenableFuture<RemoteLocation> location = remoteExecutor.submit(this::finishObject);
@@ -131,6 +151,12 @@ final class RemoteRunSink
         committed = object.commit(1);
         lease.close();
         return new RemoteLocation(committed, 0);
+    }
+
+    /// The charge for the bytes of a run that is handed over.
+    RemoteSpillTracker.Charge charge()
+    {
+        return object.charge();
     }
 
     /// Give up the run without waiting for the network. No write may be running,
