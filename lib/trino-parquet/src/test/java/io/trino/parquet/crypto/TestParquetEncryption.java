@@ -255,6 +255,49 @@ public final class TestParquetEncryption
     }
 
     /**
+     * Column index page skipping on an encrypted column: pages before the matching page are
+     * filtered out, so the retained page is not the first page of the column chunk and its
+     * encryption AAD must use its index in the column chunk.
+     */
+    @ParameterizedTest(name = "encryptFooter={0}")
+    @CsvSource({"false", "true"})
+    void columnIndexPageSkippingOnEncryptedColumn(boolean encryptFooter)
+            throws IOException
+    {
+        File file = createTempFile("pme-column-index", ".parquet").toFile();
+        file.deleteOnExit();
+
+        writeSingleColumnFile(
+                file,
+                /*compressed*/ false,
+                encryptFooter,
+                /*columnEncryptedWithFooterKey*/ false,
+                Optional.empty(),
+                () -> range(0, 1000),
+                OptionalInt.empty(),
+                OptionalInt.of(64));
+
+        ColumnDescriptor descriptor = new ColumnDescriptor(
+                new String[] {"age"},
+                Types.required(PrimitiveType.PrimitiveTypeName.INT32).named("age"),
+                0,
+                0);
+        TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(
+                ImmutableMap.of(descriptor, singleValue(INTEGER, 500L)));
+
+        List<Integer> values = readSingleColumnFile(
+                file,
+                new TestingKeyRetriever(encryptFooter ? Optional.of(KEY_FOOT) : Optional.empty(), Optional.of(KEY_AGE), Optional.empty()),
+                encryptFooter,
+                Optional.empty(),
+                domain);
+
+        // Only the pages overlapping age = 500 are read, and they decrypt successfully
+        assertThat(values).contains(500);
+        assertThat(values.size()).isLessThan(1000);
+    }
+
+    /**
      * Two columns; footer encrypted; one column plaintext, other encrypted.
      */
     @Test
@@ -878,6 +921,17 @@ public final class TestParquetEncryption
             Optional<byte[]> aadPrefix)
             throws IOException
     {
+        return readSingleColumnFile(file, keyRetriever, checkFooterIntegrity, aadPrefix, TupleDomain.all());
+    }
+
+    private static List<Integer> readSingleColumnFile(
+            File file,
+            DecryptionKeyRetriever keyRetriever,
+            boolean checkFooterIntegrity,
+            Optional<byte[]> aadPrefix,
+            TupleDomain<ColumnDescriptor> domain)
+            throws IOException
+    {
         ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.builder().build());
 
         FileDecryptionProperties.Builder properties = FileDecryptionProperties
@@ -897,7 +951,6 @@ public final class TestParquetEncryption
         Map<List<String>, ColumnDescriptor> byPath = ImmutableMap.of(
                 ImmutableList.of("age"), descriptor);
 
-        TupleDomain<ColumnDescriptor> domain = TupleDomain.all();
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 domain, ImmutableList.of(descriptor), UTC);
 

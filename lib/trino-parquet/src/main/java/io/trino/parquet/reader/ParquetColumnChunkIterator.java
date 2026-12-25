@@ -152,12 +152,12 @@ public final class ParquetColumnChunkIterator
                 }
                 case DATA_PAGE -> {
                     checkPageOffset(pageOffset, OptionalInt.empty());
-                    result = readDataPageV1(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), dataPageCount);
+                    result = readDataPageV1(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), getOriginalPageIndex());
                     ++dataPageCount;
                 }
                 case DATA_PAGE_V2 -> {
                     checkPageOffset(pageOffset, OptionalInt.of(pageHeader.getData_page_header_v2().getNum_rows()));
-                    result = readDataPageV2(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), dataPageCount);
+                    result = readDataPageV2(pageHeader, uncompressedPageSize, compressedPageSize, getFirstRowIndex(dataPageCount, offsetIndex), getOriginalPageIndex());
                     ++dataPageCount;
                 }
                 default -> {
@@ -242,12 +242,23 @@ public final class ParquetColumnChunkIterator
         }
     }
 
+    // The index of the next data page in the column chunk. When pages were filtered out by the
+    // column index, dataPageCount counts only the retained pages, but encryption AAD is computed
+    // from the index in the column chunk.
+    private int getOriginalPageIndex()
+    {
+        if (offsetIndex instanceof FilteredOffsetIndex filteredOffsetIndex) {
+            return filteredOffsetIndex.getOriginalPageIndex(dataPageCount);
+        }
+        return dataPageCount;
+    }
+
     private byte[] getPageHeaderAAD()
     {
         checkState(decryptionContext.isPresent());
 
         if (dataPageHeaderAad != null) {
-            AesCipherUtils.quickUpdatePageAAD(dataPageHeaderAad, dataPageCount);
+            AesCipherUtils.quickUpdatePageAAD(dataPageHeaderAad, getOriginalPageIndex());
             return dataPageHeaderAad;
         }
 
@@ -256,7 +267,7 @@ public final class ParquetColumnChunkIterator
                 ModuleType.DataPageHeader,
                 metadata.getRowGroupOrdinal(),
                 metadata.getColumnOrdinal(),
-                dataPageCount);
+                getOriginalPageIndex());
         return dataPageHeaderAad;
     }
 
