@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
@@ -32,6 +33,7 @@ import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.execution.v2.TestingExchangeDriver;
 import io.trino.execution.v2.V2DriverHarness;
+import io.trino.execution.v2.spill.SpillSegmentStore.SpilledSegment;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverContext;
@@ -60,6 +62,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -75,6 +78,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.LongStream;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.io.MoreFiles.listFiles;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
@@ -97,9 +101,15 @@ import static io.trino.execution.v2.V2DriverHarness.sink;
 import static io.trino.execution.v2.V2DriverHarness.source;
 import static io.trino.execution.v2.V2DriverHarness.syncControl;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
+import static io.trino.execution.v2.spill.AbstractTestTieredSpill.assertSegmentPages;
+import static io.trino.execution.v2.spill.AbstractTestTieredSpill.readSegment;
+import static io.trino.execution.v2.spill.AbstractTestTieredSpill.segmentPages;
+import static io.trino.execution.v2.spill.AbstractTestTieredSpill.writeSegment;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.PageAssertions.assertPagesEqual;
+import static io.trino.spi.StandardErrorCode.CORRUPT_PAGE;
 import static io.trino.spi.StandardErrorCode.EXCEEDED_SPILL_LIMIT;
+import static io.trino.spi.StandardErrorCode.SERVER_SHUTTING_DOWN;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.Assert.assertEventually;
@@ -396,15 +406,24 @@ final class TestLocalSpillStorage
     void testCloseAfterDestroyDropsQueuedIo()
             throws Exception
     {
+        CountDownLatch ioHeld = new CountDownLatch(1);
         CountDownLatch ioReleased = new CountDownLatch(1);
         ExecutorService io = newSingleThreadExecutor(daemonThreadsNamed("test-dropped-io-%s"));
         try {
-            // Hold the only IO thread, so the write stays queued until the node stops.
-            io.execute(() -> awaitUninterruptibly(ioReleased));
             LocalSpillStorage storage = storage(listeningDecorator(io), NONE, false);
-            SpillRunWriter writer = storage.createRun(ImmutableList.of(BIGINT), SMALL_BUFFERS, context(task(QUERY_ID, DataSize.of(1, GIGABYTE))));
+            TaskContext task = task(QUERY_ID, DataSize.of(1, GIGABYTE));
+            SpilledSegment segment = writeSegment(storage, task, segmentPages(1, 10_000));
+            // Hold the only IO thread, so the write stays queued until the node stops.
+            io.execute(() -> {
+                ioHeld.countDown();
+                awaitUninterruptibly(ioReleased);
+            });
+            assertThat(ioHeld.await(10, SECONDS)).isTrue();
+            SpillRunWriter writer = storage.createRun(ImmutableList.of(BIGINT), SMALL_BUFFERS, context(task));
             // Fills one buffer but not the other.
             writer.append(new Page(new LongArrayBlock(700, Optional.empty(), new long[700])));
+            // Nobody waits for the deletion of a segment, so it is not dropped.
+            storage.deleteSegment(segment.handle());
 
             storage.destroy();
             executor.submit(writer::close).get(10, SECONDS);
@@ -505,6 +524,47 @@ final class TestLocalSpillStorage
             prefetchReleased.countDown();
             gatedIo.shutdownNow();
         }
+    }
+
+    @Test
+    void testSegments()
+            throws Exception
+    {
+        LocalSpillStorage storage = storage(newDirectExecutorService(), NONE, false);
+        TaskContext task = task(QUERY_ID, DataSize.of(4, MEGABYTE));
+        // One page is larger than a chunk of the file.
+        PageSerializer serializer = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, NONE).createSerializer(Optional.empty());
+        List<Slice> pages = ImmutableList.<Slice>builder()
+                .addAll(segmentPages(1, 10_000))
+                .add(serializer.serialize(new Page(new LongArrayBlock(200_000, Optional.empty(), LongStream.range(0, 200_000).toArray()))))
+                .addAll(segmentPages(2, 10_000))
+                .build();
+        SpilledSegment segment = writeSegment(storage, task, pages);
+        SpilledSegment other = writeSegment(storage, task, pages);
+        assertThat(listFiles(spillPath)).hasSize(2);
+        assertSegmentPages(storage, segment, pages);
+        // A page that is read back keeps no other page in memory.
+        assertThat(readSegment(storage, segment, 0, pages.size())).allSatisfy(page -> assertThat(page.byteArray()).hasSize(page.length()));
+
+        // Nothing is left of a write that fails, and each segment holds only its own charge.
+        assertTrinoExceptionThrownBy(() -> writeSegment(storage, task, pages)).hasErrorCode(EXCEEDED_SPILL_LIMIT);
+        assertThat(spillSpace.getCurrentBytes()).isEqualTo(segment.handle().diskBytes() + other.handle().diskBytes());
+        storage.deleteSegment(segment.handle());
+        storage.deleteSegment(segment.handle());
+        assertThat(spillSpace.getCurrentBytes()).isEqualTo(other.handle().diskBytes());
+
+        // The storage does not encrypt runs, but segments are protected anyway.
+        Path file = getOnlyElement(listFiles(spillPath));
+        byte[] bytes = Files.readAllBytes(file);
+        bytes[bytes.length / 2]++;
+        Files.write(file, bytes);
+        assertTrinoExceptionThrownBy(() -> readSegment(storage, other, 0, pages.size())).hasErrorCode(CORRUPT_PAGE);
+
+        storage.deleteTaskRuns(task.getTaskId());
+        assertNoSpill();
+
+        storage.destroy();
+        assertTrinoExceptionThrownBy(() -> writeSegment(storage, task, pages)).hasErrorCode(SERVER_SHUTTING_DOWN);
     }
 
     @ParameterizedTest

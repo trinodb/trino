@@ -17,7 +17,9 @@ import io.trino.plugin.base.util.UncheckedCloser;
 
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.util.Optional;
 
+import static java.nio.file.StandardOpenOption.READ;
 import static java.util.Objects.requireNonNull;
 
 /// Reads the local file of a run, which stays pinned until this is closed.
@@ -29,13 +31,28 @@ final class PinnedRunInput
     private final FileChannel channel;
     private final long endOffset;
 
-    /// Takes over a pin of the file. Reads end at `endOffset`.
-    PinnedRunInput(TieredRun run, LocalSpillFile file, FileChannel channel, long endOffset)
+    private PinnedRunInput(TieredRun run, LocalSpillFile file, FileChannel channel, long endOffset)
     {
         this.run = requireNonNull(run, "run is null");
         this.file = requireNonNull(file, "file is null");
         this.channel = requireNonNull(channel, "channel is null");
         this.endOffset = endOffset;
+    }
+
+    /// Pin and open the local file of a run. Empty when it has none. Reads end at `endOffset`.
+    static Optional<PinnedRunInput> open(TieredRun run, long endOffset)
+    {
+        Optional<LocalSpillFile> file = run.pinLocalFile();
+        if (file.isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(new PinnedRunInput(run, file.get(), file.get().open(READ), endOffset));
+        }
+        catch (Throwable failure) {
+            run.unpinLocalFile();
+            throw failure;
+        }
     }
 
     @Override

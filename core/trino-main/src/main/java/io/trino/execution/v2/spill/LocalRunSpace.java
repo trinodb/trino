@@ -13,7 +13,7 @@
  */
 package io.trino.execution.v2.spill;
 
-import io.trino.execution.v2.ExecutionContext;
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.SpillContext;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.TrinoException;
@@ -21,6 +21,7 @@ import io.trino.spi.disk.DiskSpaceReservationAccount;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 import static io.airlift.concurrent.MoreFutures.toListenableFuture;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -30,7 +31,7 @@ import static io.trino.spi.StandardErrorCode.OUT_OF_SPILL_SPACE;
 import static java.util.Objects.requireNonNull;
 
 /// What the local file of one run takes: disk space, which is reserved before
-/// the run writes to it, and spill charged to the operator that writes the run.
+/// the run writes to it, and spill charged to the operator or task that writes it.
 /// The file closes this once it is deleted, on any thread. That releases
 /// everything, whatever the run reserved, wrote, or still waits for.
 final class LocalRunSpace
@@ -41,7 +42,7 @@ final class LocalRunSpace
 
     private final DiskSpaceReservationAccount account;
     private final SpillContext spillContext;
-    // Reserved, and not needed by any bytes of the run yet. Used on the driver only.
+    // Reserved, and not needed by any bytes of the run yet. Used by the one thread that reserves.
     private long unusedBytes;
 
     LocalRunSpace(DiskSpaceReservationAccount account, SpillContext spillContext)
@@ -57,20 +58,21 @@ final class LocalRunSpace
     }
 
     /// Reserve disk space for bytes that the run is about to write, and return
-    /// why the disk does not take them, if so. Waits on the driver while caches
-    /// give space back.
-    Optional<TrinoException> reserve(long bytes, ExecutionContext context)
+    /// why the disk does not take them, if so. Waits through `waiter` while caches
+    /// give space back, which can take long, so never on a local IO thread. `waiter`
+    /// returns once a future is done, or throws when the caller stops waiting.
+    Optional<TrinoException> reserve(long bytes, Consumer<ListenableFuture<?>> waiter)
     {
         if (bytes <= unusedBytes) {
             unusedBytes -= bytes;
             return Optional.empty();
         }
         // An extent that has no room would be refused, so then ask for the missing bytes right away.
-        if (bytes < EXTENT_BYTES && account.getAvailableBytes() >= EXTENT_BYTES && tryReserve(EXTENT_BYTES, context).isEmpty()) {
+        if (bytes < EXTENT_BYTES && account.getAvailableBytes() >= EXTENT_BYTES && tryReserve(EXTENT_BYTES, waiter).isEmpty()) {
             unusedBytes += EXTENT_BYTES - bytes;
             return Optional.empty();
         }
-        Optional<TrinoException> refusal = tryReserve(bytes - unusedBytes, context);
+        Optional<TrinoException> refusal = tryReserve(bytes - unusedBytes, waiter);
         if (refusal.isPresent()) {
             return refusal;
         }
@@ -79,11 +81,11 @@ final class LocalRunSpace
     }
 
     /// Returns why the bytes are not reserved, if so.
-    private Optional<TrinoException> tryReserve(long bytes, ExecutionContext context)
+    private Optional<TrinoException> tryReserve(long bytes, Consumer<ListenableFuture<?>> waiter)
     {
         CompletableFuture<Boolean> reservation = account.reserve(bytes);
         // A driver that is canceled stops waiting here, and closing the account gives up the reservation.
-        context.awaitSpillIo(toListenableFuture(reservation.handle((_, _) -> null)));
+        waiter.accept(toListenableFuture(reservation.handle((_, _) -> null)));
         if (reservation.isCompletedExceptionally()) {
             return Optional.of(new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to reserve local disk space", reservation.exceptionNow()));
         }
@@ -93,7 +95,7 @@ final class LocalRunSpace
         return Optional.empty();
     }
 
-    /// Report bytes that the run wrote to its file. Runs on the IO executor.
+    /// Report bytes that the run wrote to its file. Runs on the local IO executor.
     void addWrittenBytes(long bytes)
     {
         account.addWrittenBytes(bytes);

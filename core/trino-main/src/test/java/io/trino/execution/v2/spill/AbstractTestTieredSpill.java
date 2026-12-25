@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
@@ -27,14 +28,17 @@ import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStateMachine;
 import io.trino.execution.buffer.CompressionCodec;
+import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.v2.DriverControl;
 import io.trino.execution.v2.ExecutionContext;
 import io.trino.execution.v2.V2DriverHarness;
 import io.trino.execution.v2.spill.SpillRunHints.DurabilityMode;
+import io.trino.execution.v2.spill.SpillSegmentStore.SpilledSegment;
 import io.trino.execution.v2.spill.TestingSpillObjectStore.Operation;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
+import io.trino.operator.SpillContext;
 import io.trino.operator.TaskContext;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
@@ -80,11 +84,14 @@ import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
+import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;
 import static io.trino.execution.v2.spill.SpillRunHints.DurabilityMode.LOCAL_FIRST;
 import static io.trino.execution.v2.spill.SpillRunHints.ReadPattern.READ_ONCE;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.DAYS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -276,6 +283,52 @@ abstract class AbstractTestTieredSpill
     static ExecutionContext context(TaskContext task, DriverControl control)
     {
         return V2DriverHarness.executionContext(task.addPipelineContext(0, true, true, false).addDriverContext(), control);
+    }
+
+    /// Charges the task from any thread, as an output buffer does.
+    static SpillContext spillContext(TaskContext task)
+    {
+        return bytes -> {
+            if (bytes >= 0) {
+                task.reserveSpill(bytes);
+            }
+            else {
+                task.freeSpill(-bytes);
+            }
+        };
+    }
+
+    /// Serialized pages of about a kilobyte, which take at least this many bytes and depend on the seed.
+    static List<Slice> segmentPages(int seed, long bytes)
+    {
+        PageSerializer serializer = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, NONE).createSerializer(Optional.empty());
+        ImmutableList.Builder<Slice> pages = ImmutableList.builder();
+        for (int i = 0; bytes > 0; i++) {
+            Slice page = serializer.serialize(page(seed, i));
+            pages.add(page);
+            bytes -= page.length();
+        }
+        return pages.build();
+    }
+
+    static SpilledSegment writeSegment(SpillSegmentStore storage, TaskContext task, List<Slice> pages)
+    {
+        return getFutureValue(storage.writeSegment(task.getTaskId(), spillContext(task), () -> pages));
+    }
+
+    static List<Slice> readSegment(SpillSegmentStore storage, SpilledSegment segment, int startPage, int endPage)
+    {
+        long offset = segment.pageOffsets().get(startPage);
+        return getFutureValue(storage.readPages(segment.handle(), offset, segment.pageOffsets().get(endPage) - offset));
+    }
+
+    static void assertSegmentPages(SpillSegmentStore storage, SpilledSegment segment, List<Slice> pages)
+    {
+        for (int start = 0; start <= pages.size(); start += max(1, pages.size() / 5)) {
+            for (int end : new int[] {start, min(start + 1, pages.size()), pages.size()}) {
+                assertThat(readSegment(storage, segment, start, end)).isEqualTo(pages.subList(start, end));
+            }
+        }
     }
 
     static SpillRunHandle writeRun(SpillStorage storage, ExecutionContext context, int seed, long bytes)
