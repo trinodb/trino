@@ -89,7 +89,7 @@ public class TieredSpillConfig
     }
 
     @Config("spill.tier.min-remote-object-size")
-    @ConfigDescription("Smaller runs stay on local disk until it is nearly full")
+    @ConfigDescription("Smaller runs stay on local disk until it is nearly full, and share objects in remote storage")
     public TieredSpillConfig setMinRemoteObjectSize(DataSize minRemoteObjectSize)
     {
         this.minRemoteObjectSize = minRemoteObjectSize;

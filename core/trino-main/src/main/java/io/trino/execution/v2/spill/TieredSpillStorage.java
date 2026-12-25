@@ -53,6 +53,7 @@ import java.util.function.Function;
 import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
@@ -79,6 +80,11 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// worker has no local disk, or no room or healthy path on it, and a run that
 /// reaches a local spill limit, or a full disk, while it is written continues
 /// there.
+///
+/// Runs under a size floor share an object with others of their task. When such
+/// a run is written remotely, its bytes stay in memory until there are enough
+/// for an object, one of the runs is needed or was written to be uploaded
+/// eagerly, or a writer needs the memory.
 ///
 /// Every run is encrypted with a key of its own, in frames that read the same
 /// from either place. A run charges its local bytes to the spill context of the
@@ -174,7 +180,7 @@ public final class TieredSpillStorage
         this.remoteSpillSpace = new RemoteSpillTracker(config.getMaxRemoteSpillPerNode(), config.getQueryMaxRemoteSpillPerNode());
         this.deleter = new SpillObjectDeleter(store, remoteExecutor, scheduler);
         this.objects = new RemoteObjectWriter.Factory(store, cluster, remoteSpillSpace, deleter, stats);
-        this.uploader = new RunUploader(objects, remoteSpillSpace, config.getMaxConcurrentUploads(), remoteExecutor, ticker, stats);
+        this.uploader = new RunUploader(objects, remoteSpillSpace, config.getMaxConcurrentUploads(), minRemoteObjectBytes, remoteExecutor, ticker, stats);
         diskManager.register(new LocalRunReclaimer(runs.values(), localSpillSpace, uploader, minRemoteObjectBytes, config.getMinResidency().roundTo(NANOSECONDS), ticker));
     }
 
@@ -307,6 +313,7 @@ public final class TieredSpillStorage
             return openReader(new PinnedRunInput(run, localFile.get(), channel, offset + length), offset, length, stream -> readPages(run, stream, offset, length), buffer, localExecutor, context);
         }
 
+        awaitObjects(ImmutableList.of(run), context);
         RemoteLocation remote = run.remoteLocation().orElseThrow();
         return openRemoteRange(run, remote, offset, length, bufferBytes, context);
     }
@@ -399,6 +406,24 @@ public final class TieredSpillStorage
                     closer.register(reader);
                 }
             });
+        }
+    }
+
+    /// Upload the runs that have no object, and wait until all of them have one.
+    private void awaitObjects(List<TieredRun> runs, ExecutionContext context)
+    {
+        while (true) {
+            List<TieredRun> remaining = runs.stream()
+                    .filter(run -> run.remoteLocation().isEmpty())
+                    .collect(toImmutableList());
+            if (remaining.isEmpty()) {
+                return;
+            }
+            // Runs that change meanwhile are left out, and looked at again.
+            for (RunUploader.Member upload : uploader.uploadNow(remaining)) {
+                // A driver that is canceled here leaves the uploads to the runs, which are still the task's.
+                context.awaitSpillIo(upload.done());
+            }
         }
     }
 
@@ -520,6 +545,11 @@ public final class TieredSpillStorage
             // written, only the output is left, and a chunk that a move reads from
             // local disk.
             Lease lease = writeBuffers.request(minRemoteObjectBytes + 2 * MAX_BUFFER_BYTES + outputBufferBytes);
+            if (!lease.granted().isDone()) {
+                // Bundles that are not needed yet may hold the memory. A bundle that
+                // gets its first run after this finds this request, in seal.
+                uploader.startBundles();
+            }
             return new RemoteRunSink(object, lease, minRemoteObjectBytes, outputBufferBytes + MAX_BUFFER_BYTES);
         }
 
@@ -647,6 +677,13 @@ public final class TieredSpillStorage
                 localFile.close(localChannel);
                 localSpace.releaseUnused();
                 run = TieredRun.local(identity, handle, ticker.read(), localFile);
+            }
+            else if (remote.isStaged()) {
+                run = TieredRun.pending(identity, handle, ticker.read());
+                uploader.addStaged(run, remote.takeStaged(), remote.charge(), hints.durabilityMode() == EAGER_REMOTE);
+                if (writeBuffers.hasWaiting()) {
+                    uploader.startBundles();
+                }
             }
             else {
                 ListenableFuture<RemoteLocation> committed = remote.commit(remoteExecutor);

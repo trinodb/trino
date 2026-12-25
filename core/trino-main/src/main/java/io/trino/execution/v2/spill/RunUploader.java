@@ -20,6 +20,7 @@ import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
+import io.trino.execution.TaskId;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.TrinoException;
 import jakarta.annotation.Nullable;
@@ -29,6 +30,7 @@ import java.nio.channels.FileChannel;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +40,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Verify.verify;
+import static com.google.common.math.LongMath.saturatedMultiply;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.SERVER_SHUTTING_DOWN;
 import static java.lang.Math.max;
@@ -45,14 +49,23 @@ import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.nio.file.StandardOpenOption.READ;
 import static java.util.Objects.requireNonNull;
+import static java.util.UUID.randomUUID;
 
-/// Copies sealed runs from local disk to remote storage, a fixed number of
-/// objects at a time. An upload writes one object from its members, and every run
-/// gets an upload of its own.
+/// Copies sealed runs to remote storage, a fixed number of objects at a time. An
+/// upload writes one object from its members: one large run, or a bundle of
+/// small runs of one task. The bytes of a member come from the run's local file,
+/// or from memory for a small run that was written while there was no room on
+/// local disk.
+///
+/// Runs in memory collect in the open bundle of their task until they fill an
+/// object, an eager run joins them, someone needs one of them, or a writer waits
+/// for the memory they hold. Local runs never wait for company. Small ones join
+/// the open bundle of their task, if there is one, and start it.
 ///
 /// An upload never waits for memory: each worker uses one copy buffer and one
 /// open output, so together the uploads take at most
-/// `maxConcurrentUploads * (outputBufferBytes + COPY_BUFFER_BYTES)`.
+/// `maxConcurrentUploads * (outputBufferBytes + COPY_BUFFER_BYTES)`. Bytes in
+/// memory hold a lease of their own until they are uploaded or dropped.
 ///
 /// Uploads that someone waits for and uploads that only free local disk take
 /// turns, or a stream of the first would let the disk fill up. The second are
@@ -62,20 +75,28 @@ import static java.util.Objects.requireNonNull;
 ///
 /// Every member ends in one place. Either its run takes a reference to the
 /// object, or the member gives up what it holds. A member that is deleted before
-/// it is copied gives everything up at once.
+/// it is copied gives everything up at once. The object stays usable for the
+/// others: a member that drops out later leaves dead space in it.
 ///
-/// The lock guards the queues, and which member is being copied. It is never held
-/// together with the lock of a run.
+/// The lock guards the queues, the open bundles, and which member is being
+/// copied. It is never held together with the lock of a run or a buffer pool.
+/// The lock of the spill tracker is taken inside it.
 @ThreadSafe
 final class RunUploader
 {
     private static final Logger log = Logger.get(RunUploader.class);
 
     private static final int COPY_BUFFER_BYTES = 1024 * 1024;
+    // Small runs share an object of up to this many times the size from which a run gets its own.
+    private static final int MAX_BUNDLE_FACTOR = 8;
+    // Nothing else has the bytes of a run in memory, so its upload is tried again right away.
+    private static final int MAX_STAGED_ATTEMPTS = 3;
 
     private final RemoteObjectWriter.Factory objects;
     private final RemoteSpillTracker tracker;
     private final int maxConcurrentUploads;
+    private final long minRemoteObjectBytes;
+    private final long maxBundleBytes;
     private final Executor executor;
     private final Ticker ticker;
     private final TieredSpillStats stats;
@@ -90,17 +111,23 @@ final class RunUploader
     private int runningBackground;
     @GuardedBy("this")
     private boolean lastTakenIsBackground;
+    // Bundles that nobody needs yet. They only hold runs in memory.
+    @GuardedBy("this")
+    private final Map<TaskId, Upload> openBundles = new HashMap<>();
     @GuardedBy("this")
     private int workers;
     private volatile boolean stopped;
 
-    /// Uploads block the threads of `executor`.
-    RunUploader(RemoteObjectWriter.Factory objects, RemoteSpillTracker tracker, int maxConcurrentUploads, Executor executor, Ticker ticker, TieredSpillStats stats)
+    /// Uploads block the threads of `executor`. Runs under `minRemoteObjectBytes`
+    /// share objects.
+    RunUploader(RemoteObjectWriter.Factory objects, RemoteSpillTracker tracker, int maxConcurrentUploads, long minRemoteObjectBytes, Executor executor, Ticker ticker, TieredSpillStats stats)
     {
         this.objects = requireNonNull(objects, "objects is null");
         this.tracker = requireNonNull(tracker, "tracker is null");
         checkArgument(maxConcurrentUploads > 0, "maxConcurrentUploads must be positive: %s", maxConcurrentUploads);
         this.maxConcurrentUploads = maxConcurrentUploads;
+        this.minRemoteObjectBytes = minRemoteObjectBytes;
+        this.maxBundleBytes = saturatedMultiply(minRemoteObjectBytes, MAX_BUNDLE_FACTOR);
         this.executor = requireNonNull(executor, "executor is null");
         this.ticker = requireNonNull(ticker, "ticker is null");
         this.stats = requireNonNull(stats, "stats is null");
@@ -174,22 +201,67 @@ final class RunUploader
             started.forEach(member -> cancelUnstarted(member, e));
             throw e;
         }
+        // This comes first, so that local runs can still join the open bundle of a run in memory.
         enqueue(started, true);
         List<Member> joined = members.build();
         joined.forEach(this::expedite);
         return joined;
     }
 
-    /// Someone waits for the upload, so do not leave it in the background.
+    /// Take over a small run that is in memory only, with its charge. An eager
+    /// run starts its bundle right away.
+    void addStaged(TieredRun run, StagedBytes staged, RemoteSpillTracker.Charge charge, boolean eager)
+    {
+        Member member = new Member(run, charge, staged);
+        verify(run.startUpload(member), "Spill run is already being uploaded");
+        boolean accepted;
+        int newWorkers = 0;
+        synchronized (this) {
+            accepted = !stopped;
+            if (accepted) {
+                Upload bundle = openBundles.computeIfAbsent(run.identity().taskId(), Upload::new);
+                bundle.add(member);
+                if (eager || bundle.bytes >= minRemoteObjectBytes) {
+                    newWorkers = startBundle(bundle);
+                }
+            }
+        }
+        if (!accepted) {
+            cancelUnstarted(member, shuttingDown());
+        }
+        startWorkers(newWorkers);
+    }
+
+    /// Upload all open bundles, for a writer that waits for the memory they hold.
+    void startBundles()
+    {
+        int newWorkers = 0;
+        synchronized (this) {
+            for (Upload bundle : openBundles.values()) {
+                newWorkers += enqueue(bundle);
+            }
+            openBundles.clear();
+        }
+        startWorkers(newWorkers);
+    }
+
+    /// Someone waits for the upload, so do not leave it in the background or in an open bundle.
     private void expedite(Member member)
     {
+        int newWorkers = 0;
         synchronized (this) {
             member.isAwaited = true;
             // Whoever started the upload may not have queued it yet.
-            if (member.upload != null && background.remove(member.upload)) {
-                awaited.add(member.upload);
+            if (member.upload != null) {
+                if (openBundles.get(member.upload.taskId) == member.upload) {
+                    newWorkers = startBundle(member.upload);
+                }
+                else if (background.remove(member.upload)) {
+                    awaited.add(member.upload);
+                }
             }
         }
+        startWorkers(newWorkers);
     }
 
     /// Fail uploads that no worker has taken, and have running ones stop at their next chunk.
@@ -198,7 +270,7 @@ final class RunUploader
         ImmutableList.Builder<Member> unstarted = ImmutableList.builder();
         synchronized (this) {
             stopped = true;
-            for (Collection<Upload> uploads : ImmutableList.<Collection<Upload>>of(awaited, background)) {
+            for (Collection<Upload> uploads : ImmutableList.<Collection<Upload>>of(awaited, background, openBundles.values())) {
                 uploads.forEach(upload -> unstarted.addAll(upload.members));
                 uploads.clear();
             }
@@ -211,6 +283,7 @@ final class RunUploader
         ImmutableList.Builder<Member> rejected = ImmutableList.builder();
         int newWorkers = 0;
         synchronized (this) {
+            Map<TaskId, Upload> bundles = new LinkedHashMap<>();
             for (Member member : members) {
                 // The run may have been deleted since it accepted the upload. From here on, that finds the upload.
                 if (stopped || member.canceled) {
@@ -218,20 +291,48 @@ final class RunUploader
                     continue;
                 }
                 member.isAwaited |= isAwaited;
-                Upload upload = new Upload();
-                upload.add(member);
-                newWorkers += enqueue(upload);
+                TaskId taskId = member.run.identity().taskId();
+                if (member.run.diskBytes() >= minRemoteObjectBytes) {
+                    Upload upload = new Upload(taskId);
+                    upload.add(member);
+                    newWorkers += enqueue(upload);
+                    continue;
+                }
+                Upload bundle = bundles.get(taskId);
+                if (bundle == null) {
+                    bundle = openBundles.remove(taskId);
+                }
+                else if (bundle.bytes + member.run.diskBytes() > maxBundleBytes) {
+                    newWorkers += enqueue(bundle);
+                    bundle = null;
+                }
+                if (bundle == null) {
+                    bundle = new Upload(taskId);
+                }
+                bundle.add(member);
+                bundles.put(taskId, bundle);
+            }
+            for (Upload bundle : bundles.values()) {
+                newWorkers += enqueue(bundle);
             }
         }
         rejected.build().forEach(member -> cancelUnstarted(member, notUploading(member)));
         startWorkers(newWorkers);
     }
 
+    @GuardedBy("this")
+    private int startBundle(Upload bundle)
+    {
+        openBundles.remove(bundle.taskId);
+        return enqueue(bundle);
+    }
+
     /// Returns the number of workers to start after leaving the lock.
     @GuardedBy("this")
     private int enqueue(Upload upload)
     {
-        if (upload.members.stream().anyMatch(member -> member.isAwaited)) {
+        // A run in memory holds up writers, even when nobody waits for the run itself.
+        if (upload.members.stream().anyMatch(member -> member.isAwaited || member.staged != null)) {
             awaited.add(upload);
         }
         else {
@@ -268,6 +369,7 @@ final class RunUploader
                 Upload upload = member.upload;
                 upload.remove(member);
                 if (upload.members.isEmpty()) {
+                    openBundles.remove(upload.taskId, upload);
                     awaited.remove(upload);
                     background.remove(upload);
                 }
@@ -282,7 +384,10 @@ final class RunUploader
     {
         for (Optional<TakenUpload> upload = nextUpload(); upload.isPresent(); upload = nextUpload()) {
             try {
-                upload(upload.get().members());
+                List<Member> members = upload.get().members();
+                for (int attempt = 1; !members.isEmpty(); attempt++) {
+                    members = upload(members, attempt < MAX_STAGED_ATTEMPTS);
+                }
             }
             finally {
                 if (upload.get().isBackground()) {
@@ -311,11 +416,17 @@ final class RunUploader
         return Optional.of(new TakenUpload(ImmutableList.copyOf(upload.members), isBackground));
     }
 
-    /// Write one object.
-    private void upload(List<Member> members)
+    /// Write one object. Returns the members to try again with another one.
+    private List<Member> upload(List<Member> members, boolean retryStaged)
     {
-        TieredRun first = members.getFirst().run;
-        RemoteObjectWriter writer = objects.create(first.identity().queryId(), first.nextObjectId());
+        String objectId;
+        if (members.size() == 1) {
+            objectId = members.getFirst().run.nextObjectId();
+        }
+        else {
+            objectId = "bundle-" + randomUUID();
+        }
+        RemoteObjectWriter writer = objects.create(members.getFirst().run.identity().queryId(), objectId);
         List<Member> remaining = new ArrayList<>(members);
         Map<Member, Long> offsets = new LinkedHashMap<>();
         RemoteObject object;
@@ -333,18 +444,21 @@ final class RunUploader
             offsets.keySet().removeIf(member -> member.canceled);
             if (offsets.isEmpty()) {
                 writer.abandon();
-                return;
+                return ImmutableList.of();
             }
             checkNotStopped();
             object = writer.commit(offsets.size());
         }
         catch (Throwable e) {
+            boolean retry = retryStaged && !stopped;
+            if (retry) {
+                takeBackCharges(remaining, writer);
+            }
             writer.abandon();
             if (!stopped) {
                 log.warn(e, "Failed to upload spill runs %s", remaining);
             }
-            remaining.forEach(member -> fail(member, e));
-            return;
+            return failed(remaining, e, retry);
         }
         offsets.forEach((member, offset) -> {
             if (member.run.finishUpload(member, new RemoteLocation(object, offset))) {
@@ -355,18 +469,51 @@ final class RunUploader
                 end(member, notUploading(member));
             }
         });
+        return ImmutableList.of();
+    }
+
+    /// Give members in memory all of their charge again, so that nobody takes the
+    /// room they need for the next attempt.
+    private synchronized void takeBackCharges(List<Member> members, RemoteObjectWriter writer)
+    {
+        for (Member member : members) {
+            // A canceled member may have released its charge already.
+            if (member.staged != null && !member.canceled) {
+                writer.charge().moveTo(member.charge, member.run.diskBytes() - member.charge.bytes());
+            }
+        }
+    }
+
+    private List<Member> failed(List<Member> members, Throwable failure, boolean retryStaged)
+    {
+        ImmutableList.Builder<Member> retried = ImmutableList.builder();
+        for (Member member : members) {
+            // Local runs are still good, and can be uploaded later.
+            if (retryStaged && !member.canceled && member.isStaged()) {
+                retried.add(member);
+            }
+            else {
+                fail(member, failure);
+            }
+        }
+        return retried.build();
     }
 
     /// Returns false when the member drops out, because its run was deleted or its file cannot be read.
     private boolean copy(Member member, RemoteObjectWriter writer)
     {
+        Optional<StagedBytes> staged;
         synchronized (this) {
             if (member.canceled) {
                 return false;
             }
             member.isCopying = true;
+            staged = Optional.ofNullable(member.staged);
         }
         try {
+            if (staged.isPresent()) {
+                return copyStaged(member, staged.get(), writer);
+            }
             return copyLocalFile(member, writer);
         }
         finally {
@@ -379,6 +526,18 @@ final class RunUploader
                 end(member, notUploading(member));
             }
         }
+    }
+
+    private boolean copyStaged(Member member, StagedBytes staged, RemoteObjectWriter writer)
+    {
+        for (byte[] chunk : staged.chunks()) {
+            checkNotStopped();
+            if (member.canceled) {
+                return false;
+            }
+            write(member, writer, chunk, chunk.length);
+        }
+        return true;
     }
 
     private boolean copyLocalFile(Member member, RemoteObjectWriter writer)
@@ -439,13 +598,13 @@ final class RunUploader
     /// End an upload that no worker has seen.
     private void cancelUnstarted(Member member, Throwable reason)
     {
-        member.run.cancelUpload(member);
+        member.run.cancelUpload(member, reason);
         end(member, reason);
     }
 
     private void fail(Member member, Throwable failure)
     {
-        member.run.failUpload(member, ticker.read());
+        member.run.failUpload(member, failure, ticker.read());
         end(member, failure);
     }
 
@@ -453,6 +612,14 @@ final class RunUploader
     /// but whoever deletes the run and the worker may both get here.
     private void end(Member member, @Nullable Throwable failure)
     {
+        StagedBytes staged;
+        synchronized (this) {
+            staged = member.staged;
+            member.staged = null;
+        }
+        if (staged != null) {
+            staged.lease().close();
+        }
         member.charge.close();
         if (failure == null) {
             member.done.set(null);
@@ -479,29 +646,43 @@ final class RunUploader
     /// list of the members.
     private static final class Upload
     {
+        private final TaskId taskId;
         private final List<Member> members = new ArrayList<>();
+        private long bytes;
+
+        private Upload(TaskId taskId)
+        {
+            this.taskId = taskId;
+        }
 
         private void add(Member member)
         {
             member.upload = this;
             members.add(member);
+            bytes += member.run.diskBytes();
         }
 
         private void remove(Member member)
         {
-            members.remove(member);
+            if (members.remove(member)) {
+                bytes -= member.run.diskBytes();
+            }
         }
     }
 
     private record TakenUpload(List<Member> members, boolean isBackground) {}
 
-    /// The upload of one run.
+    /// The upload of one run, which may share an object with others.
     final class Member
     {
         private final TieredRun run;
         private final RemoteSpillTracker.Charge charge;
         private final SettableFuture<Void> done = SettableFuture.create();
-        // Null until the member is in a queue.
+        // The bytes of a run without a local file.
+        @GuardedBy("RunUploader.this")
+        @Nullable
+        private StagedBytes staged;
+        // Null until the member is in an open bundle or a queue.
         @GuardedBy("RunUploader.this")
         @Nullable
         private Upload upload;
@@ -514,8 +695,14 @@ final class RunUploader
 
         private Member(TieredRun run)
         {
+            this(run, tracker.newCharge(run.identity().queryId()), null);
+        }
+
+        private Member(TieredRun run, RemoteSpillTracker.Charge charge, @Nullable StagedBytes staged)
+        {
             this.run = requireNonNull(run, "run is null");
-            this.charge = tracker.newCharge(run.identity().queryId());
+            this.charge = requireNonNull(charge, "charge is null");
+            this.staged = staged;
         }
 
         /// Completes once the run has the object, or the member has given up everything.
@@ -528,6 +715,13 @@ final class RunUploader
         void cancel()
         {
             RunUploader.this.cancel(this);
+        }
+
+        private boolean isStaged()
+        {
+            synchronized (RunUploader.this) {
+                return staged != null;
+            }
         }
 
         @Override
