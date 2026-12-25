@@ -216,6 +216,8 @@ public final class JoinRowFormat
     private final int recordSize;
     private final boolean bigintKey;
     private final int bigintKeyOffset;
+    private final boolean intKey;
+    private final int intKeyOffset;
     private final JoinKeyHasher keyHasher;
 
     /**
@@ -504,6 +506,8 @@ public final class JoinRowFormat
         }
 
         this.bigintKeyOffset = valueOffsets[0];
+        this.intKey = keyCount == 1 && isIntKeyType(columnTypes[0]);
+        this.intKeyOffset = valueOffsets[0];
         this.keyHasher = new JoinKeyHasher(this.keyStrategy, columnTypeList.subList(0, keyCount));
     }
 
@@ -956,6 +960,23 @@ public final class JoinRowFormat
     }
 
     /**
+     * Whether the key is a single INTEGER or DATE column, which compares as a raw {@code int}
+     * and hashes as its value widened to {@code long}.
+     */
+    public boolean intKey()
+    {
+        return intKey;
+    }
+
+    /**
+     * Record-relative offset of the raw INTEGER or DATE key, valid when {@link #intKey()}.
+     */
+    public int intKeyOffset()
+    {
+        return intKeyOffset;
+    }
+
+    /**
      * Average stored row width (fixed record plus stored variable-width bytes) for {@code page},
      * used to decide whether a build should overflow its output-only columns.
      */
@@ -1087,6 +1108,14 @@ public final class JoinRowFormat
         return BIGINT.getLong(block, position);
     }
 
+    /**
+     * Whether the type is INTEGER or DATE, which share a block representation, so {@code INTEGER} reads the values of both.
+     */
+    static boolean isIntKeyType(Type type)
+    {
+        return type.equals(INTEGER) || type.equals(DATE);
+    }
+
     public JoinKeyHasher keyHasher()
     {
         return keyHasher;
@@ -1113,6 +1142,9 @@ public final class JoinRowFormat
     {
         if (bigintKey) {
             return murmurHash3((long) LONG_HANDLE.get(slab, recordOffset + bigintKeyOffset));
+        }
+        if (intKey) {
+            return murmurHash3((long) (int) INT_HANDLE.get(slab, recordOffset + intKeyOffset));
         }
         byte[] variableChunk = null;
         int variableOffset = 0;

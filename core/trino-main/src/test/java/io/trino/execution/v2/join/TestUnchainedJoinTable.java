@@ -85,6 +85,7 @@ import static io.trino.execution.v2.join.UnchainedJoinTable.variableDataBytes;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
@@ -143,7 +144,9 @@ final class TestUnchainedJoinTable
         REAL_KEY(List.of(REAL), List.of(0)),
         ROW_KEY(List.of(ROW_KEY_TYPE), List.of(0)),
         ARRAY_KEY(List.of(ARRAY_KEY_TYPE), List.of(0)),
-        MAP_KEY(List.of(MAP_KEY_TYPE), List.of(0));
+        MAP_KEY(List.of(MAP_KEY_TYPE), List.of(0)),
+        INTEGER_KEY(List.of(INTEGER), List.of(0)),
+        DATE_KEY(List.of(DATE), List.of(0));
 
         final List<Type> keyTypes;
         final List<Integer> buildKeyChannels;
@@ -216,6 +219,8 @@ final class TestUnchainedJoinTable
             "ROW_KEY,              HLL_PROJECTED, 3, true,  true",
             "ARRAY_KEY,            WIDE_OVERFLOW, 0, false, true",
             "MAP_KEY,              HLL_PROJECTED, 2, true,  true",
+            "INTEGER_KEY,          WIDE_OVERFLOW, 3, true,  true",
+            "DATE_KEY,             NARROW,        0, false, false",
     })
     void testDifferentialOracle(KeyShape keyShape, PayloadShape payloadShape, int routeBits, boolean partitionedScatter, boolean reloadFromRecords)
     {
@@ -451,6 +456,7 @@ final class TestUnchainedJoinTable
             "ROW_KEY,              HLL_PROJECTED, STAGING_MULTI_WIDE, 5,    40,    false, true,  true,  NONE, false, false, DETACH_IN_MEMORY",
             "DUPLICATE_BIGINT_KEY, WIDE_OVERFLOW, FINALIZED,          8192, 80,    false, false, true,  LZ4,  true,  true,  DETACH",
             "MAP_KEY,              HLL_PROJECTED, FINALIZED,          8192, 80,    false, false, false, NONE, false, false, DETACH",
+            "INTEGER_KEY,          WIDE_OVERFLOW, STAGING_MULTI,      8192, 80,    false, false, false, NONE, false, true,  DETACH",
     })
     void testSpillAndReload(
             KeyShape keyShape,
@@ -1531,11 +1537,7 @@ final class TestUnchainedJoinTable
 
     private static Block bigintBlock(long... values)
     {
-        BlockBuilder builder = BIGINT.createBlockBuilder(null, values.length);
-        for (long value : values) {
-            BIGINT.writeLong(builder, value);
-        }
-        return builder.build();
+        return keyBlock(BIGINT, values);
     }
 
     private static void verifyAgainstReference(
@@ -2251,6 +2253,9 @@ final class TestUnchainedJoinTable
         if (type.equals(BIGINT)) {
             BIGINT.writeLong(builder, keyId);
         }
+        else if (type.equals(INTEGER) || type.equals(DATE)) {
+            type.writeLong(builder, keyId % 2 == 0 ? keyId : -keyId);
+        }
         else if (type.equals(VARCHAR)) {
             String value = switch (keyId % 5) {
                 case 0 -> "";
@@ -2332,27 +2337,29 @@ final class TestUnchainedJoinTable
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {500, 60_000})
-    void testBigintProbeBlockEncodingsAndDirectoryChunks(int buildRows)
+    @CsvSource({
+            "bigint,  500",
+            "bigint,  60000",
+            "integer, 60000",
+            "date,    500",
+    })
+    void testProbeBlockEncodingsAndDirectoryChunks(String keyTypeName, int buildRows)
     {
+        Type keyType = switch (keyTypeName) {
+            case "bigint" -> BIGINT;
+            case "integer" -> INTEGER;
+            case "date" -> DATE;
+            default -> throw new IllegalArgumentException(keyTypeName);
+        };
         // 500 rows -> single directory chunk (directory.length == 1); 60,000 rows -> multi-chunk (indexCapacity == 65,536)
         long[] buildKeys = new long[buildRows];
-        long[] buildPayloads = new long[buildRows];
         for (int i = 0; i < buildRows; i++) {
-            // Leave gaps and create duplicates on keys divisible by 5
-            buildKeys[i] = (i % 5 == 0) ? (i / 5) * 10L : i * 2L + 1;
-            buildPayloads[i] = i;
+            // Leave gaps, make some keys negative, and give each non-negative key to two rows
+            buildKeys[i] = (i % 5 == 0) ? (i / 10) * 10L : -(i * 2L + 1);
         }
-        var builder = new UnchainedJoinTable.Builder(
-                STRATEGY_COMPILER,
-                List.of(BIGINT, BIGINT),
-                List.of(0),
-                0,
-                0);
-        builder.addPage(new Page(
-                new LongArrayBlock(buildRows, Optional.empty(), buildKeys),
-                new LongArrayBlock(buildRows, Optional.empty(), buildPayloads)));
-        UnchainedJoinTable table = builder.build(false);
+        UnchainedJoinTable table = buildKeyedTable(keyType, buildKeys);
+        // An INTEGER or DATE key hashes as its value widened to BIGINT, so a BIGINT table of the same keys has the same rows
+        UnchainedJoinTable bigintTable = keyType.equals(BIGINT) ? table : buildKeyedTable(BIGINT, buildKeys);
         try {
             if (buildRows == 500) {
                 assertThat(table.indexCapacity()).isLessThanOrEqualTo(1 << UnchainedJoinTable.DIRECTORY_CHUNK_SHIFT);
@@ -2370,14 +2377,14 @@ final class TestUnchainedJoinTable
                     case 0 -> buildKeys[(i * 17) % buildRows];
                     case 1 -> buildKeys[(i * 31) % buildRows];
                     case 2 -> -1_000_000L - i; // miss
-                    default -> (i % 10) * 10L; // duplicate key hit or miss
+                    default -> (i % 10) * 10L; // hit on a key with two build rows
                 };
             }
             long[] expectedKeys = Arrays.copyOfRange(paddedKeys, 7, 7 + probeCount);
-            LongArrayBlock plainBlock = new LongArrayBlock(probeCount, Optional.empty(), expectedKeys);
-            LongArrayBlock slicedBlock = (LongArrayBlock) new LongArrayBlock(paddedKeys.length, Optional.empty(), paddedKeys).getRegion(7, probeCount);
+            Block plainBlock = keyBlock(keyType, expectedKeys);
+            Block slicedBlock = keyBlock(keyType, paddedKeys).getRegion(7, probeCount);
 
-            // DictionaryBlock over a sliced LongArrayBlock with a sliced ids array
+            // DictionaryBlock over a sliced value block with a sliced ids array
             int[] paddedIds = new int[probeCount + 5];
             for (int i = 0; i < probeCount; i++) {
                 paddedIds[3 + i] = (i * 13) % probeCount;
@@ -2386,31 +2393,50 @@ final class TestUnchainedJoinTable
             for (int i = 0; i < probeCount; i++) {
                 dictExpectedKeys[i] = expectedKeys[paddedIds[3 + i]];
             }
-            DictionaryBlock slicedDictBlock = (DictionaryBlock) DictionaryBlock.create(paddedIds.length, slicedBlock, paddedIds).getRegion(3, probeCount);
-            RunLengthEncodedBlock rleBlock = (RunLengthEncodedBlock) RunLengthEncodedBlock.create(
-                    new LongArrayBlock(1, Optional.empty(), new long[] {buildKeys[0]}),
-                    probeCount);
+            Block slicedDictBlock = DictionaryBlock.create(paddedIds.length, slicedBlock, paddedIds).getRegion(3, probeCount);
+            Block rleBlock = RunLengthEncodedBlock.create(keyBlock(keyType, buildKeys[1]), probeCount);
 
             ProbeScratch scratch = new ProbeScratch();
             int[] positions = IntStream.range(0, probeCount).toArray();
             long tag = 3L << 32;
 
             // Ground truth via explicit bigintKeys (keyBlocks == null)
-            long[] expectedPlain = probeWithExplicitKeys(table, expectedKeys, positions, tag, scratch);
+            long[] expectedPlain = probeWithExplicitKeys(bigintTable, expectedKeys, positions, tag, scratch);
             assertThat(probeWithBlock(table, plainBlock, positions, tag, scratch)).containsExactly(expectedPlain);
             assertThat(probeWithBlock(table, slicedBlock, positions, tag, scratch)).containsExactly(expectedPlain);
 
-            long[] expectedDict = probeWithExplicitKeys(table, dictExpectedKeys, positions, tag, scratch);
+            long[] expectedDict = probeWithExplicitKeys(bigintTable, dictExpectedKeys, positions, tag, scratch);
             assertThat(probeWithBlock(table, slicedDictBlock, positions, tag, scratch)).containsExactly(expectedDict);
 
             long[] rleKeys = new long[probeCount];
-            Arrays.fill(rleKeys, buildKeys[0]);
-            long[] expectedRle = probeWithExplicitKeys(table, rleKeys, positions, tag, scratch);
+            Arrays.fill(rleKeys, buildKeys[1]);
+            long[] expectedRle = probeWithExplicitKeys(bigintTable, rleKeys, positions, tag, scratch);
             assertThat(probeWithBlock(table, rleBlock, positions, tag, scratch)).containsExactly(expectedRle);
         }
         finally {
             table.release();
+            if (bigintTable != table) {
+                bigintTable.release();
+            }
         }
+    }
+
+    private static UnchainedJoinTable buildKeyedTable(Type keyType, long[] keys)
+    {
+        UnchainedJoinTable.Builder builder = new UnchainedJoinTable.Builder(STRATEGY_COMPILER, List.of(keyType, VARCHAR), List.of(0), 0, 0);
+        builder.addPage(new Page(
+                keyBlock(keyType, keys),
+                varcharBlock(IntStream.range(0, keys.length).mapToObj(row -> "payload-" + row).toList())));
+        return builder.build(false);
+    }
+
+    private static Block keyBlock(Type keyType, long... keys)
+    {
+        BlockBuilder builder = keyType.createBlockBuilder(null, keys.length);
+        for (long key : keys) {
+            keyType.writeLong(builder, key);
+        }
+        return builder.build();
     }
 
     private static long[] probeWithExplicitKeys(UnchainedJoinTable table, long[] keys, int[] positions, long tag, ProbeScratch scratch)
@@ -2433,6 +2459,24 @@ final class TestUnchainedJoinTable
         long[] result = new long[positions.length];
         Arrays.fill(result, UnchainedJoinTable.NO_ROW);
         table.probeBatch(keyBlocks, positions, hashes, null, 0, positions.length, tag, result, scratch);
+
+        // Capturing pointers finds the same rows, and each captured pointer is the one in the matched record;
+        // a position without a match keeps NO_POINTER
+        long[] capturedResult = new long[positions.length];
+        Arrays.fill(capturedResult, UnchainedJoinTable.NO_ROW);
+        int[] pointers = new int[positions.length];
+        Arrays.fill(pointers, UnchainedJoinTable.NO_POINTER);
+        table.probeBatch(keyBlocks, positions, hashes, null, 0, positions.length, tag, capturedResult, pointers, scratch);
+        assertThat(capturedResult).containsExactly(result);
+        for (int position : positions) {
+            if (result[position] == UnchainedJoinTable.NO_ROW) {
+                assertThat(pointers[position]).isEqualTo(UnchainedJoinTable.NO_POINTER);
+                continue;
+            }
+            int row = (int) result[position];
+            int pointerOffset = table.records().offset(row) + table.format().variableWidthPointerOffset();
+            assertThat(pointers[position]).isEqualTo((int) JoinRowFormat.INT_HANDLE.get(table.records().slab(row), pointerOffset));
+        }
         return result;
     }
 

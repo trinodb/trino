@@ -24,6 +24,7 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -52,6 +53,7 @@ import static io.trino.execution.v2.join.JoinVariableWidthData.MAX_PACKED_CHUNKS
 import static io.trino.execution.v2.join.ProbeScratch.BATCH_SIZE;
 import static io.trino.operator.FixedSizeRecords.MAX_SLAB_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
 import static java.lang.Math.addExact;
 import static java.lang.Math.max;
@@ -585,11 +587,15 @@ public final class UnchainedJoinTable
         }
         int end = start + count;
         boolean bigintKey = format.bigintKey();
+        boolean intKey = format.intKey();
         int[] captured = packedPointers != null && format.variableWidth() && !format.widePointer() ? packedPointers : null;
         for (int batchStart = start; batchStart < end; batchStart += BATCH_SIZE) {
             int batchCount = min(BATCH_SIZE, end - batchStart);
             if (bigintKey) {
                 probeBigint(keyBlocks, bigintKeys, positions, hashes, batchStart, batchCount, rowTag, result, captured, scratch);
+            }
+            else if (intKey) {
+                probeInt(keyBlocks[0], positions, hashes, batchStart, batchCount, rowTag, result, captured, scratch);
             }
             else {
                 probeGeneric(keyBlocks, positions, hashes, batchStart, batchCount, rowTag, result, captured, scratch);
@@ -738,6 +744,114 @@ public final class UnchainedJoinTable
                 return;
             }
             row = nextGroupStart(continuations, row);
+        }
+    }
+
+    private void probeInt(
+            Block keyBlock,
+            int[] positions,
+            long[] hashes,
+            int base,
+            int live,
+            long rowTag,
+            long[] result,
+            @Nullable int[] packedPointers,
+            ProbeScratch scratch)
+    {
+        int candidateCount = probeDirectory(hashes, base, live, scratch);
+        if (candidateCount == 0) {
+            return;
+        }
+
+        byte[][] slabs = records.slabs();
+        int shift = records.shift();
+        int mask = records.mask();
+        int recordSize = records.recordSize();
+        int keyOffset = format.intKeyOffset();
+        int pointerOffset = format.variableWidthPointerOffset();
+        long[] entries = scratch.directoryEntries;
+        int[] candidates = scratch.candidates;
+        int[] starts = scratch.slotStarts;
+        long[] firstKeys = scratch.firstKeys;
+        int[] firstPointers = scratch.firstPointers;
+        if (packedPointers != null) {
+            for (int k = 0; k < candidateCount; k++) {
+                int row = starts[k];
+                byte[] slab = slabs[row >>> shift];
+                int offset = (row & mask) * recordSize;
+                firstKeys[k] = (int) INT_HANDLE.get(slab, offset + keyOffset);
+                firstPointers[k] = (int) INT_HANDLE.get(slab, offset + pointerOffset);
+            }
+        }
+        else {
+            for (int k = 0; k < candidateCount; k++) {
+                int row = starts[k];
+                firstKeys[k] = (int) INT_HANDLE.get(slabs[row >>> shift], (row & mask) * recordSize + keyOffset);
+            }
+        }
+        long[] candidateKeys = scratch.keys;
+        if (keyBlock instanceof IntArrayBlock intBlock) {
+            int[] rawValues = intBlock.getRawValues();
+            int rawOffset = intBlock.getRawValuesOffset();
+            for (int k = 0; k < candidateCount; k++) {
+                candidateKeys[k] = rawValues[rawOffset + positions[base + candidates[k]]];
+            }
+        }
+        else if (keyBlock instanceof DictionaryBlock dictionaryBlock && dictionaryBlock.getDictionary() instanceof IntArrayBlock intDictionary) {
+            int[] rawValues = intDictionary.getRawValues();
+            int rawOffset = intDictionary.getRawValuesOffset();
+            int[] rawIds = dictionaryBlock.getRawIds();
+            int idsOffset = dictionaryBlock.getRawIdsOffset();
+            for (int k = 0; k < candidateCount; k++) {
+                candidateKeys[k] = rawValues[rawOffset + rawIds[idsOffset + positions[base + candidates[k]]]];
+            }
+        }
+        else {
+            for (int k = 0; k < candidateCount; k++) {
+                candidateKeys[k] = INTEGER.getInt(keyBlock, positions[base + candidates[k]]);
+            }
+        }
+        for (int k = 0; k < candidateCount; k++) {
+            int i = candidates[k];
+            int position = positions[base + i];
+            long key = candidateKeys[k];
+            int start = starts[k];
+            if (firstKeys[k] == key) {
+                result[position] = rowTag | start;
+                if (packedPointers != null) {
+                    packedPointers[position] = firstPointers[k];
+                }
+                continue;
+            }
+            matchIntCollision(slabs, shift, mask, recordSize, keyOffset, pointerOffset, start + 1, (int) (entries[i] >>> 32), (int) key, rowTag, position, result, packedPointers);
+        }
+    }
+
+    private static void matchIntCollision(
+            byte[][] slabs,
+            int shift,
+            int mask,
+            int recordSize,
+            int keyOffset,
+            int pointerOffset,
+            int fromRow,
+            int endRow,
+            int key,
+            long rowTag,
+            int position,
+            long[] result,
+            @Nullable int[] packedPointers)
+    {
+        for (int row = fromRow; row < endRow; row++) {
+            byte[] slab = slabs[row >>> shift];
+            int offset = (row & mask) * recordSize;
+            if ((int) INT_HANDLE.get(slab, offset + keyOffset) == key) {
+                result[position] = rowTag | row;
+                if (packedPointers != null) {
+                    packedPointers[position] = (int) INT_HANDLE.get(slab, offset + pointerOffset);
+                }
+                return;
+            }
         }
     }
 

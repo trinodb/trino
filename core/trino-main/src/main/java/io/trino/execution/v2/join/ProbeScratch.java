@@ -27,7 +27,7 @@ public final class ProbeScratch
     public static final int BATCH_SIZE = 1024;
     private static final int INSTANCE_SIZE = instanceSize(ProbeScratch.class);
 
-    // stages of a hashed lookup: directory entries, BIGINT probe keys, first keys/pointers of surviving slots, surviving batch indexes, slot starts
+    // stages of a hashed lookup: directory entries, BIGINT, INTEGER or DATE probe keys, first keys/pointers of surviving slots, surviving batch indexes, slot starts
     final long[] directoryEntries = new long[BATCH_SIZE];
     final long[] keys = new long[BATCH_SIZE];
     final long[] firstKeys = new long[BATCH_SIZE];

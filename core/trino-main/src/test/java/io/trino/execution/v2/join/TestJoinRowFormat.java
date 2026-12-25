@@ -467,6 +467,8 @@ final class TestJoinRowFormat
         // SQL = semantics: NaN != NaN, -0.0 == +0.0, nested NULL != nested NULL, MAP order-insensitive
         assertSqlEqual(DOUBLE, Double.NaN, Double.NaN, false);
         assertSqlEqual(DOUBLE, -0.0, 0.0, true);
+        assertSqlEqual(INTEGER, -7, -7, true);
+        assertSqlEqual(DATE, -7, -7, true);
         assertSqlEqual(anonymousRow(BIGINT, BIGINT), asList(1L, null), asList(1L, null), false);
         assertSqlEqual(new ArrayType(BIGINT), asList(1L, null), asList(1L, null), false);
         assertSqlEqual(mapType(BIGINT, VARCHAR), Map.of(1L, "a", 2L, "b"), Map.of(2L, "b", 1L, "a"), true);
@@ -756,8 +758,11 @@ final class TestJoinRowFormat
         assertThat(format.keyEquals(records.slab(0), records.offset(0), variableData, new Block[] {rightBlock}, 0)).isEqualTo(expectedEqual);
         assertThat(format.recordKeysEqual(records.slab(0), records.offset(0), records.slab(1), records.offset(1), variableData)).isEqualTo(expectedEqual);
         if (expectedEqual) {
-            assertThat(format.hashRecord(records.slab(0), records.offset(0), variableData))
-                    .isEqualTo(format.hash(new Block[] {rightBlock}, 0));
+            long expectedHash = format.hash(new Block[] {rightBlock}, 0);
+            assertThat(format.hashRecord(records.slab(0), records.offset(0), variableData)).isEqualTo(expectedHash);
+            long[] hashes = new long[1];
+            format.hashKeys(new Block[] {rightBlock}, 0, 1, hashes);
+            assertThat(hashes[0]).isEqualTo(expectedHash);
         }
     }
 
