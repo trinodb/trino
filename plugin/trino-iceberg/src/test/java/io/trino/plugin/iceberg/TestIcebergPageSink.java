@@ -15,6 +15,7 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.json.JsonCodec;
 import io.airlift.slice.Slice;
@@ -94,8 +95,8 @@ final class TestIcebergPageSink
             Types.NestedField.optional(2, "val", Types.LongType.get()));
     private static final PartitionSpec PARTITIONED_SPEC = PartitionSpec.builderFor(SCHEMA).identity("part").build();
     private static final List<IcebergColumnHandle> COLUMNS = ImmutableList.of(
-            new IcebergColumnHandle(ColumnIdentity.primitiveColumnIdentity(1, "part"), BIGINT, ImmutableList.of(), BIGINT, false, Optional.empty()),
-            new IcebergColumnHandle(ColumnIdentity.primitiveColumnIdentity(2, "val"), BIGINT, ImmutableList.of(), BIGINT, false, Optional.empty()));
+            new IcebergColumnHandle(ColumnIdentity.primitiveColumnIdentity(1, "part"), BIGINT, ImmutableList.of(), BIGINT, false, Optional.empty(), ImmutableSet.of()),
+            new IcebergColumnHandle(ColumnIdentity.primitiveColumnIdentity(2, "val"), BIGINT, ImmutableList.of(), BIGINT, false, Optional.empty(), ImmutableSet.of()));
     private static final JsonCodec<CommitTaskData> CODEC = JsonCodec.jsonCodec(CommitTaskData.class);
     private static final PageIndexerFactory PAGE_INDEXER_FACTORY = new GroupByHashPageIndexerFactory(
             new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())));

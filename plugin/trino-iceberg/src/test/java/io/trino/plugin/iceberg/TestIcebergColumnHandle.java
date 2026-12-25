@@ -15,6 +15,7 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
@@ -39,6 +40,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RowType.rowType;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -83,6 +85,11 @@ public class TestIcebergColumnHandle
                 .path(2)
                 .build();
         testRoundTrip(partialColumn);
+
+        IcebergColumnHandle variantColumn = IcebergColumnHandle.optional(primitiveColumnIdentity(6, "v")).columnType(VARIANT).build()
+                .withVariantPaths(ImmutableSet.of(new VariantPath(ImmutableList.of("b")), new VariantPath(ImmutableList.of("a", "it's"))));
+        testRoundTrip(variantColumn);
+        assertThat(variantColumn).hasToString("6:v:variant[['a']['it''s'], ['b']]");
 
         IcebergPartitionColumn partitionColumn = new IcebergPartitionColumn(
                 RowType.from(ImmutableList.of(RowType.field("part_bucket", INTEGER), RowType.field("ds", DATE))),

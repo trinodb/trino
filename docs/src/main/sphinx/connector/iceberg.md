@@ -157,7 +157,10 @@ implementation is used:
     `collect_extended_statistics_on_write`.
   - `true`
 * - `iceberg.projection-pushdown-enabled`
-  - Enable [projection pushdown](/optimizer/pushdown)
+  - Enable [projection pushdown](/optimizer/pushdown). This also controls
+    whether queries read
+    [only the used fields of `VARIANT` columns](iceberg-shredded-variant). The
+    equivalent catalog session property is `projection_pushdown_enabled`.
   - `true`
 * - `iceberg.hive-catalog-name`
   - Catalog to redirect to when a Hive table is referenced.
@@ -2581,6 +2584,32 @@ This query collects statistics for columns `col_1` and `col_2`.
 Note that if statistics were previously collected for all columns, they must be
 dropped using the {ref}`drop_extended_stats <drop-extended-stats>` command
 before re-analyzing.
+
+(iceberg-shredded-variant)=
+### Shredded `VARIANT` columns
+
+Queries can read some fields of a `VARIANT` column without reading the others.
+This applies to Parquet files in which the column is shredded, which means that some of its fields are
+stored in separate typed columns. Trino writes such files depending on the
+`iceberg.parquet-variant-shredding-mode` configuration property, and reads
+shredded files from any writer.
+
+A query reads only the fields that it uses if all uses of the column are
+subscripts with constant names, such as `v['a']['b']`. Any other use reads the
+whole column, for example selecting `v`, `CAST(v AS JSON)`, `v IS NULL`, `v[1]`,
+or `v[name]` where `name` is a column. The whole column is also read in the
+following cases:
+
+- The fields are used after a join, a window function, or a `LIMIT` without
+  `ORDER BY`.
+- The `VARIANT` is nested in another column.
+- An `UPDATE` or `MERGE` statement changes the table.
+
+To read whole columns in all queries, set the
+`iceberg.projection-pushdown-enabled` configuration property or the
+`projection_pushdown_enabled` catalog session property to `false`.
+
+The output of `EXPLAIN` shows the fields that are read next to the column.
 
 (iceberg-table-redirection)=
 ### Table redirection

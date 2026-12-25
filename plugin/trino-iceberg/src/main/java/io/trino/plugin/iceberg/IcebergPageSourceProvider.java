@@ -184,6 +184,7 @@ import static io.trino.orc.OrcReader.INITIAL_BATCH_SIZE;
 import static io.trino.orc.OrcReader.fullyProjectedLayout;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
+import static io.trino.parquet.ParquetVariantUtils.pruneVariantType;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
@@ -437,9 +438,13 @@ public class IcebergPageSourceProvider
             throw new UncheckedIOException(e);
         }
 
-        List<IcebergColumnHandle> requiredColumns = new ArrayList<>(icebergColumns);
-
         Set<IcebergColumnHandle> deleteFilterRequiredColumns = requiredColumnsForDeletes(tableSchema, deletes);
+        List<IcebergColumnHandle> requiredColumns = new ArrayList<>();
+        for (IcebergColumnHandle column : icebergColumns) {
+            // An equality delete compares whole variants
+            boolean wholeVariant = !column.getVariantPaths().isEmpty() && deleteFilterRequiredColumns.stream().anyMatch(required -> required.getId() == column.getId());
+            requiredColumns.add(wholeVariant ? column.withoutVariantPaths() : column);
+        }
         // compare by field id not handle; IcebergColumnHandle can differ when fields have comments
         // skip metadata columns, as partition field ids can equal data column ids
         Set<Integer> projectedIds = icebergColumns.stream()
@@ -1219,7 +1224,7 @@ public class IcebergPageSourceProvider
                         .build();
             }
 
-            MessageType requestedSchema = getMessageType(columnsForRead, fileSchema.getName(), parquetIdToFieldName);
+            MessageType requestedSchema = getMessageType(dataSource.getId(), columnsForRead, fileSchema.getName(), parquetIdToFieldName);
             Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, requestedSchema);
             TupleDomain<ColumnDescriptor> parquetTupleDomain = options.isIgnoreStatistics() ? TupleDomain.all() : getParquetTupleDomain(descriptorsByPath, effectivePredicate);
             TupleDomainParquetPredicate parquetPredicate = buildPredicate(requestedSchema, parquetTupleDomain, descriptorsByPath, UTC);
@@ -1478,10 +1483,10 @@ public class IcebergPageSourceProvider
         }
     }
 
-    private static MessageType getMessageType(List<IcebergColumnHandle> regularColumns, String fileSchemaName, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    private static MessageType getMessageType(ParquetDataSourceId dataSourceId, List<IcebergColumnHandle> regularColumns, String fileSchemaName, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
     {
         return projectSufficientColumns(regularColumns).stream()
-                .map(column -> getColumnType(column, parquetIdToField))
+                .map(column -> getColumnType(dataSourceId, column, parquetIdToField))
                 .filter(Optional::isPresent)
                 .map(Optional::get)
                 .map(type -> new MessageType(fileSchemaName, type))
@@ -1815,9 +1820,17 @@ public class IcebergPageSourceProvider
         return sufficientColumns;
     }
 
-    private static Optional<org.apache.parquet.schema.Type> getColumnType(IcebergColumnHandle column, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    private static Optional<org.apache.parquet.schema.Type> getColumnType(ParquetDataSourceId dataSourceId, IcebergColumnHandle column, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
     {
         Optional<org.apache.parquet.schema.Type> baseColumnType = Optional.ofNullable(parquetIdToField.get(column.getBaseColumnId()));
+        if (!column.getVariantPaths().isEmpty() && baseColumnType.orElse(null) instanceof GroupType variantType) {
+            return Optional.of(pruneVariantType(
+                    dataSourceId,
+                    variantType,
+                    column.getVariantPaths().stream()
+                            .map(VariantPath::fieldNames)
+                            .collect(toImmutableList())));
+        }
         if (baseColumnType.isEmpty() || column.getPath().isEmpty()) {
             return baseColumnType;
         }

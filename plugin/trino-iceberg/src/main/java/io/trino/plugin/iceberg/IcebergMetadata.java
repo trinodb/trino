@@ -144,6 +144,7 @@ import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.statistics.ColumnStatisticMetadata;
+import io.trino.spi.statistics.ColumnStatistics;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.statistics.TableStatisticsMetadata;
@@ -407,6 +408,7 @@ import static io.trino.plugin.iceberg.TableType.DATA;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergType;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
+import static io.trino.plugin.iceberg.VariantExpressions.pruneVariantColumns;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ADD_FILES;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ADD_FILES_FROM_TABLE;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.DROP_EXTENDED_STATS;
@@ -4058,7 +4060,8 @@ public class IcebergMetadata
                         table.getConstraintColumns().stream(),
                         prepared.getArguments().stream()
                                 .map(assignments::get)
-                                .map(IcebergColumnHandle.class::cast))
+                                .map(IcebergColumnHandle.class::cast)
+                                .map(IcebergColumnHandle::withoutVariantPaths))
                 .collect(toImmutableSet());
 
         if (newEnforcedConstraint.equals(table.getEnforcedPredicate())
@@ -4137,6 +4140,9 @@ public class IcebergMetadata
             return Optional.empty();
         }
 
+        // The projections are not changed for a variant column, because the scan still returns the column as a variant
+        Map<String, ColumnHandle> prunedAssignments = pruneVariantColumns(projections, assignments);
+
         // Create projected column representations for supported sub expressions. Simple column references and chain of
         // dereferences on a variable are supported right now.
         Set<ConnectorExpression> projectedExpressions = projections.stream()
@@ -4150,13 +4156,13 @@ public class IcebergMetadata
 
         // all references are simple variables
         if (columnProjections.values().stream().allMatch(ProjectedColumnRepresentation::isVariable)) {
-            Set<IcebergColumnHandle> projectedColumns = assignments.values().stream()
+            Set<IcebergColumnHandle> projectedColumns = prunedAssignments.values().stream()
                     .map(IcebergColumnHandle.class::cast)
                     .collect(toImmutableSet());
             if (icebergTableHandle.getProjectedColumns().equals(projectedColumns)) {
                 return Optional.empty();
             }
-            List<Assignment> assignmentsList = assignments.entrySet().stream()
+            List<Assignment> assignmentsList = prunedAssignments.entrySet().stream()
                     .map(assignment -> new Assignment(
                             assignment.getKey(),
                             assignment.getValue(),
@@ -4178,13 +4184,14 @@ public class IcebergMetadata
             ConnectorExpression expression = entry.getKey();
             ProjectedColumnRepresentation projectedColumn = entry.getValue();
 
-            IcebergColumnHandle baseColumnHandle = (IcebergColumnHandle) assignments.get(projectedColumn.getVariable().getName());
+            IcebergColumnHandle baseColumnHandle = (IcebergColumnHandle) prunedAssignments.get(projectedColumn.getVariable().getName());
             IcebergColumnHandle projectedColumnHandle = createProjectedColumnHandle(baseColumnHandle, projectedColumn.getDereferenceIndices(), expression.getType());
             String projectedColumnName = projectedColumnHandle.getQualifiedName();
 
             Variable projectedColumnVariable = new Variable(projectedColumnName, expression.getType());
             Assignment newAssignment = new Assignment(projectedColumnName, projectedColumnHandle, expression.getType());
-            newAssignments.putIfAbsent(projectedColumnName, newAssignment);
+            Assignment existingAssignment = newAssignments.putIfAbsent(projectedColumnName, newAssignment);
+            verify(existingAssignment == null || existingAssignment.equals(newAssignment), "Different columns for %s: %s, %s", projectedColumnName, existingAssignment, newAssignment);
 
             newVariablesBuilder.put(expression, projectedColumnVariable);
             projectedColumnsBuilder.add(projectedColumnHandle);
@@ -4264,10 +4271,14 @@ public class IcebergMetadata
                 originalHandle.getMaxScannedFileSize(),
                 ImmutableSet.of(), // constraintColumns do not affect stats
                 Optional.empty()); // forAnalyze does not affect stats
-        return getIncrementally(
+        // The statistics are for the whole column, and do not depend on the variant fields that the query uses
+        Set<IcebergColumnHandle> statisticsColumns = originalHandle.getProjectedColumns().stream()
+                .map(IcebergColumnHandle::withoutVariantPaths)
+                .collect(toImmutableSet());
+        TableStatistics statistics = getIncrementally(
                 tableStatisticsCache,
                 cacheKey,
-                currentStatistics -> currentStatistics.getColumnStatistics().keySet().containsAll(originalHandle.getProjectedColumns()),
+                currentStatistics -> currentStatistics.getColumnStatistics().keySet().containsAll(statisticsColumns),
                 projectedColumns -> {
                     Table icebergTable = catalog.loadTable(session, originalHandle.getSchemaTableName());
                     return tableStatisticsReader.getTableStatistics(
@@ -4275,7 +4286,18 @@ public class IcebergMetadata
                             projectedColumns,
                             icebergTable);
                 },
-                originalHandle.getProjectedColumns());
+                statisticsColumns);
+        if (statisticsColumns.equals(originalHandle.getProjectedColumns())) {
+            return statistics;
+        }
+        ImmutableMap.Builder<ColumnHandle, ColumnStatistics> columnStatistics = ImmutableMap.builder();
+        for (IcebergColumnHandle column : originalHandle.getProjectedColumns()) {
+            ColumnStatistics statisticsForColumn = statistics.getColumnStatistics().get(column.withoutVariantPaths());
+            if (statisticsForColumn != null) {
+                columnStatistics.put(column, statisticsForColumn);
+            }
+        }
+        return new TableStatistics(statistics.getRowCount(), columnStatistics.buildOrThrow());
     }
 
     @Override

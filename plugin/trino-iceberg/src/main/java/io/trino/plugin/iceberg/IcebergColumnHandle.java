@@ -17,6 +17,7 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import io.airlift.slice.SizeOf;
 import io.trino.spi.connector.ColumnHandle;
@@ -31,7 +32,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
@@ -46,8 +49,10 @@ import static io.trino.plugin.iceberg.IcebergMetadataColumn.PARTITION;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.ROW_ID;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.isMetadataColumnId;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.groupingBy;
+import static java.util.stream.Collectors.joining;
 import static org.apache.iceberg.MetadataColumns.IS_DELETED;
 import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
 
@@ -86,6 +91,9 @@ public class IcebergColumnHandle
     private final Type type;
     private final boolean nullable;
     private final Optional<String> comment;
+    // The fields of a top-level variant column that the query uses. The data source may return variants without the other fields.
+    // Empty if the query uses the whole column.
+    private final Set<VariantPath> variantPaths;
     // Cache of ColumnIdentity#getId to ensure quick access, even with dereferences
     private final int id;
 
@@ -101,7 +109,8 @@ public class IcebergColumnHandle
             @JsonProperty("path") List<Integer> path,
             @JsonProperty("type") Type type,
             @JsonProperty("nullable") boolean nullable,
-            @JsonProperty("comment") Optional<String> comment)
+            @JsonProperty("comment") Optional<String> comment,
+            @JsonProperty("variantPaths") Set<VariantPath> variantPaths)
     {
         this.baseColumnIdentity = requireNonNull(baseColumnIdentity, "baseColumnIdentity is null");
         this.baseType = requireNonNull(baseType, "baseType is null");
@@ -109,6 +118,8 @@ public class IcebergColumnHandle
         this.type = requireNonNull(type, "type is null");
         this.nullable = nullable;
         this.comment = requireNonNull(comment, "comment is null");
+        this.variantPaths = ImmutableSet.copyOf(requireNonNull(variantPaths, "variantPaths is null"));
+        checkArgument(variantPaths.isEmpty() || (path.isEmpty() && type.equals(VARIANT)), "Variant paths require a top-level variant column: %s", type);
         this.id = path.isEmpty() ? baseColumnIdentity.getId() : Iterables.getLast(path);
     }
 
@@ -157,6 +168,12 @@ public class IcebergColumnHandle
     public Optional<String> getComment()
     {
         return comment;
+    }
+
+    @JsonProperty
+    public Set<VariantPath> getVariantPaths()
+    {
+        return variantPaths;
     }
 
     @JsonIgnore
@@ -269,10 +286,26 @@ public class IcebergColumnHandle
         return id == FILE_MODIFIED_TIME.getId();
     }
 
+    public IcebergColumnHandle withVariantPaths(Set<VariantPath> variantPaths)
+    {
+        return new IcebergColumnHandle(baseColumnIdentity, baseType, path, type, nullable, comment, variantPaths);
+    }
+
+    /**
+     * Returns the column with all fields of the variant.
+     */
+    public IcebergColumnHandle withoutVariantPaths()
+    {
+        if (variantPaths.isEmpty()) {
+            return this;
+        }
+        return withVariantPaths(ImmutableSet.of());
+    }
+
     @Override
     public int hashCode()
     {
-        return Objects.hash(baseColumnIdentity, baseType, path, type, nullable, comment);
+        return Objects.hash(baseColumnIdentity, baseType, path, type, nullable, comment, variantPaths);
     }
 
     @Override
@@ -290,13 +323,21 @@ public class IcebergColumnHandle
                 Objects.equals(this.path, other.path) &&
                 Objects.equals(this.type, other.type) &&
                 this.nullable == other.nullable &&
-                Objects.equals(this.comment, other.comment);
+                Objects.equals(this.comment, other.comment) &&
+                Objects.equals(this.variantPaths, other.variantPaths);
     }
 
     @Override
     public String toString()
     {
-        return getId() + ":" + getName() + ":" + type.getDisplayName();
+        String column = getId() + ":" + getName() + ":" + type.getDisplayName();
+        if (variantPaths.isEmpty()) {
+            return column;
+        }
+        return column + variantPaths.stream()
+                .map(VariantPath::toString)
+                .sorted()
+                .collect(joining(", ", "[", "]"));
     }
 
     public long getRetainedSizeInBytes()
@@ -307,6 +348,7 @@ public class IcebergColumnHandle
                 + estimatedSizeOf(path, SizeOf::sizeOf)
                 + sizeOf(nullable)
                 + sizeOf(comment, SizeOf::estimatedSizeOf)
+                + estimatedSizeOf(variantPaths, VariantPath::getRetainedSizeInBytes)
                 + sizeOf(id);
     }
 
@@ -541,11 +583,11 @@ public class IcebergColumnHandle
         public IcebergColumnHandle build()
         {
             if (path.isEmpty()) {
-                return new IcebergColumnHandle(baseColumnIdentity, baseType, path, type, nullable, comment);
+                return new IcebergColumnHandle(baseColumnIdentity, baseType, path, type, nullable, comment, ImmutableSet.of());
             }
             // A projected column keeps only its own branch of the base column
             ColumnBranch branch = prune(new ColumnBranch(baseColumnIdentity, RowType.field(baseType), path));
-            return new IcebergColumnHandle(branch.identity(), branch.field().getType(), path, type, nullable, comment);
+            return new IcebergColumnHandle(branch.identity(), branch.field().getType(), path, type, nullable, comment, ImmutableSet.of());
         }
     }
 
