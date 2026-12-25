@@ -58,19 +58,15 @@ public interface GroupByHash
             return true;
         }
 
-        int variableWidthTypes = 0;
         for (Type type : types) {
             // The presence of any container types should trigger hash value caching since computing the hash and
             // checking valueIdentical is so much more expensive for these values
             if (isStructural(type)) {
                 return true;
             }
-            // Cache hash values when more than 2 or more variable width types are present
+            // Without the cached hash, every rehash reads the variable width data of every group to compute it again
             if (type.isFlatVariableWidth()) {
-                variableWidthTypes++;
-                if (variableWidthTypes >= 2) {
-                    return true;
-                }
+                return true;
             }
         }
         // All remaining scenarios will use re-compute the hash on-demand during rehashing
