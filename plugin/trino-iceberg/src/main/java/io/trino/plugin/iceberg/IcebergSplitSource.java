@@ -863,6 +863,11 @@ public class IcebergSplitSource
                 Long nullValueCount = nullValueCounts.get(fieldId);
                 mayContainNulls = nullValueCount == null || nullValueCount > 0;
             }
+            // The bounds of a variant are for its shredded fields
+            if (!column.getType().isOrderable()) {
+                domainBuilder.put(column, Domain.create(ValueSet.all(column.getType()), mayContainNulls));
+                continue;
+            }
             Long nanValueCount = nanValueCounts == null ? null : nanValueCounts.get(fieldId);
             boolean mayContainNaN = nanValueCount == null || nanValueCount > 0;
             Type type = fieldIdToType.get(fieldId);
