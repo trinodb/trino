@@ -28,6 +28,7 @@ import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.Type;
@@ -51,6 +52,7 @@ import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.RunnerException;
 
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -71,17 +73,20 @@ import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
 import static io.trino.SystemSessionProperties.FUSED_AGGREGATION_UPDATE_ENABLED;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.BenchmarkHashAndStreamingAggregationOperators.Context.ROWS_PER_PAGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
+import static java.lang.Math.toIntExact;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -120,7 +125,9 @@ public class BenchmarkHashAndStreamingAggregationOperators
 
     // The defaults cover the cells where flat state matters, hash aggregation over many groups.
     // The key type mostly changes hashing cost, and at 1000 rows per group the states fit in cache;
-    // add those cells with -p groupByTypes=bigint,varchar,mixed -p rowsPerGroup=1,10,1000. Streaming
+    // add those cells with -p groupByTypes=bigint,integer,varchar,long_varchar,mixed -p rowsPerGroup=1,10,1000.
+    // The dictionary key always has six groups, so run it with a single rowsPerGroup, and with
+    // -p rowOrder=shuffled, without which most pages have a single combination of its entries. Streaming
     // aggregation never stores state flat, so streaming runs (-p operatorType=streaming) need
     // -p flatAggregationState=false. Sequential input visits each group once, in order; add
     // -p rowOrder=shuffled -p rowsPerGroup=4 to revisit two million groups in random order, where
@@ -132,12 +139,22 @@ public class BenchmarkHashAndStreamingAggregationOperators
         public static final int ROWS_PER_PAGE = 10_000;
         public static final int SHUFFLED_TOTAL_ROWS = 8_000_000;
 
+        private static final String LONG_VARCHAR_PREFIX = "https://www.example.com/catalog/products/";
+        private static final List<String> FIRST_DICTIONARY = ImmutableList.of("A", "N", "R");
+        private static final List<String> SECOND_DICTIONARY = ImmutableList.of("F", "O");
+
+        // does not apply to the dictionary key, which has one group for each combination of its entries
         @Param({"1", "10"})
         public int rowsPerGroup;
 
         @Param("hash")
         public String operatorType;
 
+        // bigint, integer
+        // varchar: up to 7 characters
+        // long_varchar: 82 characters, the first 41 the same in every group, with the group key at the end
+        // dictionary: two varchar columns of three and two values, dictionaries shared by all pages
+        // mixed: bigint, varchar, double
         @Param("bigint")
         public String groupByTypes;
 
@@ -188,10 +205,20 @@ public class BenchmarkHashAndStreamingAggregationOperators
                     hashChannels = ImmutableList.of(0);
                     valueChannel = 1;
                 }
-                case "varchar" -> {
+                case "integer" -> {
+                    hashTypes = ImmutableList.of(INTEGER);
+                    hashChannels = ImmutableList.of(0);
+                    valueChannel = 1;
+                }
+                case "varchar", "long_varchar" -> {
                     hashTypes = ImmutableList.of(VARCHAR);
                     hashChannels = ImmutableList.of(0);
                     valueChannel = 1;
+                }
+                case "dictionary" -> {
+                    hashTypes = ImmutableList.of(VARCHAR, VARCHAR);
+                    hashChannels = ImmutableList.of(0, 1);
+                    valueChannel = 2;
                 }
                 case "mixed" -> {
                     hashTypes = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
@@ -211,25 +238,38 @@ public class BenchmarkHashAndStreamingAggregationOperators
                             .build());
             int totalPages = getTotalPages();
             long[] groupKeys = new long[totalPages * ROWS_PER_PAGE];
+            int groupCount = getGroupCount();
             for (int row = 0; row < groupKeys.length; row++) {
-                groupKeys[row] = row / rowsPerGroup;
+                groupKeys[row] = (long) row * groupCount / groupKeys.length;
             }
             if (rowOrder.equals("shuffled")) {
                 Collections.shuffle(Longs.asList(groupKeys), new Random(7));
             }
 
+            Block firstDictionary = createStringsBlock(FIRST_DICTIONARY);
+            Block secondDictionary = createStringsBlock(SECOND_DICTIONARY);
+
             Random random = new Random(42);
             for (int i = 0; i < totalPages; i++) {
                 BlockBuilder bigintBlockBuilder = BIGINT.createFixedSizeBlockBuilder(ROWS_PER_PAGE);
+                BlockBuilder integerBlockBuilder = INTEGER.createFixedSizeBlockBuilder(ROWS_PER_PAGE);
                 BlockBuilder varcharBlockBuilder = VARCHAR.createBlockBuilder(null, ROWS_PER_PAGE);
                 BlockBuilder doubleBlockBuilder = DOUBLE.createFixedSizeBlockBuilder(ROWS_PER_PAGE);
+                int[] firstDictionaryIds = new int[ROWS_PER_PAGE];
+                int[] secondDictionaryIds = new int[ROWS_PER_PAGE];
 
                 for (int position = 0; position < ROWS_PER_PAGE; position++) {
                     long groupKey = groupKeys[i * ROWS_PER_PAGE + position];
 
                     switch (groupByTypes) {
                         case "bigint" -> BIGINT.writeLong(bigintBlockBuilder, groupKey);
+                        case "integer" -> INTEGER.writeLong(integerBlockBuilder, groupKey);
                         case "varchar" -> VARCHAR.writeString(varcharBlockBuilder, Long.toString(groupKey));
+                        case "long_varchar" -> VARCHAR.writeString(varcharBlockBuilder, createLongVarchar(groupKey));
+                        case "dictionary" -> {
+                            firstDictionaryIds[position] = toIntExact(groupKey / SECOND_DICTIONARY.size());
+                            secondDictionaryIds[position] = toIntExact(groupKey % SECOND_DICTIONARY.size());
+                        }
                         case "mixed" -> {
                             BIGINT.writeLong(bigintBlockBuilder, groupKey);
                             VARCHAR.writeString(varcharBlockBuilder, Long.toString(groupKey));
@@ -239,13 +279,16 @@ public class BenchmarkHashAndStreamingAggregationOperators
                     }
                 }
 
-                List<Block> blocks;
-                switch (groupByTypes) {
-                    case "bigint" -> blocks = ImmutableList.of(bigintBlockBuilder.build());
-                    case "varchar" -> blocks = ImmutableList.of(varcharBlockBuilder.build());
-                    case "mixed" -> blocks = ImmutableList.of(bigintBlockBuilder.build(), varcharBlockBuilder.build(), doubleBlockBuilder.build());
+                List<Block> blocks = switch (groupByTypes) {
+                    case "bigint" -> ImmutableList.of(bigintBlockBuilder.build());
+                    case "integer" -> ImmutableList.of(integerBlockBuilder.build());
+                    case "varchar", "long_varchar" -> ImmutableList.of(varcharBlockBuilder.build());
+                    case "dictionary" -> ImmutableList.of(
+                            DictionaryBlock.create(ROWS_PER_PAGE, firstDictionary, firstDictionaryIds),
+                            DictionaryBlock.create(ROWS_PER_PAGE, secondDictionary, secondDictionaryIds));
+                    case "mixed" -> ImmutableList.of(bigintBlockBuilder.build(), varcharBlockBuilder.build(), doubleBlockBuilder.build());
                     default -> throw new IllegalStateException();
-                }
+                };
 
                 pagesBuilder.addBlocksPage(
                         ImmutableList.<Block>builder()
@@ -377,6 +420,13 @@ public class BenchmarkHashAndStreamingAggregationOperators
                     DEFAULT_GRANULARITY);
         }
 
+        // the middle also differs between groups, so that only the prefix is common
+        private static String createLongVarchar(long groupKey)
+        {
+            HexFormat hexFormat = HexFormat.of();
+            return LONG_VARCHAR_PREFIX + hexFormat.toHexDigits(groupKey * 0x9E3779B97F4A7C15L) + "/item?id=" + hexFormat.toHexDigits(groupKey);
+        }
+
         // every tenth position is null when the block has nulls
         private static Block createBlock(Type type, boolean withNulls, IntFunction<Object> values)
         {
@@ -412,6 +462,14 @@ public class BenchmarkHashAndStreamingAggregationOperators
                 case "shuffled" -> SHUFFLED_TOTAL_ROWS / ROWS_PER_PAGE;
                 default -> throw new IllegalStateException();
             };
+        }
+
+        public int getGroupCount()
+        {
+            if (groupByTypes.equals("dictionary")) {
+                return FIRST_DICTIONARY.size() * SECOND_DICTIONARY.size();
+            }
+            return getTotalPages() * ROWS_PER_PAGE / rowsPerGroup;
         }
 
         public List<AggregatorFactory> getAggregatorFactories()
@@ -480,6 +538,9 @@ public class BenchmarkHashAndStreamingAggregationOperators
             verify(1, "hash", "bigint", aggregations, true, true);
         }
         verify(10, "hash", "varchar", "count_sum", true, true);
+        verify(10, "hash", "long_varchar", "count_sum", true, true);
+        verify(10, "hash", "integer", "count_sum", true, true);
+        verify(10, "hash", "dictionary", "count_sum", true, true);
         verify(1000, "hash", "mixed", "count_sum", true, true);
     }
 
@@ -526,7 +587,7 @@ public class BenchmarkHashAndStreamingAggregationOperators
         }
 
         List<Page> outputPages = benchmark(context);
-        assertThat(totalPages * ROWS_PER_PAGE / rowsPerGroup).isEqualTo(outputPages.stream().mapToInt(Page::getPositionCount).sum());
+        assertThat(context.getGroupCount()).isEqualTo(outputPages.stream().mapToInt(Page::getPositionCount).sum());
 
         context.cleanup();
     }
