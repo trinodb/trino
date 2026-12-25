@@ -18,17 +18,26 @@ import io.trino.operator.scalar.CombineHashFunction;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.LongTimeWithTimeZone;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.type.LongInterval;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.IntStream;
 
+import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
@@ -37,19 +46,41 @@ import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.IntervalField.DAY;
+import static io.trino.spi.type.IntervalField.SECOND;
+import static io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction;
+import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeType.TIME_MICROS;
+import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_MILLIS;
+import static io.trino.spi.type.TimeWithTimeZoneType.TIME_TZ_PICOS;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_PICOS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_SECONDS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_PICOS;
+import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.writeNativeValues;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
+import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
+import static io.trino.type.IntervalYearMonthType.INTERVAL_YEAR_MONTH;
 import static io.trino.type.IpAddressType.IPADDRESS;
+import static io.trino.type.JsonType.JSON;
+import static io.trino.type.JsonType.wrapAsJson;
+import static io.trino.type.UnknownType.UNKNOWN;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -97,6 +128,66 @@ class TestFlatHashStrategy
                 Page actualPage = new Page(output.toArray(Block[]::new));
                 Page expectedPage = new Page(blocks).getSingleValuePage(position);
                 assertPageEquals(types, actualPage, expectedPage);
+            }
+        }
+    }
+
+    /**
+     * The types that the random block helper does not support.
+     */
+    @Test
+    void testOtherTypes()
+    {
+        testValues(DATE, -1L, 20_000L);
+        testValues(TIME_MICROS, 0L, 1_000_000L);
+        testValues(TIME_TZ_MILLIS, packTimeWithTimeZone(1_000_000, 0), packTimeWithTimeZone(2_000_000, 60));
+        testValues(TIME_TZ_PICOS, new LongTimeWithTimeZone(1, 0), new LongTimeWithTimeZone(2, 60));
+        testValues(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(-1, UTC_KEY), packDateTimeWithZone(1, UTC_KEY));
+        testValues(TIMESTAMP_TZ_PICOS, fromEpochMillisAndFraction(-1, 0, UTC_KEY), fromEpochMillisAndFraction(-1, 1, UTC_KEY));
+        testValues(INTERVAL_YEAR_MONTH, -1L, 12L);
+        testValues(INTERVAL_DAY_TIME, -1L, 86_400_000_000L);
+        testValues(createIntervalDayTimeType(DAY, SECOND, 9, 12), new LongInterval(-1, 0), new LongInterval(-1, 1));
+        testValues(NUMBER, TrinoNumber.from(new BigDecimal("-1.5")), TrinoNumber.from(new BigDecimal("1e100")));
+        testValues(JSON, wrapAsJson(utf8Slice("1")), wrapAsJson(utf8Slice("{\"key\": [1, 2]}")));
+        testValues(UNKNOWN);
+    }
+
+    private void testValues(Type type, Object... values)
+    {
+        List<Type> types = List.of(type);
+        FlatHashStrategy flatHashStrategy = compiler.getFlatHashStrategy(types);
+
+        List<Object> valuesAndNull = new ArrayList<>(Arrays.asList(values));
+        valuesAndNull.add(null);
+        int valueCount = valuesAndNull.size();
+        Block valueBlock = writeNativeValues(type, valuesAndNull);
+        // the same values in other encodings
+        Block dictionaryBlock = DictionaryBlock.create(valueCount, writeNativeValues(type, valuesAndNull.reversed()), IntStream.range(0, valueCount).map(i -> valueCount - 1 - i).toArray());
+        List<Block> runLengthBlocks = IntStream.range(0, valueCount)
+                .mapToObj(i -> RunLengthEncodedBlock.create(valueBlock.getSingleValueBlock(i), valueCount + 1))
+                .toList();
+
+        for (int i = 0; i < valueCount; i++) {
+            long expectedHash = manualHash(types, new Block[] {valueBlock}, i);
+            for (Block block : List.of(valueBlock, dictionaryBlock, runLengthBlocks.get(i))) {
+                Block[] blocks = {block};
+                assertThat(flatHashStrategy.hash(blocks, i)).isEqualTo(expectedHash);
+
+                byte[] fixedChunk = new byte[flatHashStrategy.getTotalFlatFixedLength()];
+                byte[] variableChunk = new byte[flatHashStrategy.getTotalVariableWidth(blocks, i)];
+                flatHashStrategy.writeFlat(blocks, i, fixedChunk, 0, variableChunk, 0);
+                assertThat(flatHashStrategy.hash(fixedChunk, 0, variableChunk, 0)).isEqualTo(expectedHash);
+                for (int other = 0; other < valueCount; other++) {
+                    for (Block otherBlock : List.of(valueBlock, dictionaryBlock, runLengthBlocks.get(other))) {
+                        assertThat(flatHashStrategy.valueIdentical(fixedChunk, 0, variableChunk, 0, new Block[] {otherBlock}, other))
+                                .describedAs("%s value %s in %s is identical to value %s in %s", type, i, block, other, otherBlock)
+                                .isEqualTo(i == other);
+                    }
+                }
+
+                BlockBuilder[] blockBuilders = {type.createBlockBuilder(null, 1)};
+                flatHashStrategy.readFlat(fixedChunk, 0, variableChunk, 0, blockBuilders);
+                assertBlockEquals(type, blockBuilders[0].build(), valueBlock.getRegion(i, 1));
             }
         }
     }
@@ -192,11 +283,13 @@ class TestFlatHashStrategy
                 INTEGER,
                 IPADDRESS,
                 REAL,
+                SMALLINT,
                 TIMESTAMP_SECONDS,
                 TIMESTAMP_MILLIS,
                 TIMESTAMP_MICROS,
                 TIMESTAMP_NANOS,
                 TIMESTAMP_PICOS,
+                TINYINT,
                 UUID,
                 VARBINARY,
                 VARCHAR);

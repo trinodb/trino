@@ -128,7 +128,8 @@ class TestFlatHashStrategyCompiler
 
         typeOperators.calls().clear();
         assertThat(strategy.valueIdentical(fixedChunk, 0, null, 0, leftBlocks, 0)).isTrue();
-        assertThat(typeOperators.calls()).containsExactly(0, 1, 2);
+        // columns of the same type share the operator of the first
+        assertThat(typeOperators.calls()).containsExactly(0, 0, 0);
     }
 
     @Test
@@ -220,17 +221,20 @@ class TestFlatHashStrategyCompiler
         assertThat(strategy.valueIdentical(fixedChunk, 0, variableChunk, 0, secondMismatch, 0)).isFalse();
         assertThat(typeOperators.calls()).containsExactly(0, 1);
 
+        // Columns of the same type share the operator of the first
+        List<Integer> everyColumn = IntStream.range(0, columns).map(column -> column % 2).boxed().toList();
+
         // Mismatch on the last column visits every column in order and returns false
         typeOperators.calls().clear();
         Block[] lastMismatch = Arrays.copyOf(leftBlocks, columns);
         lastMismatch[columns - 1] = differentString;
         assertThat(strategy.valueIdentical(fixedChunk, 0, variableChunk, 0, lastMismatch, 0)).isFalse();
-        assertThat(typeOperators.calls()).containsExactlyElementsOf(IntStream.range(0, columns).boxed().toList());
+        assertThat(typeOperators.calls()).containsExactlyElementsOf(everyColumn);
 
         // Matching row visits every column in order and returns true
         typeOperators.calls().clear();
         assertThat(strategy.valueIdentical(fixedChunk, 0, variableChunk, 0, leftBlocks, 0)).isTrue();
-        assertThat(typeOperators.calls()).containsExactlyElementsOf(IntStream.range(0, columns).boxed().toList());
+        assertThat(typeOperators.calls()).containsExactlyElementsOf(everyColumn);
 
         // Negative variable width offset is rejected
         assertThatThrownBy(() -> strategy.valueIdentical(fixedChunk, 0, variableChunk, -1, leftBlocks, 0))
