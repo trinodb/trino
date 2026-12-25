@@ -67,6 +67,13 @@ public class BinaryColumnAdapter
     }
 
     @Override
+    public void copyScatteredValues(BinaryBuffer source, int sourceIndex, BinaryBuffer destination, int destinationIndex, long validBits, int length)
+    {
+        // ignore as unpackNullValues is overridden
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public Block createNullableDictionaryBlock(BinaryBuffer dictionary, int nonNullsCount)
     {
         checkArgument(
