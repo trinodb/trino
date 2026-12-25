@@ -1,0 +1,1726 @@
+{
+ "date": "2026-12-25",
+ "unit_tests": {
+  "run": 63,
+  "failures": 0,
+  "errors": 0,
+  "skipped": 4
+ },
+ "live_tests": {
+  "run": 4,
+  "failures": 0
+ },
+ "defects": [
+  {
+   "id": "SF-01",
+   "severity": "P1",
+   "title": "A number with more decimals than its field declares fails the whole query",
+   "file": "SalesforceTypeMapping.java",
+   "line": 61,
+   "status": "fixed",
+   "before_after": "4 of 1,039 objects failed / 0 fail"
+  },
+  {
+   "id": "SF-02",
+   "severity": "P1",
+   "title": "A filter with a number above 2147483647 fails",
+   "file": "SalesforceQueryBuilder.java",
+   "line": 255,
+   "status": "fixed",
+   "before_after": "HTTP 400 / correct"
+  },
+  {
+   "id": "SF-03",
+   "severity": "P1",
+   "title": "A response above 16 MB fails",
+   "file": "SalesforceModule.java",
+   "line": 37,
+   "status": "fixed",
+   "before_after": "Failed / reads 1,000 records"
+  },
+  {
+   "id": "SF-04",
+   "severity": "P1",
+   "title": "Objects with several hundred fields fail",
+   "file": "SalesforceModule.java",
+   "line": 37,
+   "status": "fixed",
+   "before_after": "4 objects failed / 0 fail"
+  },
+  {
+   "id": "SF-05",
+   "severity": "P1",
+   "title": "`count(*)` fails on objects whose `Id` cannot be aggregated",
+   "file": "SalesforceMetadata.java",
+   "line": 382,
+   "status": "fixed",
+   "before_after": "20 objects failed / 1 fails"
+  },
+  {
+   "id": "SF-06",
+   "severity": "P1",
+   "title": "After the API usage threshold is reached, a node refuses scans until it is restarted",
+   "file": "SalesforceClient.java",
+   "line": 405,
+   "status": "fixed",
+   "before_after": "Refused forever / recovers"
+  },
+  {
+   "id": "SF-07",
+   "severity": "P1",
+   "title": "`NOT` on a checkbox fails",
+   "file": "SalesforceQueryBuilder.java",
+   "line": 179,
+   "status": "fixed",
+   "before_after": "HTTP 400 / correct"
+  },
+  {
+   "id": "SF-08",
+   "severity": "P2",
+   "title": "Comparing an ID with text that is no ID fails",
+   "file": "SalesforceQueryBuilder.java",
+   "line": 300,
+   "status": "fixed",
+   "before_after": "HTTP 400 / 0 rows"
+  },
+  {
+   "id": "SF-09",
+   "severity": "P2",
+   "title": "Bulk results lose the carriage return of `\\r\\n` in text",
+   "file": "SalesforceClient.java",
+   "line": 346,
+   "status": "fixed",
+   "before_after": "Altered / identical to REST"
+  },
+  {
+   "id": "SF-10",
+   "severity": "P2",
+   "title": "`LIMIT` above 2147483647 fails",
+   "file": "SalesforceMetadata.java",
+   "line": 325,
+   "status": "fixed",
+   "before_after": "HTTP 400 / correct"
+  },
+  {
+   "id": "SF-11",
+   "severity": "P2",
+   "title": "Listing all columns is slow and never cached in a large organization",
+   "file": "SalesforceMetadata.java",
+   "line": 88,
+   "status": "fixed",
+   "before_after": "See performance-after-optimization.md"
+  },
+  {
+   "id": "SF-12",
+   "severity": "P3",
+   "title": "Responses are not compressed",
+   "file": "SalesforceClient.java",
+   "line": 471,
+   "status": "fixed",
+   "before_after": "Live response of 331,251 bytes / 14,004 bytes"
+  },
+  {
+   "id": "SF-13",
+   "severity": "P3",
+   "title": "A network or TLS failure of the token request is reported as an authentication error named `UncheckedIOException`",
+   "file": "SalesforceAuthenticator.java",
+   "line": 139,
+   "status": "fixed",
+   "before_after": "See rest-api-test-report.md"
+  }
+ ],
+ "sql": [
+  {
+   "feature": "SELECT, projection",
+   "sql": "SELECT id, name FROM account",
+   "rows": 205,
+   "records_read": 205,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "SELECT DISTINCT",
+   "sql": "SELECT DISTINCT industry FROM account",
+   "rows": 12,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "= number",
+   "sql": "SELECT id FROM account WHERE numberofemployees = 120",
+   "rows": 0,
+   "records_read": 0,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "<> number",
+   "sql": "SELECT id FROM account WHERE numberofemployees <> 120",
+   "rows": 205,
+   "records_read": 205,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "> large number",
+   "sql": "SELECT id FROM account WHERE annualrevenue > 3000000000",
+   "rows": 20,
+   "records_read": 20,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "< and >=",
+   "sql": "SELECT id FROM account WHERE numberofemployees >= 50 AND numberofemployees < 500",
+   "rows": 47,
+   "records_read": 47,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "BETWEEN",
+   "sql": "SELECT id FROM opportunity WHERE amount BETWEEN 10000 AND 90000.5",
+   "rows": 72,
+   "records_read": 72,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "IN text",
+   "sql": "SELECT id FROM account WHERE industry IN ('Energy','Banking')",
+   "rows": 29,
+   "records_read": 29,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "IN number",
+   "sql": "SELECT id FROM opportunity WHERE probability IN (10, 50, 100)",
+   "rows": 86,
+   "records_read": 86,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "NOT IN",
+   "sql": "SELECT id FROM account WHERE industry NOT IN ('Energy','Banking')",
+   "rows": 176,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "= text, exact case",
+   "sql": "SELECT id FROM account WHERE industry = 'energy'",
+   "rows": 0,
+   "records_read": 23,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "= invalid ID",
+   "sql": "SELECT id FROM account WHERE id = 'abc'",
+   "rows": 0,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "= date",
+   "sql": "SELECT id FROM opportunity WHERE closedate = (SELECT min(closedate) FROM opportunity)",
+   "rows": 1,
+   "records_read": 156,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "date range",
+   "sql": "SELECT id FROM opportunity WHERE closedate >= DATE '2026-06-01' AND closedate < DATE '2027-01-01'",
+   "rows": 33,
+   "records_read": 33,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "LIKE prefix",
+   "sql": "SELECT id FROM account WHERE name LIKE 'H%'",
+   "rows": 14,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "NOT LIKE",
+   "sql": "SELECT id FROM account WHERE name NOT LIKE '%a%'",
+   "rows": 55,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "AND, OR, NOT over columns",
+   "sql": "SELECT id FROM account WHERE (industry = 'Energy' OR numberofemployees > 1000) AND NOT (billingcountry = 'Germany')",
+   "rows": 36,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "OR on one column",
+   "sql": "SELECT id FROM account WHERE numberofemployees < 20 OR numberofemployees > 5000",
+   "rows": 81,
+   "records_read": 81,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "IS NULL",
+   "sql": "SELECT id FROM account WHERE annualrevenue IS NULL",
+   "rows": 0,
+   "records_read": 0,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "IS NOT NULL",
+   "sql": "SELECT id FROM account WHERE website IS NOT NULL",
+   "rows": 201,
+   "records_read": 201,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "IS NULL text",
+   "sql": "SELECT id FROM account WHERE industry IS NULL",
+   "rows": 0,
+   "records_read": 0,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "boolean",
+   "sql": "SELECT id FROM opportunity WHERE iswon",
+   "rows": 50,
+   "records_read": 50,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "NOT boolean",
+   "sql": "SELECT id FROM opportunity WHERE NOT isclosed",
+   "rows": 75,
+   "records_read": 75,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "ORDER BY number LIMIT",
+   "sql": "SELECT id, numberofemployees FROM account ORDER BY numberofemployees DESC NULLS LAST, id LIMIT 7",
+   "rows": 7,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "ORDER BY currency LIMIT",
+   "sql": "SELECT id, amount FROM opportunity ORDER BY amount DESC NULLS LAST, id LIMIT 7",
+   "rows": 7,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "ORDER BY text LIMIT",
+   "sql": "SELECT name, id FROM account ORDER BY name, id LIMIT 7",
+   "rows": 7,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "ORDER BY NULLS FIRST",
+   "sql": "SELECT id, numberofemployees FROM account ORDER BY numberofemployees NULLS FIRST, id LIMIT 7",
+   "rows": 7,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "OFFSET",
+   "sql": "SELECT id FROM account ORDER BY id OFFSET 10 ROWS LIMIT 5",
+   "rows": 5,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "LIMIT 0",
+   "sql": "SELECT id FROM account LIMIT 0",
+   "rows": 0,
+   "records_read": 0,
+   "evaluated_by": "Answered by Trino without a request",
+   "result": "PASS"
+  },
+  {
+   "feature": "count(*)",
+   "sql": "SELECT count(*) FROM account",
+   "rows": 1,
+   "records_read": 1,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "count(*) with exact filter",
+   "sql": "SELECT count(*) FROM opportunity WHERE probability >= 50",
+   "rows": 1,
+   "records_read": 1,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "count(*) with text filter",
+   "sql": "SELECT count(*) FROM account WHERE industry = 'Energy'",
+   "rows": 1,
+   "records_read": 23,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "count(x)",
+   "sql": "SELECT count(website), count(industry) FROM account",
+   "rows": 1,
+   "records_read": 1,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "sum, avg",
+   "sql": "SELECT sum(amount), avg(amount) FROM opportunity",
+   "rows": 1,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "min, max number",
+   "sql": "SELECT min(numberofemployees), max(numberofemployees) FROM account",
+   "rows": 1,
+   "records_read": 1,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "avg of double",
+   "sql": "SELECT avg(probability), sum(probability) FROM opportunity",
+   "rows": 1,
+   "records_read": 1,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "sum of integer",
+   "sql": "SELECT sum(numberofemployees) FROM account",
+   "rows": 1,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "min, max date",
+   "sql": "SELECT min(closedate), max(closedate) FROM opportunity",
+   "rows": 1,
+   "records_read": 1,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "min, max text",
+   "sql": "SELECT min(name), max(name) FROM account",
+   "rows": 1,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "count DISTINCT text",
+   "sql": "SELECT count(DISTINCT industry) FROM account",
+   "rows": 1,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "count DISTINCT number",
+   "sql": "SELECT count(DISTINCT numberofemployees) FROM account",
+   "rows": 1,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "aggregate over no rows",
+   "sql": "SELECT count(*), max(numberofemployees) FROM account WHERE numberofemployees > 2000000000",
+   "rows": 1,
+   "records_read": 1,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "IS FALSE",
+   "sql": "SELECT id FROM opportunity WHERE isclosed IS NOT TRUE",
+   "rows": 75,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "boolean <>",
+   "sql": "SELECT id FROM opportunity WHERE iswon <> true",
+   "rows": 105,
+   "records_read": 105,
+   "evaluated_by": "Pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "ORDER BY number LIMIT, pushed",
+   "sql": "SELECT numberofemployees FROM account ORDER BY numberofemployees DESC NULLS LAST LIMIT 9",
+   "rows": 9,
+   "records_read": 9,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "ORDER BY date LIMIT, pushed",
+   "sql": "SELECT closedate FROM opportunity ORDER BY closedate LIMIT 9",
+   "rows": 9,
+   "records_read": 9,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "filter with ORDER BY currency LIMIT",
+   "sql": "SELECT amount FROM opportunity WHERE iswon ORDER BY amount DESC NULLS LAST LIMIT 5",
+   "rows": 5,
+   "records_read": 50,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "invalid ID in join",
+   "sql": "SELECT a.id FROM account a JOIN opportunity o ON a.id = o.name",
+   "rows": 0,
+   "records_read": 360,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "GROUP BY text",
+   "sql": "SELECT industry, count(*), sum(annualrevenue) FROM account GROUP BY industry",
+   "rows": 12,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "GROUP BY boolean",
+   "sql": "SELECT iswon, count(*) FROM opportunity GROUP BY iswon",
+   "rows": 2,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "GROUP BY HAVING",
+   "sql": "SELECT stagename, count(*) FROM opportunity GROUP BY stagename HAVING count(*) > 10",
+   "rows": 6,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "GROUPING SETS",
+   "sql": "SELECT industry, billingcountry, count(*) FROM account GROUP BY GROUPING SETS ((industry),(billingcountry))",
+   "rows": 18,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "INNER JOIN",
+   "sql": "SELECT a.name, o.name, o.amount FROM account a JOIN opportunity o ON o.accountid = a.id WHERE o.amount > 50000",
+   "rows": 115,
+   "records_read": 320,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "LEFT JOIN",
+   "sql": "SELECT a.id, o.id FROM account a LEFT JOIN opportunity o ON o.accountid = a.id",
+   "rows": 272,
+   "records_read": 360,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "RIGHT JOIN",
+   "sql": "SELECT a.id, c.id FROM contact c RIGHT JOIN account a ON c.accountid = a.id",
+   "rows": 335,
+   "records_read": 435,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "FULL OUTER JOIN",
+   "sql": "SELECT a.id, o.id FROM account a FULL JOIN opportunity o ON o.accountid = a.id AND o.iswon",
+   "rows": 316,
+   "records_read": 360,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "three table join",
+   "sql": "SELECT a.billingcountry, count(DISTINCT c.id), count(DISTINCT o.id) FROM account a JOIN contact c ON c.accountid = a.id JOIN opportunity o ON o.accountid = a.id GROUP BY a.billingcountry",
+   "rows": 5,
+   "records_read": 590,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "IN subquery",
+   "sql": "SELECT id FROM account WHERE id IN (SELECT accountid FROM opportunity WHERE iswon)",
+   "rows": 44,
+   "records_read": 255,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "NOT EXISTS",
+   "sql": "SELECT id FROM account a WHERE NOT EXISTS (SELECT 1 FROM contact c WHERE c.accountid = a.id)",
+   "rows": 105,
+   "records_read": 435,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "scalar subquery",
+   "sql": "SELECT id FROM opportunity WHERE amount > (SELECT avg(amount) FROM opportunity)",
+   "rows": 54,
+   "records_read": 311,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "CTE",
+   "sql": "WITH w AS (SELECT accountid, sum(amount) t FROM opportunity WHERE iswon GROUP BY accountid) SELECT a.name, w.t FROM w JOIN account a ON a.id = w.accountid",
+   "rows": 44,
+   "records_read": 255,
+   "evaluated_by": "Partly pushed down",
+   "result": "PASS"
+  },
+  {
+   "feature": "UNION",
+   "sql": "SELECT accountid FROM contact UNION SELECT accountid FROM opportunity",
+   "rows": 100,
+   "records_read": 385,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "UNION ALL",
+   "sql": "SELECT name FROM account UNION ALL SELECT name FROM opportunity",
+   "rows": 360,
+   "records_read": 360,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "EXCEPT",
+   "sql": "SELECT id FROM account EXCEPT SELECT accountid FROM opportunity",
+   "rows": 117,
+   "records_read": 360,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "INTERSECT",
+   "sql": "SELECT accountid FROM contact INTERSECT SELECT accountid FROM opportunity",
+   "rows": 88,
+   "records_read": 385,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "window functions",
+   "sql": "SELECT id, rank() OVER (PARTITION BY stagename ORDER BY amount DESC, id), sum(amount) OVER (PARTITION BY accountid) FROM opportunity",
+   "rows": 155,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "CASE WHEN",
+   "sql": "SELECT id, CASE WHEN amount >= 100000 THEN 'large' WHEN amount IS NULL THEN 'none' ELSE 'small' END FROM opportunity",
+   "rows": 155,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "CAST",
+   "sql": "SELECT id, CAST(probability AS integer) FROM opportunity",
+   "rows": 155,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "TRY_CAST",
+   "sql": "SELECT id, TRY_CAST(name AS integer) FROM account",
+   "rows": 205,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "string functions",
+   "sql": "SELECT id, upper(name), length(name), substr(name, 2, 3), name || '!' FROM account",
+   "rows": 205,
+   "records_read": 205,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "date functions",
+   "sql": "SELECT id, year(closedate), month(closedate) FROM opportunity",
+   "rows": 155,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  },
+  {
+   "feature": "math functions",
+   "sql": "SELECT id, abs(amount), mod(CAST(probability AS integer), 7), round(amount) FROM opportunity",
+   "rows": 155,
+   "records_read": 155,
+   "evaluated_by": "Trino",
+   "result": "PASS"
+  }
+ ],
+ "pushdown": [
+  {
+   "name": "filter",
+   "pushed": {
+    "sql": "SELECT id FROM account WHERE numberofemployees > 5000",
+    "median": 0.29,
+    "max": 0.479,
+    "n": 5,
+    "rows": 77,
+    "bytes": 1386,
+    "scan": [
+     "table = salesforce:Account WHERE NumberOfEmployees > 5000"
+    ],
+    "input": [
+     "Input: 0.00ns, Output: 0.00ns), Input: 77 rows (1.73kB); per task: avg.: 77.00 std.dev.: 0.00, Output: 77 rows (1.73kB)",
+     "Input: 77 rows (1.73kB), Physical input: 1.35kB, Physical input time: 127.30ms, Splits: 1, Splits generation wait time: 0.01ms"
+    ]
+   },
+   "not_pushed": {
+    "sql": "SELECT id FROM account WHERE numberofemployees > 5000 + 0*length(name)",
+    "median": 0.285,
+    "max": 0.347,
+    "n": 5,
+    "rows": 205,
+    "bytes": 8029,
+    "scan": [
+     "table = salesforce:Account, filterPredicate = ($operator$add($operator$multiply(length(name), bigint '0'), bigint '5000') < CAST(numberofemployees AS bigint))"
+    ],
+    "input": [
+     "Input: 0.00ns, Output: 0.00ns), Input: 205 rows (10.08kB); per task: avg.: 205.00 std.dev.: 0.00, Output: 77 rows (1.73kB)",
+     "Input: 205 rows (10.08kB), Filtered: 62.44%, Physical input: 7.84kB, Physical input time: 157.79ms, Splits: 1, Splits generation wait time: 0.01ms"
+    ]
+   }
+  },
+  {
+   "name": "LIMIT",
+   "pushed": {
+    "sql": "SELECT id FROM account LIMIT 5",
+    "median": 0.17,
+    "max": 0.344,
+    "n": 5,
+    "rows": 5,
+    "bytes": 90,
+    "scan": [
+     "table = salesforce:Account LIMIT 5"
+    ],
+    "input": [
+     "Input: 0.00ns, Output: 0.00ns), Input: 5 rows (115B); per task: avg.: 5.00 std.dev.: 0.00, Output: 5 rows (115B)",
+     "Input: 5 rows (115B), Physical input: 90B, Physical input time: 131.10ms, Splits: 1, Splits generation wait time: 0.01ms"
+    ]
+   },
+   "not_pushed": {
+    "sql": "SELECT id FROM account WHERE rand()>=0 LIMIT 5",
+    "median": 0.34,
+    "max": 0.49,
+    "n": 5,
+    "rows": 205,
+    "bytes": 3690,
+    "scan": [
+     "table = salesforce:Account, filterPredicate = (double '0.0' <= random())"
+    ],
+    "input": [
+     "Input: 265.47ms, Output: 0.00ns), Input: 5 rows (115B); per task: avg.: 5.00 std.dev.: 0.00, Output: 5 rows (115B)",
+     "Input: 0.00ns, Output: 0.00ns), Input: 205 rows (4.60kB); per task: avg.: 205.00 std.dev.: 0.00, Output: 5 rows (115B)"
+    ]
+   }
+  },
+  {
+   "name": "TopN",
+   "pushed": {
+    "sql": "SELECT numberofemployees FROM account ORDER BY numberofemployees DESC NULLS LAST LIMIT 5",
+    "median": 0.165,
+    "max": 0.194,
+    "n": 5,
+    "rows": 5,
+    "bytes": 25,
+    "scan": [
+     "table = salesforce:Account ORDER BY [NumberOfEmployees DESC NULLS LAST] LIMIT 5"
+    ],
+    "input": [
+     "Input: 1.18s, Output: 0.00ns), Input: 5 rows (25B); per task: avg.: 5.00 std.dev.: 0.00, Output: 5 rows (25B)",
+     "Input: 0.00ns, Output: 0.00ns), Input: 5 rows (25B); per task: avg.: 5.00 std.dev.: 0.00, Output: 5 rows (25B)"
+    ]
+   },
+   "not_pushed": {
+    "sql": "SELECT numberofemployees FROM account WHERE rand()>=0 ORDER BY numberofemployees DESC NULLS LAST LIMIT 5",
+    "median": 0.312,
+    "max": 0.341,
+    "n": 5,
+    "rows": 205,
+    "bytes": 785,
+    "scan": [
+     "table = salesforce:Account, filterPredicate = (double '0.0' <= random())"
+    ],
+    "input": [
+     "Input: 2.26s, Output: 0.00ns), Input: 5 rows (25B); per task: avg.: 5.00 std.dev.: 0.00, Output: 5 rows (25B)",
+     "Input: 0.00ns, Output: 0.00ns), Input: 205 rows (1.00kB); per task: avg.: 205.00 std.dev.: 0.00, Output: 5 rows (25B)"
+    ]
+   }
+  },
+  {
+   "name": "count(*)",
+   "pushed": {
+    "sql": "SELECT count(*) FROM opportunity",
+    "median": 0.2,
+    "max": 0.336,
+    "n": 5,
+    "rows": 1,
+    "bytes": 3,
+    "scan": [
+     "table = salesforce:Opportunity GROUP BY []"
+    ],
+    "input": [
+     "Input: 0.00ns, Output: 0.00ns), Input: 1 row (9B); per task: avg.: 1.00 std.dev.: 0.00, Output: 1 row (9B)",
+     "Input: 1 row (9B), Physical input: 3B, Physical input time: 139.15ms, Splits: 1, Splits generation wait time: 0.01ms"
+    ]
+   },
+   "not_pushed": {
+    "sql": "SELECT count(*) FROM opportunity WHERE rand()>=0",
+    "median": 0.294,
+    "max": 0.322,
+    "n": 5,
+    "rows": 155,
+    "bytes": 0,
+    "scan": [
+     "table = salesforce:Opportunity, filterPredicate = (double '0.0' <= random())"
+    ],
+    "input": [
+     "Input: 1.20s, Output: 0.00ns), Input: 1 row (9B); per task: avg.: 1.00 std.dev.: 0.00, Output: 1 row (9B)",
+     "Input: 0.00ns, Output: 0.00ns), Input: 155 rows (0B); per task: avg.: 155.00 std.dev.: 0.00, Output: 1 row (9B)"
+    ]
+   }
+  },
+  {
+   "name": "max, avg",
+   "pushed": {
+    "sql": "SELECT max(closedate), avg(probability) FROM opportunity",
+    "median": 0.158,
+    "max": 0.24,
+    "n": 5,
+    "rows": 1,
+    "bytes": 28,
+    "scan": [
+     "table = salesforce:Opportunity GROUP BY []"
+    ],
+    "input": [
+     "Input: 0.00ns, Output: 0.00ns), Input: 1 row (14B); per task: avg.: 1.00 std.dev.: 0.00, Output: 1 row (14B)",
+     "Input: 1 row (14B), Physical input: 28B, Physical input time: 131.86ms, Splits: 1, Splits generation wait time: 0.01ms"
+    ]
+   },
+   "not_pushed": {
+    "sql": "SELECT max(closedate), avg(probability) FROM opportunity WHERE rand()>=0",
+    "median": 0.303,
+    "max": 0.415,
+    "n": 5,
+    "rows": 155,
+    "bytes": 2190,
+    "scan": [
+     "table = salesforce:Opportunity, filterPredicate = (double '0.0' <= random())"
+    ],
+    "input": [
+     "Input: 1.92s, Output: 0.00ns), Input: 1 row (24B); per task: avg.: 1.00 std.dev.: 0.00, Output: 1 row (14B)",
+     "Input: 0.00ns, Output: 0.00ns), Input: 155 rows (2.12kB); per task: avg.: 155.00 std.dev.: 0.00, Output: 1 row (24B)"
+    ]
+   }
+  },
+  {
+   "name": "projection",
+   "pushed": {
+    "sql": "SELECT id FROM account",
+    "median": 0.28,
+    "max": 0.417,
+    "n": 5,
+    "rows": 205,
+    "bytes": 3690,
+    "scan": [
+     "table = salesforce:Account"
+    ],
+    "input": [
+     "Input: 0.00ns, Output: 0.00ns), Input: 205 rows (4.60kB); per task: avg.: 205.00 std.dev.: 0.00, Output: 205 rows (4.60kB)",
+     "Input: 205 rows (4.60kB), Physical input: 3.60kB, Physical input time: 137.19ms, Splits: 1, Splits generation wait time: 0.01ms"
+    ]
+   },
+   "not_pushed": {
+    "sql": "SELECT * FROM account",
+    "median": 0.251,
+    "max": 0.328,
+    "n": 5,
+    "rows": 205,
+    "bytes": 115795,
+    "scan": [
+     "table = salesforce:Account"
+    ],
+    "input": [
+     "Input: 0.00ns, Output: 0.00ns), Input: 205 rows (140.87kB); per task: avg.: 205.00 std.dev.: 0.00, Output: 205 rows (140.87kB)",
+     "Input: 205 rows (140.87kB), Physical input: 113.08kB, Physical input time: 219.39ms, Splits: 1, Splits generation wait time: 0.01ms"
+    ]
+   }
+  }
+ ],
+ "federation": [
+  {
+   "other": "databricks.telemetry.customer",
+   "other_rows": 50,
+   "seconds": 1.88,
+   "join": [
+    50,
+    50,
+    465189
+   ],
+   "expected": 50,
+   "result": "PASS",
+   "left_join": [
+    205,
+    50
+   ],
+   "union": [
+    [
+     "sf",
+     77
+    ],
+    [
+     "x",
+     50
+    ]
+   ]
+  },
+  {
+   "other": "snowflake.public.device",
+   "other_rows": 86814,
+   "seconds": 1.46,
+   "join": [
+    205,
+    205,
+    1166049
+   ],
+   "expected": 205,
+   "result": "PASS",
+   "left_join": [
+    205,
+    205
+   ],
+   "union": [
+    [
+     "sf",
+     77
+    ],
+    [
+     "x",
+     86814
+    ]
+   ]
+  },
+  {
+   "other": "zendesk.zendesk.brands",
+   "other_rows": 1,
+   "seconds": 1.08,
+   "join": [
+    1,
+    1,
+    250
+   ],
+   "expected": 1,
+   "result": "PASS",
+   "left_join": [
+    205,
+    1
+   ],
+   "union": [
+    [
+     "sf",
+     77
+    ],
+    [
+     "x",
+     1
+    ]
+   ]
+  },
+  {
+   "four_sources": [
+    [
+     205,
+     50,
+     205,
+     1
+    ]
+   ]
+  }
+ ],
+ "object_counts": [
+  {
+   "object": "ApexPageInfo",
+   "trino": 23,
+   "salesforce": 23,
+   "result": "PASS"
+  },
+  {
+   "object": "AppDefinition",
+   "trino": 17,
+   "salesforce": 17,
+   "result": "PASS"
+  },
+  {
+   "object": "AuraDefinitionBundleInfo",
+   "trino": 0,
+   "salesforce": 0,
+   "result": "PASS"
+  },
+  {
+   "object": "AuraDefinitionInfo",
+   "trino": 0,
+   "salesforce": 0,
+   "result": "PASS"
+  },
+  {
+   "object": "DataType",
+   "trino": "error",
+   "salesforce": 4824,
+   "result": "FAIL"
+  },
+  {
+   "object": "EmbeddedServiceDetail",
+   "trino": 0,
+   "salesforce": 0,
+   "result": "PASS"
+  },
+  {
+   "object": "EmbeddedServiceLabel",
+   "trino": 0,
+   "salesforce": 0,
+   "result": "PASS"
+  },
+  {
+   "object": "EntityDefinition",
+   "trino": 1149,
+   "salesforce": 1149,
+   "result": "PASS"
+  },
+  {
+   "object": "ExpressionSetView",
+   "trino": 0,
+   "salesforce": 0,
+   "result": "PASS"
+  },
+  {
+   "object": "FlowDefinitionView",
+   "trino": 88,
+   "salesforce": 88,
+   "result": "PASS"
+  },
+  {
+   "object": "FormulaFunction",
+   "trino": 108,
+   "salesforce": 108,
+   "result": "PASS"
+  },
+  {
+   "object": "FormulaFunctionAllowedType",
+   "trino": 614,
+   "salesforce": 614,
+   "result": "PASS"
+  },
+  {
+   "object": "FormulaFunctionCategory",
+   "trino": 6,
+   "salesforce": 6,
+   "result": "PASS"
+  },
+  {
+   "object": "OauthToken",
+   "trino": 5,
+   "salesforce": 5,
+   "result": "PASS"
+  },
+  {
+   "object": "Publisher",
+   "trino": 50,
+   "salesforce": 50,
+   "result": "PASS"
+  },
+  {
+   "object": "SetupAuditTrail",
+   "trino": 27523,
+   "salesforce": 27523,
+   "result": "PASS"
+  },
+  {
+   "object": "TabDefinition",
+   "trino": 156,
+   "salesforce": 156,
+   "result": "PASS"
+  },
+  {
+   "object": "ThirdPartyAccountLink",
+   "trino": 0,
+   "salesforce": 0,
+   "result": "PASS"
+  },
+  {
+   "object": "UserPermissionAccess",
+   "trino": 1,
+   "salesforce": 1,
+   "result": "PASS"
+  },
+  {
+   "object": "UserSetupEntityAccess",
+   "trino": 0,
+   "salesforce": 0,
+   "result": "PASS"
+  }
+ ],
+ "benchmark": [
+  {
+   "workload": "REST 100 narrow",
+   "build": "old",
+   "samples": "30",
+   "p50_s": "0.096",
+   "p95_s": "0.134",
+   "max_or_p99_s": "0.140",
+   "requests": "1",
+   "kb": "13",
+   "cpu": "3.00ms",
+   "planning": "5.72ms",
+   "peak_user_memory": "144B",
+   "input": "1875B/100"
+  },
+  {
+   "workload": "REST 100 narrow",
+   "build": "new",
+   "samples": "30",
+   "p50_s": "0.095",
+   "p95_s": "0.120",
+   "max_or_p99_s": "0.125",
+   "requests": "1",
+   "kb": "1",
+   "cpu": "2.00ms",
+   "planning": "3.89ms",
+   "peak_user_memory": "144B",
+   "input": "1875B/100"
+  },
+  {
+   "workload": "REST 1k narrow",
+   "build": "old",
+   "samples": "30",
+   "p50_s": "0.091",
+   "p95_s": "0.101",
+   "max_or_p99_s": "0.138",
+   "requests": "1",
+   "kb": "133",
+   "cpu": "3.00ms",
+   "planning": "5.27ms",
+   "peak_user_memory": "144B",
+   "input": "19776B/1000"
+  },
+  {
+   "workload": "REST 1k narrow",
+   "build": "new",
+   "samples": "30",
+   "p50_s": "0.087",
+   "p95_s": "0.102",
+   "max_or_p99_s": "0.144",
+   "requests": "1",
+   "kb": "10",
+   "cpu": "6.00ms",
+   "planning": "4.66ms",
+   "peak_user_memory": "144B",
+   "input": "19776B/1000"
+  },
+  {
+   "workload": "REST 10k narrow",
+   "build": "old",
+   "samples": "20",
+   "p50_s": "0.328",
+   "p95_s": "0.741",
+   "max_or_p99_s": "0.741",
+   "requests": "5",
+   "kb": "1358",
+   "cpu": "23.00ms",
+   "planning": "4.96ms",
+   "peak_user_memory": "144B",
+   "input": "207778B/10000"
+  },
+  {
+   "workload": "REST 10k narrow",
+   "build": "new",
+   "samples": "20",
+   "p50_s": "0.330",
+   "p95_s": "0.418",
+   "max_or_p99_s": "0.418",
+   "requests": "5",
+   "kb": "95",
+   "cpu": "27.00ms",
+   "planning": "9.53ms",
+   "peak_user_memory": "144B",
+   "input": "207778B/10000"
+  },
+  {
+   "workload": "REST 10k wide (20 columns)",
+   "build": "old",
+   "samples": "10",
+   "p50_s": "0.364",
+   "p95_s": "0.387",
+   "max_or_p99_s": "0.387",
+   "requests": "5",
+   "kb": "6278",
+   "cpu": "57.00ms",
+   "planning": "5.38ms",
+   "peak_user_memory": "840B",
+   "input": "3116212B/10000"
+  },
+  {
+   "workload": "REST 10k wide (20 columns)",
+   "build": "new",
+   "samples": "10",
+   "p50_s": "0.364",
+   "p95_s": "0.391",
+   "max_or_p99_s": "0.391",
+   "requests": "5",
+   "kb": "639",
+   "cpu": "48.00ms",
+   "planning": "4.95ms",
+   "peak_user_memory": "840B",
+   "input": "3116212B/10000"
+  },
+  {
+   "workload": "REST 100k narrow",
+   "build": "old",
+   "samples": "4",
+   "p50_s": "3.043",
+   "p95_s": "3.103",
+   "max_or_p99_s": "3.103",
+   "requests": "50",
+   "kb": "13886",
+   "cpu": "347.00ms",
+   "planning": "13.68ms",
+   "peak_user_memory": "144B",
+   "input": "2177783B/100000"
+  },
+  {
+   "workload": "REST 100k narrow",
+   "build": "new",
+   "samples": "4",
+   "p50_s": "2.986",
+   "p95_s": "3.127",
+   "max_or_p99_s": "3.127",
+   "requests": "50",
+   "kb": "952",
+   "cpu": "238.00ms",
+   "planning": "6.57ms",
+   "peak_user_memory": "144B",
+   "input": "2177783B/100000"
+  },
+  {
+   "workload": "BULK 100k narrow",
+   "build": "old",
+   "samples": "10",
+   "p50_s": "0.834",
+   "p95_s": "0.869",
+   "max_or_p99_s": "0.869",
+   "requests": "13",
+   "kb": "2778",
+   "cpu": "103.00ms",
+   "planning": "7.11ms",
+   "peak_user_memory": "144B",
+   "input": "2177783B/100000"
+  },
+  {
+   "workload": "BULK 100k narrow",
+   "build": "new",
+   "samples": "10",
+   "p50_s": "0.868",
+   "p95_s": "0.900",
+   "max_or_p99_s": "0.900",
+   "requests": "13",
+   "kb": "590",
+   "cpu": "153.00ms",
+   "planning": "4.17ms",
+   "peak_user_memory": "144B",
+   "input": "2177783B/100000"
+  },
+  {
+   "workload": "BULK 100k wide (20 columns)",
+   "build": "old",
+   "samples": "5",
+   "p50_s": "1.095",
+   "p95_s": "1.135",
+   "max_or_p99_s": "1.135",
+   "requests": "13",
+   "kb": "36964",
+   "cpu": "362.00ms",
+   "planning": "4.95ms",
+   "peak_user_memory": "840B",
+   "input": "30962282B/100000"
+  },
+  {
+   "workload": "BULK 100k wide (20 columns)",
+   "build": "new",
+   "samples": "5",
+   "p50_s": "1.296",
+   "p95_s": "1.319",
+   "max_or_p99_s": "1.319",
+   "requests": "13",
+   "kb": "4087",
+   "cpu": "584.00ms",
+   "planning": "3.72ms",
+   "peak_user_memory": "840B",
+   "input": "30962282B/100000"
+  },
+  {
+   "workload": "BULK 1M narrow",
+   "build": "old",
+   "samples": "3",
+   "p50_s": "6.467",
+   "p95_s": "6.623",
+   "max_or_p99_s": "6.623",
+   "requests": "103",
+   "kb": "28779",
+   "cpu": "993.00ms",
+   "planning": "6.00ms",
+   "peak_user_memory": "144B",
+   "input": "22777823B/1000000"
+  },
+  {
+   "workload": "BULK 1M narrow",
+   "build": "new",
+   "samples": "3",
+   "p50_s": "6.847",
+   "p95_s": "6.858",
+   "max_or_p99_s": "6.858",
+   "requests": "103",
+   "kb": "5907",
+   "cpu": "1.47s",
+   "planning": "5.09ms",
+   "peak_user_memory": "144B",
+   "input": "22777823B/1000000"
+  },
+  {
+   "workload": "AUTO 1M narrow",
+   "build": "old",
+   "samples": "3",
+   "p50_s": "6.320",
+   "p95_s": "6.665",
+   "max_or_p99_s": "6.665",
+   "requests": "104",
+   "kb": "28779",
+   "cpu": "769.00ms",
+   "planning": "18.61ms",
+   "peak_user_memory": "144B",
+   "input": "22777823B/1000000"
+  },
+  {
+   "workload": "AUTO 1M narrow",
+   "build": "new",
+   "samples": "3",
+   "p50_s": "6.412",
+   "p95_s": "7.014",
+   "max_or_p99_s": "7.014",
+   "requests": "104",
+   "kb": "5907",
+   "cpu": "997.00ms",
+   "planning": "6.74ms",
+   "peak_user_memory": "144B",
+   "input": "22777823B/1000000"
+  },
+  {
+   "workload": "AUTO 1M, filter to 500",
+   "build": "old",
+   "samples": "20",
+   "p50_s": "0.132",
+   "p95_s": "0.192",
+   "max_or_p99_s": "0.192",
+   "requests": "2",
+   "kb": "69",
+   "cpu": "4.00ms",
+   "planning": "4.10ms",
+   "peak_user_memory": "144B",
+   "input": "9830B/500"
+  },
+  {
+   "workload": "AUTO 1M, filter to 500",
+   "build": "new",
+   "samples": "20",
+   "p50_s": "0.133",
+   "p95_s": "0.165",
+   "max_or_p99_s": "0.165",
+   "requests": "2",
+   "kb": "5",
+   "cpu": "8.00ms",
+   "planning": "4.45ms",
+   "peak_user_memory": "144B",
+   "input": "9830B/500"
+  },
+  {
+   "workload": "AUTO 1M count(*)",
+   "build": "old",
+   "samples": "20",
+   "p50_s": "0.074",
+   "p95_s": "0.085",
+   "max_or_p99_s": "0.085",
+   "requests": "1",
+   "kb": "0",
+   "cpu": "1.00ms",
+   "planning": "3.28ms",
+   "peak_user_memory": "88B",
+   "input": "7B/1"
+  },
+  {
+   "workload": "AUTO 1M count(*)",
+   "build": "new",
+   "samples": "20",
+   "p50_s": "0.074",
+   "p95_s": "0.090",
+   "max_or_p99_s": "0.090",
+   "requests": "1",
+   "kb": "0",
+   "cpu": "1.00ms",
+   "planning": "3.74ms",
+   "peak_user_memory": "88B",
+   "input": "7B/1"
+  },
+  {
+   "workload": "AUTO 100k sorted in Trino",
+   "build": "old",
+   "samples": "5",
+   "p50_s": "2.947",
+   "p95_s": "3.006",
+   "max_or_p99_s": "3.006",
+   "requests": "51",
+   "kb": "11096",
+   "cpu": "258.00ms",
+   "planning": "9.10ms",
+   "peak_user_memory": "104B",
+   "input": "488890B/100000"
+  },
+  {
+   "workload": "AUTO 100k sorted in Trino",
+   "build": "new",
+   "samples": "5",
+   "p50_s": "2.953",
+   "p95_s": "2.988",
+   "max_or_p99_s": "2.988",
+   "requests": "51",
+   "kb": "561",
+   "cpu": "203.00ms",
+   "planning": "3.96ms",
+   "peak_user_memory": "104B",
+   "input": "488890B/100000"
+  },
+  {
+   "workload": "Join 10k with 100k",
+   "build": "old",
+   "samples": "4",
+   "p50_s": "0.794",
+   "p95_s": "0.796",
+   "max_or_p99_s": "0.796",
+   "requests": "18",
+   "kb": "5599",
+   "cpu": "119.00ms",
+   "planning": "8.06ms",
+   "peak_user_memory": "8257536B",
+   "input": "3837781B/110000"
+  },
+  {
+   "workload": "Join 10k with 100k",
+   "build": "new",
+   "samples": "4",
+   "p50_s": "0.874",
+   "p95_s": "0.888",
+   "max_or_p99_s": "0.888",
+   "requests": "18",
+   "kb": "718",
+   "cpu": "196.00ms",
+   "planning": "7.61ms",
+   "peak_user_memory": "9437904B",
+   "input": "3837781B/110000"
+  },
+  {
+   "workload": "Wide 1M BULK",
+   "build": "old",
+   "samples": "2",
+   "p50_s": "9.321",
+   "p95_s": "9.321",
+   "max_or_p99_s": "9.321",
+   "requests": "103",
+   "kb": "370639",
+   "cpu": "3.51s",
+   "planning": "4.09ms",
+   "peak_user_memory": "840B",
+   "input": "310622852B/1000000"
+  },
+  {
+   "workload": "Wide 1M BULK",
+   "build": "new",
+   "samples": "2",
+   "p50_s": "11.489",
+   "p95_s": "11.489",
+   "max_or_p99_s": "11.489",
+   "requests": "103",
+   "kb": "42010",
+   "cpu": "5.87s",
+   "planning": "25.11ms",
+   "peak_user_memory": "800B",
+   "input": "310622852B/1000000"
+  },
+  {
+   "workload": "First row of 100k",
+   "build": "old",
+   "samples": "4",
+   "p50_s": "2.956",
+   "p95_s": "3.012",
+   "max_or_p99_s": "3.012",
+   "requests": "50",
+   "kb": "11096",
+   "cpu": "229.00ms",
+   "planning": "2.45ms",
+   "peak_user_memory": "12144B",
+   "input": "488890B/100000"
+  },
+  {
+   "workload": "First row of 100k",
+   "build": "new",
+   "samples": "4",
+   "p50_s": "2.994",
+   "p95_s": "3.054",
+   "max_or_p99_s": "3.054",
+   "requests": "50",
+   "kb": "561",
+   "cpu": "254.00ms",
+   "planning": "4.95ms",
+   "peak_user_memory": "12144B",
+   "input": "488890B/100000"
+  }
+ ],
+ "concurrency": [
+  {
+   "level": 1,
+   "build": "old",
+   "n": 10,
+   "p50": 0.347,
+   "p95": 0.4,
+   "qps": 2.861,
+   "requests": 50,
+   "bytes": 62779470,
+   "tokens": 0,
+   "peak": 1,
+   "jobs_left": 0
+  },
+  {
+   "level": 1,
+   "build": "new",
+   "n": 10,
+   "p50": 0.359,
+   "p95": 0.412,
+   "qps": 2.766,
+   "requests": 50,
+   "bytes": 6394080,
+   "tokens": 0,
+   "peak": 1,
+   "jobs_left": 0
+  },
+  {
+   "level": 5,
+   "build": "old",
+   "n": 10,
+   "p50": 0.339,
+   "p95": 0.394,
+   "qps": 13.672,
+   "requests": 50,
+   "bytes": 62779470,
+   "tokens": 0,
+   "peak": 5,
+   "jobs_left": 0
+  },
+  {
+   "level": 5,
+   "build": "new",
+   "n": 10,
+   "p50": 0.356,
+   "p95": 0.398,
+   "qps": 13.716,
+   "requests": 50,
+   "bytes": 6394080,
+   "tokens": 0,
+   "peak": 5,
+   "jobs_left": 0
+  },
+  {
+   "level": 10,
+   "build": "old",
+   "n": 10,
+   "p50": 0.37,
+   "p95": 0.377,
+   "qps": 26.416,
+   "requests": 50,
+   "bytes": 62779470,
+   "tokens": 0,
+   "peak": 10,
+   "jobs_left": 0
+  },
+  {
+   "level": 10,
+   "build": "new",
+   "n": 10,
+   "p50": 0.382,
+   "p95": 0.39,
+   "qps": 25.345,
+   "requests": 50,
+   "bytes": 6394080,
+   "tokens": 0,
+   "peak": 10,
+   "jobs_left": 0
+  },
+  {
+   "level": 25,
+   "build": "old",
+   "n": 25,
+   "p50": 0.604,
+   "p95": 0.791,
+   "qps": 30.976,
+   "requests": 125,
+   "bytes": 156948675,
+   "tokens": 0,
+   "peak": 16,
+   "jobs_left": 0
+  },
+  {
+   "level": 25,
+   "build": "new",
+   "n": 25,
+   "p50": 0.853,
+   "p95": 1.081,
+   "qps": 22.258,
+   "requests": 125,
+   "bytes": 15985200,
+   "tokens": 0,
+   "peak": 16,
+   "jobs_left": 0
+  },
+  {
+   "level": 50,
+   "build": "old",
+   "n": 50,
+   "p50": 1.342,
+   "p95": 1.371,
+   "qps": 32.844,
+   "requests": 250,
+   "bytes": 313897350,
+   "tokens": 0,
+   "peak": 16,
+   "jobs_left": 0
+  },
+  {
+   "level": 50,
+   "build": "new",
+   "n": 50,
+   "p50": 1.473,
+   "p95": 1.489,
+   "qps": 29.826,
+   "requests": 250,
+   "bytes": 31970400,
+   "tokens": 0,
+   "peak": 16,
+   "jobs_left": 0
+  }
+ ],
+ "limitations": [
+  {
+   "id": "L-01",
+   "title": "One split per scan"
+  },
+  {
+   "id": "L-02",
+   "title": "No dynamic filtering"
+  },
+  {
+   "id": "L-03",
+   "title": "31 system objects need a filter or a `LIMIT` that Salesforce requires"
+  },
+  {
+   "id": "L-04",
+   "title": "Two big objects cannot be counted"
+  },
+  {
+   "id": "L-05",
+   "title": "`DataType` returns one page only"
+  },
+  {
+   "id": "L-06",
+   "title": "`base64` fields are not exposed"
+  },
+  {
+   "id": "L-07",
+   "title": "Relationship queries, SOSL, `queryAll` (deleted records) and writes are not supported"
+  },
+  {
+   "id": "L-08",
+   "title": "A page of records is held in memory and not reported to Trino"
+  },
+  {
+   "id": "L-09",
+   "title": "`GROUP BY` is off by default"
+  },
+  {
+   "id": "L-10",
+   "title": "`currency` is not sorted or aggregated by Salesforce"
+  },
+  {
+   "id": "L-11",
+   "title": "`DOUBLE` holds about 15 to 17 digits"
+  },
+  {
+   "id": "L-12",
+   "title": "All users of a catalog share one Salesforce user"
+  }
+ ]
+}
