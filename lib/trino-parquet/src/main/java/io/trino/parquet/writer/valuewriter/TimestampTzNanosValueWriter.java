@@ -22,7 +22,7 @@ import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.Timestamps.roundDiv;
-import static java.lang.Math.multiplyExact;
+import static java.lang.Math.floorDiv;
 
 public class TimestampTzNanosValueWriter
         extends PrimitiveValueWriter
@@ -80,7 +80,11 @@ public class TimestampTzNanosValueWriter
     private static long toNanos(Fixed12Block block, int position)
     {
         long epochMillis = unpackMillisUtc(block.getFixed12First(position));
-        return multiplyExact(epochMillis, NANOSECONDS_PER_MILLISECOND) +
-                roundDiv(block.getFixed12Second(position), PICOSECONDS_PER_NANOSECOND);
+        // Near Long.MIN_VALUE the product can overflow even though the result fits, and then the wrapped sum is still exact
+        long epochNanos = epochMillis * NANOSECONDS_PER_MILLISECOND + roundDiv(block.getFixed12Second(position), PICOSECONDS_PER_NANOSECOND);
+        if (floorDiv(epochNanos, NANOSECONDS_PER_MILLISECOND) != epochMillis) {
+            throw new ArithmeticException("long overflow");
+        }
+        return epochNanos;
     }
 }
