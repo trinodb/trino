@@ -929,7 +929,32 @@ public final class ValueDecoders
                         && decimalAnnotation.getPrecision() > Decimals.MAX_SHORT_PRECISION,
                 "Column %s is not a long decimal",
                 descriptor);
-        return new BinaryToLongDecimalTransformDecoder(new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled));
+        ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
+        ValueDecoder<long[]> decimalDecoder = new LongDecimalPlainValueDecoder(descriptor.getPrimitiveType().getTypeLength());
+        return new ValueDecoder<>()
+        {
+            @Override
+            public void init(SimpleSliceInputStream input)
+            {
+                delegate.init(input);
+            }
+
+            @Override
+            public void read(long[] values, int offset, int length)
+            {
+                BinaryBuffer buffer = new BinaryBuffer(length);
+                delegate.read(buffer, 0, length);
+                // The buffer holds fixed-length values back to back, like a plain page
+                decimalDecoder.init(new SimpleSliceInputStream(buffer.asSlice()));
+                decimalDecoder.read(values, offset, length);
+            }
+
+            @Override
+            public void skip(int n)
+            {
+                delegate.skip(n);
+            }
+        };
     }
 
     public ValueDecoder<long[]> getBinaryShortDecimalDecoder(ParquetEncoding encoding)
