@@ -127,7 +127,7 @@ public class Minio
         }
     }
 
-    private S3Client createS3Client()
+    public S3Client createS3Client()
     {
         return S3Client.builder()
                 .endpointOverride(URI.create(getMinioAddress()))

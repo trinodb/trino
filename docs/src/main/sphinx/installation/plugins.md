@@ -17,6 +17,7 @@ Plugins implement some of the following capabilities:
 * Session property configuration managers
 * Exchange managers
 * Spooling managers
+* Spill object stores
 
 All plugins are optional for your use of Trino because they support specific
 functionality that is potentially not needed for your use case. Plugins are
@@ -279,6 +280,9 @@ included in the build and release process and the resulting the binary packages.
 * - snowflake
   - [](/connector/snowflake)
   - {download_gh}`snowflake`
+* - spill-filesystem
+  - File system support for [spill](/admin/spill)
+  - {download_gh}`spill-filesystem`
 * - spooling-filesystem
   - Server side support for [](protocol-spooling)
   - {download_gh}`spooling-filesystem`

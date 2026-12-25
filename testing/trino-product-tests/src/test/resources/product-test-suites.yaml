@@ -41,6 +41,7 @@ smoke-only:
   - resource-group-managers
   - session-property-managers
   - singlestore
+  - spill-filesystem
   - teradata-functions
   - thrift
 
