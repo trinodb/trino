@@ -66,6 +66,7 @@ public class BenchmarkTiledProjectionColdStart
 
     /// Whether the JVM has compiled and evaluated other expressions, as a worker that has run queries. Otherwise, one variant
     /// pays for loading the class generator, and the other for the compilation of the tile kernels.
+    /// Class caches are off, so a warm worker still generates the class of a function.
     @Param({"true", "false"})
     boolean warmWorker;
 

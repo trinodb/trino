@@ -16,11 +16,13 @@ package io.trino.sql.gen.tile;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ByteArrayBlock;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShortArrayBlock;
 import io.trino.spi.block.ValueBlock;
 import jakarta.annotation.Nullable;
 
@@ -99,12 +101,28 @@ interface TileLoader
     private static RawValues rawValues(ValueBlock block)
     {
         return switch (block) {
+            case ByteArrayBlock bytes -> new RawValues(TileStorage.BYTE, bytes.getRawValues(), bytes.getRawValuesOffset(), bytes.getRawValueIsValid());
+            case ShortArrayBlock shorts -> new RawValues(TileStorage.SHORT, shorts.getRawValues(), shorts.getRawValuesOffset(), shorts.getRawValueIsValid());
             case IntArrayBlock ints -> new RawValues(TileStorage.INT, ints.getRawValues(), ints.getRawValuesOffset(), ints.getRawValueIsValid());
             case LongArrayBlock longs -> new RawValues(TileStorage.LONG, longs.getRawValues(), longs.getRawValuesOffset(), longs.getRawValueIsValid());
             case BitArrayBlock booleans -> new RawValues(TileStorage.BOOLEAN, booleans.getRawValues(), booleans.getRawValuesOffset(), booleans.getRawValueIsValid());
             case Int128ArrayBlock int128s -> new RawValues(TileStorage.INT128, int128s.getRawValues(), int128s.getRawOffset(), int128s.getRawValueIsValid());
             default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
         };
+    }
+
+    private static void gatherBytes(byte[] values, int valuesOffset, int[] positions, int positionsOffset, byte[] output, int length)
+    {
+        for (int row = 0; row < length; row++) {
+            output[row] = values[valuesOffset + positions[positionsOffset + row]];
+        }
+    }
+
+    private static void gatherShorts(short[] values, int valuesOffset, int[] positions, int positionsOffset, short[] output, int length)
+    {
+        for (int row = 0; row < length; row++) {
+            output[row] = values[valuesOffset + positions[positionsOffset + row]];
+        }
     }
 
     private static void gatherInts(int[] values, int valuesOffset, int[] positions, int positionsOffset, int[] output, int length)
@@ -189,6 +207,8 @@ interface TileLoader
         private void gather(int[] positions, int positionsOffset, int length)
         {
             switch (source.storage()) {
+                case BYTE -> gatherBytes((byte[]) source.values(), source.offset(), positions, positionsOffset, (byte[]) values, length);
+                case SHORT -> gatherShorts((short[]) source.values(), source.offset(), positions, positionsOffset, (short[]) values, length);
                 case INT -> gatherInts((int[]) source.values(), source.offset(), positions, positionsOffset, (int[]) values, length);
                 case LONG -> gatherLongs((long[]) source.values(), source.offset(), positions, positionsOffset, (long[]) values, length);
                 case BOOLEAN -> gatherBooleans((long[]) source.values(), source.offset(), positions, positionsOffset, (int[]) values, length);

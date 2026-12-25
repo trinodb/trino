@@ -14,151 +14,137 @@
 package io.trino.sql.gen.tile;
 
 import io.trino.sql.gen.tile.TileProgram.GuardStep;
-import jakarta.annotation.Nullable;
-
-import java.util.Arrays;
+import io.trino.sql.gen.tile.TileProgram.RemainingRowsStep;
 
 import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
-import static io.trino.sql.gen.tile.NullMasks.intNullMask;
-import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
+import static io.trino.spi.block.Bitmap.wordsForBits;
+import static java.util.Objects.requireNonNull;
 
-/// The rows of one tile for which a program needs its steps, by guard.
+/// The rows of one tile for which a program needs its steps, by guard. All tiles of a page use the same object.
 final class TileGuards
 {
-    private static final int[] NO_ROWS = new int[0];
-    private static final int[] EVERY_ROW = new int[TILE_SIZE];
-
-    static {
-        Arrays.fill(EVERY_ROW, -1);
-    }
+    private static final long[] NO_ROWS = new long[0];
 
     private final int capacity;
-    /// A mask has -1 for each row that is needed and 0 for the others. It is always [#NO_ROWS] if no row is needed, and can be
-    /// null if every row is.
-    private final int[][] masks;
-    /// The arrays for masks, which are created on the first use, because many guards only ever have every row or no row.
-    private final int[][] scratch;
+    /// A bit for each row, which is set if the row is needed. It is always [#NO_ROWS] if no row is needed, and can be null if every
+    /// row is.
+    private final long[][] rows;
+    /// The arrays for rows, which are created on the first use, because many guards only ever have every row or no row.
+    private final long[][] scratch;
+    private final TileHistory history;
 
-    public TileGuards(int guardCount, int capacity)
+    public TileGuards(int guardCount, int capacity, TileHistory history)
     {
         this.capacity = capacity;
-        masks = new int[guardCount][];
-        scratch = new int[guardCount][];
+        this.history = requireNonNull(history, "history is null");
+        rows = new long[guardCount][];
+        scratch = new long[guardCount][];
     }
 
     /// Returns true if no row needs the steps with this guard. They are skipped, so their results must not be read.
     public boolean isEmpty(int guard)
     {
-        return masks[guard] == NO_ROWS;
+        return rows[guard] == NO_ROWS;
     }
 
-    /// Returns a bit for each of up to 64 rows, which is set if the row is needed. The guard must not be empty.
-    public long neededBits(int guard, int position, int count)
+    /// Returns a bit for each of `count` rows from the first row of a word. The guard must not be empty.
+    private long neededBits(int guard, int word, int count)
     {
-        int[] mask = masks[guard];
-        if (mask == null) {
+        if (rows[guard] == null) {
             return -1L >>> (Long.SIZE - count);
         }
-        long bits = 0;
-        for (int bit = 0; bit < count; bit++) {
-            bits |= (mask[position + bit] & 1L) << bit;
+        return rows[guard][word];
+    }
+
+    /// Returns a bit for each row, which is set if the row is needed and no operand is null.
+    public long[] neededValidRows(int guard, TileRegister left, TileRegister right, int length)
+    {
+        long[] neededValidRows = new long[wordsForBits(length)];
+        for (int word = 0; word < neededValidRows.length; word++) {
+            int position = word * Long.SIZE;
+            int count = Math.min(Long.SIZE, length - position);
+            neededValidRows[word] = neededBits(guard, word, count) & left.validityBits(position, count) & right.validityBits(position, count);
         }
-        return bits;
+        return neededValidRows;
+    }
+
+    public TileHistory history()
+    {
+        return history;
     }
 
     /// A guard inside of an empty guard is empty as well.
     public void setEmpty(int guard)
     {
-        masks[guard] = NO_ROWS;
+        rows[guard] = NO_ROWS;
     }
 
     public void evaluate(GuardStep step, TileRegister operand, int length)
     {
-        int[] parent = masks[step.parent()];
-        masks[step.guard()] = switch (step.condition()) {
+        rows[step.guard()] = switch (step.condition()) {
             case IS_NULL -> {
                 if (!hasUnsetBit(operand.validity(), operand.validityOffset(), length)) {
                     yield NO_ROWS;
                 }
                 boolean hasValue = hasSetBit(operand.validity(), operand.validityOffset(), length);
-                yield hasValue ? selectByValidity(step.guard(), parent, operand, true, length) : parent;
+                yield hasValue ? selectRows(step, operand, length) : rows[step.parent()];
             }
             case IS_NOT_NULL -> {
                 if (!hasSetBit(operand.validity(), operand.validityOffset(), length)) {
                     yield NO_ROWS;
                 }
                 boolean hasNull = hasUnsetBit(operand.validity(), operand.validityOffset(), length);
-                yield hasNull ? selectByValidity(step.guard(), parent, operand, false, length) : parent;
+                yield hasNull ? selectRows(step, operand, length) : rows[step.parent()];
             }
-            case IS_TRUE -> selectByValue(step.guard(), parent, operand, true, length);
-            case IS_NOT_TRUE -> selectByValue(step.guard(), parent, operand, false, length);
-            case IS_NOT_FALSE -> selectTrueOrNull(step.guard(), parent, operand, length);
+            case IS_TRUE, IS_NOT_TRUE, IS_NOT_FALSE -> selectRows(step, operand, length);
         };
     }
 
-    /// Selects the rows of the parent that are null, or those that are not null. The operand has rows of both kinds.
-    private int[] selectByValidity(int guard, @Nullable int[] parent, TileRegister operand, boolean selectNulls, int length)
+    public void evaluate(RemainingRowsStep step, int length)
     {
-        int[] mask = scratch(guard);
-        int[] parentMask = parent == null ? EVERY_ROW : parent;
-        int flip = selectNulls ? 0 : -1;
-        int any = 0;
-        for (int start = 0; start < length; start += Integer.SIZE) {
-            int end = Math.min(start + Integer.SIZE, length);
-            int groupValidity = (int) operand.validityBits(start, end - start) ^ flip;
-            for (int row = start; row < end; row++) {
-                int needed = intNullMask(groupValidity, row) & parentMask[row];
-                mask[row] = needed;
-                any |= needed;
-            }
+        if (isEmpty(step.excludedGuard())) {
+            rows[step.guard()] = rows[step.parent()];
+            return;
         }
-        return any == 0 ? NO_ROWS : mask;
+        long[] remaining = scratch(step.guard());
+        long any = 0;
+        for (int position = 0; position < length; position += Long.SIZE) {
+            int word = position / Long.SIZE;
+            int count = Math.min(Long.SIZE, length - position);
+            remaining[word] = neededBits(step.parent(), word, count) & ~neededBits(step.excludedGuard(), word, count);
+            any |= remaining[word];
+        }
+        rows[step.guard()] = any == 0 ? NO_ROWS : remaining;
     }
 
-    /// Selects the rows of the parent that are true, or those that are false or null. A null is stored as false.
-    private int[] selectByValue(int guard, @Nullable int[] parent, TileRegister operand, boolean selectTrue, int length)
+    /// Selects the rows of the parent where the operand meets the condition.
+    private long[] selectRows(GuardStep step, TileRegister operand, int length)
     {
-        int[] mask = scratch(guard);
-        int[] parentMask = parent == null ? EVERY_ROW : parent;
-        int[] values = operand.ints();
-        int flip = selectTrue ? 0 : -1;
-        int any = 0;
-        for (int row = 0; row < length; row++) {
-            int needed = (values[row] ^ flip) & parentMask[row];
-            mask[row] = needed;
-            any |= needed;
+        long[] selected = scratch(step.guard());
+        long any = 0;
+        for (int position = 0; position < length; position += Long.SIZE) {
+            int word = position / Long.SIZE;
+            int count = Math.min(Long.SIZE, length - position);
+            // The bits after the last row are cleared below
+            long bits = switch (step.condition()) {
+                case IS_NULL -> ~operand.validityBits(position, count);
+                case IS_NOT_NULL -> operand.validityBits(position, count);
+                // A null is stored as false
+                case IS_TRUE -> operand.booleanBits(position, count);
+                case IS_NOT_TRUE -> ~operand.booleanBits(position, count);
+                case IS_NOT_FALSE -> operand.booleanBits(position, count) | ~operand.validityBits(position, count);
+            };
+            selected[word] = bits & neededBits(step.parent(), word, count);
+            any |= selected[word];
         }
-        return any == 0 ? NO_ROWS : mask;
+        return any == 0 ? NO_ROWS : selected;
     }
 
-    /// Selects the rows of the parent that are true or null.
-    private int[] selectTrueOrNull(int guard, @Nullable int[] parent, TileRegister operand, int length)
-    {
-        if (operand.validity() == null) {
-            return selectByValue(guard, parent, operand, true, length);
-        }
-
-        int[] mask = scratch(guard);
-        int[] parentMask = parent == null ? EVERY_ROW : parent;
-        int[] values = operand.ints();
-        int any = 0;
-        for (int start = 0; start < length; start += Integer.SIZE) {
-            int end = Math.min(start + Integer.SIZE, length);
-            int groupValidity = (int) operand.validityBits(start, end - start);
-            for (int row = start; row < end; row++) {
-                int needed = (values[row] | intNullMask(groupValidity, row)) & parentMask[row];
-                mask[row] = needed;
-                any |= needed;
-            }
-        }
-        return any == 0 ? NO_ROWS : mask;
-    }
-
-    private int[] scratch(int guard)
+    private long[] scratch(int guard)
     {
         if (scratch[guard] == null) {
-            scratch[guard] = new int[capacity];
+            scratch[guard] = new long[wordsForBits(capacity)];
         }
         return scratch[guard];
     }

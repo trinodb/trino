@@ -25,16 +25,20 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.sql.gen.tile.FunctionKernelCompiler;
 import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
@@ -56,6 +60,7 @@ import org.openjdk.jmh.runner.RunnerException;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -66,6 +71,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -79,7 +85,12 @@ import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.ir.IrExpressions.call;
@@ -315,6 +326,82 @@ public class BenchmarkTiledProjection
                 return super.createInput(channel, random, positions, nullRate, matchRate, wideValues);
             }
         },
+        /// A cheap function without a kernel of its own, so the cost of the calls would show
+        BIGINT_MULTIPLY(BIGINT, BIGINT) {
+            @Override
+            Expression create()
+            {
+                return operator(MULTIPLY, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, input(1), input(0));
+            }
+        },
+        /// Every value is converted between its bits and a double
+        DOUBLE_MULTIPLY(DOUBLE, DOUBLE) {
+            @Override
+            Expression create()
+            {
+                return operator(MULTIPLY, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, input(1), input(0));
+            }
+        },
+        /// Short arrays, and a check that the result fits
+        SMALLINT_ADD(SMALLINT, SMALLINT) {
+            @Override
+            Expression create()
+            {
+                return operator(ADD, input(0), input(1));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(ADD, input(1), input(0));
+            }
+        },
+        YEAR_OF_DATE(DATE) {
+            @Override
+            Expression create()
+            {
+                return function("year", input(0));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return operator(MULTIPLY, function("year", input(0)), new Constant(BIGINT, 1L));
+            }
+        },
+        /// An expensive function, from ClickBench query 42
+        TIMESTAMP_TRUNCATE(createTimestampType(6)) {
+            @Override
+            Expression create()
+            {
+                return function("date_trunc", new Constant(createVarcharType(6), utf8Slice("minute")), input(0));
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return function("date_trunc", new Constant(createVarcharType(4), utf8Slice("hour")), input(0));
+            }
+
+            /// The values are microseconds, and the usual bound would put all of them in one minute
+            @Override
+            int valueBound(int channel)
+            {
+                return Integer.MAX_VALUE;
+            }
+        },
         /// price * (1 - discount) * (1 + tax), as in TPC-H query 1
         CHARGE(createDecimalType(12, 2), createDecimalType(12, 2), createDecimalType(12, 2)) {
             @Override
@@ -446,6 +533,34 @@ public class BenchmarkTiledProjection
             {
                 return 1;
             }
+        },
+        /// CAST(a + b.field AS bigint)
+        COLUMN_ADD_ROW_FIELD_TO_BIGINT(INTEGER, RowType.anonymous(ImmutableList.of(INTEGER))) {
+            @Override
+            Expression create()
+            {
+                return new Cast(operator(ADD, input(0), new FieldReference(input(1), 0)), BIGINT);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return new Cast(operator(ADD, operator(ADD, input(0), new FieldReference(input(1), 0)), new Constant(INTEGER, 1L)), BIGINT);
+            }
+        },
+        /// CAST(a.field + b.field AS bigint)
+        ROW_FIELDS_ADD_TO_BIGINT(RowType.anonymous(ImmutableList.of(INTEGER)), RowType.anonymous(ImmutableList.of(INTEGER))) {
+            @Override
+            Expression create()
+            {
+                return new Cast(operator(ADD, new FieldReference(input(0), 0), new FieldReference(input(1), 0)), BIGINT);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return new Cast(operator(ADD, operator(ADD, new FieldReference(input(0), 0), new FieldReference(input(1), 0)), new Constant(INTEGER, 1L)), BIGINT);
+            }
         };
 
         /// Most sales have no return.
@@ -484,7 +599,11 @@ public class BenchmarkTiledProjection
             Map<Symbol, Integer> layout = createLayout();
             Block expected = new TilePageProjection(
                     expression,
-                    compileTileProgram(expression, layout).orElseThrow(),
+                    compileTileProgram(
+                            expression,
+                            layout,
+                            new FunctionKernelCompiler(FUNCTIONS.getPlannerContext().getFunctionManager(), 0),
+                            cast -> FUNCTIONS.getMetadata().getCoercion(SQL_STANDARD, cast.expression().type(), cast.type())).orElseThrow(),
                     new InputChannels(ImmutableList.copyOf(layout.values())),
                     () -> {
                         throw new AssertionError("Tiles replay the page: " + expression);
@@ -719,6 +838,13 @@ public class BenchmarkTiledProjection
         return new Cast(operator(ADD, new Reference(INTEGER, "a"), new Constant(INTEGER, (long) value)), BIGINT);
     }
 
+    private static Expression function(String name, Expression... arguments)
+    {
+        return call(
+                FUNCTIONS.resolveFunction(name, fromTypes(Arrays.stream(arguments).map(Expression::type).toArray(Type[]::new))),
+                arguments);
+    }
+
     private static Expression operator(OperatorType operator, Expression left, Expression right)
     {
         return call(FUNCTIONS.resolveOperator(operator, ImmutableList.of(left.type(), right.type())), left, right);
@@ -726,6 +852,11 @@ public class BenchmarkTiledProjection
 
     private static Block createBlock(Type type, Random random, int positions, int minValue, int valueBound, double nullRate, WideValues wideValues, BigInteger wideOffset)
     {
+        if (type instanceof RowType rowType) {
+            return RowBlock.fromFieldBlocks(positions, rowType.getFieldTypes().stream()
+                    .map(fieldType -> createBlock(fieldType, random, positions, minValue, valueBound, nullRate, wideValues, wideOffset))
+                    .toArray(Block[]::new));
+        }
         BlockBuilder builder = type.createBlockBuilder(null, positions);
         for (int position = 0; position < positions; position++) {
             if (random.nextDouble() < nullRate) {
@@ -736,7 +867,10 @@ public class BenchmarkTiledProjection
             if (wideValues.isWide(position)) {
                 value = value.add(wideOffset);
             }
-            if (type.getJavaType() == Int128.class) {
+            if (type.equals(DOUBLE)) {
+                type.writeDouble(builder, value.doubleValue());
+            }
+            else if (type.getJavaType() == Int128.class) {
                 type.writeObject(builder, Int128.valueOf(value));
             }
             else {

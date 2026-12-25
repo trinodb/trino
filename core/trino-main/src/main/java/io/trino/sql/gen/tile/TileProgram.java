@@ -29,8 +29,8 @@ import static java.util.Objects.requireNonNull;
 ///
 /// The row-wise code evaluates some operands only for a part of the rows, for example the second operand of `COALESCE` where
 /// the first one is null, or a branch of `CASE` where its condition is true. A guard is that part of the rows, and is named by
-/// a number. A step is skipped in a tile where no row is in its guard. Otherwise it evaluates the whole tile, and its results
-/// are arbitrary outside of the guard.
+/// a number. A step is skipped in a tile where no row is in its guard. Otherwise its results are arbitrary outside of the
+/// guard: most kernels evaluate the whole tile, but functions can skip the other rows.
 ///
 /// A program is conditional if its expression contains `CASE`, `COALESCE`, `AND` or `OR`. It has a minimum number of rows if tiles
 /// are slower than the row-wise code for smaller pages, and 0 otherwise.
@@ -73,12 +73,18 @@ public record TileProgram(
         return (conditional && selectedPositions.isList()) || selectedPositions.size() < minRows;
     }
 
-    /// Makes the rows of an input channel available in a register, which has offset 0 if a kernel needs that.
-    record Load(int channel, int register, boolean zeroOffset)
+    /// Makes the rows of an input channel available in a register, or those of a row field in it. The path of the field starts at
+    /// the outermost row, and is empty for the channel itself. The register has offset 0 if a kernel needs that.
+    record Load(int channel, List<Integer> fields, int register, boolean zeroOffset)
     {
+        Load
+        {
+            fields = ImmutableList.copyOf(fields);
+        }
+
         Load withZeroOffset()
         {
-            return new Load(channel, register, true);
+            return new Load(channel, fields, register, true);
         }
     }
 
@@ -92,10 +98,16 @@ public record TileProgram(
     sealed interface Step
             permits GuardStep,
                     KernelStep,
+                    RemainingRowsStep,
                     SelectStep {}
 
     /// Computes a guard: the rows of the parent guard where the operand meets the condition.
     record GuardStep(int parent, int operand, GuardCondition condition, int guard)
+            implements Step {}
+
+    /// Computes a guard: the rows of the parent guard that are not in another guard of the same parent. This costs less than the
+    /// opposite condition, which reads the operand again.
+    record RemainingRowsStep(int parent, int excludedGuard, int guard)
             implements Step {}
 
     /// Runs a kernel for the rows of a guard. The right guard has the rows that need the right operand, and is the same guard
