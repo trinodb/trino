@@ -55,6 +55,7 @@ import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.buffer.PagesSerdeUtil;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.execution.v2.spill.TieredSpillConfig;
@@ -1033,6 +1034,8 @@ public class TestLocalDirectExchangeClient
                 new NodeSpillConfig(),
                 new FeaturesConfig(),
                 new TieredSpillConfig(),
+                new SpillableOutputBufferConfig(),
+                Optional.empty(),
                 new TestingGcMonitor(),
                 noopTracer(),
                 exchangeManagerRegistry,

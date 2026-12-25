@@ -1003,6 +1003,7 @@ final class TestNodeResourceController
                 DataSize.of(1, MEGABYTE),
                 exchangeManagerRegistry,
                 _ -> immediateFailedFuture(new UnsupportedOperationException()),
+                Optional.empty(),
                 new CounterStat());
     }
 

@@ -35,6 +35,7 @@ import io.trino.execution.buffer.BufferState;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
@@ -428,6 +429,8 @@ public abstract class BaseTestSqlTaskManager
                 new LocalSpillManager(new NodeSpillConfig()),
                 new NodeSpillConfig(),
                 false,
+                new SpillableOutputBufferConfig(),
+                Optional.empty(),
                 new TestingGcMonitor(),
                 noopTracer(),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),

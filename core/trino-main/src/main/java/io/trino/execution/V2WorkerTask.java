@@ -186,7 +186,8 @@ public final class V2WorkerTask
                 // the task context that holds the memory context exists only once the task is bound
                 Lazy.from(() -> queryContext.getTaskContextByTaskId(taskId).aggregateUserMemoryContext().newLocalMemoryContext(LazyOutputBuffer.class.getSimpleName())),
                 this::notifyStatusChanged,
-                exchangeManagerRegistry);
+                exchangeManagerRegistry,
+                Optional.empty());
     }
 
     /**

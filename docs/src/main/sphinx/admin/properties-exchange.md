@@ -155,3 +155,49 @@ Broadcast output buffer size for task data that is waiting to be pulled by
 upstream tasks. The broadcast buffer is used to store and transfer build side
 data for replicated joins. If the buffer is too small, it prevents scaling of
 join probe side tasks, when new nodes are added to the cluster.
+
+## `spillable-output-buffer.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+
+Spill the output of a task to disk when several consumers, such as the build and
+the probe side of a join, read the same output and one of them falls behind. Such
+consumers may wait for each other, so the task cannot wait for the slowest one.
+Without spilling, the task keeps all output that is not read yet in memory.
+
+Output with several consumers is spilled when it exceeds `sink.max-buffer-size`,
+and also when the node runs out of memory. This includes broadcast output, to
+which `sink.max-broadcast-buffer-size` does not apply in this case. Output with
+a single consumer is never spilled.
+
+This requires at least one directory in `spiller-spill-path`, as described in
+{doc}`properties-spilling`, or [](spill-object-storage). It does not depend on
+`spill-enabled`, and the spilled output is always encrypted.
+
+Output on local disk counts against `max-spill-per-node` and
+`query-max-spill-per-node`. Without object storage, the query fails when it has to
+spill more output than these limits or the disks allow. With object storage, that
+output goes to object storage instead, where it counts against
+`max-remote-spill-per-node` and `query-max-remote-spill-per-node`. The query then
+fails when the output would exceed one of these limits too.
+
+## `spillable-output-buffer.max-in-flight-spill-size`
+
+- **Type:** {ref}`prop-type-data-size`
+- **Minimum value:** `1MB`
+- **Default value:** `64MB`
+
+Amount of output that a task may be writing to disk before it has to wait. The
+task waits while at least this much output is being written.
+
+## `spillable-output-buffer.target-segment-size`
+
+- **Type:** {ref}`prop-type-data-size`
+- **Minimum value:** `1MB`
+- **Default value:** `16MB`
+
+Target size of the segments in which a task spills its output. This is limited
+to half of `sink.max-buffer-size`. Larger segments cause fewer writes, but keep
+disk space in use for longer, because a segment is deleted only when all
+consumers have read all of it.

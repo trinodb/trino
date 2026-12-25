@@ -41,6 +41,7 @@ import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.TaskHandle;
@@ -294,6 +295,8 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                 new LocalSpillManager(new NodeSpillConfig()),
                 new NodeSpillConfig(),
                 false,
+                new SpillableOutputBufferConfig(),
+                Optional.empty(),
                 new TestingGcMonitor(),
                 noopTracer(),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),

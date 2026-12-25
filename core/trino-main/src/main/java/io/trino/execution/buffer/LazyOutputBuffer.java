@@ -45,11 +45,13 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
 import static io.trino.execution.buffer.BufferState.FINISHED;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static java.util.Objects.requireNonNull;
 
 public class LazyOutputBuffer
         implements OutputBuffer
 {
+    private final TaskId taskId;
     private final OutputBufferStateMachine stateMachine;
     private final long taskInstanceId;
     private final DataSize maxBufferSize;
@@ -58,6 +60,7 @@ public class LazyOutputBuffer
     private final Executor executor;
     private final Runnable notifyStatusChanged;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
+    private final Optional<OutputBufferSpill> spill;
 
     // Note: this is a write once field, so an unsynchronized volatile read that returns a non-null value is safe, but if a null value is observed instead
     // a subsequent synchronized read is required to ensure only one thread does the initialization
@@ -79,10 +82,12 @@ public class LazyOutputBuffer
             DataSize maxBroadcastBufferSize,
             Lazy<LocalMemoryContext> memoryContextSupplier,
             Runnable notifyStatusChanged,
-            ExchangeManagerRegistry exchangeManagerRegistry)
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            Optional<OutputBufferSpill> spill)
     {
         this.taskInstanceId = taskInstanceId;
         this.executor = requireNonNull(executor, "executor is null");
+        this.taskId = requireNonNull(taskId, "taskId is null");
         stateMachine = new OutputBufferStateMachine(taskId, executor);
         this.maxBufferSize = requireNonNull(maxBufferSize, "maxBufferSize is null");
         this.maxBroadcastBufferSize = requireNonNull(maxBroadcastBufferSize, "maxBroadcastBufferSize is null");
@@ -90,6 +95,7 @@ public class LazyOutputBuffer
         this.memoryContextSupplier = requireNonNull(memoryContextSupplier, "memoryContextSupplier is null");
         this.notifyStatusChanged = requireNonNull(notifyStatusChanged, "notifyStatusChanged is null");
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
+        this.spill = requireNonNull(spill, "spill is null");
     }
 
     @Override
@@ -192,11 +198,7 @@ public class LazyOutputBuffer
                         return;
                     }
                     if (newOutputBuffers instanceof PipelinedOutputBuffers outputBuffers) {
-                        outputBuffer = switch (outputBuffers.getType()) {
-                            case PARTITIONED -> new PartitionedOutputBuffer(taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, executor);
-                            case BROADCAST -> new BroadcastOutputBuffer(taskInstanceId, stateMachine, maxBroadcastBufferSize, memoryContextSupplier, executor, notifyStatusChanged);
-                            case ARBITRARY -> new ArbitraryOutputBuffer(taskInstanceId, stateMachine, maxBufferSize, memoryContextSupplier, executor);
-                        };
+                        outputBuffer = createPipelinedOutputBuffer(outputBuffers);
                     }
                     else if (newOutputBuffers instanceof SpoolingOutputBuffers outputBuffers) {
                         ExchangeSinkInstanceHandle exchangeSinkInstanceHandle = outputBuffers.getExchangeSinkInstanceHandle();
@@ -234,6 +236,19 @@ public class LazyOutputBuffer
         for (PendingRead pendingRead : pendingReads) {
             pendingRead.process(outputBuffer);
         }
+    }
+
+    private OutputBuffer createPipelinedOutputBuffer(PipelinedOutputBuffers outputBuffers)
+    {
+        // A producer that must not wait for its consumers has to spill what they have not read.
+        if (outputBuffers.isNoBlockOnFull() && outputBuffers.getType() != ARBITRARY && spill.isPresent()) {
+            return new SpillableMultiConsumerOutputBuffer(taskId, taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, executor, notifyStatusChanged, spill.get());
+        }
+        return switch (outputBuffers.getType()) {
+            case PARTITIONED -> new PartitionedOutputBuffer(taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, executor);
+            case BROADCAST -> new BroadcastOutputBuffer(taskInstanceId, stateMachine, maxBroadcastBufferSize, memoryContextSupplier, executor, notifyStatusChanged);
+            case ARBITRARY -> new ArbitraryOutputBuffer(taskInstanceId, stateMachine, maxBufferSize, memoryContextSupplier, executor);
+        };
     }
 
     @Override

@@ -293,6 +293,7 @@ public class TestMemoryRevokingScheduler
                 DataSize.of(200, MEGABYTE),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
                 _ -> immediateFailedFuture(new UnsupportedOperationException()),
+                Optional.empty(),
                 new CounterStat());
     }
 
