@@ -52,11 +52,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
@@ -118,6 +120,16 @@ public class ParquetTestUtils
                 .required(BINARY).named("metadata")
                 .required(BINARY).named("value")
                 .named(name);
+    }
+
+    /// Returns the paths of the shredded variants.
+    public static Set<String> getShreddedVariants(MessageType schema)
+    {
+        return schema.getPaths().stream()
+                .map(path -> String.join(".", path))
+                .filter(path -> path.contains(".typed_value"))
+                .map(path -> path.substring(0, path.indexOf(".typed_value")))
+                .collect(toImmutableSet());
     }
 
     public static ParquetWriter createParquetWriter(OutputStream outputStream, ParquetWriterOptions writerOptions, List<Type> types, List<String> columnNames, CompressionCodec compression)
