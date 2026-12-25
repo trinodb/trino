@@ -72,6 +72,7 @@ public final class Variant
     private final Metadata metadata;
     private final byte[] valueBytes;
     private final int valueOffset;
+    private final int valueEnd;
     private final BasicType basicType;
     private final PrimitiveType primitiveType;
     private final ValueType valueType;
@@ -82,9 +83,10 @@ public final class Variant
         this.valueBytes = requireNonNull(valueBytes, "valueBytes is null");
         checkArgument(valueLength > 0, "valueBytes is empty");
         checkArgument(valueOffset >= 0, "valueOffset is negative");
-        checkArgument(valueOffset + valueLength <= valueBytes.length, "Invalid value range: offset=%s length=%s", valueOffset, valueLength);
+        checkArgument((long) valueOffset + valueLength <= valueBytes.length, "Invalid value range: offset=%s length=%s", valueOffset, valueLength);
 
         this.valueOffset = valueOffset;
+        this.valueEnd = valueOffset + valueLength;
 
         byte header = valueBytes[valueOffset];
         this.basicType = BasicType.fromHeader(header);
@@ -97,7 +99,9 @@ public final class Variant
         requireNonNull(metadataBytes, "metadataBytes is null");
         requireNonNull(valueBytes, "valueBytes is null");
 
-        return new Variant(Metadata.fromBytes(metadataBytes), valueBytes, 0, valueBytes.length);
+        Variant variant = new Variant(Metadata.fromBytes(metadataBytes), valueBytes, 0, valueBytes.length);
+        valueSize(valueBytes, 0, valueBytes.length);
+        return variant;
     }
 
     public byte[] getMetadataBytes()
@@ -107,7 +111,7 @@ public final class Variant
 
     public byte[] getValueBytes()
     {
-        int valueSize = valueSize(valueBytes, valueOffset);
+        int valueSize = valueSize(valueBytes, valueOffset, valueEnd);
         if (valueOffset == 0 && valueSize == valueBytes.length) {
             return valueBytes;
         }
@@ -274,19 +278,18 @@ public final class Variant
     public byte[] getBinary()
     {
         verifyValueType(ValueType.BINARY);
-        int length = readInt(valueBytes, valueOffset + 1);
+        int length = valueSize(valueBytes, valueOffset, valueEnd) - 5;
         return copyBytes(valueBytes, valueOffset + 5, length);
     }
 
     public String getString()
     {
         verifyValueType(ValueType.STRING);
+        int size = valueSize(valueBytes, valueOffset, valueEnd);
         if (basicType == BasicType.SHORT_STRING) {
-            return new String(valueBytes, valueOffset + 1, shortStringLength(valueBytes[valueOffset]), StandardCharsets.UTF_8);
+            return new String(valueBytes, valueOffset + 1, size - 1, StandardCharsets.UTF_8);
         }
-
-        int length = readInt(valueBytes, valueOffset + 1);
-        return new String(valueBytes, valueOffset + 5, length, StandardCharsets.UTF_8);
+        return new String(valueBytes, valueOffset + 5, size - 5, StandardCharsets.UTF_8);
     }
 
     public UUID getUuid()
@@ -300,21 +303,30 @@ public final class Variant
     public int getArrayLength()
     {
         verifyValueType(ValueType.ARRAY);
-        return arrayIsLarge(valueBytes[valueOffset]) ? readInt(valueBytes, valueOffset + 1) : valueBytes[valueOffset + 1] & 0xFF;
+        byte header = valueBytes[valueOffset];
+        int count = containerCount(valueBytes, valueOffset, valueEnd, arrayIsLarge(header));
+        containerValuesSize(valueBytes, arrayOffsetsStart(valueOffset, header), count, arrayFieldOffsetSize(header), valueEnd);
+        return count;
     }
 
     public Variant getArrayElement(int index)
     {
-        verifyValueType(ValueType.ARRAY);
         int count = getArrayLength();
         checkElementIndex(index, count, "index");
 
-        int offsetSize = arrayFieldOffsetSize(valueBytes[valueOffset]);
-        int offsetsStart = valueOffset + 1 + (arrayIsLarge(valueBytes[valueOffset]) ? 4 : 1);
+        byte header = valueBytes[valueOffset];
+        int offsetSize = arrayFieldOffsetSize(header);
+        int offsetsStart = arrayOffsetsStart(valueOffset, header);
         int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        int start = valuesStart + readOffset(valueBytes, offsetsStart + index * offsetSize, offsetSize);
-        int end = valuesStart + readOffset(valueBytes, offsetsStart + (index + 1) * offsetSize, offsetSize);
-        return new Variant(metadata, valueBytes, start, end - start);
+        int valuesSize = readOffset(valueBytes, offsetsStart + count * offsetSize, offsetSize);
+        // Each element occupies the bytes up to the next offset, so elements never share bytes
+        int start = readOffset(valueBytes, offsetsStart + index * offsetSize, offsetSize);
+        int end = readOffset(valueBytes, offsetsStart + (index + 1) * offsetSize, offsetSize);
+        checkArgument(start >= 0 && start < end, "Invalid array element offsets: %s to %s", start, end);
+        checkArgument(end <= valuesSize, "Invalid array element end %s: exceeds values size %s", end, valuesSize);
+        // The element must end within its slot
+        int size = valueSize(valueBytes, valuesStart + start, valuesStart + end);
+        return new Variant(metadata, valueBytes, valuesStart + start, size);
     }
 
     public List<Variant> getArrayElements()
@@ -330,26 +342,36 @@ public final class Variant
     public int getObjectFieldCount()
     {
         verifyValueType(ValueType.OBJECT);
-        return objectIsLarge(valueBytes[valueOffset]) ? readInt(valueBytes, valueOffset + 1) : valueBytes[valueOffset + 1] & 0xFF;
+        byte header = valueBytes[valueOffset];
+        int count = containerCount(valueBytes, valueOffset, valueEnd, objectIsLarge(header));
+        containerValuesSize(valueBytes, objectOffsetsStart(valueOffset, header, count), count, objectFieldOffsetSize(header), valueEnd);
+        return count;
     }
 
     public Map<String, Variant> getObjectFields()
     {
-        verifyValueType(ValueType.OBJECT);
         int count = getObjectFieldCount();
-        int idSize = objectFieldIdSize(valueBytes[valueOffset]);
-        int offsetSize = objectFieldOffsetSize(valueBytes[valueOffset]);
-        int idsStart = valueOffset + 1 + (objectIsLarge(valueBytes[valueOffset]) ? 4 : 1);
+
+        byte header = valueBytes[valueOffset];
+        int idSize = objectFieldIdSize(header);
+        int offsetSize = objectFieldOffsetSize(header);
+        int idsStart = valueOffset + 1 + (objectIsLarge(header) ? 4 : 1);
         int offsetsStart = idsStart + count * idSize;
         int valuesStart = offsetsStart + (count + 1) * offsetSize;
+        int valuesSize = readOffset(valueBytes, offsetsStart + count * offsetSize, offsetSize);
 
+        // Field values may be stored in any order, but never share bytes, so their sizes add up to at most the values size
+        int remainingSize = valuesSize;
         Map<String, Variant> fields = new LinkedHashMap<>(count);
         for (int index = 0; index < count; index++) {
             int fieldId = readOffset(valueBytes, idsStart + index * idSize, idSize);
             int fieldOffset = readOffset(valueBytes, offsetsStart + index * offsetSize, offsetSize);
+            checkArgument(fieldOffset >= 0 && fieldOffset < valuesSize, "Invalid object field offset %s: values size %s", fieldOffset, valuesSize);
             int start = valuesStart + fieldOffset;
-            int size = valueSize(valueBytes, start);
-            fields.put(metadata.get(fieldId), new Variant(metadata, valueBytes, start, size));
+            int size = valueSize(valueBytes, start, valuesStart + valuesSize);
+            checkArgument(size <= remainingSize, "Invalid object field size %s: exceeds remaining values size %s", size, remainingSize);
+            remainingSize -= size;
+            checkArgument(fields.put(metadata.get(fieldId), new Variant(metadata, valueBytes, start, size)) == null, "Duplicate object field key at index %s", index);
         }
         return unmodifiableMap(fields);
     }
@@ -597,7 +619,19 @@ public final class Variant
         builder.append(text);
     }
 
-    private static int valueSize(byte[] data, int offset)
+    /**
+     * Returns the encoded size of the value at {@code offset}, computed from its headers, after checking
+     * that the value ends at or before {@code endOffset}.
+     */
+    private static int valueSize(byte[] data, int offset, int endOffset)
+    {
+        checkArgument(offset >= 0 && offset < endOffset, "Invalid value offset %s: value end %s", offset, endOffset);
+        long size = encodedSize(data, offset, endOffset);
+        checkArgument(offset + size <= endOffset, "Invalid value end %s: exceeds %s", offset + size, endOffset);
+        return (int) size;
+    }
+
+    private static long encodedSize(byte[] data, int offset, int endOffset)
     {
         byte header = data[offset];
         BasicType basicType = BasicType.fromHeader(header);
@@ -632,7 +666,10 @@ public final class Variant
                     return 18;
                 case BINARY:
                 case STRING:
-                    return 5 + readInt(data, offset + 1);
+                    checkArgument(offset + 5L <= endOffset, "Invalid %s header: exceeds value end %s", primitiveType, endOffset);
+                    int length = readInt(data, offset + 1);
+                    checkArgument(length >= 0, "Invalid %s length: %s", primitiveType, length);
+                    return 5L + length;
                 case UUID:
                     return 17;
                 default:
@@ -640,27 +677,59 @@ public final class Variant
             }
         }
         if (basicType == BasicType.SHORT_STRING) {
-            return 1 + shortStringLength(header);
+            return 1L + shortStringLength(header);
         }
         if (basicType == BasicType.ARRAY) {
-            boolean large = arrayIsLarge(header);
             int offsetSize = arrayFieldOffsetSize(header);
-            int count = large ? readInt(data, offset + 1) : data[offset + 1] & 0xFF;
-            int offsetsStart = offset + 1 + (large ? 4 : 1);
-            int valuesStart = offsetsStart + (count + 1) * offsetSize;
-            return valuesStart - offset + readOffset(data, offsetsStart + count * offsetSize, offsetSize);
+            int count = containerCount(data, offset, endOffset, arrayIsLarge(header));
+            int offsetsStart = arrayOffsetsStart(offset, header);
+            int valuesSize = containerValuesSize(data, offsetsStart, count, offsetSize, endOffset);
+            return offsetsStart + (count + 1L) * offsetSize - offset + valuesSize;
         }
 
-        boolean large = objectIsLarge(header);
-        int idSize = objectFieldIdSize(header);
         int offsetSize = objectFieldOffsetSize(header);
+        int count = containerCount(data, offset, endOffset, objectIsLarge(header));
+        long offsetsStart = objectOffsetsStart(offset, header, count);
+        // Object field offsets do not need to be sorted; the final offset stores the total size of the field values.
+        int valuesSize = containerValuesSize(data, offsetsStart, count, offsetSize, endOffset);
+        return offsetsStart + (count + 1L) * offsetSize - offset + valuesSize;
+    }
+
+    /**
+     * Returns the element or field count of the container at {@code offset}, after checking that the count
+     * ends at or before {@code endOffset}.
+     */
+    private static int containerCount(byte[] data, int offset, int endOffset, boolean large)
+    {
+        checkArgument(offset + 1L + (large ? 4 : 1) <= endOffset, "Invalid container header at %s: exceeds value end %s", offset, endOffset);
         int count = large ? readInt(data, offset + 1) : data[offset + 1] & 0xFF;
-        int idsStart = offset + 1 + (large ? 4 : 1);
-        int offsetsStart = idsStart + count * idSize;
-        int valuesStart = offsetsStart + (count + 1) * offsetSize;
-        // Object field offsets do not need to be sorted; the final offset stores the total encoded object size.
-        int objectSize = readOffset(data, offsetsStart + count * offsetSize, offsetSize);
-        return valuesStart - offset + objectSize;
+        checkArgument(count >= 0, "Invalid container count: %s", count);
+        return count;
+    }
+
+    /**
+     * Returns the total size of the container values, which is the last entry of the offset list, after
+     * checking that the offset list and the values end at or before {@code endOffset}.
+     */
+    private static int containerValuesSize(byte[] data, long offsetsStart, int count, int offsetSize, int endOffset)
+    {
+        long valuesStart = offsetsStart + (count + 1L) * offsetSize;
+        checkArgument(valuesStart <= endOffset, "Invalid container header: end %s exceeds value end %s", valuesStart, endOffset);
+        int valuesSize = readOffset(data, (int) valuesStart - offsetSize, offsetSize);
+        // Every value is at least 1 byte, and container values never share bytes
+        checkArgument(valuesSize >= count, "Invalid container values size %s: less than count %s", valuesSize, count);
+        checkArgument(valuesStart + valuesSize <= endOffset, "Invalid container values end %s: exceeds value end %s", valuesStart + valuesSize, endOffset);
+        return valuesSize;
+    }
+
+    private static int arrayOffsetsStart(int offset, byte header)
+    {
+        return offset + 1 + (arrayIsLarge(header) ? 4 : 1);
+    }
+
+    private static long objectOffsetsStart(int offset, byte header, int count)
+    {
+        return offset + 1 + (objectIsLarge(header) ? 4 : 1) + (long) count * objectFieldIdSize(header);
     }
 
     private static byte[] copyBytes(byte[] source, int offset, int length)
@@ -748,28 +817,46 @@ public final class Variant
         private final byte[] metadataBytes;
         private final int dictionarySize;
         private final int offsetSize;
+        private final int dictionaryStart;
+        // Decoded names by field id, allocated on first use, so a name used by many fields is decoded once
+        private volatile String[] names;
 
-        private Metadata(byte[] metadataBytes, int dictionarySize, int offsetSize)
+        private Metadata(byte[] metadataBytes, int dictionarySize, int offsetSize, int dictionaryStart)
         {
             this.metadataBytes = metadataBytes;
             this.dictionarySize = dictionarySize;
             this.offsetSize = offsetSize;
+            this.dictionaryStart = dictionaryStart;
         }
 
         public static Metadata fromBytes(byte[] metadataBytes)
         {
             requireNonNull(metadataBytes, "metadataBytes is null");
             if (metadataBytes.length == 0) {
-                return new Metadata(metadataBytes, 0, 1);
+                return new Metadata(metadataBytes, 0, 1, 0);
             }
-            checkArgument(metadataBytes.length >= 3, "metadataBytes is too short");
 
             byte header = metadataBytes[0];
             checkArgument(metadataVersion(header) == 1, "Unsupported metadata version: %s", metadataVersion(header));
 
             int offsetSize = metadataOffsetSize(header);
+            checkArgument(1 + 2 * offsetSize <= metadataBytes.length, "metadataBytes is too short");
             int dictionarySize = readOffset(metadataBytes, 1, offsetSize);
-            return new Metadata(metadataBytes, dictionarySize, offsetSize);
+            checkArgument(dictionarySize >= 0, "Invalid metadata dictionary size: %s", dictionarySize);
+            long dictionaryStart = 1 + (dictionarySize + 2L) * offsetSize;
+            checkArgument(dictionaryStart <= metadataBytes.length, "Invalid metadata dictionary size %s: offsets exceed metadata length %s", dictionarySize, metadataBytes.length);
+
+            // Each name occupies the bytes up to the next offset, so the offsets never decrease, and the last offset is the dictionary length
+            int offsetsStart = 1 + offsetSize;
+            int previous = readOffset(metadataBytes, offsetsStart, offsetSize);
+            checkArgument(previous >= 0, "Invalid metadata offset: %s", previous);
+            for (int id = 1; id <= dictionarySize; id++) {
+                int next = readOffset(metadataBytes, offsetsStart + id * offsetSize, offsetSize);
+                checkArgument(previous <= next, "Invalid metadata offsets: %s to %s", previous, next);
+                previous = next;
+            }
+            checkArgument(dictionaryStart + previous <= metadataBytes.length, "Invalid metadata dictionary length %s: exceeds metadata length %s", previous, metadataBytes.length);
+            return new Metadata(metadataBytes, dictionarySize, offsetSize, (int) dictionaryStart);
         }
 
         public byte[] getBytes()
@@ -780,12 +867,20 @@ public final class Variant
         public String get(int id)
         {
             checkArgument(id >= 0 && id < dictionarySize, "Invalid field id: %s", id);
-
-            int offsetsBase = 1 + offsetSize;
-            int start = readOffset(metadataBytes, offsetsBase + id * offsetSize, offsetSize);
-            int end = readOffset(metadataBytes, offsetsBase + (id + 1) * offsetSize, offsetSize);
-            int dictionaryStart = offsetsBase + (dictionarySize + 1) * offsetSize;
-            return new String(metadataBytes, dictionaryStart + start, end - start, StandardCharsets.UTF_8);
+            String[] names = this.names;
+            if (names == null) {
+                names = new String[dictionarySize];
+                this.names = names;
+            }
+            String name = names[id];
+            if (name == null) {
+                int offsetsStart = 1 + offsetSize;
+                int start = readOffset(metadataBytes, offsetsStart + id * offsetSize, offsetSize);
+                int end = readOffset(metadataBytes, offsetsStart + (id + 1) * offsetSize, offsetSize);
+                name = new String(metadataBytes, dictionaryStart + start, end - start, StandardCharsets.UTF_8);
+                names[id] = name;
+            }
+            return name;
         }
     }
 
@@ -796,9 +891,11 @@ public final class Variant
         OBJECT,
         ARRAY;
 
+        private static final BasicType[] VALUES = values();
+
         private static BasicType fromHeader(byte header)
         {
-            return values()[header & 0b0000_0011];
+            return VALUES[header & 0b0000_0011];
         }
     }
 
@@ -826,9 +923,13 @@ public final class Variant
         TIMESTAMP_NTZ_NANOS,
         UUID;
 
+        private static final PrimitiveType[] VALUES = values();
+
         private static PrimitiveType fromHeader(byte header)
         {
-            return values()[(header & 0b1111_1100) >>> 2];
+            int id = (header & 0b1111_1100) >>> 2;
+            checkArgument(id < VALUES.length, "Unsupported primitive type: %s", id);
+            return VALUES[id];
         }
     }
 

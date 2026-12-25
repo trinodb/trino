@@ -278,6 +278,100 @@ public class TestVariant
         assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[0]))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("valueBytes is empty");
+
+        // binary claiming 100 bytes with 2 present
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x3C, 100, 0, 0, 0, 0x01, 0x02}).getBinary())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid value end 105: exceeds 7");
+
+        // INT64 header without its payload
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x18}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid value end 9: exceeds 1");
+
+        // dictionary size 0x7FFFFFFF with 4-byte offsets
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[] {(byte) 0xC1, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x7F, 0, 0, 0, 0}, new byte[] {0x00}))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid metadata dictionary size 2147483647");
+    }
+
+    @Test
+    public void testCorruptArray()
+    {
+        assertThat(Variant.fromBytes(new byte[0], new byte[] {0x03, 0x00, 0x00}).toJson()).isEqualTo("[]");
+
+        // two elements at offsets [0, 0, 1]: 1 byte of values cannot hold two elements
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x03, 0x02, 0x00, 0x00, 0x01, 0x00}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid container values size 1: less than count 2");
+
+        // two elements at offsets [0, 0, 2]: the first element is empty
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x03, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid array element offsets: 0 to 0");
+
+        // an INT8 element in a 1-byte slot
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x03, 0x02, 0x00, 0x01, 0x02, 0x0C, 0x05}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid value end 7: exceeds 6");
+
+        // values size 5 with 1 byte of values
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x03, 0x01, 0x00, 0x05, 0x00}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid container values end 9: exceeds value end 5");
+
+        // an element with primitive type id 63
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x03, 0x01, 0x00, 0x01, (byte) 0xFC}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported primitive type: 63");
+
+        // element count 0x7FFFFFFF in a 6-byte value
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x13, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x7F, 0x00}).getArrayLength())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid container header");
+    }
+
+    @Test
+    public void testCorruptObject()
+    {
+        // dictionary ["a", "b"]
+        byte[] metadata = {0x01, 0x02, 0x00, 0x01, 0x02, 'a', 'b'};
+
+        assertThat(Variant.fromBytes(new byte[0], new byte[] {0x02, 0x00, 0x00}).toJson()).isEqualTo("{}");
+
+        // field values may be stored in any order: "a" is the INT8 at offset 1 and "b" is the NULL at offset 0
+        Variant outOfOrder = Variant.fromBytes(metadata, new byte[] {0x02, 0x02, 0x00, 0x01, 0x01, 0x00, 0x03, 0x00, 0x0C, 0x07});
+        assertThat(outOfOrder.toJson()).isEqualTo("{\"a\":7,\"b\":null}");
+
+        // fields "a" and "b" share the INT8 at offset 0
+        assertThatThrownBy(() -> Variant.fromBytes(metadata, new byte[] {0x02, 0x02, 0x00, 0x01, 0x00, 0x00, 0x02, 0x0C, 0x07}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid object field size 2: exceeds remaining values size 0");
+
+        // field offset 1 with values size 1, followed by a stray byte
+        assertThatThrownBy(() -> Variant.fromBytes(metadata, new byte[] {0x02, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid object field offset 1: values size 1");
+
+        // two fields with the key "a", under distinct field ids
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[] {0x01, 0x02, 0, 1, 2, 'a', 'a'}, new byte[] {0x02, 0x02, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Duplicate object field key at index 1");
+
+        // field count 0x7FFFFFFF in a 6-byte value
+        assertThatThrownBy(() -> Variant.fromBytes(metadata, new byte[] {0x42, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x7F, 0x00}).getObjectFieldCount())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid container header");
+
+        // offsets [0, 3, 1] decrease: key 0 would end past the dictionary length 1
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[] {0x01, 0x02, 0x00, 0x03, 0x01, 'a', 'b', 'c'}, new byte[] {0x02, 0x01, 0x00, 0x00, 0x01, 0x00}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid metadata offsets: 3 to 1");
+
+        // dictionary length 3 with 1 byte of names
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[] {0x01, 0x01, 0x00, 0x03, 'a'}, new byte[] {0x02, 0x01, 0x00, 0x00, 0x01, 0x00}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid metadata dictionary length 3: exceeds metadata length 5");
     }
 
     /**
