@@ -17,10 +17,6 @@ import io.trino.spi.PageBuilder;
 
 public interface WindowPartition
 {
-    int getPartitionStart();
-
-    int getPartitionEnd();
-
     boolean hasNext();
 
     void processNextRow(PageBuilder pageBuilder);
