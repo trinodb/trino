@@ -133,6 +133,8 @@ import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.geometryType;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -2575,6 +2577,59 @@ public class TestIcebergV3
             assertThat(query("SELECT CAST(v['a'] AS bigint) FROM " + table.getName()))
                     .matches("SELECT x FROM UNNEST(sequence(1, 1000)) AS t(x) WHERE x <> 7");
         }
+    }
+
+    @Test
+    void testSkipRowGroupsByVariantField()
+    {
+        try (TestTable table = newTrinoTable("test_skip_variant_row_groups_", "(v VARIANT) WITH (parquet_variant_shredding_mode = 'AUTO')")) {
+            String insert = "INSERT INTO " + table.getName() + " SELECT CAST(MAP(ARRAY['a', 'o'], ARRAY[CAST(x AS VARIANT), CAST(MAP(ARRAY['b'], ARRAY[x]) AS VARIANT)]) AS VARIANT) FROM (SELECT %s FROM UNNEST(sequence(1, 1000)) AS t(x)) AS t(x)";
+            // The first two files have a narrower type than the predicate
+            assertUpdate(insert.formatted("CAST(x AS integer)"), 1000);
+            assertUpdate(insert.formatted("CAST(9500 + x AS integer)"), 1000);
+            assertUpdate(insert.formatted("20000 + x"), 1000);
+            // The matching value does not have the type of the shredded field
+            assertUpdate(insert.formatted("IF(x = 7, CAST(DOUBLE '10005' AS VARIANT), CAST(x AS VARIANT))"), 1000);
+            assertThat(parquetFiles(table.getName()).stream()
+                    .map(metadata -> metadata.getFileMetaData().getSchema().getType("v", "typed_value", "a", "typed_value").asPrimitiveType().getPrimitiveTypeName()))
+                    .containsExactlyInAnyOrder(INT32, INT32, INT64, INT64);
+            // This file does not have a column for the field
+            Session unshredded = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", "DISABLED")
+                    .build();
+            assertUpdate(unshredded, insert.formatted("x"), 1000);
+
+            String matchingRows = "VALUES BIGINT '10005', BIGINT '10005'";
+            for (String predicate : List.of(
+                    "CAST(v['a'] AS bigint) = 10005",
+                    "TRY_CAST(v['a'] AS bigint) = 10005",
+                    "10004 < CAST(v['a'] AS bigint) AND 10006 > CAST(v['a'] AS bigint)",
+                    "CAST(v['a'] AS bigint) BETWEEN 10005 AND 10005",
+                    "CAST(v['a'] AS bigint) IN (10005, 20000)",
+                    "CAST(v['o']['b'] AS bigint) = 10005")) {
+                assertPhysicalInputPositions(getSession(), "SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE " + predicate, matchingRows, 3000);
+            }
+            // The type of the predicate is not the type of the shredded fields
+            assertPhysicalInputPositions(getSession(), "SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE CAST(v['a'] AS double) = 10005", matchingRows, 5000);
+
+            String query = "SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE CAST(v['a'] AS bigint) = 10005";
+            Session ignoreStatistics = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_ignore_statistics", "true")
+                    .build();
+            assertPhysicalInputPositions(ignoreStatistics, query, matchingRows, 5000);
+            // The limit is for the rows that match, which are not in the first file
+            assertThat(query("SELECT count(*) FROM (" + query + " LIMIT 10)")).matches("VALUES BIGINT '2'");
+            assertThat((String) computeScalar("EXPLAIN " + query)).contains("variant predicates on [v['a']::bigint]");
+        }
+    }
+
+    private void assertPhysicalInputPositions(Session session, String sql, String expectedValues, long expectedPositions)
+    {
+        assertQueryStats(
+                session,
+                sql,
+                stats -> assertThat(stats.getPhysicalInputPositions()).as(sql).isEqualTo(expectedPositions),
+                results -> assertThat(results.getMaterializedRows()).as(sql).isEqualTo(computeActual(expectedValues).getMaterializedRows()));
     }
 
     private long getPhysicalInputBytes(QueryId queryId)

@@ -180,6 +180,7 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                             2,
                             TupleDomain.withColumnDomains(ImmutableMap.of(keyColumnHandle, Domain.singleValue(INTEGER, (long) keyColumnValue))),
                             TupleDomain.all(),
+                            ImmutableSet.of(),
                             OptionalLong.empty(),
                             ImmutableSet.of(keyColumnHandle),
                             Optional.empty(),
@@ -242,6 +243,7 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                             2,
                             TupleDomain.all(),
                             TupleDomain.all(),
+                            ImmutableSet.of(),
                             OptionalLong.empty(),
                             ImmutableSet.of(keyColumnHandle),
                             Optional.empty(),
@@ -356,6 +358,7 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                             2,
                             TupleDomain.all(),
                             TupleDomain.all(),
+                            ImmutableSet.of(),
                             OptionalLong.empty(),
                             ImmutableSet.of(dateColumnHandle),
                             Optional.empty(),
@@ -515,6 +518,7 @@ public class TestIcebergNodeLocalDynamicSplitPruning
                             TupleDomain.withColumnDomains(
                                     ImmutableMap.of(
                                             monthColumnHandle, Domain.create(ValueSet.ofRanges(Range.range(INTEGER, 1L, true, 12L, true)), true))),
+                            ImmutableSet.of(),
                             OptionalLong.empty(),
                             ImmutableSet.of(yearColumnHandle, monthColumnHandle, receiptColumnHandle, amountColumnHandle),
                             Optional.empty(),
