@@ -21,6 +21,7 @@ import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.clear;
 import static io.trino.spi.block.Bitmap.clearBits;
 import static io.trino.spi.block.Bitmap.compactBitmap;
+import static io.trino.spi.block.Bitmap.copyBitmapPositions;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.countTransitions;
 import static io.trino.spi.block.Bitmap.expandBits;
@@ -162,6 +163,26 @@ final class TestBitmap
         assertThat(isSet(destination, 0, 6)).isTrue();
         assertThat(isSet(destination, 0, 7)).isTrue();
         assertThat(isSet(destination, 0, 8)).isTrue();
+    }
+
+    @Test
+    void testCopyBitmapPositions()
+    {
+        // The selection starts at the second position, and has one more position than fits in a word
+        int[] positions = new int[66];
+        for (int i = 1; i < positions.length; i++) {
+            positions[i] = 2 * i;
+        }
+        long[] source = new long[wordsForBits(3 + 131)];
+        setBits(source, 3, 0, 131);
+        clear(source, 3, 0);
+        clear(source, 3, 7);
+
+        assertThat(copyBitmapPositions(null, 3, positions, 1, 65)).isNull();
+        assertThat(copyBitmapPositions(source, 3, positions, 1, 65)).isNull();
+
+        clear(source, 3, 130);
+        assertThat(copyBitmapPositions(source, 3, positions, 1, 65)).containsExactly(-1L, 0L);
     }
 
     @Test
