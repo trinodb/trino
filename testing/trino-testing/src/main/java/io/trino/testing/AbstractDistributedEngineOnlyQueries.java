@@ -257,6 +257,18 @@ public abstract class AbstractDistributedEngineOnlyQueries
     }
 
     @Test
+    public void testExplainAnalyzeVerboseWindow()
+    {
+        // One partition for each of the 1000 customers with orders, whatever the number of drivers and tasks
+        assertExplainAnalyze(
+                "EXPLAIN ANALYZE VERBOSE SELECT orderkey, rank() OVER (PARTITION BY custkey ORDER BY orderdate) FROM orders",
+                "'Index rows distribution' = \\{count=[1-9]\\d*, .*",
+                "'Index size distribution \\(bytes\\)' = \\{count=[1-9]\\d*, .*",
+                "'Indexes per driver distribution' = \\{count=[1-9]\\d*, .*",
+                "'Partition rows distribution' = \\{count=1000, .*");
+    }
+
+    @Test
     public void testExplainAnalyzeVerboseOutputOperatorMetrics()
     {
         // the fragment root has an operator of its own, which used to hide the output operator

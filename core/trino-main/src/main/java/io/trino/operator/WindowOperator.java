@@ -20,6 +20,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.PeekingIterator;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.stats.TDigest;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.operator.WorkProcessor.Transformation;
@@ -29,10 +30,13 @@ import io.trino.operator.window.Partitioner;
 import io.trino.operator.window.PartitionerSupplier;
 import io.trino.operator.window.PatternRecognitionPartitioner;
 import io.trino.operator.window.WindowPartition;
+import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.function.WindowFunction;
+import io.trino.spi.metrics.Metric;
+import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.Type;
 import io.trino.spiller.Spiller;
 import io.trino.spiller.SpillerFactory;
@@ -45,7 +49,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -209,8 +212,10 @@ public class WindowOperator
     private final int[] outputChannels;
     private final List<WindowFunction> windowFunctions;
     private final List<FrameInfo> frames;
-    private final WindowInfo.DriverWindowInfoBuilder windowInfo;
-    private final AtomicReference<WindowInfo> driverWindowInfo = new AtomicReference<>(WindowInfo.emptyInfo());
+    private final TDigest indexSizes = new TDigest();
+    private final TDigest indexRows = new TDigest();
+    private final TDigest partitionRows = new TDigest();
+    private long indexCount;
 
     private final Optional<SpillablePagesToPagesIndexes> spillablePagesToPagesIndexes;
 
@@ -354,9 +359,6 @@ public class WindowOperator
                     .flatMap(this::pagesIndexToWindowPartitions)
                     .transform(new WindowPartitionsToOutputPages());
         }
-
-        windowInfo = new WindowInfo.DriverWindowInfoBuilder();
-        operatorContext.setInfoSupplier(driverWindowInfo::get);
 
         this.partitioner = partitioner;
     }
@@ -592,7 +594,9 @@ public class WindowOperator
 
         // pagesIndex contains the full grouped & sorted data for one or more partitions
 
-        windowInfo.addIndex(pagesIndex);
+        indexCount++;
+        indexSizes.add(pagesIndex.getEstimatedSize().toBytes());
+        indexRows.add(pagesIndex.getPositionCount());
 
         return WorkProcessor.create(new WorkProcessor.Process<>()
         {
@@ -618,7 +622,7 @@ public class WindowOperator
                         pagesIndexWithHashStrategies.frameBoundComparators,
                         operatorContext.aggregateUserMemoryContext());
 
-                windowInfo.addPartition(partition);
+                partitionRows.add(partitionEnd - partitionStart);
                 partitionStart = partitionEnd;
                 return ProcessState.ofResult(partition);
             }
@@ -943,7 +947,18 @@ public class WindowOperator
     @Override
     public void close()
     {
-        driverWindowInfo.set(new WindowInfo(ImmutableList.of(windowInfo.build())));
+        // Drivers that built no index report nothing, so the count of each distribution leaves them out
+        if (indexCount > 0) {
+            ImmutableMap.Builder<String, Metric<?>> metrics = ImmutableMap.builder();
+            metrics.put("Index size distribution (bytes)", new TDigestHistogram(indexSizes));
+            metrics.put("Index rows distribution", new TDigestHistogram(indexRows));
+            metrics.put("Indexes per driver distribution", TDigestHistogram.fromValue(indexCount));
+            // A driver that fails before its first partition has an index but no partitions
+            if (partitionRows.getCount() > 0) {
+                metrics.put("Partition rows distribution", new TDigestHistogram(partitionRows));
+            }
+            operatorContext.setLatestMetrics(new Metrics(metrics.buildOrThrow()));
+        }
         spillablePagesToPagesIndexes.ifPresent(SpillablePagesToPagesIndexes::clearIndexes);
         spillablePagesToPagesIndexes.ifPresent(SpillablePagesToPagesIndexes::closeSpiller);
     }

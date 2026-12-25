@@ -29,8 +29,12 @@ import io.trino.operator.window.RankFunction;
 import io.trino.operator.window.ReflectionWindowFunctionSupplier;
 import io.trino.operator.window.RegularPartitionerSupplier;
 import io.trino.operator.window.RowNumberFunction;
+import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.function.RankingWindowFunction;
+import io.trino.spi.metrics.Metric;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillerFactory;
@@ -44,10 +48,12 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
@@ -973,6 +979,68 @@ public class TestWindowOperator
         assertThat(findEndPosition(0, array.length, (first, second) -> array[first] == array[second])).isEqualTo(expected);
     }
 
+    @Test
+    public void testMetrics()
+    {
+        // The first channel is pre-grouped, so each of its values gets its own index. The last driver has no input.
+        Map<String, Metric<?>> metrics = runDrivers(ROW_NUMBER, ImmutableList.of(
+                rowPagesBuilder(BIGINT, BIGINT).row(1L, 1L).row(1L, 1L).row(1L, 1L).row(1L, 2L).row(2L, 3L).build(),
+                rowPagesBuilder(BIGINT, BIGINT).row(3L, 4L).row(3L, 4L).build(),
+                ImmutableList.of()));
+
+        assertThat(((TDigestHistogram) metrics.get("Index size distribution (bytes)")).getTotal()).isEqualTo(3);
+        assertDistribution(metrics.get("Index rows distribution"), 3, 1, 4);
+        assertDistribution(metrics.get("Indexes per driver distribution"), 2, 1, 2);
+        assertDistribution(metrics.get("Partition rows distribution"), 4, 1, 3);
+    }
+
+    @Test
+    public void testMetricsOfDriverWithoutPartitions()
+    {
+        List<WindowFunctionDefinition> failingFunction = ImmutableList.of(
+                window(new ReflectionWindowFunctionSupplier(0, FailingFunction.class), BIGINT, UNBOUNDED_FRAME, false, ImmutableList.of()));
+
+        assertThat(runDrivers(failingFunction, ImmutableList.of(rowPagesBuilder(BIGINT, BIGINT).row(1L, 1L).build())))
+                .containsKey("Index rows distribution")
+                .doesNotContainKey("Partition rows distribution");
+    }
+
+    private static void assertDistribution(Metric<?> metric, long count, double min, double max)
+    {
+        TDigestHistogram histogram = (TDigestHistogram) metric;
+        assertThat(histogram.getTotal()).isEqualTo(count);
+        assertThat(histogram.getMin()).isEqualTo(min);
+        assertThat(histogram.getMax()).isEqualTo(max);
+    }
+
+    private Map<String, Metric<?>> runDrivers(List<WindowFunctionDefinition> functions, List<List<Page>> inputs)
+    {
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, BIGINT),
+                Ints.asList(0, 1),
+                functions,
+                Ints.asList(0, 1),
+                Ints.asList(0),
+                Ints.asList(),
+                ImmutableList.of(),
+                0,
+                new DummySpillerFactory(),
+                false);
+        PipelineContext pipelineContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION)
+                .addPipelineContext(0, true, true, false);
+        for (List<Page> input : inputs) {
+            DriverContext driverContext = pipelineContext.addDriverContext();
+            try {
+                toPages(operatorFactory, driverContext, input, false, false);
+            }
+            catch (IllegalStateException e) {
+                assertThat(e).hasMessage("reset failed");
+            }
+            driverContext.finished();
+        }
+        return getOnlyElement(pipelineContext.getPipelineStats().getOperatorSummaries()).getMetrics().getMetrics();
+    }
+
     private WindowOperatorFactory createFactoryUnbounded(
             List<? extends Type> sourceTypes,
             List<Integer> outputChannels,
@@ -1072,5 +1140,18 @@ public class TestWindowOperator
                 .build()
                 .addPipelineContext(0, true, true, false)
                 .addDriverContext();
+    }
+
+    public static class FailingFunction
+            extends RankingWindowFunction
+    {
+        @Override
+        public void reset()
+        {
+            throw new IllegalStateException("reset failed");
+        }
+
+        @Override
+        public void processRow(BlockBuilder output, boolean newPeerGroup, int peerGroupCount, int currentPosition) {}
     }
 }

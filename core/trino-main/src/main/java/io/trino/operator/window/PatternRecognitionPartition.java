@@ -152,18 +152,6 @@ public final class PatternRecognitionPartition
     }
 
     @Override
-    public int getPartitionStart()
-    {
-        return partitionStart;
-    }
-
-    @Override
-    public int getPartitionEnd()
-    {
-        return partitionEnd;
-    }
-
-    @Override
     public boolean hasNext()
     {
         return currentPosition < partitionEnd;

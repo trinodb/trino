@@ -53,7 +53,7 @@ public class PlanNodeStats
     private final DataSize planNodeOutputDataSize;
     private final DataSize planNodeSpilledDataSize;
 
-    protected final Map<String, BasicOperatorStats> operatorStats;
+    private final Map<String, BasicOperatorStats> operatorStats;
     private final Metrics outputOperatorMetrics;
 
     PlanNodeStats(
