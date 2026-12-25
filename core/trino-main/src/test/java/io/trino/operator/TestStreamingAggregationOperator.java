@@ -26,11 +26,13 @@ import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.gen.JoinCompiler;
@@ -41,6 +43,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -250,6 +253,58 @@ public class TestStreamingAggregationOperator
         assertOperatorEquals(operatorFactory, driverContext, input, expected);
     }
 
+    @Test
+    public void testGroupsAreIndependent()
+    {
+        TestingAggregationFunction arrayAgg = FUNCTION_RESOLUTION.getAggregateFunction("array_agg", fromTypes(BIGINT));
+        OperatorFactory operatorFactory = StreamingAggregationOperator.createOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT, BIGINT, BOOLEAN),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableList.of(
+                        LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty()),
+                        LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.of(2)),
+                        LONG_SUM.createDistinctAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty()),
+                        createOrderedAggregatorFactory(arrayAgg, arrayAgg.getFactory(), DESC_NULLS_LAST)),
+                new JoinCompiler(new TypeOperators()));
+
+        // groups of 1 to 4 rows start with the same values, and the filter selects the 2s in two of every three groups
+        long[] groupValues = {2, 1, 2, 3};
+        long[] sums = {2, 3, 5, 8};
+        long[] filteredSums = {2, 2, 4, 4};
+        long[] distinctSums = {2, 3, 3, 6};
+        List<List<Long>> descendingValues = ImmutableList.of(
+                ImmutableList.of(2L),
+                ImmutableList.of(2L, 1L),
+                ImmutableList.of(2L, 2L, 1L),
+                ImmutableList.of(3L, 2L, 2L, 1L));
+
+        RowPagesBuilder input = RowPagesBuilder.rowPagesBuilder(BIGINT, BIGINT, BOOLEAN);
+        MaterializedResult.Builder expected = resultBuilder(BIGINT, BIGINT, BIGINT, BIGINT, new ArrayType(BIGINT));
+        int rowCount = 0;
+        for (long group = 0; group < 100; group++) {
+            int lastRow = (int) (group % 4);
+            boolean filterSelectsRows = group % 3 != 0;
+            for (int row = 0; row <= lastRow; row++) {
+                input.row(group, groupValues[row], filterSelectsRows && groupValues[row] == 2);
+                rowCount++;
+                // pages end both inside and between groups
+                if (rowCount % 7 == 0) {
+                    input.pageBreak();
+                }
+            }
+            Long filteredSum = null;
+            if (filterSelectsRows) {
+                filteredSum = filteredSums[lastRow];
+            }
+            expected.row(group, sums[lastRow], filteredSum, distinctSums[lastRow], descendingValues.get(lastRow));
+        }
+
+        assertOperatorEquals(operatorFactory, driverContext, input.build(), expected.build());
+    }
+
     // group evaluation yields and resumes mid-page, at a page start, and on finish
     @Test
     public void testOrderedAggregationYieldsWhenMemoryIsBlocked()
@@ -257,8 +312,8 @@ public class TestStreamingAggregationOperator
     {
         TestingAggregationFunction arrayAgg = FUNCTION_RESOLUTION.getAggregateFunction("array_agg", fromTypes(BIGINT));
         // two ordered aggregators, so every group resumes its evaluation across both after a yield
-        AggregatorFactory ascendingFactory = createOrderedAggregatorFactory(arrayAgg, ASC_NULLS_LAST);
-        AggregatorFactory descendingFactory = createOrderedAggregatorFactory(arrayAgg, DESC_NULLS_LAST);
+        AggregatorFactory ascendingFactory = createOrderedAggregatorFactory(arrayAgg, arrayAgg.getDistinctFactory(), ASC_NULLS_LAST);
+        AggregatorFactory descendingFactory = createOrderedAggregatorFactory(arrayAgg, arrayAgg.getDistinctFactory(), DESC_NULLS_LAST);
 
         MemoryPool memoryPool = new MemoryPool(DataSize.of(1, GIGABYTE));
         QueryContext queryContext = new QueryContext(
@@ -289,22 +344,23 @@ public class TestStreamingAggregationOperator
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             // group 0 ends mid-page
             operator.addInput(createGroupsPage(0, 2, groupSize));
-            assertYieldsWhileMemoryIsBlocked(operator, memoryPool);
-            for (Page page = operator.getOutput(); page != null; page = operator.getOutput()) {
+            assertYieldsWhileMemoryIsBlocked(operator, memoryPool, true);
+            for (Page page = getOutputAndAssertTimeRecorded(operator, true); page != null; page = operator.getOutput()) {
                 output.add(page);
             }
 
             // group 1 ends at a page boundary
             assertThat(operator.needsInput()).isTrue();
             operator.addInput(createGroupsPage(2, 1, groupSize));
-            assertYieldsWhileMemoryIsBlocked(operator, memoryPool);
-            for (Page page = operator.getOutput(); page != null; page = operator.getOutput()) {
+            assertYieldsWhileMemoryIsBlocked(operator, memoryPool, false);
+            for (Page page = getOutputAndAssertTimeRecorded(operator, true); page != null; page = operator.getOutput()) {
                 output.add(page);
             }
 
             // group 2 ends with the input
             operator.finish();
-            assertYieldsWhileMemoryIsBlocked(operator, memoryPool);
+            assertYieldsWhileMemoryIsBlocked(operator, memoryPool, false);
+            output.add(getOutputAndAssertTimeRecorded(operator, true));
             output.addAll(finishOperator(operator));
         }
 
@@ -321,10 +377,35 @@ public class TestStreamingAggregationOperator
         assertThat(groups).containsExactly(0L, 1L, 2L);
     }
 
-    private static AggregatorFactory createOrderedAggregatorFactory(TestingAggregationFunction arrayAgg, SortOrder ordering)
+    // the call records its own work, and neither the work of an earlier call nor the time since then;
+    // a call that yields before it processes any rows can be too short for the clock to measure
+    private static Page getOutputAndAssertTimeRecorded(Operator operator, boolean processesRows)
     {
-        AccumulatorFactory distinctOrderedFactory = new OrderedAccumulatorFactory(
-                arrayAgg.getDistinctFactory(),
+        Duration previouslyRecorded = recordedAccumulatorTime(operator);
+        long start = System.nanoTime();
+        Page output = operator.getOutput();
+        Duration callDuration = Duration.ofNanos(System.nanoTime() - start);
+        Duration recorded = recordedAccumulatorTime(operator).minus(previouslyRecorded);
+        assertThat(recorded).isBetween(Duration.ZERO, callDuration);
+        if (processesRows) {
+            assertThat(recorded).isPositive();
+        }
+        return output;
+    }
+
+    private static Duration recordedAccumulatorTime(Operator operator)
+    {
+        DurationTiming timing = (DurationTiming) operator.getOperatorContext().getOperatorStats().getMetrics().getMetrics().get(AggregationMetrics.ACCUMULATOR_TIME_METRIC_NAME);
+        if (timing == null) {
+            return Duration.ZERO;
+        }
+        return timing.getDuration();
+    }
+
+    private static AggregatorFactory createOrderedAggregatorFactory(TestingAggregationFunction arrayAgg, AccumulatorFactory delegate, SortOrder ordering)
+    {
+        AccumulatorFactory orderedFactory = new OrderedAccumulatorFactory(
+                delegate,
                 ImmutableList.of(BIGINT),
                 ImmutableList.of(0),
                 ImmutableList.of(0),
@@ -333,7 +414,7 @@ public class TestStreamingAggregationOperator
                 true,
                 new FlatSortCodecCompiler(new TypeOperators()));
         return new AggregatorFactory(
-                distinctOrderedFactory,
+                orderedFactory,
                 SINGLE,
                 arrayAgg.getIntermediateType(),
                 arrayAgg.getFinalType(),
@@ -360,11 +441,11 @@ public class TestStreamingAggregationOperator
         return reversed;
     }
 
-    private static void assertYieldsWhileMemoryIsBlocked(Operator operator, MemoryPool memoryPool)
+    private static void assertYieldsWhileMemoryIsBlocked(Operator operator, MemoryPool memoryPool, boolean processesRows)
     {
         TaskId otherTaskId = new TaskId(new StageId("other_query", 0), 0, 0);
         memoryPool.reserve(otherTaskId, "test", memoryPool.getFreeBytes());
-        assertThat(operator.getOutput()).isNull();
+        assertThat(getOutputAndAssertTimeRecorded(operator, processesRows)).isNull();
         assertThat(operator.getOperatorContext().isWaitingForMemory().isDone()).isFalse();
 
         memoryPool.free(otherTaskId, "test", memoryPool.getTaskMemoryReservations().get(otherTaskId));

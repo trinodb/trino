@@ -25,13 +25,14 @@ import io.trino.sql.planner.plan.AggregationNode.Step;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
 public class Aggregator
 {
-    private final Accumulator accumulator;
+    private final Supplier<Accumulator> accumulatorSupplier;
     private final Step step;
     private final Type intermediateType;
     private final Type finalType;
@@ -40,8 +41,10 @@ public class Aggregator
     private final AggregationMaskBuilder maskBuilder;
     private final AggregationMetrics metrics;
 
+    private Accumulator accumulator;
+
     public Aggregator(
-            Accumulator accumulator,
+            Supplier<Accumulator> accumulatorSupplier,
             Step step,
             Type intermediateType,
             Type finalType,
@@ -50,7 +53,7 @@ public class Aggregator
             AggregationMaskBuilder maskBuilder,
             AggregationMetrics metrics)
     {
-        this.accumulator = requireNonNull(accumulator, "accumulator is null");
+        this.accumulatorSupplier = requireNonNull(accumulatorSupplier, "accumulatorSupplier is null");
         this.step = requireNonNull(step, "step is null");
         this.intermediateType = requireNonNull(intermediateType, "intermediateType is null");
         this.finalType = requireNonNull(finalType, "finalType is null");
@@ -59,6 +62,16 @@ public class Aggregator
         this.maskBuilder = requireNonNull(maskBuilder, "maskBuilder is null");
         this.metrics = requireNonNull(metrics, "metrics is null");
         checkArgument(step.isInputRaw() || inputChannels.size() == 1, "expected 1 input channel for intermediate aggregation");
+
+        this.accumulator = requireNonNull(accumulatorSupplier.get(), "accumulator is null");
+    }
+
+    /**
+     * Replaces the accumulator with a new, empty one, so that the aggregator can be used for another group.
+     */
+    public void reset()
+    {
+        accumulator = requireNonNull(accumulatorSupplier.get(), "accumulator is null");
     }
 
     public Type getType()
@@ -73,12 +86,7 @@ public class Aggregator
     {
         if (step.isInputRaw()) {
             Page arguments = page.getColumns(inputChannels);
-            Optional<Block> maskBlock = Optional.empty();
-            if (maskChannel.isPresent()) {
-                maskBlock = Optional.of(page.getBlock(maskChannel.orElseThrow()));
-            }
-            AggregationMask mask = maskBuilder.buildAggregationMask(arguments, maskBlock);
-
+            AggregationMask mask = buildAggregationMask(page, arguments);
             if (mask.isSelectNone()) {
                 return;
             }
@@ -91,6 +99,32 @@ public class Aggregator
             accumulator.addIntermediate(page.getBlock(inputChannels[0]));
             metrics.recordAccumulatorUpdateTimeSince(start);
         }
+    }
+
+    /**
+     * Adds the page without recording the time, for a caller that calls this for many small pages and records their total time itself.
+     */
+    public void processPageUntimed(Page page)
+    {
+        if (step.isInputRaw()) {
+            Page arguments = page.getColumns(inputChannels);
+            AggregationMask mask = buildAggregationMask(page, arguments);
+            if (!mask.isSelectNone()) {
+                accumulator.addInput(arguments, mask);
+            }
+        }
+        else {
+            accumulator.addIntermediate(page.getBlock(inputChannels[0]));
+        }
+    }
+
+    private AggregationMask buildAggregationMask(Page page, Page arguments)
+    {
+        Optional<Block> maskBlock = Optional.empty();
+        if (maskChannel.isPresent()) {
+            maskBlock = Optional.of(page.getBlock(maskChannel.orElseThrow()));
+        }
+        return maskBuilder.buildAggregationMask(arguments, maskBlock);
     }
 
     public boolean prepareFinal(UpdateMemory updateMemory)

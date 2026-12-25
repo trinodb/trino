@@ -27,7 +27,8 @@ public class AggregationMetrics
 {
     @VisibleForTesting
     static final String INPUT_ROWS_WITH_PARTIAL_AGGREGATION_DISABLED_METRIC_NAME = "Input rows processed without partial aggregation enabled";
-    private static final String ACCUMULATOR_TIME_METRIC_NAME = "Accumulator update CPU time";
+    @VisibleForTesting
+    static final String ACCUMULATOR_TIME_METRIC_NAME = "Accumulator update CPU time";
     private static final String GROUP_BY_HASH_TIME_METRIC_NAME = "Group by hash update CPU time";
 
     private final SpillMetrics spillMetrics = new SpillMetrics();
