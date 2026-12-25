@@ -111,7 +111,7 @@ public class ParquetTypeVisitor<T>
             }
         }
         if (LogicalTypeAnnotation.variantType(Header.VERSION).equals(annotation)) {
-            checkArgument(group.getFieldCount() == 2, "Invalid variant: expected 2 fields (metadata, value): %s", group);
+            checkArgument(group.containsField("metadata") && group.containsField("value"), "Invalid variant: expected at least the fields metadata and value: %s", group);
             return visitor.variant(group);
         }
         return visitor.struct(group, visitFields(group, visitor));
