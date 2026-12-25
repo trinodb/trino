@@ -23,10 +23,8 @@ import io.trino.operator.project.PageFieldsToInputParametersRewriter;
 import io.trino.spi.block.VariantShreddingSchema;
 import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
-import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
-import io.trino.spi.type.VarcharType;
 import io.trino.spi.variant.Variant;
 import io.trino.sql.gen.variant.VariantPaths.FieldUse.AsVariant;
 import io.trino.sql.gen.variant.VariantPaths.FieldUse.CastTo;
@@ -43,10 +41,10 @@ import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.VariantFieldChain;
 import io.trino.type.CharVarcharCoercion;
 import jakarta.annotation.Nullable;
 
-import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -56,9 +54,7 @@ import java.util.function.BiFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
-import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.isExactCast;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.isIntegerType;
@@ -70,6 +66,8 @@ import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
+import static io.trino.sql.planner.VariantFieldChain.isFieldSubscript;
+import static io.trino.sql.planner.VariantFieldChain.matchVariantFieldChain;
 import static java.util.Objects.requireNonNull;
 
 /// The parts of an expression that read a field of a `VARIANT` column, such as `v['a']['b']` or `CAST(v['a'] AS BIGINT)`.
@@ -78,8 +76,6 @@ import static java.util.Objects.requireNonNull;
 /// read them as additional input channels. These follow the channels of the original expression, in the order of the paths.
 public final class VariantPaths
 {
-    private static final CatalogSchemaFunctionName SUBSCRIPT_NAME = builtinFunctionName(SUBSCRIPT);
-
     private final Expression expression;
     private final Map<Symbol, Integer> layout;
     private final InputChannels inputChannels;
@@ -247,7 +243,7 @@ public final class VariantPaths
     /// Returns whether the expression is a cast of a variant column or of one of its fields.
     public static boolean isVariantPathCast(Expression expression)
     {
-        return expression instanceof Cast cast && matchPath(cast.expression()).isPresent();
+        return expression instanceof Cast cast && matchVariantFieldChain(cast.expression()).isPresent();
     }
 
     /// What an expression does with a field of a variant.
@@ -341,31 +337,6 @@ public final class VariantPaths
         }
     }
 
-    private record FieldChain(Symbol column, List<Slice> fieldNames) {}
-
-    /// Matches a variant column, or a chain of subscripts with constant names over one.
-    private static Optional<FieldChain> matchPath(Expression expression)
-    {
-        List<Slice> fieldNames = new ArrayList<>();
-        while (expression instanceof Call call && isFieldSubscript(call)) {
-            fieldNames.add((Slice) ((Constant) call.arguments().get(1)).value());
-            expression = call.arguments().getFirst();
-        }
-        if (!(expression instanceof Reference reference) || !reference.type().equals(VARIANT)) {
-            return Optional.empty();
-        }
-        return Optional.of(new FieldChain(Symbol.from(reference), fieldNames.reversed()));
-    }
-
-    private static boolean isFieldSubscript(Call call)
-    {
-        return call.function().name().equals(SUBSCRIPT_NAME) &&
-                call.arguments().getFirst().type().equals(VARIANT) &&
-                call.arguments().get(1) instanceof Constant constant &&
-                constant.type() instanceof VarcharType &&
-                constant.value() != null;
-    }
-
     private static final class PathRewriter
             extends ExpressionRewriter<Map<Symbol, Integer>>
     {
@@ -414,7 +385,7 @@ public final class VariantPaths
         @Nullable
         private Expression replacePath(Expression node, Expression field, FieldUse use, Map<Symbol, Integer> layout)
         {
-            Optional<FieldChain> path = matchPath(field);
+            Optional<VariantFieldChain> path = matchVariantFieldChain(field);
             if (path.isEmpty()) {
                 return null;
             }
