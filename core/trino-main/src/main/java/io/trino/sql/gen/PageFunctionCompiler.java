@@ -36,6 +36,7 @@ import io.trino.operator.project.CoalescePageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection;
 import io.trino.operator.project.ColumnarScalarFunctionPageProjection.Argument;
 import io.trino.operator.project.ConstantPageProjection;
+import io.trino.operator.project.DictionaryAwarePageProjection;
 import io.trino.operator.project.GeneratedPageProjection;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.InputPageProjection;
@@ -56,6 +57,10 @@ import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.tile.TilePageProjection;
 import io.trino.sql.gen.tile.TileProgram;
+import io.trino.sql.gen.variant.ShreddedVariantPageProjection;
+import io.trino.sql.gen.variant.ShreddedVariantPlans;
+import io.trino.sql.gen.variant.ShreddedVariantReader;
+import io.trino.sql.gen.variant.VariantPaths;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
@@ -97,9 +102,11 @@ import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
+import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
+import static io.trino.sql.gen.variant.VariantPaths.extractVariantPaths;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
@@ -226,6 +233,24 @@ public class PageFunctionCompiler
     {
         requireNonNull(projection, "projection is null");
 
+        if (columnarProjectionEnabled) {
+            Optional<Supplier<PageProjection>> shreddedVariantProjection = compileShreddedVariantProjection(projection, layout, charVarcharCoercion, classNameSuffix, vectorizedExpressionsEnabled);
+            if (shreddedVariantProjection.isPresent()) {
+                return shreddedVariantProjection.get();
+            }
+        }
+        return compileDirectProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled, vectorizedExpressionsEnabled);
+    }
+
+    /// Compiles the expression without looking for fields of shredded variants.
+    private Supplier<PageProjection> compileDirectProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            boolean columnarProjectionEnabled,
+            boolean vectorizedExpressionsEnabled)
+    {
         if (projection instanceof Reference reference) {
             Integer channel = layout.get(Symbol.from(reference));
             if (channel != null) {
@@ -317,6 +342,37 @@ public class PageFunctionCompiler
         return () -> new GeneratedPageProjection(projection, deterministic, result.inputChannels(), constructor);
     }
 
+    private Optional<Supplier<PageProjection>> compileShreddedVariantProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            boolean vectorizedExpressionsEnabled)
+    {
+        Optional<VariantPaths> variantPaths = extractVariantPaths(projection, layout);
+        if (variantPaths.isEmpty()) {
+            return Optional.empty();
+        }
+
+        VariantPaths paths = variantPaths.orElseThrow();
+        Supplier<PageProjection> originalProjection = compileDirectProjection(projection, paths.layout(), charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled);
+        ShreddedVariantPlans<PageProjection> plans = new ShreddedVariantPlans<>(paths, types -> {
+            Expression rewritten = paths.rewrite(types, typeManager, charVarcharCoercion);
+            Supplier<PageProjection> shreddedProjection = compileDirectProjection(rewritten, paths.rewrittenLayout(types), charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled);
+            return () -> dictionaryAware(shreddedProjection.get());
+        });
+        return Optional.of(() -> new ShreddedVariantPageProjection(projection, paths.inputChannels(), originalProjection.get(), new ShreddedVariantReader<>(plans)));
+    }
+
+    /// The page processor only sees the variant, so the encoding of its shredded columns must be handled here.
+    private static PageProjection dictionaryAware(PageProjection projection)
+    {
+        if (projection.getInputChannels().size() == 1 && projection.isDeterministic() && !(projection instanceof InputPageProjection)) {
+            return new DictionaryAwarePageProjection(projection, _ -> randomDictionaryId());
+        }
+        return projection;
+    }
+
     private Optional<Supplier<PageProjection>> compileCastProjection(
             Cast cast,
             Map<Symbol, Integer> layout,
@@ -331,7 +387,7 @@ public class PageFunctionCompiler
         }
 
         if (cast.kind() == Cast.Kind.REINTERPRET) {
-            return Optional.of(compileProjection(source, layout, charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled));
+            return Optional.of(compileDirectProjection(source, layout, charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled));
         }
 
         ResolvedFunction coercion = metadata.getCoercion(charVarcharCoercion, source.type(), cast.type());
