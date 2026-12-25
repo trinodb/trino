@@ -122,6 +122,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.tpch.TpchTable.NATION;
@@ -423,6 +424,19 @@ public class TestIcebergSplitSource
                 ImmutableMap.of(bigintColumn, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1000L, true, 2000L, true)), true)));
         assertThat(createFileStatisticsDomain(primitiveTypes, lowerBound, upperBound, ImmutableMap.of(1, 1L), null, predicatedColumns))
                 .isEqualTo(domainLowerUpperBoundAllowNulls);
+    }
+
+    @Test
+    public void testVariantStatisticsDoNotPrune()
+    {
+        IcebergColumnHandle column = IcebergColumnHandle.optional(new ColumnIdentity(1, "v", ColumnIdentity.TypeCategory.PRIMITIVE, ImmutableList.of()))
+                .columnType(VARIANT)
+                .build();
+        // Bounds of a variant are for its shredded fields, and are not read
+        Map<Integer, ByteBuffer> bounds = ImmutableMap.of(1, ByteBuffer.wrap(new byte[] {1}));
+
+        assertThat(createFileStatisticsDomain(ImmutableMap.of(1, Types.VariantType.get()), bounds, bounds, ImmutableMap.of(1, 0L), null, ImmutableList.of(column)))
+                .isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(column, Domain.notNull(VARIANT))));
     }
 
     @Test

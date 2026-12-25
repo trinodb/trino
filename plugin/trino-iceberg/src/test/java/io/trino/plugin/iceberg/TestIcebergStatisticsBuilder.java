@@ -29,6 +29,7 @@ import java.util.Map;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static org.apache.iceberg.FileFormat.PARQUET;
 import static org.apache.iceberg.PartitionSpec.unpartitioned;
@@ -47,6 +48,22 @@ final class TestIcebergStatisticsBuilder
 
     private static final long RECORD_COUNT = 10;
     private static final long FILE_SIZE = 1024;
+
+    @Test
+    void testIgnoresVariantBounds()
+    {
+        Types.NestedField column = optional(1, "v", Types.VariantType.get());
+        // Bounds of a variant are for its shredded fields, and are not read
+        Map<Integer, ByteBuffer> bounds = ImmutableMap.of(column.fieldId(), ByteBuffer.wrap(new byte[] {1}));
+
+        IcebergStatistics.Builder builder = new IcebergStatistics.Builder(ImmutableList.of(column), ImmutableList.of(VARIANT), TESTING_TYPE_MANAGER);
+        builder.acceptDataFile(dataFile(bounds, bounds, perColumn(column, 3)), unpartitioned());
+
+        IcebergStatistics statistics = builder.build();
+        assertThat(statistics.minValues()).isEmpty();
+        assertThat(statistics.maxValues()).isEmpty();
+        assertThat(statistics.nullCounts()).isEqualTo(ImmutableMap.of(column.fieldId(), 3L));
+    }
 
     @Test
     void testMergeInvalidatesBounds()
