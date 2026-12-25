@@ -75,7 +75,7 @@ public class TestOptimizerConfig
                 .setDistinctAggregationsStrategy(null)
                 .setPreferPartialAggregation(true)
                 .setShareCommonFragments(false)
-                .setShareCommonFragmentsMaxSize(DataSize.of(256, MEGABYTE))
+                .setShareCommonFragmentsMaxSize(null)
                 .setOptimizeTopNRanking(true)
                 .setDistributedSortEnabled(true)
                 .setSkipRedundantSort(true)

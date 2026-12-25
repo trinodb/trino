@@ -321,6 +321,8 @@ public class TestingTrinoServer
             defaultProperties.put("query.remote-task.max-callback-threads", "8");
             defaultProperties.put("query.dispatcher-query-pool-size", "4");
         }
+        // Reduce memory footprint in tests
+        defaultProperties.put("exchange.max-buffer-size", "4MB");
         // Caller properties override defaults
         defaultProperties.putAll(properties);
 
@@ -333,8 +335,6 @@ public class TestingTrinoServer
                 // Use task.min-writer-count > 1, as this allows to expose writer-concurrency related bugs.
                 .put("task.min-writer-count", "2")
                 .put("exchange.client-threads", "4")
-                // Reduce memory footprint in tests
-                .put("exchange.max-buffer-size", "4MB")
                 .put("internal-communication.shared-secret", "internal-communication-shared-secret")
                 .put("plugin.dir", baseDataDir
                         .orElseGet(TestingTrinoServer::tempDirectory)

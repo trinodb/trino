@@ -19,6 +19,7 @@ import com.google.common.graph.Traverser;
 import io.trino.Session;
 import io.trino.cost.StatsAndCosts;
 import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.plugin.tpch.TpchConnectorFactory;
 import io.trino.security.AllowAllAccessControl;
@@ -34,6 +35,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.function.Function;
 
@@ -67,7 +69,9 @@ public class TestPlanFragmentPartitionCount
                 planTester.getTransactionManager(),
                 planTester.getCatalogManager(),
                 planTester.getPlannerContext().getLanguageFunctionManager(),
-                new QueryManagerConfig());
+                new QueryManagerConfig(),
+                new SpillableOutputBufferConfig(),
+                Optional.empty());
     }
 
     @AfterAll

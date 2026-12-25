@@ -21,6 +21,8 @@ import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.cost.StatsAndCosts;
 import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
+import io.trino.execution.v2.spill.SpillSegmentStore;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.CatalogInfo;
 import io.trino.metadata.CatalogManager;
@@ -105,6 +107,7 @@ public class PlanFragmenter
     private final CatalogManager catalogManager;
     private final LanguageFunctionManager languageFunctionManager;
     private final int stageCountWarningThreshold;
+    private final boolean sharedOutputCanSpill;
 
     @Inject
     public PlanFragmenter(
@@ -112,13 +115,17 @@ public class PlanFragmenter
             TransactionManager transactionManager,
             CatalogManager catalogManager,
             LanguageFunctionManager languageFunctionManager,
-            QueryManagerConfig queryManagerConfig)
+            QueryManagerConfig queryManagerConfig,
+            SpillableOutputBufferConfig spillableOutputBufferConfig,
+            Optional<SpillSegmentStore> spillSegmentStore)
     {
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
         this.catalogManager = requireNonNull(catalogManager, "catalogManager is null");
         this.stageCountWarningThreshold = requireNonNull(queryManagerConfig, "queryManagerConfig is null").getStageCountWarningThreshold();
         this.languageFunctionManager = requireNonNull(languageFunctionManager, "languageFunctionManager is null");
+        // the condition under which SqlTaskManager lets a task spill its output, as all nodes have the same spill configuration
+        this.sharedOutputCanSpill = spillSegmentStore.isPresent() && spillableOutputBufferConfig.isEnabled();
     }
 
     public SubPlan createSubPlans(Session session, Plan plan, boolean forceSingleNode, WarningCollector warningCollector)
@@ -163,7 +170,7 @@ public class PlanFragmenter
         SubPlan subPlan = fragmenter.buildRootFragment(root, properties);
         subPlan = reassignPartitioningHandleIfNecessary(session, subPlan);
         if (isShareCommonFragments(session) && getRetryPolicy(session) == RetryPolicy.NONE && unchangedSubPlans.isEmpty()) {
-            subPlan = CommonFragmentDeduplicator.deduplicate(subPlan, getShareCommonFragmentsMaxSize(session));
+            subPlan = CommonFragmentDeduplicator.deduplicate(subPlan, getShareCommonFragmentsMaxSize(session), sharedOutputCanSpill);
         }
 
         checkState(!isForceSingleNodeOutput(session) || subPlan.getFragment().getPartitioning().isSingleNode(), "Root of PlanFragment is not single node");

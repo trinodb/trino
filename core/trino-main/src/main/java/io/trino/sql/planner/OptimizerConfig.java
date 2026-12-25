@@ -27,6 +27,8 @@ import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
+import java.util.Optional;
+
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static java.util.Objects.requireNonNull;
@@ -77,7 +79,7 @@ public class OptimizerConfig
     private DistinctAggregationsStrategy distinctAggregationsStrategy;
     private boolean preferPartialAggregation = true;
     private boolean shareCommonFragments;
-    private DataSize shareCommonFragmentsMaxSize = DataSize.of(256, MEGABYTE);
+    private Optional<DataSize> shareCommonFragmentsMaxSize = Optional.empty();
     private boolean pushAggregationThroughOuterJoin = true;
     private boolean enableIntermediateAggregations;
     private boolean pushPartialAggregationThroughJoin = true;
@@ -540,16 +542,16 @@ public class OptimizerConfig
     }
 
     @NotNull
-    public DataSize getShareCommonFragmentsMaxSize()
+    public Optional<DataSize> getShareCommonFragmentsMaxSize()
     {
         return shareCommonFragmentsMaxSize;
     }
 
     @Config("optimizer.share-common-fragments-max-size")
-    @ConfigDescription("Maximum estimated output size of a fragment that is shared between consumers, as its output may be buffered in memory until the slowest consumer reads it")
+    @ConfigDescription("Maximum estimated output size of a fragment that is shared between consumers. By default there is no limit if the output can spill, and 256MB otherwise")
     public OptimizerConfig setShareCommonFragmentsMaxSize(DataSize shareCommonFragmentsMaxSize)
     {
-        this.shareCommonFragmentsMaxSize = shareCommonFragmentsMaxSize;
+        this.shareCommonFragmentsMaxSize = Optional.ofNullable(shareCommonFragmentsMaxSize);
         return this;
     }
 

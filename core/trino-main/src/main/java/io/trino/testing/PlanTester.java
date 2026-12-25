@@ -80,6 +80,7 @@ import io.trino.execution.SessionPropertyEvaluator;
 import io.trino.execution.SplitAssignment;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.resourcegroups.NoOpResourceGroupManager;
 import io.trino.execution.scheduler.NodeScheduler;
@@ -514,7 +515,7 @@ public class PlanTester
         this.costCalculator = new CostCalculatorUsingExchanges(taskCountEstimator);
         this.estimatedExchangesCostCalculator = new CostCalculatorWithEstimatedExchanges(costCalculator, taskCountEstimator);
 
-        this.planFragmenter = new PlanFragmenter(metadata, transactionManager, catalogManager, languageFunctionManager, new QueryManagerConfig());
+        this.planFragmenter = new PlanFragmenter(metadata, transactionManager, catalogManager, languageFunctionManager, new QueryManagerConfig(), new SpillableOutputBufferConfig(), Optional.empty());
 
         GlobalSystemConnector globalSystemConnector = new GlobalSystemConnector(ImmutableSet.of(
                 new NodeSystemTable(nodeManager),

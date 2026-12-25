@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.TestingFunctionResolution;
@@ -117,7 +118,9 @@ public class TestCostCalculator
                 planTester.getTransactionManager(),
                 planTester.getCatalogManager(),
                 plannerContext.getLanguageFunctionManager(),
-                new QueryManagerConfig());
+                new QueryManagerConfig(),
+                new SpillableOutputBufferConfig(),
+                Optional.empty());
     }
 
     @AfterAll

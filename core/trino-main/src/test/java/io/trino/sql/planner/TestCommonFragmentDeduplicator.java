@@ -16,6 +16,7 @@ package io.trino.sql.planner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.connector.MockConnectorColumnHandle;
 import io.trino.connector.MockConnectorFactory;
@@ -61,6 +62,9 @@ import java.util.function.Predicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.airlift.units.DataSize.Unit.KILOBYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.airlift.units.DataSize.Unit.PETABYTE;
 import static io.trino.SystemSessionProperties.DEFAULT_FILTER_FACTOR_ENABLED;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
@@ -258,6 +262,41 @@ public class TestCommonFragmentDeduplicator
     }
 
     @Test
+    public void testOutputSizeLimit()
+    {
+        SubPlan small = subPlan(planTester.getDefaultSession(), false, SELF_JOIN);
+        SubPlan large = subPlan(planTester.getDefaultSession(), false, SELF_JOIN.replace("orderkey % 5000", "partkey").replace("lineitem", "sf3000.lineitem"));
+        Session withoutDefaultEstimate = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty(DEFAULT_FILTER_FACTOR_ENABLED, "false")
+                .build();
+        SubPlan unknown = subPlan(withoutDefaultEstimate, false, SELF_JOIN.replace("FROM lineitem", "FROM lineitem WHERE regexp_like(comment, 'special')"));
+
+        // without a configured limit, output that stays in memory has to be known to be small
+        assertThat(isShared(small, Optional.empty(), false)).isTrue();
+        assertThat(isShared(large, Optional.empty(), false)).isFalse();
+        assertThat(isShared(unknown, Optional.empty(), false)).isFalse();
+
+        // output that can spill may have any size
+        assertThat(isShared(small, Optional.empty(), true)).isTrue();
+        assertThat(isShared(large, Optional.empty(), true)).isTrue();
+        assertThat(isShared(unknown, Optional.empty(), true)).isTrue();
+
+        // a configured limit applies in both cases, and an unknown size may exceed it
+        for (boolean outputCanSpill : ImmutableList.of(false, true)) {
+            assertThat(isShared(small, Optional.of(DataSize.of(1, KILOBYTE)), outputCanSpill)).isFalse();
+            assertThat(isShared(small, Optional.of(DataSize.of(100, MEGABYTE)), outputCanSpill)).isTrue();
+            assertThat(isShared(large, Optional.of(DataSize.of(100, MEGABYTE)), outputCanSpill)).isFalse();
+            assertThat(isShared(large, Optional.of(DataSize.of(1, PETABYTE)), outputCanSpill)).isTrue();
+            assertThat(isShared(unknown, Optional.of(DataSize.of(1, PETABYTE)), outputCanSpill)).isFalse();
+        }
+    }
+
+    private static boolean isShared(SubPlan plan, Optional<DataSize> maxOutputSize, boolean outputCanSpill)
+    {
+        return CommonFragmentDeduplicator.deduplicate(plan, maxOutputSize, outputCanSpill).getAllFragments().size() < plan.getAllFragments().size();
+    }
+
+    @Test
     public void testScanOfTableFunction()
     {
         // Two calls of a function may return different rows, even if the scans that replace them are equal
@@ -359,10 +398,15 @@ public class TestCommonFragmentDeduplicator
 
     private List<PlanFragment> fragments(Session session, boolean share, @Language("SQL") String sql)
     {
+        return subPlan(session, share, sql).getAllFragments();
+    }
+
+    private SubPlan subPlan(Session session, boolean share, @Language("SQL") String sql)
+    {
         Session testSession = Session.builder(session).setSystemProperty(SHARE_COMMON_FRAGMENTS, Boolean.toString(share)).build();
         return planTester.inTransaction(testSession, transactionSession -> {
             Plan plan = planTester.createPlan(transactionSession, sql, planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
-            return planTester.createSubPlans(transactionSession, plan, false).getAllFragments();
+            return planTester.createSubPlans(transactionSession, plan, false);
         });
     }
 }
