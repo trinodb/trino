@@ -19,6 +19,7 @@ import io.trino.Session;
 import io.trino.block.BlockAssertions;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.PageIndexer;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
@@ -36,6 +37,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
@@ -648,6 +650,25 @@ public class TestGroupByHash
             // the rehash count is 10 = log2(1_000 / 0.75)
             assertThat(currentQuota.get()).isEqualTo(2 * (groupByHashType == GroupByHashType.FLAT ? 10 : 13));
             assertThat(currentQuota.get() / 3 / 2).isEqualTo(yields);
+        }
+    }
+
+    @Test
+    public void testPageIndexerNullFillsTable()
+    {
+        FlatHashStrategyCompiler hashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators()));
+        int positionCount = 100;
+        int[] ids = IntStream.range(0, positionCount).toArray();
+        // at some of these positions, null is the group that fills the table
+        for (int nullPosition = 0; nullPosition < positionCount; nullPosition++) {
+            Long[] values = LongStream.range(0, positionCount).boxed().toArray(Long[]::new);
+            values[nullPosition] = null;
+            Page page = new Page(DictionaryBlock.create(positionCount, createLongsBlock(values), ids));
+
+            // the page indexer of a partitioned write does not wait for memory, so it must index the whole page at once
+            PageIndexer pageIndexer = new GroupByHashPageIndexer(ImmutableList.of(BIGINT), hashStrategyCompiler);
+            assertThat(pageIndexer.indexPage(page)).isEqualTo(ids);
+            assertThat(pageIndexer.getMaxIndex()).isEqualTo(positionCount - 1);
         }
     }
 
