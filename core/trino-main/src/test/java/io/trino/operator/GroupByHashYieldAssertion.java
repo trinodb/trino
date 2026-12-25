@@ -106,7 +106,11 @@ public final class GroupByHashYieldAssertion
                     long oldVariableWidthSize = variableWidthData.getRetainedSizeBytes();
                     Block block = page.getBlock(0);
                     for (int position = 0; position < page.getPositionCount(); position++) {
-                        variableWidthData.allocate(pointer, 0, hashKeyType.getFlatVariableWidthSize(block, position));
+                        // a shorter string is stored in the record
+                        int length = VARCHAR.getSlice(block, position).length();
+                        if (length > FlatStringSlot.MAX_INLINE_LENGTH) {
+                            variableWidthData.allocate(pointer, 0, length);
+                        }
                     }
                     pageVariableWidthSize = variableWidthData.getRetainedSizeBytes() - oldVariableWidthSize;
                 }

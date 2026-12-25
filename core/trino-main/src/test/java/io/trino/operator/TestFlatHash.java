@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
@@ -26,8 +27,8 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createArrayBigintBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
-import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.UpdateMemory.NOOP;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -46,9 +47,31 @@ public class TestFlatHash
     public void testKeysStartingInSameBucket()
     {
         int keyCount = 3_000;
+        testKeysStartingInSameBucket(ImmutableList.of(BIGINT), keyCount, createLongSequenceBlock(0, keyCount));
+
+        // two consecutive keys differ only in the last byte of the last string
+        testKeysStartingInSameBucket(
+                ImmutableList.of(VARCHAR, new ArrayType(BIGINT), VARCHAR),
+                keyCount,
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0100d".formatted(key / 2)).toList()),
+                createArrayBigintBlock(IntStream.range(0, keyCount).mapToObj(key -> ImmutableList.of(key / 2L)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0100d"::formatted).toList()));
+
+        // the same with too many strings for slots, some of them null, empty, or short
+        testKeysStartingInSameBucket(
+                ImmutableList.of(VARCHAR, VARCHAR, new ArrayType(BIGINT), VARCHAR, VARCHAR),
+                keyCount,
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0100d".formatted(key / 2)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> key / 2 % 3 == 0 ? null : "x".repeat(key / 2 % 14)).toList()),
+                createArrayBigintBlock(IntStream.range(0, keyCount).mapToObj(key -> ImmutableList.of(key / 2L)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> String.valueOf(key / 2)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0100d"::formatted).toList()));
+    }
+
+    private static void testKeysStartingInSameBucket(List<Type> types, int keyCount, Block... blocks)
+    {
         int batchSize = 100;
-        Block[] blocks = {createLongSequenceBlock(0, keyCount)};
-        FlatHash flatHash = createFlatHash(ImmutableList.of(BIGINT), true, 1);
+        FlatHash flatHash = createFlatHash(types, true, 1);
         int initialCapacity = flatHash.getCapacity();
 
         int[] groupIds = new int[keyCount];
@@ -69,6 +92,14 @@ public class TestFlatHash
             assertThat(flatHash.size()).isEqualTo(keyCount);
         }
         assertThat(flatHash.getCapacity()).isGreaterThan(initialCapacity * 4);
+
+        BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, keyCount)).toArray(BlockBuilder[]::new);
+        for (int groupId = 0; groupId < keyCount; groupId++) {
+            flatHash.appendTo(groupId, blockBuilders);
+        }
+        for (int i = 0; i < blocks.length; i++) {
+            assertBlockEquals(types.get(i), blockBuilders[i].build(), blocks[i]);
+        }
     }
 
     @Test
@@ -106,23 +137,39 @@ public class TestFlatHash
     @Test
     public void testReleaseWhileProducingOutput()
     {
-        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        testReleaseWhileProducingOutput(ImmutableList.of(BIGINT, VARCHAR));
+        // the string has its own pointer to its data, and the array uses the pointer that the record shares
+        testReleaseWhileProducingOutput(ImmutableList.of(BIGINT, VARCHAR, new ArrayType(BIGINT)));
+        // too many strings for slots, so all of them use the pointer that the record shares
+        testReleaseWhileProducingOutput(ImmutableList.of(BIGINT, VARCHAR, VARCHAR, VARCHAR, VARCHAR));
+    }
+
+    private static void testReleaseWhileProducingOutput(List<Type> types)
+    {
         FlatHash flatHash = createFlatHash(types, false, 1);
-        int recordSize = AppendOnlyVariableWidthData.POINTER_SIZE + COMPILER.getFlatHashStrategy(types).getTotalFlatFixedLength();
+        FlatHashStrategy flatHashStrategy = COMPILER.getFlatHashStrategy(types);
+        int recordSize = (flatHashStrategy.usesSharedPointer() ? AppendOnlyVariableWidthData.POINTER_SIZE : 0) + flatHashStrategy.getTotalFlatFixedLength();
         int recordsPerSlab = 1 << FixedSizeRecords.slabShift(recordSize);
         int groupCount = recordsPerSlab * 5 / 2;
 
-        // the first string of each slab is empty, so its record does not point to a variable width chunk
-        String[] strings = IntStream.range(0, groupCount)
+        // the strings and array of the first record in each slab are empty, so it does not point to a variable width chunk
+        Block stringBlock = createStringsBlock(IntStream.range(0, groupCount)
                 .mapToObj(groupId -> groupId % recordsPerSlab == 0 ? "" : "%0100d".formatted(groupId))
-                .toArray(String[]::new);
-        Block[] blocks = {createLongSequenceBlock(0, groupCount), createStringsBlock(strings)};
+                .toList());
+        Block arrayBlock = createArrayBigintBlock(IntStream.range(0, groupCount)
+                .mapToObj(groupId -> groupId % recordsPerSlab == 0 ? ImmutableList.<Long>of() : ImmutableList.of((long) groupId))
+                .toList());
+        Block[] blocks = new Block[types.size()];
+        blocks[0] = createLongSequenceBlock(0, groupCount);
+        for (int i = 1; i < blocks.length; i++) {
+            blocks[i] = types.get(i) == VARCHAR ? stringBlock : arrayBlock;
+        }
         for (int position = 0; position < groupCount; position++) {
             flatHash.putIfAbsent(blocks, position);
         }
 
         flatHash.startReleasingOutput();
-        BlockBuilder[] blockBuilders = {BIGINT.createFixedSizeBlockBuilder(groupCount), VARCHAR.createBlockBuilder(null, groupCount)};
+        BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, groupCount)).toArray(BlockBuilder[]::new);
         for (int groupId = 0; groupId < groupCount; groupId++) {
             long sizeBefore = flatHash.getEstimatedSize();
             flatHash.appendTo(groupId, blockBuilders);
@@ -134,15 +181,46 @@ public class TestFlatHash
             else {
                 assertThat(releasedBytes).isZero();
             }
+            // the group just produced is still there
+            assertThat(flatHash.hashPosition(groupId)).isEqualTo(flatHashStrategy.hash(blocks, groupId));
         }
-        assertBlockEquals(BIGINT, blockBuilders[0].build(), blocks[0]);
-        assertBlockEquals(VARCHAR, blockBuilders[1].build(), blocks[1]);
+        for (int i = 0; i < blocks.length; i++) {
+            assertBlockEquals(types.get(i), blockBuilders[i].build(), blocks[i]);
+        }
+    }
+
+    @Test
+    public void testReleaseKeepsCurrentGroup()
+    {
+        List<Type> types = ImmutableList.of(VARCHAR, VARCHAR);
+        FlatHash flatHash = createFlatHash(types, false, 1);
+        FlatHashStrategy flatHashStrategy = COMPILER.getFlatHashStrategy(types);
+        int firstGroupOfSlab = 1 << FixedSizeRecords.slabShift(flatHashStrategy.getTotalFlatFixedLength());
+
+        // the second string of the last group is larger than any chunk before it, so it is not in the same chunk as the first
+        Block[] blocks = {
+                createStringsBlock(IntStream.rangeClosed(0, firstGroupOfSlab).mapToObj("%0100d"::formatted).toList()),
+                createStringsBlock(IntStream.rangeClosed(0, firstGroupOfSlab).mapToObj(groupId -> groupId < firstGroupOfSlab ? "" : "x".repeat(2 * 1024 * 1024)).toList()),
+        };
+        for (int position = 0; position <= firstGroupOfSlab; position++) {
+            flatHash.putIfAbsent(blocks, position);
+        }
+
+        flatHash.startReleasingOutput();
+        long sizeBeforeOutput = flatHash.getEstimatedSize();
+        BlockBuilder[] blockBuilders = {VARCHAR.createBlockBuilder(null, firstGroupOfSlab + 1), VARCHAR.createBlockBuilder(null, firstGroupOfSlab + 1)};
+        for (int groupId = 0; groupId <= firstGroupOfSlab; groupId++) {
+            flatHash.appendTo(groupId, blockBuilders);
+        }
+        // the previous slab and its strings are released, but nothing of the group just produced
+        assertThat(flatHash.getEstimatedSize()).isLessThan(sizeBeforeOutput);
+        assertThat(flatHash.hashPosition(firstGroupOfSlab)).isEqualTo(flatHashStrategy.hash(blocks, firstGroupOfSlab));
     }
 
     @Test
     public void testCopyIsIndependent()
     {
-        Block[] blocks = {createLongSequenceBlock(0, 12), createStringSequenceBlock(0, 12)};
+        Block[] blocks = {createLongSequenceBlock(0, 12), createStringsBlock(IntStream.range(0, 12).mapToObj("%0100d"::formatted).toList())};
         FlatHash original = createFlatHash(ImmutableList.of(BIGINT, VARCHAR), false, 100);
         for (int position = 0; position < 10; position++) {
             original.putIfAbsent(blocks, position);
@@ -160,11 +238,11 @@ public class TestFlatHash
         original.startReleasingOutput();
         for (int position = 0; position < 10; position++) {
             assertThat(copy.getIfPresent(blocks, position)).isEqualTo(position);
-            assertGroup(original, position, position, String.valueOf(position));
-            assertGroup(copy, position, position, String.valueOf(position));
+            assertGroup(original, position, position, "%0100d".formatted(position));
+            assertGroup(copy, position, position, "%0100d".formatted(position));
         }
-        assertGroup(original, 10, 10, "10");
-        assertGroup(copy, 10, 11, "11");
+        assertGroup(original, 10, 10, "%0100d".formatted(10));
+        assertGroup(copy, 10, 11, "%0100d".formatted(11));
     }
 
     @Test

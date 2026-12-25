@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.operator.AppendOnlyVariableWidthData;
 import io.trino.operator.FlatHashStrategy;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -126,14 +127,15 @@ class TestVariantType
             assertThat(variableWidth).isEqualTo(VARIANT.getFlatVariableWidthSize(block, offset + position));
             assertThat(flatHashStrategy.getTotalVariableWidth(blocks, position)).isEqualTo(variableWidth);
 
+            AppendOnlyVariableWidthData variableWidthData = new AppendOnlyVariableWidthData();
             byte[] fixedChunk = new byte[flatHashStrategy.getTotalFlatFixedLength()];
             byte[] variableChunk = new byte[variableWidth];
-            flatHashStrategy.writeFlat(blocks, position, fixedChunk, 0, variableChunk, 0);
-            assertThat(flatHashStrategy.valueIdentical(fixedChunk, 0, variableChunk, 0, blocks, position)).isTrue();
-            assertThat(flatHashStrategy.hash(fixedChunk, 0, variableChunk, 0)).isEqualTo(flatHashStrategy.hash(blocks, position));
+            flatHashStrategy.writeFlat(blocks, position, fixedChunk, 0, variableWidthData, variableChunk, 0);
+            assertThat(flatHashStrategy.valueIdentical(fixedChunk, 0, variableWidthData, variableChunk, 0, blocks, position)).isTrue();
+            assertThat(flatHashStrategy.hash(fixedChunk, 0, variableWidthData, variableChunk, 0)).isEqualTo(flatHashStrategy.hash(blocks, position));
 
             BlockBuilder[] blockBuilders = {VARIANT.createBlockBuilder(null, 1)};
-            flatHashStrategy.readFlat(fixedChunk, 0, variableChunk, 0, blockBuilders);
+            flatHashStrategy.readFlat(fixedChunk, 0, variableWidthData, variableChunk, 0, blockBuilders);
             assertThat(VARIANT.getObject(blockBuilders[0].build(), 0)).isEqualTo(VARIANT.getObject(region, position));
         }
     }
