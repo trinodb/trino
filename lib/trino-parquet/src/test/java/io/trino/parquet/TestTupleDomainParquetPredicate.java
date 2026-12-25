@@ -179,6 +179,24 @@ public class TestTupleDomainParquetPredicate
     }
 
     @Test
+    public void testZeroBloomFilterMembership()
+    {
+        for (double zero : List.of(0.0, -0.0)) {
+            BloomFilter doubleBloomFilter = new BlockSplitBloomFilter(1024);
+            assertThat(checkInBloomFilter(doubleBloomFilter, zero, DOUBLE)).isFalse();
+            doubleBloomFilter.insertHash(doubleBloomFilter.hash(zero));
+            assertThat(checkInBloomFilter(doubleBloomFilter, 0.0, DOUBLE)).isTrue();
+            assertThat(checkInBloomFilter(doubleBloomFilter, -0.0, DOUBLE)).isTrue();
+
+            BloomFilter realBloomFilter = new BlockSplitBloomFilter(1024);
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits((float) zero), REAL)).isFalse();
+            realBloomFilter.insertHash(realBloomFilter.hash((float) zero));
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits(0.0f), REAL)).isTrue();
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits(-0.0f), REAL)).isTrue();
+        }
+    }
+
+    @Test
     public void testSkipNaNBloomFilter()
             throws Exception
     {
@@ -579,6 +597,10 @@ public class TestTupleDomainParquetPredicate
 
         assertThat(getDomain(columnDescriptor, DOUBLE, 10, doubleColumnStats(3.3, NaN, true), ID, UTC)).isEqualTo(all(DOUBLE));
 
+        // 0.0 and -0.0 are equal
+        assertThat(getDomain(columnDescriptor, DOUBLE, 10, doubleColumnStats(-0.0, -0.0), ID, UTC).overlaps(singleValue(DOUBLE, 0.0))).isTrue();
+        assertThat(getDomain(DOUBLE, doubleDictionaryDescriptor(-0.0)).overlaps(singleValue(DOUBLE, 0.0))).isTrue();
+
         assertThat(getDomain(DOUBLE, doubleDictionaryDescriptor(NaN))).isEqualTo(create(ValueSet.of(DOUBLE, Double.NaN), true));
 
         assertThat(getDomain(DOUBLE, doubleDictionaryDescriptor(3.3, NaN))).isEqualTo(create(ValueSet.of(DOUBLE, 3.3, Double.NaN), true));
@@ -638,6 +660,10 @@ public class TestTupleDomainParquetPredicate
         assertThat(getDomain(columnDescriptor, REAL, 10, floatColumnStats(minimum, NaN), ID, UTC)).isEqualTo(notNull(REAL));
 
         assertThat(getDomain(columnDescriptor, REAL, 10, floatColumnStats(minimum, NaN, true), ID, UTC)).isEqualTo(all(REAL));
+
+        // 0.0 and -0.0 are equal
+        assertThat(getDomain(columnDescriptor, REAL, 10, floatColumnStats(-0.0f, -0.0f), ID, UTC).overlaps(singleValue(REAL, (long) floatToRawIntBits(0.0f)))).isTrue();
+        assertThat(getDomain(REAL, floatDictionaryDescriptor(-0.0f)).overlaps(singleValue(REAL, (long) floatToRawIntBits(0.0f)))).isTrue();
 
         assertThat(getDomain(REAL, floatDictionaryDescriptor(NaN))).isEqualTo(create(ValueSet.of(REAL, (long) floatToRawIntBits(Float.NaN)), true));
 
