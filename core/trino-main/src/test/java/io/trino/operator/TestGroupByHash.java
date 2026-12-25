@@ -348,8 +348,8 @@ public class TestGroupByHash
 
         PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(type));
         int groupId = 0;
-        // the first slab of FlatGroupByHash holds 32,768 records of 13 bytes
-        for (; groupId < 32_768; groupId++) {
+        // the first slab of FlatGroupByHash holds 16,384 records of 21 bytes
+        for (; groupId < 16_384; groupId++) {
             groupByHash.appendValuesTo(groupId, pageBuilder);
             pageBuilder.declarePosition();
         }
