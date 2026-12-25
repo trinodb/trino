@@ -51,7 +51,10 @@ public class FlatGroupByHash
 
     private final boolean processDictionary;
 
+    // Group ids of the last input dictionaries. Which one is used is fixed for the hash: the first for a single key with
+    // processDictionary, otherwise the second.
     private DictionaryLookBack dictionaryLookBack;
+    private DictionaryCombinationLookBack dictionaryCombinationLookBack;
 
     private long currentPageSizeInBytes;
 
@@ -60,6 +63,8 @@ public class FlatGroupByHash
     private final BlockBuilder[] currentBlockBuilders;
     // reusable array for computing hash batches into
     private long[] currentHashes;
+    // reusable array for the dictionary combination of each position in the page
+    private short[] currentCombinationIds;
 
     public FlatGroupByHash(
             List<Type> hashTypes,
@@ -89,6 +94,7 @@ public class FlatGroupByHash
         groupByChannelCount = other.groupByChannelCount;
         processDictionary = other.processDictionary;
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
+        dictionaryCombinationLookBack = other.dictionaryCombinationLookBack == null ? null : other.dictionaryCombinationLookBack.copy();
         currentPageSizeInBytes = other.currentPageSizeInBytes;
         currentBlocks = Arrays.copyOf(other.currentBlocks, other.currentBlocks.length);
         currentBlockBuilders = Arrays.stream(other.currentBlockBuilders)
@@ -103,6 +109,7 @@ public class FlatGroupByHash
                 })
                 .toArray(BlockBuilder[]::new);
         currentHashes = other.currentHashes == null ? null : Arrays.copyOf(other.currentHashes, other.currentHashes.length);
+        currentCombinationIds = other.currentCombinationIds == null ? null : Arrays.copyOf(other.currentCombinationIds, other.currentCombinationIds.length);
     }
 
     @Override
@@ -119,13 +126,20 @@ public class FlatGroupByHash
                 flatHash.getEstimatedSize(),
                 currentPageSizeInBytes,
                 sizeOf(currentHashes),
+                sizeOf(currentCombinationIds),
                 getDictionaryLookBackSizeInBytes());
     }
 
     @Override
     public long getDictionaryLookBackSizeInBytes()
     {
-        return dictionaryLookBack == null ? 0 : dictionaryLookBack.getRetainedSizeInBytes();
+        if (dictionaryLookBack != null) {
+            return dictionaryLookBack.getRetainedSizeInBytes();
+        }
+        if (dictionaryCombinationLookBack != null) {
+            return dictionaryCombinationLookBack.getRetainedSizeInBytes();
+        }
+        return 0;
     }
 
     @Override
@@ -138,7 +152,9 @@ public class FlatGroupByHash
     public void startReleasingOutput()
     {
         currentHashes = null;
+        currentCombinationIds = null;
         dictionaryLookBack = null;
+        dictionaryCombinationLookBack = null;
         releaseInput();
         flatHash.startReleasingOutput();
     }
@@ -243,6 +259,27 @@ public class FlatGroupByHash
         }
         // the look-back already accounts for the dictionary
         currentPageSizeInBytes -= dictionary.getRetainedSizeInBytes();
+    }
+
+    /**
+     * Returns the group id of each combination of entries in the dictionaries of the page, or -1 while it is not known.
+     */
+    private int[] updateDictionaryCombinationLookBack(Block[] blocks)
+    {
+        if (dictionaryCombinationLookBack == null || !dictionaryCombinationLookBack.hasSameDictionaries(blocks)) {
+            dictionaryCombinationLookBack = new DictionaryCombinationLookBack(blocks);
+        }
+        // the look-back already accounts for the dictionaries
+        currentPageSizeInBytes -= dictionaryCombinationLookBack.getDictionariesRetainedSizeInBytes();
+        return dictionaryCombinationLookBack.getRawGroupIds();
+    }
+
+    private short[] getCombinationIdsBufferArray(int positionCount)
+    {
+        if (currentCombinationIds == null || currentCombinationIds.length < positionCount) {
+            currentCombinationIds = new short[positionCount];
+        }
+        return currentCombinationIds;
     }
 
     private void releaseInput()
@@ -394,32 +431,42 @@ public class FlatGroupByHash
         }
     }
 
+    @VisibleForTesting
     class AddLowCardinalityDictionaryPageWork
             implements Work<Void>
     {
         private final Block[] blocks;
-        private final int[] combinationIdToPosition;
-        private int nextCombinationId;
+        private final int positionCount;
+        private final short[] positionToCombinationId;
+        private final int[] combinationIdToGroupId;
+
+        private int nextPosition;
         private boolean finished;
 
         public AddLowCardinalityDictionaryPageWork(Block[] blocks)
         {
             this.blocks = blocks;
-            this.combinationIdToPosition = calculateCombinationIdToPositionMapping(blocks);
+
+            positionCount = blocks[0].getPositionCount();
+            positionToCombinationId = getCombinationIdsBufferArray(positionCount);
+            calculatePositionToCombinationIdMapping(blocks, positionToCombinationId);
+            combinationIdToGroupId = updateDictionaryCombinationLookBack(blocks);
         }
 
         @Override
         public boolean process()
         {
             checkState(!finished);
-            for (int combinationId = nextCombinationId; combinationId < combinationIdToPosition.length; combinationId++) {
-                int position = combinationIdToPosition[combinationId];
-                if (position != -1) {
+            short[] positionToCombinationId = this.positionToCombinationId;
+            int[] combinationIdToGroupId = this.combinationIdToGroupId;
+            for (int position = nextPosition; position < positionCount; position++) {
+                short combinationId = positionToCombinationId[position];
+                if (combinationIdToGroupId[combinationId] == -1) {
                     if (!flatHash.ensureAvailableCapacity(1)) {
-                        nextCombinationId = combinationId;
+                        nextPosition = position;
                         return false;
                     }
-                    putIfAbsent(blocks, position);
+                    combinationIdToGroupId[combinationId] = putIfAbsent(blocks, position);
                 }
             }
             finished = true;
@@ -544,11 +591,9 @@ public class FlatGroupByHash
             this.blocks = blocks;
 
             int positionCount = blocks[0].getPositionCount();
-            positionToCombinationId = new short[positionCount];
-            int maxCardinality = calculatePositionToCombinationIdMapping(blocks, positionToCombinationId);
-
-            combinationIdToGroupId = new int[maxCardinality];
-            Arrays.fill(combinationIdToGroupId, -1);
+            positionToCombinationId = getCombinationIdsBufferArray(positionCount);
+            calculatePositionToCombinationIdMapping(blocks, positionToCombinationId);
+            combinationIdToGroupId = updateDictionaryCombinationLookBack(blocks);
             groupIds = new int[positionCount];
         }
 
@@ -556,7 +601,10 @@ public class FlatGroupByHash
         public boolean process()
         {
             checkState(!finished);
-            for (int position = nextPosition; position < positionToCombinationId.length; position++) {
+            short[] positionToCombinationId = this.positionToCombinationId;
+            int[] combinationIdToGroupId = this.combinationIdToGroupId;
+            int[] groupIds = this.groupIds;
+            for (int position = nextPosition; position < groupIds.length; position++) {
                 short combinationId = positionToCombinationId[position];
                 int groupId = combinationIdToGroupId[combinationId];
                 if (groupId == -1) {
@@ -681,32 +729,15 @@ public class FlatGroupByHash
     }
 
     /**
-     * Returns an array containing a position that corresponds to the low cardinality
-     * dictionary combinationId, or a value of -1 if no position exists within the page
-     * for that combinationId.
+     * Populates positionToCombinationIds, which can be longer than the page, with the combinationId for each position in the input Page
      */
-    private int[] calculateCombinationIdToPositionMapping(Block[] blocks)
+    private void calculatePositionToCombinationIdMapping(Block[] blocks, short[] positionToCombinationIds)
     {
-        short[] positionToCombinationId = new short[blocks[0].getPositionCount()];
-        int maxCardinality = calculatePositionToCombinationIdMapping(blocks, positionToCombinationId);
+        int positionCount = blocks[0].getPositionCount();
+        checkArgument(positionToCombinationIds.length >= positionCount);
 
-        int[] combinationIdToPosition = new int[maxCardinality];
-        Arrays.fill(combinationIdToPosition, -1);
-        for (int position = 0; position < positionToCombinationId.length; position++) {
-            combinationIdToPosition[positionToCombinationId[position]] = position;
-        }
-        return combinationIdToPosition;
-    }
-
-    /**
-     * Returns the number of combinations in all dictionary ids in input page blocks and populates
-     * positionToCombinationIds with the combinationId for each position in the input Page
-     */
-    private int calculatePositionToCombinationIdMapping(Block[] blocks, short[] positionToCombinationIds)
-    {
-        checkArgument(positionToCombinationIds.length == blocks[0].getPositionCount());
-
-        int maxCardinality = 1;
+        // the array still has the combinations of an earlier page, which the first dictionary overwrites
+        boolean firstDictionary = true;
         for (int channel = 0; channel < groupByChannelCount; channel++) {
             Block block = blocks[channel];
             // RLE is equivalent to a dictionary with cardinality one and id zero.
@@ -716,14 +747,14 @@ public class FlatGroupByHash
             verify(block instanceof DictionaryBlock, "Only dictionary blocks are supported");
             DictionaryBlock dictionaryBlock = (DictionaryBlock) block;
             int dictionarySize = dictionaryBlock.getDictionary().getPositionCount();
-            maxCardinality *= dictionarySize;
-            if (channel == 0) {
-                for (int position = 0; position < positionToCombinationIds.length; position++) {
+            if (firstDictionary) {
+                firstDictionary = false;
+                for (int position = 0; position < positionCount; position++) {
                     positionToCombinationIds[position] = (short) dictionaryBlock.getId(position);
                 }
             }
             else {
-                for (int position = 0; position < positionToCombinationIds.length; position++) {
+                for (int position = 0; position < positionCount; position++) {
                     int combinationId = positionToCombinationIds[position];
                     combinationId *= dictionarySize;
                     combinationId += dictionaryBlock.getId(position);
@@ -731,6 +762,5 @@ public class FlatGroupByHash
                 }
             }
         }
-        return maxCardinality;
     }
 }
