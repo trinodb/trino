@@ -63,6 +63,7 @@ import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
@@ -144,10 +145,12 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
@@ -158,6 +161,8 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.type.JsonType.JSON;
 import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
 import static java.util.stream.Collectors.toList;
 import static org.apache.parquet.filter2.predicate.FilterApi.eq;
@@ -2062,6 +2067,44 @@ public class TestParquetWriter
                         BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE).min(max))
                 .map(Int128::valueOf)
                 .collect(toImmutableList());
+    }
+
+    @Test
+    public void testTimestampNanosRange()
+            throws IOException
+    {
+        // The smallest value is not a multiple of a microsecond or a millisecond
+        BlockBuilder timestamps = TIMESTAMP_NANOS.createFixedSizeBlockBuilder(2);
+        BlockBuilder timestampsWithTimeZone = TIMESTAMP_TZ_NANOS.createFixedSizeBlockBuilder(2);
+        for (long epochNanos : new long[] {Long.MIN_VALUE, Long.MAX_VALUE}) {
+            TIMESTAMP_NANOS.writeObject(timestamps, new LongTimestamp(
+                    floorDiv(epochNanos, NANOSECONDS_PER_MICROSECOND),
+                    floorMod(epochNanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND));
+            TIMESTAMP_TZ_NANOS.writeObject(timestampsWithTimeZone, LongTimestampWithTimeZone.fromEpochMillisAndFraction(
+                    floorDiv(epochNanos, NANOSECONDS_PER_MILLISECOND),
+                    floorMod(epochNanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND,
+                    UTC_KEY));
+        }
+
+        Page input = new Page(timestamps.build(), timestampsWithTimeZone.build());
+        List<Type> types = ImmutableList.of(TIMESTAMP_NANOS, TIMESTAMP_TZ_NANOS);
+        List<String> columnNames = ImmutableList.of("timestamp", "timestamp_tz");
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(ParquetWriterOptions.builder().build(), types, columnNames, ImmutableList.of(input)),
+                ParquetReaderOptions.defaultOptions());
+        int row = 0;
+        try (ParquetReader reader = createParquetReader(dataSource, MetadataReader.readFooter(dataSource, Optional.empty()), types, columnNames)) {
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    for (int channel = 0; channel < types.size(); channel++) {
+                        assertThat(types.get(channel).getObjectValue(page.getBlock(channel), position))
+                                .isEqualTo(types.get(channel).getObjectValue(input.getBlock(channel), row));
+                    }
+                    row++;
+                }
+            }
+        }
+        assertThat(row).isEqualTo(2);
     }
 
     @ParameterizedTest
