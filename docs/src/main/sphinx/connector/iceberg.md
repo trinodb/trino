@@ -2687,8 +2687,9 @@ before re-analyzing.
 (iceberg-shredded-variant)=
 ### Shredded `VARIANT` columns
 
-Queries can read some fields of a `VARIANT` column without reading the others.
-This applies to Parquet files in which the column is shredded, which means that some of its fields are
+Queries can read some fields of a `VARIANT` column without reading the others,
+and skip data that cannot match a filter on a field. This applies to Parquet
+files in which the column is shredded, which means that some of its fields are
 stored in separate typed columns. Trino writes such files depending on the
 `iceberg.parquet-variant-shredding-mode` configuration property, and reads
 shredded files from any writer.
@@ -2708,7 +2709,24 @@ To read whole columns in all queries, set the
 `iceberg.projection-pushdown-enabled` configuration property or the
 `projection_pushdown_enabled` catalog session property to `false`.
 
-The output of `EXPLAIN` shows the fields that are read next to the column.
+A filter skips row groups and pages if it compares a field with constants, such
+as `CAST(v['a'] AS BIGINT) = 5`:
+
+- The field must have a cast with `CAST` or `TRY_CAST`.
+- The comparison must be `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`. Several
+  comparisons can be combined with `AND`, but not with `OR`.
+- The type of the cast must be the type of the shredded field in the file, or a
+  wider integer type.
+- A row group is always read if a value of the field, or of an object around it,
+  is not completely in the typed columns. This is the case for a value of
+  another type, a variant `null`, and an object with a field that is not
+  shredded. It is also read if the file has no null counts for these values.
+
+The output of `EXPLAIN` shows the fields that are read next to the column. Next
+to the table, it shows the filtered fields with the types of their casts. To
+ignore the statistics in Parquet files, set the `parquet.ignore-statistics`
+configuration property or the `parquet_ignore_statistics` catalog session
+property to `true`.
 
 (iceberg-table-redirection)=
 ### Table redirection

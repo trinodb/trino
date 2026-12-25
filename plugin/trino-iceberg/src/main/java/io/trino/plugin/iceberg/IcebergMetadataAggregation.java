@@ -187,7 +187,7 @@ final class IcebergMetadataAggregation
         if (table.getTableType() != DATA) {
             return Optional.of("the scan does not read the table data");
         }
-        if (!table.getUnenforcedPredicate().isAll()) {
+        if (!table.getUnenforcedPredicate().isAll() || !table.getVariantPredicates().isEmpty()) {
             return Optional.of("a filter does not select whole partitions");
         }
         if (table.getLimit().isPresent()) {

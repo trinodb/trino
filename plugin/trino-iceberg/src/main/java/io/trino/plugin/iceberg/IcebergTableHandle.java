@@ -60,6 +60,9 @@ public class IcebergTableHandle
     // Filter guaranteed to be enforced by Iceberg connector
     private final TupleDomain<IcebergColumnHandle> enforcedPredicate;
 
+    // Conditions on fields of variant columns. Used during table scan, but not enforced by Iceberg Connector
+    private final Set<VariantPredicate> variantPredicates;
+
     // Columns that are present in {@link Constraint#getExpression()} applied on the table scan
     private final Set<IcebergColumnHandle> constraintColumns;
 
@@ -93,6 +96,7 @@ public class IcebergTableHandle
             @JsonProperty("formatVersion") int formatVersion,
             @JsonProperty("unenforcedPredicate") TupleDomain<IcebergColumnHandle> unenforcedPredicate,
             @JsonProperty("enforcedPredicate") TupleDomain<IcebergColumnHandle> enforcedPredicate,
+            @JsonProperty("variantPredicates") Set<VariantPredicate> variantPredicates,
             @JsonProperty("limit") OptionalLong limit,
             @JsonProperty("projectedColumns") Set<IcebergColumnHandle> projectedColumns,
             @JsonProperty("nameMappingJson") Optional<String> nameMappingJson,
@@ -111,6 +115,7 @@ public class IcebergTableHandle
                 formatVersion,
                 unenforcedPredicate,
                 enforcedPredicate,
+                variantPredicates,
                 limit,
                 projectedColumns,
                 nameMappingJson,
@@ -135,6 +140,7 @@ public class IcebergTableHandle
             int formatVersion,
             TupleDomain<IcebergColumnHandle> unenforcedPredicate,
             TupleDomain<IcebergColumnHandle> enforcedPredicate,
+            Set<VariantPredicate> variantPredicates,
             OptionalLong limit,
             Set<IcebergColumnHandle> projectedColumns,
             Optional<String> nameMappingJson,
@@ -161,6 +167,7 @@ public class IcebergTableHandle
         this.formatVersion = formatVersion;
         this.unenforcedPredicate = requireNonNull(unenforcedPredicate, "unenforcedPredicate is null");
         this.enforcedPredicate = requireNonNull(enforcedPredicate, "enforcedPredicate is null");
+        this.variantPredicates = ImmutableSet.copyOf(requireNonNull(variantPredicates, "variantPredicates is null"));
         this.limit = requireNonNull(limit, "limit is null");
         this.projectedColumns = ImmutableSet.copyOf(requireNonNull(projectedColumns, "projectedColumns is null"));
         this.nameMappingJson = requireNonNull(nameMappingJson, "nameMappingJson is null");
@@ -238,6 +245,12 @@ public class IcebergTableHandle
     public TupleDomain<IcebergColumnHandle> getEnforcedPredicate()
     {
         return enforcedPredicate;
+    }
+
+    @JsonProperty
+    public Set<VariantPredicate> getVariantPredicates()
+    {
+        return variantPredicates;
     }
 
     @JsonProperty
@@ -327,6 +340,7 @@ public class IcebergTableHandle
                 formatVersion,
                 unenforcedPredicate,
                 enforcedPredicate,
+                variantPredicates,
                 limit,
                 projectedColumns,
                 nameMappingJson,
@@ -353,6 +367,7 @@ public class IcebergTableHandle
                 formatVersion,
                 unenforcedPredicate,
                 enforcedPredicate,
+                variantPredicates,
                 limit,
                 projectedColumns,
                 nameMappingJson,
@@ -379,6 +394,7 @@ public class IcebergTableHandle
                 formatVersion,
                 unenforcedPredicate,
                 enforcedPredicate,
+                variantPredicates,
                 limit,
                 projectedColumns,
                 nameMappingJson,
@@ -405,6 +421,7 @@ public class IcebergTableHandle
                 formatVersion,
                 unenforcedPredicate,
                 enforcedPredicate,
+                variantPredicates,
                 limit,
                 projectedColumns,
                 nameMappingJson,
@@ -440,6 +457,7 @@ public class IcebergTableHandle
                 formatVersion == that.formatVersion &&
                 Objects.equals(unenforcedPredicate, that.unenforcedPredicate) &&
                 Objects.equals(enforcedPredicate, that.enforcedPredicate) &&
+                Objects.equals(variantPredicates, that.variantPredicates) &&
                 Objects.equals(limit, that.limit) &&
                 Objects.equals(projectedColumns, that.projectedColumns) &&
                 Objects.equals(nameMappingJson, that.nameMappingJson) &&
@@ -465,6 +483,7 @@ public class IcebergTableHandle
                 formatVersion,
                 unenforcedPredicate,
                 enforcedPredicate,
+                variantPredicates,
                 limit,
                 projectedColumns,
                 nameMappingJson,
@@ -488,6 +507,13 @@ public class IcebergTableHandle
             builder.append(" constraint on ");
             builder.append(enforcedPredicate.getDomains().orElseThrow().keySet().stream()
                     .map(IcebergColumnHandle::getQualifiedName)
+                    .collect(joining(", ", "[", "]")));
+        }
+        if (!variantPredicates.isEmpty()) {
+            builder.append(" variant predicates on ");
+            builder.append(variantPredicates.stream()
+                    .map(VariantPredicate::toString)
+                    .sorted()
                     .collect(joining(", ", "[", "]")));
         }
         limit.ifPresent(limit -> builder.append(" LIMIT ").append(limit));
