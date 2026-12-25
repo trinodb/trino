@@ -371,7 +371,7 @@ public class PageFunctionCompiler
         VariantPaths paths = variantPaths.orElseThrow();
         Supplier<PageProjection> originalProjection = compileDirectProjection(projection, paths.layout(), charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled);
         ShreddedVariantPlans<PageProjection> plans = new ShreddedVariantPlans<>(paths, types -> {
-            Expression rewritten = paths.rewrite(types, typeManager, charVarcharCoercion);
+            Expression rewritten = paths.rewrite(types, metadata, typeManager, charVarcharCoercion);
             Supplier<PageProjection> shreddedProjection = compileDirectProjection(rewritten, paths.rewrittenLayout(types), charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled);
             // The page processor only sees the variant, so the encoding of its shredded columns must be handled here
             return () -> makeDictionaryAware(shreddedProjection.get(), _ -> randomDictionaryId());
