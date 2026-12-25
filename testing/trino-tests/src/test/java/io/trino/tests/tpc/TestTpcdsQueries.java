@@ -14,11 +14,13 @@
 package io.trino.tests.tpc;
 
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
 import io.trino.plugin.tpcds.TpcdsPlugin;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.List;
@@ -26,7 +28,10 @@ import java.util.Set;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
 import static io.trino.tests.tpc.TpcSqlTestRunner.createHiveTpcQueryRunner;
+import static io.trino.tests.tpc.TpcSqlTestRunner.readStatements;
+import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestTpcdsQueries
         extends AbstractTestQueryFramework
@@ -70,6 +75,20 @@ final class TestTpcdsQueries
             throws IOException
     {
         TpcSqlTestRunner.run(getQueryRunner(), "tpcds/q" + queryId);
+    }
+
+    // queries with common table expressions that read each other, or that are read several times
+    @ParameterizedTest
+    @ValueSource(strings = {"14_1", "23_1", "47", "64"})
+    void testQueryWithSharedFragments(String queryId)
+            throws IOException
+    {
+        Session session = Session.builder(getSession())
+                .setSystemProperty(SHARE_COMMON_FRAGMENTS, "true")
+                .build();
+        String testCase = "tpcds/q" + queryId;
+        assertThat((String) computeScalar(session, "EXPLAIN " + readStatements(testCase).getLast())).contains("Output consumers: ");
+        TpcSqlTestRunner.run(getQueryRunner(), session, testCase);
     }
 
     private static Stream<String> queries()
