@@ -76,6 +76,9 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.ConnectorExpressionTranslator.translate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
@@ -318,6 +321,46 @@ public class TestPushProjectionIntoTableScan
                                             "projected_array", projectedArrayColumn::equals,
                                             "projected_capture", projectedCaptureColumn::equals)))
                             .with(ProjectNode.class, project -> project.getAssignments().get(output).equals(expectedOutput)));
+        }
+    }
+
+    @Test
+    public void testDoesNotFireWithUntranslatableLambda()
+    {
+        Symbol array = new Symbol(BIGINT_ARRAY, "array");
+        Symbol row = new Symbol(ROW_TYPE, "row");
+        Symbol capture = new Symbol(ROW_TYPE, "capture");
+        Symbol argument = new Symbol(BIGINT, "x");
+        Map<Symbol, ColumnHandle> columns = ImmutableMap.of(array, column(array.name(), array.type()), row, column(row.name(), row.type()));
+
+        // The first field could be pushed down, but the connector would not know that the lambda needs the second one
+        Assignments projections = Assignments.of(
+                new Symbol(BIGINT, "first"),
+                new FieldReference(row.toSymbolReference(), 0),
+                new Symbol(BIGINT_ARRAY, "transformed"),
+                new io.trino.sql.ir.Call(TRANSFORM_BIGINT, ImmutableList.of(
+                        array.toSymbolReference(),
+                        new Bind(
+                                ImmutableList.of(row.toSymbolReference()),
+                                new io.trino.sql.ir.Lambda(
+                                        ImmutableList.of(capture, argument),
+                                        ifExpression(comparison(EQUAL, argument.toSymbolReference(), new Constant(BIGINT, 1L)), new FieldReference(capture.toSymbolReference(), 1)))))));
+
+        MockConnectorFactory factory = createMockFactory(
+                columns.entrySet().stream().collect(toImmutableMap(entry -> entry.getKey().name(), Map.Entry::getValue)),
+                Optional.of((_, _, connectorProjections, _) -> {
+                    throw new AssertionError("Unexpected projections: " + connectorProjections);
+                }));
+        try (RuleTester ruleTester = RuleTester.builder().withDefaultCatalogConnectorFactory(factory).build()) {
+            ruleTester.assertThat(createRule(ruleTester))
+                    .withSession(MOCK_SESSION)
+                    .on(p -> p.project(
+                            projections,
+                            p.tableScan(
+                                    ruleTester.getCurrentCatalogTableHandle(TEST_SCHEMA, TEST_TABLE),
+                                    ImmutableList.copyOf(columns.keySet()),
+                                    columns)))
+                    .doesNotFire();
         }
     }
 
