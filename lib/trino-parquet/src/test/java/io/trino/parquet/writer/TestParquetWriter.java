@@ -36,6 +36,7 @@ import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation.ParquetWriteValidationBuilder;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.IndexReference;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.PredicateUtils;
@@ -55,9 +56,11 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.MapBlockBuilder;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariantBlockBuilder;
+import io.trino.spi.block.VariantShreddingSchema;
 import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
 import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
@@ -148,7 +151,10 @@ import static io.trino.parquet.ParquetTestUtils.generateInputPages;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.metadata.HiddenColumnChunkMetadata.isHiddenColumn;
+import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.findShreddingSchema;
 import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.shredVariantType;
+import static io.trino.parquet.writer.VariantSchemaInferrer.MAX_SAMPLE_ROWS;
+import static io.trino.parquet.writer.VariantSchemaSelector.MAX_SAMPLE_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DecimalType.createDecimalType;
@@ -184,6 +190,7 @@ import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
 import static java.util.Collections.nCopies;
+import static java.util.Collections.singletonList;
 import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.toList;
 import static org.apache.parquet.filter2.predicate.FilterApi.eq;
@@ -1891,6 +1898,137 @@ public class TestParquetWriter
         assertThat(typedValue.getStatistics().getNumNulls()).isEqualTo(1);
         assertThat(writeAndReadColumn(schema, ImmutableMap.of(), VARIANT, variantBlock(ImmutableList.of(value))))
                 .containsExactly(value);
+    }
+
+    @Test
+    public void testVariantSchemaChosenFromFirstRows()
+            throws IOException
+    {
+        // The rows after the sample do not have the type of the column
+        List<Block> blocks = ImmutableList.of(
+                variantBlock(nCopies(MAX_SAMPLE_ROWS - 1, Variant.ofInt(42))),
+                variantBlock(ImmutableList.of(Variant.ofLong(43))),
+                variantBlock(nCopies(MAX_SAMPLE_ROWS, Variant.ofString("hello"))));
+
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        ParquetWriter writer = new ParquetWriter(
+                output,
+                VARIANT_SCHEMA,
+                ImmutableMap.of(),
+                ParquetWriterOptions.builder().setVariantShreddingMode(VariantShreddingMode.AUTO).build(),
+                CompressionCodec.SNAPPY,
+                "test-version",
+                Optional.of(DateTimeZone.UTC),
+                Optional.empty());
+        try (writer) {
+            // The sample counts as written, which limits the size of files and the memory
+            Page firstPage = new Page(blocks.getFirst());
+            writer.write(firstPage);
+            assertThat(writer.getEstimatedWrittenBytes()).isGreaterThanOrEqualTo(firstPage.getSizeInBytes());
+            assertThat(writer.getRetainedBytes()).isGreaterThanOrEqualTo(firstPage.getRetainedSizeInBytes());
+            for (Block block : blocks.subList(1, blocks.size())) {
+                writer.write(new Page(block));
+            }
+            assertThat(writer.getEstimatedWrittenBytes()).isLessThan(firstPage.getSizeInBytes());
+        }
+
+        assertThat(readShreddingSchemas(Slices.wrappedBuffer(output.toByteArray()))).containsExactly(Optional.of(new PrimitiveSchema(BIGINT, true)));
+
+        // The size of the sample is limited too
+        Slice file = writeVariants(VariantShreddingMode.AUTO, VARIANT_SCHEMA, ImmutableList.of(
+                new Page(variantBlock(ImmutableList.of(Variant.ofString("x".repeat(toIntExact(MAX_SAMPLE_BYTES)))))),
+                new Page(variantBlock(nCopies(100, Variant.ofInt(42))))));
+        assertThat(readShreddingSchemas(file)).containsExactly(Optional.of(new PrimitiveSchema(VARCHAR, true)));
+
+        // The sample can be empty
+        for (VariantShreddingMode mode : VariantShreddingMode.values()) {
+            assertThat(readShreddingSchemas(writeVariants(mode, VARIANT_SCHEMA, ImmutableList.of()))).containsExactly(Optional.empty());
+        }
+
+        // Null rows do not have a variant, so they do not use up the sample
+        MessageType rowSchema = new MessageType("schema", Types.buildGroup(OPTIONAL).addField(createVariantGroup("v", OPTIONAL)).named("r"));
+        Block nullVariant = shred(singletonList(null), new PrimitiveSchema(VARCHAR, true), true);
+        Block nullRow = RowBlock.fromNotNullSuppressedFieldBlocks(1, Optional.of(new long[1]), new Block[] {nullVariant});
+        Block variants = variantBlock(ImmutableList.<Variant>builder().add(Variant.ofString("hello")).addAll(nCopies(100, Variant.ofInt(42))).build());
+        file = writeVariants(VariantShreddingMode.AUTO, rowSchema, ImmutableList.of(
+                new Page(RunLengthEncodedBlock.create(nullRow, MAX_SAMPLE_ROWS - 1)),
+                new Page(RowBlock.fromFieldBlocks(variants.getPositionCount(), new Block[] {variants}))));
+        MessageType rowFileSchema = MetadataReader.readFooter(new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions()), Optional.empty()).getFileMetaData().getSchema();
+        assertThat(findShreddingSchema(rowFileSchema.getType("r", "v").asGroupType())).contains(new PrimitiveSchema(INTEGER, true));
+
+        // All rows of the file can be null
+        for (VariantShreddingMode mode : VariantShreddingMode.values()) {
+            writeVariants(mode, rowSchema, ImmutableList.of(new Page(nullRow), new Page(RunLengthEncodedBlock.create(nullRow, 3))));
+        }
+
+        // A file cannot be finished without the rows of the sample
+        MessageType timestampSchema = new ParquetSchemaConverter(ImmutableList.of(TIMESTAMP_NANOS), ImmutableList.of("t"), false, false).getMessageType();
+        MessageType schema = new MessageType("schema", createVariantGroup("v", OPTIONAL), timestampSchema.getType(0));
+        ParquetWriter failedWriter = new ParquetWriter(
+                new ByteArrayOutputStream(),
+                schema,
+                ImmutableMap.of(ImmutableList.of("t"), TIMESTAMP_NANOS),
+                ParquetWriterOptions.builder().setVariantShreddingMode(VariantShreddingMode.AUTO).build(),
+                CompressionCodec.SNAPPY,
+                "test-version",
+                Optional.of(DateTimeZone.UTC),
+                Optional.empty());
+        Page invalidPage = new Page(
+                variantBlock(nCopies(MAX_SAMPLE_ROWS, Variant.ofInt(42))),
+                RunLengthEncodedBlock.create(writeNativeValue(TIMESTAMP_NANOS, new LongTimestamp(Long.MAX_VALUE, 0)), MAX_SAMPLE_ROWS));
+        assertThatThrownBy(() -> failedWriter.write(invalidPage))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(failedWriter::close)
+                .hasMessageContaining("an earlier write failed");
+    }
+
+    @Test
+    public void testVariantSchemaPreservedFromFirstShreddedPage()
+            throws IOException
+    {
+        // Operators can rebuild small pages without shredding, and the columns of a table can come from different inputs
+        List<Variant> values = ImmutableList.of(Variant.ofInt(42));
+        Block unshredded = variantBlock(values);
+        Block integers = shred(values, new PrimitiveSchema(INTEGER, true), true);
+        Block strings = shred(values, new PrimitiveSchema(VARCHAR, true), true);
+        assertThat(writePreservedSchemas(ImmutableList.of(
+                new Page(unshredded, unshredded),
+                new Page(integers, unshredded),
+                new Page(strings, strings))))
+                .containsExactly(Optional.of(new PrimitiveSchema(INTEGER, true)), Optional.of(new PrimitiveSchema(VARCHAR, true)));
+
+        // A variant without a shredded page in the first pages is not shredded
+        assertThat(writePreservedSchemas(ImmutableList.of(
+                new Page(integers, unshredded),
+                new Page(RunLengthEncodedBlock.create(integers, MAX_SAMPLE_ROWS), variantBlock(nCopies(MAX_SAMPLE_ROWS, Variant.ofInt(42)))),
+                new Page(integers, strings))))
+                .containsExactly(Optional.of(new PrimitiveSchema(INTEGER, true)), Optional.empty());
+    }
+
+    private static List<Optional<VariantShreddingSchema>> writePreservedSchemas(List<Page> pages)
+            throws IOException
+    {
+        MessageType schema = new MessageType("trino_schema", createVariantGroup("v1", OPTIONAL), createVariantGroup("v2", OPTIONAL));
+        return readShreddingSchemas(writeVariants(VariantShreddingMode.PRESERVE, schema, pages));
+    }
+
+    private static Slice writeVariants(VariantShreddingMode mode, MessageType schema, List<Page> pages)
+            throws IOException
+    {
+        Slice file = writeParquetFile(ParquetWriterOptions.builder().setVariantShreddingMode(mode).build(), schema, ImmutableMap.of(), pages);
+        ParquetMetadata metadata = MetadataReader.readFooter(new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions()), Optional.empty());
+        assertThat(metadata.getBlocks().stream().mapToLong(BlockMetadata::rowCount).sum())
+                .isEqualTo(pages.stream().mapToLong(Page::getPositionCount).sum());
+        return file;
+    }
+
+    private static List<Optional<VariantShreddingSchema>> readShreddingSchemas(Slice file)
+            throws IOException
+    {
+        FileMetadata metadata = MetadataReader.readFooter(new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions()), Optional.empty()).getFileMetaData();
+        return metadata.getSchema().getFields().stream()
+                .map(field -> findShreddingSchema(field.asGroupType()))
+                .toList();
     }
 
     @Test
