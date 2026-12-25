@@ -30,6 +30,7 @@ import io.trino.plugin.iceberg.encryption.DefaultEncryptionManagerFactory;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter;
 import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.spi.QueryId;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.variant.Metadata;
 import io.trino.testing.AbstractTestQueryFramework;
@@ -37,6 +38,7 @@ import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
@@ -101,6 +103,9 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -119,6 +124,7 @@ import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.util.Locale.ENGLISH;
+import static java.util.stream.Collectors.joining;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.DEFAULT_NAME_MAPPING;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
@@ -2488,6 +2494,92 @@ public class TestIcebergV3
                 }
             }
         }
+    }
+
+    @Test
+    void testReadOnlyUsedVariantFields()
+    {
+        String fields = IntStream.range(0, 30)
+                .mapToObj("f%02d"::formatted)
+                .collect(joining(", "));
+        String fieldValues = IntStream.range(0, 30)
+                .mapToObj("to_hex(sha256(to_utf8(x || '-%s')))"::formatted)
+                .collect(joining(", "));
+        try (TestTable table = newTrinoTable(
+                "test_read_variant_fields_",
+                "WITH (parquet_variant_shredding_mode = 'AUTO') AS SELECT x, CAST(ROW(x) AS ROW(a varchar)) r, IF(x NOT LIKE '%%5', CAST(CAST(ROW(%s) AS ROW(%s)) AS VARIANT)) v FROM (SELECT CAST(x AS varchar) x FROM UNNEST(sequence(1, 10000)) AS t(x))"
+                        .formatted(fieldValues, fields.replaceAll("(f\\d+)", "$1 varchar")))) {
+            Session wholeVariant = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "projection_pushdown_enabled", "false")
+                    .build();
+            for (String query : List.of(
+                    "SELECT x, CAST(v['f01'] AS varchar) FROM %s",
+                    "SELECT x, CAST(v['f01'] AS varchar) FROM %s WHERE CAST(v['f02'] AS varchar) < '8'",
+                    "SELECT max(CAST(v['f01'] AS varchar)) FROM %s WHERE CAST(v['f02'] AS varchar) < '8'",
+                    "SELECT CAST(v['f01'] AS varchar) FROM %s WHERE r.a > '5'",
+                    "SELECT r.a, CAST(v['f01'] AS varchar) FROM %s",
+                    "SELECT TRY(CAST(v['f01'] AS varchar)) FROM %s",
+                    "SELECT TRY(CAST(v['f01'] AS varchar)) FROM %s WHERE TRY(CAST(v['f02'] AS varchar)) < '8'",
+                    "SELECT v['f01'], transform(ARRAY[1, 2], e -> CASE WHEN e = 1 THEN CAST(v['f03'] AS varchar) END) FROM %s")) {
+                String sql = query.formatted(table.getName());
+                MaterializedResultWithPlan pruned = getDistributedQueryRunner().executeWithPlan(getSession(), sql);
+                MaterializedResultWithPlan whole = getDistributedQueryRunner().executeWithPlan(wholeVariant, sql);
+                assertEqualsIgnoreOrder(pruned.result(), whole.result(), sql);
+                assertThat(getPhysicalInputBytes(pruned.queryId())).as(sql)
+                        .isLessThan(getPhysicalInputBytes(whole.queryId()) / 5);
+            }
+
+            String plan = (String) computeScalar("EXPLAIN SELECT v['f01'] FROM " + table.getName());
+            assertThat(plan).contains(":v:variant{['f01']}");
+            // The statistics, which include the null fraction, are those of the whole column
+            assertThat(getScanCpuEstimate(plan)).isEqualTo(getScanCpuEstimate((String) computeScalar("EXPLAIN SELECT v FROM " + table.getName())));
+
+            // The other use of the column needs all fields
+            for (String query : List.of(
+                    "SELECT v['f01'], CAST(v AS JSON) FROM %s",
+                    "SELECT v['f01'], transform(ARRAY['f03'], name -> CAST(v[name] AS varchar)) FROM %s",
+                    "SELECT v['f01'] FROM %s WHERE json_format(CAST(v AS JSON)) LIKE '%%A\"}'")) {
+                String sql = query.formatted(table.getName());
+                assertEqualsIgnoreOrder(computeActual(sql), computeActual(wholeVariant, sql), sql);
+            }
+        }
+    }
+
+    private static String getScanCpuEstimate(String plan)
+    {
+        Matcher matcher = Pattern.compile("Scan.*?Estimates: \\{.*?cpu: ([^,]*)", Pattern.DOTALL).matcher(plan);
+        assertThat(matcher.find()).as(plan).isTrue();
+        return matcher.group(1);
+    }
+
+    @Test
+    void testReadUsedVariantFieldsWithEqualityDelete()
+            throws IOException
+    {
+        try (TestTable table = newTrinoTable("test_variant_fields_equality_delete_", "(v VARIANT)")) {
+            // The table property would also shred the variant in the delete file
+            Session session = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", "AUTO")
+                    .build();
+            assertUpdate(session, "INSERT INTO " + table.getName() + " SELECT CAST(CAST(ROW(x, -x) AS ROW(a bigint, b bigint)) AS VARIANT) FROM UNNEST(sequence(1, 1000)) AS t(x)", 1000);
+            assertThat(parquetFiles(table.getName()))
+                    .allMatch(metadata -> metadata.getFileMetaData().getSchema().getType("v").asGroupType().containsField("typed_value"));
+
+            // The delete compares both fields, although the query uses only one of them
+            VariantMetadata metadata = Variants.metadata("a", "b");
+            ShreddedObject deleted = Variants.object(metadata);
+            deleted.put("a", Variants.of(7L));
+            deleted.put("b", Variants.of(-7L));
+            writeEqualityDeleteForTable(loadTable(table.getName()), fileSystemFactory, Optional.empty(), Optional.empty(), ImmutableMap.of("v", Variant.of(metadata, deleted)), Optional.empty());
+
+            assertThat(query("SELECT CAST(v['a'] AS bigint) FROM " + table.getName()))
+                    .matches("SELECT x FROM UNNEST(sequence(1, 1000)) AS t(x) WHERE x <> 7");
+        }
+    }
+
+    private long getPhysicalInputBytes(QueryId queryId)
+    {
+        return getDistributedQueryRunner().getCoordinator().getQueryManager().getFullQueryInfo(queryId).getQueryStats().getPhysicalInputDataSize().toBytes();
     }
 
     private Set<String> parquetColumns(String tableName)

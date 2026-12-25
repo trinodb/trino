@@ -182,6 +182,8 @@ import static io.trino.orc.OrcReader.INITIAL_BATCH_SIZE;
 import static io.trino.orc.OrcReader.fullyProjectedLayout;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
+import static io.trino.parquet.ParquetVariantUtils.parseValueField;
+import static io.trino.parquet.ParquetVariantUtils.pruneVariantType;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
@@ -471,9 +473,13 @@ public class IcebergPageSourceProvider
             throw new UncheckedIOException(e);
         }
 
-        List<IcebergColumnHandle> requiredColumns = new ArrayList<>(icebergColumns);
-
         Set<IcebergColumnHandle> deleteFilterRequiredColumns = requiredColumnsForDeletes(tableSchema, deletes);
+        List<IcebergColumnHandle> requiredColumns = new ArrayList<>();
+        for (IcebergColumnHandle column : icebergColumns) {
+            // An equality delete compares whole variants
+            boolean wholeVariant = !column.getVariantPaths().isEmpty() && deleteFilterRequiredColumns.stream().anyMatch(required -> required.getId() == column.getId());
+            requiredColumns.add(wholeVariant ? column.withoutVariantPaths() : column);
+        }
         // compare by field id not handle; IcebergColumnHandle can differ when fields have comments
         // skip metadata columns, as partition field ids can equal data column ids
         Set<Integer> projectedIds = icebergColumns.stream()
@@ -1228,7 +1234,7 @@ public class IcebergPageSourceProvider
             IcebergParquetProjection projection = IcebergParquetProjection.create(
                     fileSchema.getName(),
                     columnsForRead,
-                    parquetIdToFieldName,
+                    pruneVariantTypes(dataSource.getId(), columnsForRead, parquetIdToFieldName),
                     defaults.parentsWithDefaults());
             MessageType requestedSchema = projection.requestedSchema();
             Map<Integer, org.apache.parquet.schema.Type> presenceColumns = projection.presenceColumns();
@@ -1402,6 +1408,26 @@ public class IcebergPageSourceProvider
         else {
             throw new IllegalStateException("Unsupported field type: " + type);
         }
+    }
+
+    /// Returns the types by column id, where a variant column that is read for only some fields has only the columns of these fields.
+    private static Map<Integer, org.apache.parquet.schema.Type> pruneVariantTypes(
+            ParquetDataSourceId dataSourceId,
+            List<IcebergColumnHandle> columns,
+            Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    {
+        Map<Integer, org.apache.parquet.schema.Type> prunedTypes = new HashMap<>(parquetIdToField);
+        for (IcebergColumnHandle column : columns) {
+            if (!column.getVariantPaths().isEmpty() && parquetIdToField.get(column.getId()) instanceof GroupType variantType) {
+                List<List<String>> paths = column.getVariantPaths().stream()
+                        .map(VariantPath::fieldNames)
+                        .collect(toImmutableList());
+                // Reading the column fails if its type is not valid
+                parseValueField(dataSourceId, variantType)
+                        .ifPresent(value -> prunedTypes.put(column.getId(), pruneVariantType(variantType, value, paths)));
+            }
+        }
+        return prunedTypes;
     }
 
     private static ReaderPageSourceWithRowPositions createAvroPageSource(

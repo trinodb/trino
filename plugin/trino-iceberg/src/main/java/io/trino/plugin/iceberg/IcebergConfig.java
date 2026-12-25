@@ -310,7 +310,7 @@ public class IcebergConfig
     }
 
     @Config("iceberg.projection-pushdown-enabled")
-    @ConfigDescription("Read only required fields from a row type")
+    @ConfigDescription("Read only required fields of ROW and VARIANT columns")
     public IcebergConfig setProjectionPushdownEnabled(boolean projectionPushdownEnabled)
     {
         this.projectionPushdownEnabled = projectionPushdownEnabled;
