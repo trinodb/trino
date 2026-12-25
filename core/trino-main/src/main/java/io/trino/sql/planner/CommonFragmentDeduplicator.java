@@ -65,6 +65,7 @@ import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Maps.filterKeys;
 import static com.google.common.collect.Maps.filterValues;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.difference;
@@ -74,6 +75,7 @@ import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.planner.ExpressionExtractor.extractExpressions;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
@@ -202,7 +204,15 @@ public final class CommonFragmentDeduplicator
             restrictDynamicFilters(sharedId);
         }
 
-        return rebuild(root, new HashMap<>());
+        // dynamic filters that are still read by a fragment, the joins do not have to collect the others
+        Set<DynamicFilterId> consumedDynamicFilters = new HashSet<>();
+        for (PlanFragmentId id : withFragmentsBelow(root.getFragment().getId())) {
+            Set<DynamicFilterId> consumed = collectConsumedDynamicFilters(subPlans.get(id).getFragment().getRoot());
+            Set<DynamicFilterId> allowed = allowedDynamicFilters.get(id);
+            consumedDynamicFilters.addAll(allowed == null ? consumed : intersection(consumed, allowed));
+        }
+
+        return rebuild(root, consumedDynamicFilters, new HashMap<>());
     }
 
     private void index(SubPlan subPlan, Optional<PlanFragmentId> parent)
@@ -321,6 +331,14 @@ public final class CommonFragmentDeduplicator
             }
         }
         return result.build();
+    }
+
+    private static Set<DynamicFilterId> collectConsumedDynamicFilters(PlanNode root)
+    {
+        return extractExpressions(root).stream()
+                .flatMap(expression -> extractDynamicFilters(expression).dynamicConjuncts().stream())
+                .map(DynamicFilters.Descriptor::getId)
+                .collect(toImmutableSet());
     }
 
     private boolean isEligible(SubPlan subPlan)
@@ -467,7 +485,7 @@ public final class CommonFragmentDeduplicator
         return result;
     }
 
-    private SubPlan rebuild(SubPlan subPlan, Map<PlanFragmentId, SubPlan> rebuilt)
+    private SubPlan rebuild(SubPlan subPlan, Set<DynamicFilterId> consumedDynamicFilters, Map<PlanFragmentId, SubPlan> rebuilt)
     {
         PlanFragmentId id = subPlan.getFragment().getId();
         SubPlan existing = rebuilt.get(id);
@@ -478,11 +496,11 @@ public final class CommonFragmentDeduplicator
         Map<PlanFragmentId, SubPlan> children = new LinkedHashMap<>();
         for (SubPlan child : subPlan.getChildren()) {
             PlanFragmentId childId = replacements.getOrDefault(child.getFragment().getId(), child.getFragment().getId());
-            children.computeIfAbsent(childId, _ -> rebuild(subPlans.get(childId), rebuilt));
+            children.computeIfAbsent(childId, _ -> rebuild(subPlans.get(childId), consumedDynamicFilters, rebuilt));
         }
 
         PlanFragment fragment = subPlan.getFragment();
-        PlanNode root = SimplePlanRewriter.rewriteWith(new Rewriter(Optional.ofNullable(allowedDynamicFilters.get(id))), fragment.getRoot());
+        PlanNode root = SimplePlanRewriter.rewriteWith(new Rewriter(Optional.ofNullable(allowedDynamicFilters.get(id)), consumedDynamicFilters), fragment.getRoot());
         if (root != fragment.getRoot()) {
             fragment = new PlanFragment(
                     fragment.getId(),
@@ -506,10 +524,12 @@ public final class CommonFragmentDeduplicator
             extends SimplePlanRewriter<Void>
     {
         private final Optional<Set<DynamicFilterId>> allowedDynamicFilters;
+        private final Set<DynamicFilterId> consumedDynamicFilters;
 
-        private Rewriter(Optional<Set<DynamicFilterId>> allowedDynamicFilters)
+        private Rewriter(Optional<Set<DynamicFilterId>> allowedDynamicFilters, Set<DynamicFilterId> consumedDynamicFilters)
         {
             this.allowedDynamicFilters = requireNonNull(allowedDynamicFilters, "allowedDynamicFilters is null");
+            this.consumedDynamicFilters = requireNonNull(consumedDynamicFilters, "consumedDynamicFilters is null");
         }
 
         @Override
@@ -544,6 +564,39 @@ public final class CommonFragmentDeduplicator
                 return source;
             }
             return new FilterNode(node.getId(), source, combineConjuncts(retained));
+        }
+
+        @Override
+        public PlanNode visitJoin(JoinNode node, RewriteContext<Void> context)
+        {
+            JoinNode join = (JoinNode) context.defaultRewrite(node);
+            if (consumedDynamicFilters.containsAll(join.getDynamicFilters().keySet())) {
+                return join;
+            }
+            return new JoinNode(
+                    join.getId(),
+                    join.getType(),
+                    join.getLeft(),
+                    join.getRight(),
+                    join.getCriteria(),
+                    join.getLeftOutputSymbols(),
+                    join.getRightOutputSymbols(),
+                    join.isMaySkipOutputDuplicates(),
+                    join.getFilter(),
+                    join.getDistributionType(),
+                    join.isSpillable(),
+                    filterKeys(join.getDynamicFilters(), consumedDynamicFilters::contains),
+                    join.getReorderJoinStatsAndCost());
+        }
+
+        @Override
+        public PlanNode visitSemiJoin(SemiJoinNode node, RewriteContext<Void> context)
+        {
+            SemiJoinNode semiJoin = (SemiJoinNode) context.defaultRewrite(node);
+            if (semiJoin.getDynamicFilterId().isEmpty() || consumedDynamicFilters.contains(semiJoin.getDynamicFilterId().get())) {
+                return semiJoin;
+            }
+            return semiJoin.withoutDynamicFilter();
         }
 
         private static PlanNode replaceSource(FilterNode node, PlanNode source)
