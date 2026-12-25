@@ -7435,7 +7435,7 @@ public abstract class BaseIcebergConnectorTest
         assertQuery(partitionFilterRequired, "SELECT userid FROM " + tableName + " WHERE \"$partition\".zip = 2", "VALUES 2, 5");
         assertQuery(partitionFilterRequired, "SELECT userid FROM " + tableName + " WHERE \"$partition\" = ROW(2)", "VALUES 2, 5");
         assertQueryReturnsEmptyResult(partitionFilterRequired, "SELECT userid FROM " + tableName + " WHERE \"$partition\" IS NULL");
-        assertQueryFails(partitionFilterRequired, "SELECT userid FROM " + tableName + " WHERE \"$partition\" > ROW(1)", "Filter required for .* on at least one of the partition columns: zip");
+        assertQueryFails(partitionFilterRequired, "SELECT userid FROM " + tableName + " WHERE \"$partition\" > ROW(1)", "Filter required on .* for at least one partition column: zip");
 
         // Predicates on data columns are unaffected
         assertThat(query("SELECT userid FROM " + tableName + " WHERE \"$partition\".zip = 2 AND userid > 0"))
@@ -7734,7 +7734,7 @@ public abstract class BaseIcebergConnectorTest
             assertQueryFails(
                     withPartitionFilterRequired(getSession()),
                     "SELECT c1000 FROM " + table.getName() + " WHERE \"$partition\".c1_bucket + 1 = " + (bucket + 1),
-                    "Filter required for .* on at least one of the partition columns: c1, c1000");
+                    "Filter required on .* for at least one partition column: c1, c1000");
 
             // A dynamic filter on the partition field must not be applied to the stats of the data column sharing its id.
             // Not partitioned by c1000, as an identity partition already keeps that id out of the reader predicate.
@@ -10493,7 +10493,7 @@ public abstract class BaseIcebergConnectorTest
 
         assertUpdate(session, "CREATE TABLE " + tableName + " (id integer, a varchar, b varchar, ds varchar) WITH (partitioning = ARRAY['ds'])");
         assertUpdate(session, "INSERT INTO " + tableName + " (id, a, ds) VALUES (1, 'a', 'a')", 1);
-        assertQueryFails(session, "SELECT id FROM " + tableName + " WHERE ds IS NOT null OR true", "Filter required for tpch\\." + tableName + " on at least one of the partition columns: ds");
+        assertQueryFails(session, "SELECT id FROM " + tableName + " WHERE ds IS NOT null OR true", "Filter required on tpch\\." + tableName + " for at least one partition column: ds");
         assertUpdate(session, "DROP TABLE " + tableName);
     }
 
@@ -10506,7 +10506,7 @@ public abstract class BaseIcebergConnectorTest
 
         assertUpdate(session, "CREATE TABLE " + tableName + " (id integer, a varchar, b varchar, ds varchar) WITH (partitioning = ARRAY['bucket(ds, 16)'])");
         assertUpdate(session, "INSERT INTO " + tableName + " (id, a, ds) VALUES (1, 'a', 'a')", 1);
-        assertQueryFails(session, "SELECT id FROM " + tableName + " WHERE ds IS NOT null OR true", "Filter required for tpch\\." + tableName + " on at least one of the partition columns: ds");
+        assertQueryFails(session, "SELECT id FROM " + tableName + " WHERE ds IS NOT null OR true", "Filter required on tpch\\." + tableName + " for at least one partition column: ds");
         assertUpdate(session, "DROP TABLE " + tableName);
     }
 
@@ -10684,7 +10684,7 @@ public abstract class BaseIcebergConnectorTest
         assertUpdate(session, "INSERT INTO " + tableName1 + " (id, a, ds) VALUES (1, 'a', 'a')", 1);
         assertUpdate(session, "CREATE TABLE " + tableName2 + " (id integer, a varchar, b varchar, ds varchar) WITH (partitioning = ARRAY['ds'])");
         assertUpdate(session, "INSERT INTO " + tableName2 + " (id, a, ds) VALUES (1, 'a', 'a')", 1);
-        assertQueryFails(session, "SELECT a.id, b.id FROM " + tableName1 + " a JOIN " + tableName2 + " b ON (a.id = b.id) WHERE a.ds = 'a'", "Filter required for tpch\\." + tableName2 + " on at least one of the partition columns: ds");
+        assertQueryFails(session, "SELECT a.id, b.id FROM " + tableName1 + " a JOIN " + tableName2 + " b ON (a.id = b.id) WHERE a.ds = 'a'", "Filter required on tpch\\." + tableName2 + " for at least one partition column: ds");
         assertUpdate(session, "DROP TABLE " + tableName1);
         assertUpdate(session, "DROP TABLE " + tableName2);
     }
@@ -10744,7 +10744,7 @@ public abstract class BaseIcebergConnectorTest
         assertUpdate(session, "CREATE TABLE " + tableName + " (id integer, a varchar, b varchar, ds varchar) WITH (partitioning = ARRAY['ds'])");
         assertUpdate(session, "INSERT INTO " + tableName + " (id, a, ds) VALUES (1, '1', '1')", 1);
         String query = "SELECT id FROM " + tableName + " WHERE cast(b as integer) = 1";
-        assertQueryFails(session, query, "Filter required for tpch\\." + tableName + " on at least one of the partition columns: ds");
+        assertQueryFails(session, query, "Filter required on tpch\\." + tableName + " for at least one partition column: ds");
         assertUpdate(session, "DROP TABLE " + tableName);
     }
 
@@ -10762,7 +10762,7 @@ public abstract class BaseIcebergConnectorTest
         assertUpdate(session, "INSERT INTO " + tableName2 + " (id, a, ds) VALUES (1, '1', '1'), (3, '3', '3')", 2);
 
         // These non-SELECT statements fail without a partition filter
-        String errorMessage = "Filter required for tpch\\." + tableName1 + " on at least one of the partition columns: ds";
+        String errorMessage = "Filter required on tpch\\." + tableName1 + " for at least one partition column: ds";
         assertQueryFails(session, "ALTER TABLE " + tableName1 + " EXECUTE optimize", errorMessage);
         assertQueryFails(session, "UPDATE " + tableName1 + " SET a = 'New'", errorMessage);
         assertQueryFails(session, "MERGE INTO " + tableName1 + " AS a USING " + tableName2 + " AS b ON (a.ds = b.ds) WHEN MATCHED THEN UPDATE SET a = 'New'", errorMessage);
@@ -10797,7 +10797,7 @@ public abstract class BaseIcebergConnectorTest
         assertUpdate(session, "CREATE TABLE " + tableName + " (id, a, ds) WITH (partitioning = ARRAY['ds']) AS SELECT 1, '1', '1'", 1);
 
         String enforcedQuery = "SELECT id FROM tpch." + tableName + " WHERE a = '1'";
-        assertQueryFails(session, enforcedQuery, "Filter required for tpch\\." + tableName + " on at least one of the partition columns: ds");
+        assertQueryFails(session, enforcedQuery, "Filter required on tpch\\." + tableName + " for at least one partition column: ds");
 
         String unenforcedQuery = format("SELECT id FROM %s.%s WHERE a = '1'", schemaName, tableName);
         assertQuerySucceeds(session, unenforcedQuery);

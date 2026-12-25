@@ -40,6 +40,8 @@ import io.trino.metastore.Table;
 import io.trino.metastore.TableInfo;
 import io.trino.plugin.base.classloader.ClassLoaderSafeSystemTable;
 import io.trino.plugin.base.filter.UtcConstraintExtractor;
+import io.trino.plugin.base.partitionfilter.PartitionFilterValidator;
+import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import io.trino.plugin.base.projection.ApplyProjectionUtil;
 import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepresentation;
 import io.trino.plugin.deltalake.DeltaLakeAnalyzeProperties.AnalyzeMode;
@@ -183,7 +185,6 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -252,7 +253,6 @@ import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isCollectExte
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isExtendedStatisticsEnabled;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isLoadMetadataFromChecksumFile;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isProjectionPushdownEnabled;
-import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isQueryPartitionFilterRequired;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isStoreTableMetadataInMetastoreEnabled;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.isTableStatisticsEnabled;
 import static io.trino.plugin.deltalake.DeltaLakeSplitManager.buildSplitPath;
@@ -4104,25 +4104,23 @@ public class DeltaLakeMetadata
     {
         DeltaLakeTableHandle deltaLakeTableHandle = (DeltaLakeTableHandle) handle;
 
-        if (isQueryPartitionFilterRequired(session)) {
-            List<String> partitionColumns = deltaLakeTableHandle.getMetadataEntry().getOriginalPartitionColumns();
-            if (!partitionColumns.isEmpty()) {
-                if (deltaLakeTableHandle.getAnalyzeHandle().isPresent()) {
-                    throw new TrinoException(
-                            QUERY_REJECTED,
-                            "ANALYZE statement can not be performed on partitioned tables because filtering is required on at least one partition. However, the partition filtering check can be disabled with the catalog session property 'query_partition_filter_required'.");
-                }
-                Set<String> referencedColumns =
-                        deltaLakeTableHandle.getConstraintColumns().stream()
-                                .map(DeltaLakeColumnHandle::baseColumnName)
-                                .collect(toImmutableSet());
-                if (Collections.disjoint(referencedColumns, partitionColumns)) {
-                    throw new TrinoException(
-                            QUERY_REJECTED,
-                            format("Filter required on %s for at least one partition column: %s", deltaLakeTableHandle.getSchemaTableName(), String.join(", ", partitionColumns)));
-                }
-            }
+        if (!QueryPartitionFilterRequiredProperties.isRequired(session)) {
+            return;
         }
+        List<String> partitionColumns = deltaLakeTableHandle.getMetadataEntry().getOriginalPartitionColumns();
+        if (partitionColumns.isEmpty()) {
+            return;
+        }
+        if (deltaLakeTableHandle.getAnalyzeHandle().isPresent()) {
+            throw new TrinoException(
+                    QUERY_REJECTED,
+                    "ANALYZE statement can not be performed on partitioned tables because filtering is required on at least one partition. However, the partition filtering check can be disabled with the catalog session property 'query_partition_filter_required'.");
+        }
+        Set<String> referencedColumns =
+                deltaLakeTableHandle.getConstraintColumns().stream()
+                        .map(DeltaLakeColumnHandle::baseColumnName)
+                        .collect(toImmutableSet());
+        PartitionFilterValidator.validatePartitionFilterRequired(deltaLakeTableHandle.getSchemaTableName(), partitionColumns, referencedColumns);
     }
 
     @Override

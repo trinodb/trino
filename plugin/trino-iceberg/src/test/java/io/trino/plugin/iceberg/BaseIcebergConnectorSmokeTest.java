@@ -729,7 +729,7 @@ public abstract class BaseIcebergConnectorSmokeTest
         assertUpdate(session, "CREATE TABLE " + tableName + " (id integer, a varchar, b varchar, ds varchar) WITH (partitioning = ARRAY['ds'])");
         assertUpdate(session, "INSERT INTO " + tableName + " (id, a, ds) VALUES (1, 'a', 'a')", 1);
         String query = "SELECT id FROM " + tableName + " WHERE a = 'a'";
-        @Language("RegExp") String failureMessage = "Filter required for .*" + tableName + " on at least one of the partition columns: ds";
+        @Language("RegExp") String failureMessage = "Filter required on .*" + tableName + " for at least one partition column: ds";
         assertQueryFails(session, query, failureMessage);
         assertQueryFails(session, "EXPLAIN " + query, failureMessage);
         assertUpdate(session, "DROP TABLE " + tableName);

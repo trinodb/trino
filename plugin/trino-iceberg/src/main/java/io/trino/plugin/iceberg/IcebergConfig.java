@@ -28,6 +28,7 @@ import io.airlift.units.Ratio;
 import io.trino.filesystem.Location;
 import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.configuration.ThreadCountParser;
+import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import io.trino.plugin.hive.HiveCompressionOption;
 import jakarta.validation.constraints.AssertFalse;
 import jakarta.validation.constraints.AssertTrue;
@@ -40,14 +41,12 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.parquet.writer.VariantShreddingMode.PRESERVE;
 import static io.trino.plugin.iceberg.CatalogType.HIVE_METASTORE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
-import static java.util.Locale.ENGLISH;
 import static java.util.concurrent.TimeUnit.DAYS;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -578,9 +577,7 @@ public class IcebergConfig
     @ConfigDescription("List of schemas for which filter on partition column is enforced")
     public IcebergConfig setQueryPartitionFilterRequiredSchemas(Set<String> queryPartitionFilterRequiredSchemas)
     {
-        this.queryPartitionFilterRequiredSchemas = queryPartitionFilterRequiredSchemas.stream()
-                .map(value -> value.toLowerCase(ENGLISH))
-                .collect(toImmutableSet());
+        this.queryPartitionFilterRequiredSchemas = QueryPartitionFilterRequiredProperties.normalizeSchemas(queryPartitionFilterRequiredSchemas);
         return this;
     }
 

@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.plugin.hive.HiveCompressionOption;
 import io.trino.plugin.hive.HiveTimestampPrecision;
@@ -81,7 +82,6 @@ public final class DeltaLakeSessionProperties
     public static final String EXTENDED_STATISTICS_ENABLED = "extended_statistics_enabled";
     public static final String EXTENDED_STATISTICS_COLLECT_ON_WRITE = "extended_statistics_collect_on_write";
     private static final String PROJECTION_PUSHDOWN_ENABLED = "projection_pushdown_enabled";
-    private static final String QUERY_PARTITION_FILTER_REQUIRED = "query_partition_filter_required";
     private static final String LOAD_METADATA_FROM_CHECKSUM_FILE = "load_metadata_from_checksum_file";
     private static final String STORE_TABLE_METADATA = "store_table_metadata";
 
@@ -262,11 +262,7 @@ public final class DeltaLakeSessionProperties
                         "Read only required fields from a row type",
                         deltaLakeConfig.isProjectionPushdownEnabled(),
                         false),
-                booleanProperty(
-                        QUERY_PARTITION_FILTER_REQUIRED,
-                        "Require filter on partition column",
-                        deltaLakeConfig.isQueryPartitionFilterRequired(),
-                        false),
+                QueryPartitionFilterRequiredProperties.requiredProperty(deltaLakeConfig.isQueryPartitionFilterRequired()),
                 booleanProperty(
                         LOAD_METADATA_FROM_CHECKSUM_FILE,
                         "Read table metadata and protocol from the Delta version checksum file when available, falling back to the transaction log",
@@ -415,11 +411,6 @@ public final class DeltaLakeSessionProperties
     public static boolean isProjectionPushdownEnabled(ConnectorSession session)
     {
         return session.getProperty(PROJECTION_PUSHDOWN_ENABLED, Boolean.class);
-    }
-
-    public static boolean isQueryPartitionFilterRequired(ConnectorSession session)
-    {
-        return session.getProperty(QUERY_PARTITION_FILTER_REQUIRED, Boolean.class);
     }
 
     public static boolean isLoadMetadataFromChecksumFile(ConnectorSession session)
