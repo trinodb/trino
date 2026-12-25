@@ -38,6 +38,7 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WorkProcessor.TransformationState.finished;
 import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
 import static io.trino.operator.WorkProcessor.TransformationState.ofResult;
@@ -176,11 +177,11 @@ public class StreamingAggregationOperator
         private final LocalMemoryContext userMemoryContext;
         private final List<Type> groupByTypes;
         private final int[] groupByChannels;
-        private final List<AggregatorFactory> aggregatorFactories;
         private final PagesHashStrategy pagesHashStrategy;
         private final AggregationMetrics aggregationMetrics;
 
-        private List<Aggregator> aggregates;
+        // reused for every group
+        private final List<Aggregator> aggregates;
         private final PageBuilder pageBuilder;
         private final Deque<Page> outputPages = new LinkedList<>();
         private Page currentGroup;
@@ -202,9 +203,9 @@ public class StreamingAggregationOperator
             this.userMemoryContext = operatorContext.newLocalUserMemoryContext(StreamingAggregationOperator.class.getSimpleName());
             this.groupByTypes = ImmutableList.copyOf(requireNonNull(groupByTypes, "groupByTypes is null"));
             this.groupByChannels = Ints.toArray(requireNonNull(groupByChannels, "groupByChannels is null"));
-            this.aggregatorFactories = requireNonNull(aggregatorFactories, "aggregatorFactories is null");
+            this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
 
-            this.aggregates = aggregatorFactories.stream()
+            this.aggregates = requireNonNull(aggregatorFactories, "aggregatorFactories is null").stream()
                     .map(factory -> factory.createAggregator(aggregationMetrics))
                     .collect(toImmutableList());
             this.pageBuilder = new PageBuilder(toTypes(groupByTypes, aggregates));
@@ -216,7 +217,6 @@ public class StreamingAggregationOperator
                             sourceTypes.stream()
                                     .map(_ -> new ObjectArrayList<Block>())
                                     .collect(toImmutableList()));
-            this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
         }
 
         @Override
@@ -224,7 +224,10 @@ public class StreamingAggregationOperator
         {
             if (inputPage == null) {
                 if (currentGroup != null) {
-                    if (!evaluateAndFlushGroup(currentGroup, 0)) {
+                    long start = System.nanoTime();
+                    boolean groupFlushed = evaluateAndFlushGroup(currentGroup, 0);
+                    aggregationMetrics.recordAccumulatorUpdateTimeSince(start);
+                    if (!groupFlushed) {
                         return yielded();
                     }
                     currentGroup = null;
@@ -250,7 +253,10 @@ public class StreamingAggregationOperator
                 return ofResult(outputPage, outputPages.isEmpty());
             }
 
+            // the time is recorded once per call, because reading the clock for every group would dominate small groups
+            long start = System.nanoTime();
             boolean inputProcessed = processInput(inputPage);
+            aggregationMetrics.recordAccumulatorUpdateTimeSince(start);
             updateMemoryUsage();
 
             if (!inputProcessed) {
@@ -327,7 +333,7 @@ public class StreamingAggregationOperator
         {
             Page region = page.getRegion(startPosition, endPosition - startPosition + 1);
             for (Aggregator aggregator : aggregates) {
-                aggregator.processPage(region);
+                aggregator.processPageUntimed(region);
             }
         }
 
@@ -354,7 +360,9 @@ public class StreamingAggregationOperator
             }
             int offset = groupByTypes.size();
             for (int i = 0; i < aggregates.size(); i++) {
-                aggregates.get(i).evaluate(pageBuilder.getBlockBuilder(offset + i));
+                Aggregator aggregator = aggregates.get(i);
+                aggregator.evaluate(pageBuilder.getBlockBuilder(offset + i));
+                aggregator.reset();
             }
 
             if (pageBuilder.isFull()) {
@@ -362,22 +370,14 @@ public class StreamingAggregationOperator
                 pageBuilder.reset();
             }
 
-            aggregates = aggregatorFactories.stream()
-                    .map(factory -> factory.createAggregator(aggregationMetrics))
-                    .collect(toImmutableList());
             preparedAggregatorCount = 0;
             return true;
         }
 
+        // The search skips rows, so it relies on the rows of a group being adjacent. The local properties derived by the planner guarantee that.
         private int findNextGroupStart(int startPosition, Page page)
         {
-            for (int i = startPosition + 1; i < page.getPositionCount(); i++) {
-                if (!pagesHashStrategy.rowIdenticalToRow(startPosition, page, i, page)) {
-                    return i;
-                }
-            }
-
-            return page.getPositionCount();
+            return findEndPosition(startPosition, page.getPositionCount(), (firstPosition, secondPosition) -> pagesHashStrategy.rowIdenticalToRow(firstPosition, page, secondPosition, page));
         }
 
         private static List<Type> toTypes(List<Type> groupByTypes, List<Aggregator> aggregates)

@@ -66,14 +66,14 @@ public class AggregatorFactory
 
     public Aggregator createAggregator(AggregationMetrics metrics)
     {
-        Accumulator accumulator;
+        Supplier<Accumulator> accumulatorSupplier;
         if (step.isInputRaw()) {
-            accumulator = accumulatorFactory.createAccumulator(lambdaProviders);
+            accumulatorSupplier = () -> accumulatorFactory.createAccumulator(lambdaProviders);
         }
         else {
-            accumulator = accumulatorFactory.createIntermediateAccumulator(lambdaProviders);
+            accumulatorSupplier = () -> accumulatorFactory.createIntermediateAccumulator(lambdaProviders);
         }
-        return new Aggregator(accumulator, step, intermediateType, finalType, inputChannels, maskChannel, accumulatorFactory.createAggregationMaskBuilder(), metrics);
+        return new Aggregator(accumulatorSupplier, step, intermediateType, finalType, inputChannels, maskChannel, accumulatorFactory.createAggregationMaskBuilder(), metrics);
     }
 
     public GroupedAggregator createGroupedAggregator(AggregationMetrics metrics)
