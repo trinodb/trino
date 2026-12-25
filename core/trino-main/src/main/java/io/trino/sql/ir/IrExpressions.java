@@ -147,7 +147,7 @@ public final class IrExpressions
             return null;
         }
 
-        Optional<OperatorType> operatorType = operatorType(call);
+        Optional<OperatorType> operatorType = operatorType(call.function());
         if (operatorType.isEmpty()) {
             return null;
         }
@@ -160,9 +160,9 @@ public final class IrExpressions
         };
     }
 
-    private static Optional<OperatorType> operatorType(Call call)
+    private static Optional<OperatorType> operatorType(ResolvedFunction function)
     {
-        CatalogSchemaFunctionName name = call.function().name();
+        CatalogSchemaFunctionName name = function.name();
         if (isBuiltinFunctionName(name) && isOperatorName(name.functionName())) {
             return Optional.of(unmangleOperator(name.functionName()));
         }
@@ -430,6 +430,18 @@ public final class IrExpressions
     public static boolean canNonNullValuesCompareNull(Type type)
     {
         return isStructural(type);
+    }
+
+    /**
+     * Whether the function is a comparison that returns null only when one of its arguments is null. The comparison
+     * operators are declared nullable for every type, although only some types need it.
+     */
+    public static boolean isComparisonNullOnlyForNullOperands(ResolvedFunction function)
+    {
+        return switch (operatorType(function).orElse(null)) {
+            case EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL -> !canNonNullValuesCompareNull(function.signature().getArgumentType(0));
+            case null, default -> false;
+        };
     }
 
     /**

@@ -63,6 +63,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.sql.gen.ExpressionCompilerUtils.boxIfNecessary;
 import static io.trino.sql.gen.ExpressionCompilerUtils.castIfNeeded;
 import static io.trino.sql.gen.ExpressionCompilerUtils.unboxIfNecessary;
+import static io.trino.sql.ir.IrExpressions.isComparisonNullOnlyForNullOperands;
 import static io.trino.util.CompilerUtils.accessibleType;
 import static java.util.Objects.requireNonNull;
 
@@ -221,7 +222,7 @@ final class FunctionInvocationGenerator
             InputReferenceExpression[] inputReferences,
             BytecodeExpression[] nonNullConstants)
     {
-        FunctionNullability nullability = function.functionNullability();
+        FunctionNullability nullability = invocationNullability(function);
         boolean supportsInstanceFactory = argumentSource.supportsInstanceFactory();
         InvocationConvention convention = new InvocationConvention(
                 argumentConventions,
@@ -245,6 +246,18 @@ final class FunctionInvocationGenerator
                 argumentSource,
                 inputReferences,
                 nonNullConstants);
+    }
+
+    /**
+     * The nullability to invoke the function with, which avoids boxing the result of a comparison that never returns null for non-null arguments.
+     */
+    private static FunctionNullability invocationNullability(ResolvedFunction function)
+    {
+        FunctionNullability nullability = function.functionNullability();
+        if (isComparisonNullOnlyForNullOperands(function)) {
+            return new FunctionNullability(false, nullability.getArgumentNullable());
+        }
+        return nullability;
     }
 
     private static CallFrame createBoundFrame(

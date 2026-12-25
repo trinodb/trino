@@ -25,6 +25,7 @@ import io.trino.json.JsonItems;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
@@ -70,6 +71,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.sql.ir.IrExpressions.canNonNullValuesCompareNull;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
 import static io.trino.util.StructuralTestUtil.sqlMapOf;
 import static java.util.Collections.unmodifiableSortedMap;
@@ -245,6 +247,23 @@ public abstract class AbstractTestType
         assertPairwiseSortKeyPrefix(
                 sortKeyPrefixUnorderedFirstOperator,
                 typeOperators.getComparisonUnorderedFirstOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL)));
+    }
+
+    @Test
+    public void testNonNullComparisonReturn()
+    {
+        if (canNonNullValuesCompareNull(type)) {
+            return;
+        }
+        // Compiled expressions call the comparisons of these types with a primitive return, which fails for an operator that can return null
+        InvocationConvention primitiveReturn = simpleConvention(FAIL_ON_NULL, NEVER_NULL, NEVER_NULL);
+        if (type.isComparable()) {
+            assertThat(typeOperators.getEqualOperator(type, primitiveReturn).type().returnType()).isEqualTo(boolean.class);
+        }
+        if (type.isOrderable()) {
+            assertThat(typeOperators.getLessThanOperator(type, primitiveReturn).type().returnType()).isEqualTo(boolean.class);
+            assertThat(typeOperators.getLessThanOrEqualOperator(type, primitiveReturn).type().returnType()).isEqualTo(boolean.class);
+        }
     }
 
     private void assertPairwiseSortKeyPrefix(MethodHandle prefixOperator, MethodHandle comparisonOperator)
