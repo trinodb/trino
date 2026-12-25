@@ -78,7 +78,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
@@ -414,7 +413,7 @@ public class TrinoHiveCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         return Optional.empty();
     }
@@ -424,7 +423,7 @@ public class TrinoHiveCatalog
             ConnectorSession session,
             Optional<String> namespace,
             UnaryOperator<Set<SchemaTableName>> relationFilter,
-            Predicate<SchemaTableName> isRedirected)
+            Optional<String> hiveCatalogName)
     {
         return Optional.empty();
     }
