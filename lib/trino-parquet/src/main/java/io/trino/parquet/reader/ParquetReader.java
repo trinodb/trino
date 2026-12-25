@@ -1187,8 +1187,14 @@ public class ParquetReader
                 continue;
             }
             Slice value = VARBINARY.getSlice(valueChunk.getBlock(), position);
-            Variant variant = new Variant(value.getBytes(), metadata.getBytes());
-            jsonType.writeSlice(variantBlock, utf8Slice(variant.toJson(zoneId)));
+            String json;
+            try {
+                json = new Variant(value.getBytes(), metadata.getBytes()).toJson(zoneId);
+            }
+            catch (IllegalArgumentException e) {
+                throw new ParquetCorruptionException(e, dataSource.getId(), "Malformed variant at position %s", position);
+            }
+            jsonType.writeSlice(variantBlock, utf8Slice(json));
         }
         return new ColumnChunk(variantBlock.build(), metadataChunk.getDefinitionLevels(), metadataChunk.getRepetitionLevels());
     }

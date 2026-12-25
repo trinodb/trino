@@ -140,6 +140,12 @@ public final class VariantUtil
         }
     }
 
+    // Report a malformed variant, with the same exception type as `checkIndex`.
+    static IllegalArgumentException malformedVariant(String message)
+    {
+        return new IllegalArgumentException("Malformed variant: " + message);
+    }
+
     // Read a little-endian signed long value from `bytes[position, position + numBytes)`.
     static long readLong(byte[] bytes, int position, int numBytes)
     {
@@ -297,6 +303,7 @@ public final class VariantUtil
         if (basicType != PRIMITIVE) {
             throw unexpectedType(Type.DECIMAL);
         }
+        checkIndex(position + 1, value.length);
         // Interpret the scale byte as unsigned. If it is a negative byte, the unsigned value must be
         // greater than `MAX_DECIMAL16_PRECISION` and will trigger an error in `checkDecimal`.
         int scale = value[position + 1] & 0xFF;
@@ -353,7 +360,7 @@ public final class VariantUtil
         }
         int start = position + 1 + U32_SIZE;
         int length = readUnsigned(value, position + 1, U32_SIZE);
-        checkIndex(start + length - 1, value.length);
+        checkEnd(start, length, value.length);
         return Arrays.copyOfRange(value, start, start + length);
     }
 
@@ -375,7 +382,7 @@ public final class VariantUtil
                 start = position + 1 + U32_SIZE;
                 length = readUnsigned(value, position + 1, U32_SIZE);
             }
-            checkIndex(start + length - 1, value.length);
+            checkEnd(start, length, value.length);
             return new String(value, start, length, UTF_8);
         }
         throw unexpectedType(Type.STRING);
@@ -390,8 +397,17 @@ public final class VariantUtil
          * @param idStart The starting index of the field id list in the variant value array.
          * @param offsetStart The starting index of the offset list in the variant value array.
          * @param dataStart The starting index of field data in the variant value array.
+         * @param valuesSize The total size of field data, which is the last offset.
          */
-        T apply(int size, int idSize, int offsetSize, int idStart, int offsetStart, int dataStart);
+        T apply(int size, int idSize, int offsetSize, int idStart, int offsetStart, int dataStart, int valuesSize);
+    }
+
+    // Check that `length` bytes starting at `start` end within `bytesLength`, without an int overflow.
+    private static void checkEnd(int start, int length, int bytesLength)
+    {
+        if ((long) start + length > bytesLength) {
+            throw malformedVariant("value end %s exceeds value length %s".formatted((long) start + length, bytesLength));
+        }
     }
 
     // A helper function to access a variant object. It provides `handler` with its required
@@ -415,9 +431,11 @@ public final class VariantUtil
         // Extracts b1b0 to determine the integer size of the offset list.
         int offsetSize = (typeInfo & 0x3) + 1;
         int idStart = position + 1 + sizeBytes;
-        int offsetStart = idStart + size * idSize;
-        int dataStart = offsetStart + (size + 1) * offsetSize;
-        return handler.apply(size, idSize, offsetSize, idStart, offsetStart, dataStart);
+        // The header positions are computed as long, so a corrupt size cannot wrap them back into the value.
+        long offsetStart = idStart + (long) size * idSize;
+        long dataStart = offsetStart + (size + 1L) * offsetSize;
+        int valuesSize = checkContainerBounds(value, "object", offsetSize, dataStart);
+        return handler.apply(size, idSize, offsetSize, idStart, (int) offsetStart, (int) dataStart, valuesSize);
     }
 
     public interface ArrayHandler<T>
@@ -427,8 +445,9 @@ public final class VariantUtil
          * @param offsetSize The integer size of the offset list.
          * @param offsetStart The starting index of the offset list in the variant value array.
          * @param dataStart The starting index of element data in the variant value array.
+         * @param valuesSize The total size of element data, which is the last offset.
          */
-        T apply(int size, int offsetSize, int offsetStart, int dataStart);
+        T apply(int size, int offsetSize, int offsetStart, int dataStart, int valuesSize);
     }
 
     // A helper function to access a variant array.
@@ -449,8 +468,85 @@ public final class VariantUtil
         // Extracts b1b0 to determine the integer size of the offset list.
         int offsetSize = (typeInfo & 0x3) + 1;
         int offsetStart = position + 1 + sizeBytes;
-        int dataStart = offsetStart + (size + 1) * offsetSize;
-        return handler.apply(size, offsetSize, offsetStart, dataStart);
+        // The header positions are computed as long, so a corrupt size cannot wrap them back into the value.
+        long dataStart = offsetStart + (size + 1L) * offsetSize;
+        int valuesSize = checkContainerBounds(value, "array", offsetSize, dataStart);
+        return handler.apply(size, offsetSize, offsetStart, (int) dataStart, valuesSize);
+    }
+
+    // Check that the id and offset lists of a container, and its values whose total size is the last offset,
+    // fit within `value`, and return the total size of its values.
+    private static int checkContainerBounds(byte[] value, String kind, int offsetSize, long dataStart)
+    {
+        if (dataStart > value.length) {
+            throw malformedVariant("%s header end %s exceeds value length %s".formatted(kind, dataStart, value.length));
+        }
+        int valuesSize = readUnsigned(value, (int) dataStart - offsetSize, offsetSize);
+        if (dataStart + valuesSize > value.length) {
+            throw malformedVariant("%s values end %s exceeds value length %s".formatted(kind, dataStart + valuesSize, value.length));
+        }
+        return valuesSize;
+    }
+
+    // Get the position of the array element at `index`. Its offset must be below the next element's offset, and
+    // the element must end by the next offset, so elements never share bytes.
+    static int getArrayElementPosition(byte[] value, int offsetSize, int offsetStart, int dataStart, int valuesSize, int index)
+    {
+        int offset = readUnsigned(value, offsetStart + offsetSize * index, offsetSize);
+        int nextOffset = readUnsigned(value, offsetStart + offsetSize * (index + 1), offsetSize);
+        if (offset >= nextOffset || nextOffset > valuesSize) {
+            throw malformedVariant("array element %s has offsets %s to %s, values size %s".formatted(index, offset, nextOffset, valuesSize));
+        }
+        int elementPosition = dataStart + offset;
+        int elementSize = valueSize(value, elementPosition);
+        if (elementSize > nextOffset - offset) {
+            throw malformedVariant("array element %s of size %s exceeds its slot of %s bytes".formatted(index, elementSize, nextOffset - offset));
+        }
+        return elementPosition;
+    }
+
+    // Get the size of the object field value at `offset`, which must start and end within the object's values.
+    static int getObjectFieldSize(byte[] value, int dataStart, int valuesSize, int offset)
+    {
+        if (offset >= valuesSize) {
+            throw malformedVariant("object field offset %s is not before values size %s".formatted(offset, valuesSize));
+        }
+        int fieldSize = valueSize(value, dataStart + offset);
+        if (fieldSize > valuesSize - offset) {
+            throw malformedVariant("object field at offset %s of size %s exceeds values size %s".formatted(offset, fieldSize, valuesSize));
+        }
+        return fieldSize;
+    }
+
+    // Get the size of the variant value `value[position...]` from its headers, without reading
+    // the contents of containers.
+    // Throw `MALFORMED_VARIANT` if the variant is malformed.
+    static int valueSize(byte[] value, int position)
+    {
+        checkIndex(position, value.length);
+        int basicType = value[position] & BASIC_TYPE_MASK;
+        int typeInfo = (value[position] >> BASIC_TYPE_BITS) & TYPE_INFO_MASK;
+        long encodedSize = switch (basicType) {
+            case SHORT_STR -> 1 + typeInfo;
+            case OBJECT -> handleObject(value, position, (_, _, _, _, _, dataStart, valuesSize) -> dataStart - position + valuesSize);
+            case ARRAY -> handleArray(value, position, (_, _, _, dataStart, valuesSize) -> dataStart - position + valuesSize);
+            default -> switch (typeInfo) {
+                case NULL, TRUE, FALSE -> 1;
+                case INT1 -> 2;
+                case INT2 -> 3;
+                case INT4, DATE, FLOAT -> 5;
+                case INT8, DOUBLE, TIMESTAMP, TIMESTAMP_NTZ -> 9;
+                case DECIMAL4 -> 6;
+                case DECIMAL8 -> 10;
+                case DECIMAL16 -> 18;
+                case BINARY, LONG_STR -> 1L + U32_SIZE + readUnsigned(value, position + 1, U32_SIZE);
+                default -> throw new IllegalArgumentException("Unexpected type: " + typeInfo);
+            };
+        };
+        if (position + encodedSize > value.length) {
+            throw malformedVariant("value at %s of size %s exceeds value length %s".formatted(position, encodedSize, value.length));
+        }
+        return (int) encodedSize;
     }
 
     // Get a key at `id` in the variant metadata.
@@ -463,18 +559,24 @@ public final class VariantUtil
         // offset list.
         int offsetSize = ((metadata[0] >> 6) & 0x3) + 1;
         int dictSize = readUnsigned(metadata, 1, offsetSize);
-        if (id >= dictSize) {
-            throw new IllegalArgumentException("Index out of bound: %s (size: %s)".formatted(id, dictSize));
+        if (id < 0 || id >= dictSize) {
+            throw malformedVariant("metadata key %s is not below dictionary size %s".formatted(id, dictSize));
         }
         // There are a header byte, a `dictSize` with `offsetSize` bytes, and `(dictSize + 1)` offsets
-        // before the string data.
-        int stringStart = 1 + (dictSize + 2) * offsetSize;
+        // before the string data. The position is computed as long, so a corrupt size cannot wrap it back into the metadata.
+        long stringStart = 1 + (dictSize + 2L) * offsetSize;
+        if (stringStart > metadata.length) {
+            throw malformedVariant("metadata header end %s exceeds metadata length %s".formatted(stringStart, metadata.length));
+        }
+        // The offsets of `id` are before `stringStart`, as `id` is below `dictSize`
         int offset = readUnsigned(metadata, 1 + (id + 1) * offsetSize, offsetSize);
         int nextOffset = readUnsigned(metadata, 1 + (id + 2) * offsetSize, offsetSize);
         if (offset > nextOffset) {
-            throw new IllegalArgumentException("Invalid offset: %s > %s".formatted(offset, nextOffset));
+            throw malformedVariant("metadata key %s offset %s exceeds next offset %s".formatted(id, offset, nextOffset));
         }
-        checkIndex(stringStart + nextOffset - 1, metadata.length);
-        return new String(metadata, stringStart + offset, nextOffset - offset, UTF_8);
+        if (stringStart + nextOffset > metadata.length) {
+            throw malformedVariant("metadata key %s end %s exceeds metadata length %s".formatted(id, stringStart + nextOffset, metadata.length));
+        }
+        return new String(metadata, (int) stringStart + offset, nextOffset - offset, UTF_8);
     }
 }
