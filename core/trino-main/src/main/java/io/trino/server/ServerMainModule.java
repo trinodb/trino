@@ -54,6 +54,7 @@ import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskManagementExecutor;
 import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.timesharing.MultilevelSplitQueue;
@@ -81,6 +82,7 @@ import io.trino.execution.v2.control.WorkerChannels;
 import io.trino.execution.v2.control.WorkerControlService;
 import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
+import io.trino.execution.v2.spill.SpillSegmentStore;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.execution.v2.spill.TieredSpillModule;
@@ -350,10 +352,7 @@ public class ServerMainModule
         if (taskManagerConfig.isV2ExecutionEnabled()) {
             binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
             binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
-            if (buildConfigObject(TieredSpillConfig.class).isEnabled()) {
-                install(new TieredSpillModule());
-            }
-            else {
+            if (!buildConfigObject(TieredSpillConfig.class).isEnabled()) {
                 newOptionalBinder(binder, SpillStorage.class).setBinding().to(LocalSpillStorage.class).in(Scopes.SINGLETON);
             }
             newSetBinder(binder, SystemSessionPropertiesProvider.class).addBinding().to(V2SessionProperties.class).in(Scopes.SINGLETON);
@@ -559,6 +558,19 @@ public class ServerMainModule
         configBinder(binder).bindConfig(NodeSpillConfig.class);
         configBinder(binder).bindConfig(TieredSpillConfig.class);
         binder.bind(SpillObjectStoreRegistry.class).in(Scopes.SINGLETON);
+        newOptionalBinder(binder, SpillSegmentStore.class);
+        // The tiered storage serves V2 operators and shared output, so either one needs it.
+        SpillableOutputBufferConfig spillableOutputBufferConfig = buildConfigObject(SpillableOutputBufferConfig.class);
+        if (buildConfigObject(TieredSpillConfig.class).isEnabled()) {
+            if (taskManagerConfig.isV2ExecutionEnabled() || spillableOutputBufferConfig.isEnabled()) {
+                install(new TieredSpillModule());
+            }
+        }
+        else if (spillableOutputBufferConfig.isEnabled() && !buildConfigObject(FeaturesConfig.class).getSpillerSpillPaths().isEmpty()) {
+            // Every user of this storage has to share the instance, which knows the files.
+            binder.bind(LocalSpillStorage.class).in(Scopes.SINGLETON);
+            newOptionalBinder(binder, SpillSegmentStore.class).setBinding().to(LocalSpillStorage.class);
+        }
 
         // Disk space
         binder.bind(DiskSpaceManager.class).to(LocalDiskSpaceManager.class).in(Scopes.SINGLETON);

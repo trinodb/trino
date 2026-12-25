@@ -33,13 +33,16 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.BufferState;
+import io.trino.execution.buffer.OutputBufferSpill;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
+import io.trino.execution.buffer.TestingSpillSegmentStore;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
+import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.memory.SharedMemoryAccount;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
@@ -73,6 +76,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -1006,6 +1010,68 @@ public class TestSqlTask
         return PartitionedBloomPayload.ofPartition(1, ImmutableList.of(BIGINT), 0, builder.build());
     }
 
+    /// Lost output fails the task with the cause, also after the drivers have ended, and while more splits are expected.
+    @ParameterizedTest
+    @CsvSource({
+            "true, true",
+            "true, false",
+            "false, true",
+            "false, false",
+    })
+    @Timeout(30)
+    public void testOutputSpillFailure(boolean failWrite, boolean noMoreSplits)
+            throws Exception
+    {
+        TestingSpillSegmentStore store = new TestingSpillSegmentStore();
+        if (failWrite) {
+            store.holdWrites();
+        }
+        store.holdReads();
+        SqlTask sqlTask = createInitialTask(
+                sqlTaskExecutionFactory,
+                taskNotificationExecutor,
+                _ -> {},
+                _ -> {},
+                // less than any page, so every page is spilled
+                DataSize.ofBytes(1),
+                Optional.of(new OutputBufferSpill(store, _ -> {}, Optional::empty, MaintenanceHeadroom.NONE, DataSize.of(1, MEGABYTE), DataSize.of(1, MEGABYTE))));
+        updateTask(
+                sqlTask,
+                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), noMoreSplits)),
+                PipelinedOutputBuffers.createInitial(PARTITIONED)
+                        .withBuffer(OUT, 0)
+                        .withBuffer(new OutputBufferId(1), 0)
+                        .withNoMoreBufferIds()
+                        .withNoBlockOnFull());
+        assertEventually(new Duration(10, SECONDS), () -> {
+            assertThat(store.writes()).isEqualTo(1);
+            TaskInfo taskInfo = sqlTask.getTaskInfo();
+            assertThat(taskInfo.taskStatus().state()).isEqualTo(noMoreSplits ? TaskState.FLUSHING : TaskState.RUNNING);
+            // The output is in memory until its write has ended.
+            assertThat(taskInfo.outputBuffers().totalBufferedBytes() > 0).isEqualTo(failWrite);
+        });
+
+        RuntimeException failure = new RuntimeException("disk is broken");
+        ListenableFuture<BufferResult> result = sqlTask.getTaskResults(OUT, 0, DataSize.of(1, MEGABYTE));
+        if (failWrite) {
+            assertThat(result.isDone()).isTrue();
+            store.failWrite(failure);
+        }
+        else {
+            assertThat(result.isDone()).isFalse();
+            store.failRead(failure);
+        }
+        TaskStatus taskStatus = sqlTask.getTaskStatus();
+        while (!taskStatus.state().isDone()) {
+            taskStatus = sqlTask.getTaskInfo(taskStatus.version()).get().taskStatus();
+        }
+        assertThat(taskStatus.state()).isEqualTo(TaskState.FAILED);
+        assertThat(taskStatus.failures()).singleElement()
+                .satisfies(info -> assertThat(info.message()).isEqualTo("disk is broken"));
+        // The client must not see the end of the output.
+        assertThat(result.isDone()).isEqualTo(failWrite);
+    }
+
     private SqlTask createInitialTask()
     {
         return createInitialTask(taskNotificationExecutor);
@@ -1029,6 +1095,17 @@ public class TestSqlTask
             ExecutorService notificationExecutor,
             Consumer<PlanFragment> onPlan,
             Consumer<SqlTask> onDone)
+    {
+        return createInitialTask(factory, notificationExecutor, onPlan, onDone, DataSize.of(32, MEGABYTE), Optional.empty());
+    }
+
+    private SqlTask createInitialTask(
+            SqlTaskExecutionFactory factory,
+            ExecutorService notificationExecutor,
+            Consumer<PlanFragment> onPlan,
+            Consumer<SqlTask> onDone,
+            DataSize maxBufferSize,
+            Optional<OutputBufferSpill> outputBufferSpill)
     {
         TaskId taskId = new TaskId(new StageId("query", 0), nextTaskId.incrementAndGet(), 0);
         URI location = URI.create("fake://task/" + taskId);
@@ -1056,10 +1133,11 @@ public class TestSqlTask
                 notificationExecutor,
                 onPlan,
                 onDone,
-                DataSize.of(32, MEGABYTE),
+                maxBufferSize,
                 DataSize.of(200, MEGABYTE),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
                 TestSqlTask::loadRuntimeConstraintPayload,
+                outputBufferSpill,
                 new CounterStat());
     }
 }

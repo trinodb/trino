@@ -41,14 +41,17 @@ import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.ExchangeStreamProducer;
+import io.trino.execution.buffer.OutputBufferSpill;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.buffer.SpillableOutputBufferConfig;
 import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.v2.V2LocalExecutionPlanner;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Preparation;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
+import io.trino.execution.v2.spill.SpillSegmentStore;
 import io.trino.execution.v2.spill.TieredSpillConfig;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
@@ -191,6 +194,8 @@ public class SqlTaskManager
             NodeSpillConfig nodeSpillConfig,
             FeaturesConfig featuresConfig,
             TieredSpillConfig tieredSpillConfig,
+            SpillableOutputBufferConfig spillableOutputBufferConfig,
+            Optional<SpillSegmentStore> spillSegmentStore,
             GcMonitor gcMonitor,
             Tracer tracer,
             ExchangeManagerRegistry exchangeManagerRegistry,
@@ -211,6 +216,8 @@ public class SqlTaskManager
                 localSpillManager,
                 nodeSpillConfig,
                 !featuresConfig.getSpillerSpillPaths().isEmpty() || tieredSpillConfig.isEnabled(),
+                spillableOutputBufferConfig,
+                spillSegmentStore,
                 gcMonitor,
                 tracer,
                 exchangeManagerRegistry,
@@ -235,6 +242,8 @@ public class SqlTaskManager
             LocalSpillManager localSpillManager,
             NodeSpillConfig nodeSpillConfig,
             boolean spillStorageConfigured,
+            SpillableOutputBufferConfig spillableOutputBufferConfig,
+            Optional<SpillSegmentStore> spillSegmentStore,
             GcMonitor gcMonitor,
             Tracer tracer,
             ExchangeManagerRegistry exchangeManagerRegistry,
@@ -284,6 +293,10 @@ public class SqlTaskManager
         queryContexts = buildNonEvictableCache(CacheBuilder.newBuilder().weakValues(), CacheLoader.from(
                 queryId -> createQueryContext(queryId, localMemoryManager, localSpillManager, gcMonitor, maxQueryMemoryPerNode, maxQuerySpillPerNode)));
 
+        Optional<SpillSegmentStore> outputBufferSpillStore = spillSegmentStore.filter(_ -> spillableOutputBufferConfig.isEnabled());
+        DataSize targetSegmentSize = spillableOutputBufferConfig.getTargetSegmentSize();
+        DataSize maxInFlightSpillSize = spillableOutputBufferConfig.getMaxInFlightSpillSize();
+
         tasks = buildNonEvictableCache(CacheBuilder.newBuilder(), CacheLoader.from(
                 taskId -> {
                     if (v2Tasks.containsKey(taskId)) {
@@ -291,11 +304,12 @@ public class SqlTaskManager
                         log.warn("Lookup of task %s, which runs on the V2 control plane, created an empty task", taskId);
                     }
                     createdTasks.update(1);
+                    QueryContext queryContext = queryContexts.getUnchecked(taskId.queryId());
                     return createSqlTask(
                             taskId,
                             locationFactory.createLocalTaskLocation(taskId),
                             nodeId,
-                            queryContexts.getUnchecked(taskId.queryId()),
+                            queryContext,
                             tracer,
                             sqlTaskExecutionFactory,
                             taskNotificationExecutor,
@@ -311,6 +325,13 @@ public class SqlTaskManager
                             maxBroadcastBufferSize,
                             exchangeManagerRegistry,
                             runtimeConstraintPayloadLoader,
+                            outputBufferSpillStore.map(store -> new OutputBufferSpill(
+                                    store,
+                                    bytes -> updateSpill(queryContext, bytes),
+                                    queryContext::getDynamicQueryBudget,
+                                    queryContext.getMaintenanceHeadroom(),
+                                    targetSegmentSize,
+                                    maxInFlightSpillSize)),
                             failedTasks);
                 }));
 
@@ -343,6 +364,16 @@ public class SqlTaskManager
                 maxQuerySpillPerNode,
                 localSpillManager.getSpillSpaceTracker(),
                 localMemoryManager.getMaintenanceHeadroom());
+    }
+
+    private static void updateSpill(QueryContext queryContext, long bytes)
+    {
+        if (bytes >= 0) {
+            queryContext.reserveSpill(bytes);
+        }
+        else {
+            queryContext.freeSpill(-bytes);
+        }
     }
 
     @PostConstruct

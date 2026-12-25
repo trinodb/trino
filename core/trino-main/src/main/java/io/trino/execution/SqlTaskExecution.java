@@ -551,6 +551,12 @@ public class SqlTaskExecution
             return;
         }
 
+        // Output is lost, so there is no point in waiting for the drivers, or in creating more of them.
+        if (outputBuffer.getState() == BufferState.FAILED) {
+            failWithOutputBuffer();
+            return;
+        }
+
         // do we still have running tasks?
         if (remainingSplitRunners.get() != 0) {
             return;
@@ -579,15 +585,21 @@ public class SqlTaskExecution
         }
 
         if (bufferState == BufferState.FAILED) {
-            Throwable failureCause = outputBuffer.getFailureCause()
-                    .orElseGet(() -> new TrinoException(GENERIC_INTERNAL_ERROR, "Output buffer is failed but the failure cause is missing"));
-            taskStateMachine.failed(failureCause);
+            // The buffer failed since it was checked above.
+            failWithOutputBuffer();
             return;
         }
 
         // The only terminal state that remains is ABORTED.
         // Buffer is expected to be aborted only if the task itself is aborted. In this scenario the following statement is expected to be noop.
         taskStateMachine.failed(new TrinoException(GENERIC_INTERNAL_ERROR, "Unexpected buffer state: " + bufferState));
+    }
+
+    private void failWithOutputBuffer()
+    {
+        Throwable failureCause = outputBuffer.getFailureCause()
+                .orElseGet(() -> new TrinoException(GENERIC_INTERNAL_ERROR, "Output buffer is failed but the failure cause is missing"));
+        taskStateMachine.failed(failureCause);
     }
 
     @Override

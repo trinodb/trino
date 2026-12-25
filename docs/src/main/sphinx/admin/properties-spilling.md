@@ -25,6 +25,10 @@ Directory where spilled content is written. It can be a comma separated
 list to spill simultaneously to multiple directories, which helps to utilize
 multiple drives installed in the system.
 
+Task output that several consumers read is also spilled there, even when
+`spill-enabled` is `false`. See `spillable-output-buffer.enabled` in
+{doc}`properties-exchange`.
+
 It is not recommended to spill to system drives. Most importantly, do not spill
 to the drive on which the JVM logs are written, as disk overutilization might
 cause JVM to pause for lengthy periods, causing queries to fail.
@@ -176,8 +180,9 @@ time is over, and never need an upload.
 Keep a copy on local disk of data in object storage that a query reads more than
 once, while the disk has room under `spiller-max-used-space-threshold`. The copies
 on a node use up to `max-spill-per-node` in addition to the spill itself, and are
-deleted when spilling needs the space. Currently, no operation reads spilled data
-more than once, so this has no effect.
+deleted when spilling needs the space. Currently, only task output that several
+consumers read is kept, as described for `spillable-output-buffer.enabled` in
+{doc}`properties-exchange`.
 
 ### `spill.remote.max-merge-fan-in`
 

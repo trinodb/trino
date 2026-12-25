@@ -37,6 +37,7 @@ import io.trino.execution.buffer.BufferState;
 import io.trino.execution.buffer.LazyOutputBuffer;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.OutputBufferInfo;
+import io.trino.execution.buffer.OutputBufferSpill;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.v2.memory.V2TaskMemory;
@@ -151,9 +152,10 @@ public class SqlTask
             DataSize maxBroadcastBufferSize,
             ExchangeManagerRegistry exchangeManagerRegistry,
             RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader,
+            Optional<OutputBufferSpill> outputBufferSpill,
             CounterStat failedTasks)
     {
-        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry, runtimeConstraintPayloadLoader);
+        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry, runtimeConstraintPayloadLoader, outputBufferSpill);
         sqlTask.initialize(onDone, failedTasks);
         return sqlTask;
     }
@@ -170,7 +172,8 @@ public class SqlTask
             DataSize maxBufferSize,
             DataSize maxBroadcastBufferSize,
             ExchangeManagerRegistry exchangeManagerRegistry,
-            RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader)
+            RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader,
+            Optional<OutputBufferSpill> outputBufferSpill)
     {
         this.taskId = requireNonNull(taskId, "taskId is null");
         this.onPlan = requireNonNull(onPlan, "onPlan is null");
@@ -194,7 +197,8 @@ public class SqlTask
                 // because we haven't created the task context that holds the memory context yet.
                 Lazy.from(() -> queryContext.getTaskContextByTaskId(taskId).aggregateUserMemoryContext().newLocalMemoryContext(LazyOutputBuffer.class.getSimpleName())),
                 this::notifyStatusChanged,
-                exchangeManagerRegistry);
+                exchangeManagerRegistry,
+                outputBufferSpill);
         taskStateMachine = new TaskStateMachine(taskId, taskNotificationExecutor);
     }
 

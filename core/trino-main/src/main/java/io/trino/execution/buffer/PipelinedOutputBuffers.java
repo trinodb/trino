@@ -119,7 +119,7 @@ public class PipelinedOutputBuffers
     }
 
     /**
-     * Returns buffers that never block the producer when full. Used when the output is read by
+     * Returns buffers that never make the producer wait for their consumers. Used when the output is read by
      * several consumers that may wait for each other, e.g. the build and the probe side of a join.
      */
     public PipelinedOutputBuffers withNoBlockOnFull()

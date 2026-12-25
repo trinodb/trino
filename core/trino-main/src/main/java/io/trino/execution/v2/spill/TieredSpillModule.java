@@ -39,6 +39,7 @@ public class TieredSpillModule
         binder.bind(TieredSpillStorage.class).in(Scopes.SINGLETON);
         newExporter(binder).export(TieredSpillStorage.class).withGeneratedName();
         newOptionalBinder(binder, SpillStorage.class).setBinding().to(TieredSpillStorage.class);
+        newOptionalBinder(binder, SpillSegmentStore.class).setBinding().to(TieredSpillStorage.class);
         closingBinder(binder).registerExecutor(Key.get(ScheduledExecutorService.class, ForTieredSpill.class));
     }
 
