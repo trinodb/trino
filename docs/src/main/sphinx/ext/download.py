@@ -71,6 +71,7 @@ ARTIFACTS = {
     'session-property-managers':  ('trino-session-property-managers', 'zip'),
     'singlestore':  ('trino-singlestore', 'zip'),
     'snowflake':  ('trino-snowflake', 'zip'),
+    'spill-filesystem':  ('trino-spill-filesystem', 'zip'),
     'spooling-filesystem':  ('trino-spooling-filesystem', 'zip'),
     'sqlserver':  ('trino-sqlserver', 'zip'),
     'teradata-functions':  ('trino-teradata-functions', 'zip'),
