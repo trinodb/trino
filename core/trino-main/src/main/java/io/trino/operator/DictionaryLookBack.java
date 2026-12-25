@@ -46,6 +46,15 @@ final class DictionaryLookBack
         return dictionary;
     }
 
+    /**
+     * Returns the group id of each dictionary entry, or -1 for an entry that is not processed, in the array that
+     * {@link #setProcessed} writes to.
+     */
+    public int[] getRawGroupIds()
+    {
+        return processed;
+    }
+
     public int getGroupId(int position)
     {
         return processed[position];

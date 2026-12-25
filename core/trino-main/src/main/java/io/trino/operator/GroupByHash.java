@@ -23,7 +23,6 @@ import io.trino.spi.type.Type;
 import java.util.List;
 
 import static io.trino.SystemSessionProperties.isDictionaryAggregationEnabled;
-import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.isStructural;
 
 @NotThreadSafe
@@ -81,8 +80,8 @@ public interface GroupByHash
             FlatHashStrategyCompiler hashStrategyCompiler,
             UpdateMemory updateMemory)
     {
-        if (types.size() == 1 && types.get(0).equals(BIGINT)) {
-            return new BigintGroupByHash(expectedSize, updateMemory);
+        if (types.size() == 1 && LongGroupByHash.isSupportedType(types.get(0))) {
+            return new LongGroupByHash(types.get(0), expectedSize, dictionaryAggregationEnabled, updateMemory);
         }
         return new FlatGroupByHash(
                 types,
@@ -97,7 +96,7 @@ public interface GroupByHash
 
     /**
      * Returns the part of {@link #getEstimatedSize()} held for the current input dictionary,
-     * which a partial aggregation flush does not free.
+     * which would soon be rebuilt after a partial aggregation flush.
      */
     long getDictionaryLookBackSizeInBytes();
 

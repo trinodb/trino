@@ -388,7 +388,7 @@ public class InMemoryHashAggregationBuilder
             sizeInMemory += fusedUpdate.get().getRetainedSizeInBytes();
         }
 
-        // a flush does not free the dictionary look-back, since the next page with that dictionary rebuilds it
+        // a flush would free the dictionary look-back only until later pages with that dictionary rebuild it
         updateIsFull(sizeInMemory - groupByHash.getDictionaryLookBackSizeInBytes());
         return sizeInMemory;
     }

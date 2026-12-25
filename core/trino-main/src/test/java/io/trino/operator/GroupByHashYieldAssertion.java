@@ -39,7 +39,6 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.operator.OperatorAssertion.finishOperator;
-import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.lang.Math.max;
@@ -229,9 +228,10 @@ public final class GroupByHashYieldAssertion
 
     private static long getHashTableSizeInBytes(Type hashKeyType, int capacity)
     {
-        if (hashKeyType == BIGINT) {
-            // groupIds and values double by hashCapacity; while valuesByGroupId double by maxFill = hashCapacity / 0.75
-            return capacity * (long) (Long.BYTES * 1.75 + Integer.BYTES);
+        if (LongGroupByHash.isSupportedType(hashKeyType)) {
+            // the table has the key and an int for each slot, and there is another copy of the key for each group, of which there are at most capacity * 0.75
+            int keySize = LongGroupByHash.is64BitType(hashKeyType) ? Long.BYTES : Integer.BYTES;
+            return capacity * (long) (keySize * 1.75 + Integer.BYTES);
         }
 
         // the directory of FlatHash has a control byte and an int group id for each slot
