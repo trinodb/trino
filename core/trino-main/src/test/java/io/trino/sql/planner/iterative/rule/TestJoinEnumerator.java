@@ -30,8 +30,10 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
+import io.trino.sql.planner.CachingStaticTimeZoneProvider;
 import io.trino.sql.planner.EqualityInference;
 import io.trino.sql.planner.PlanNodeIdAllocator;
+import io.trino.sql.planner.StaticTimeZoneProvider;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.iterative.Lookup;
@@ -229,6 +231,7 @@ public class TestJoinEnumerator
                 statsProvider,
                 Optional.empty(),
                 planTester.getDefaultSession());
+        CachingStaticTimeZoneProvider staticTimeZoneProvider = new CachingStaticTimeZoneProvider(planTester.getDefaultSession(), planTester.getPlannerContext().getMetadata(), Optional.empty());
 
         return new Rule.Context()
         {
@@ -266,6 +269,12 @@ public class TestJoinEnumerator
             public CostProvider getCostProvider()
             {
                 return costProvider;
+            }
+
+            @Override
+            public StaticTimeZoneProvider getStaticTimeZoneProvider()
+            {
+                return staticTimeZoneProvider;
             }
 
             @Override

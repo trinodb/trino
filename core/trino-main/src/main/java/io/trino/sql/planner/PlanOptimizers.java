@@ -231,6 +231,7 @@ import io.trino.sql.planner.iterative.rule.RewriteSpatialPartitioningAggregation
 import io.trino.sql.planner.iterative.rule.RewriteTableFunctionToTableScan;
 import io.trino.sql.planner.iterative.rule.SimplifyCountOverConstant;
 import io.trino.sql.planner.iterative.rule.SimplifyExpressions;
+import io.trino.sql.planner.iterative.rule.SimplifyExpressionsWithStaticTimeZones;
 import io.trino.sql.planner.iterative.rule.SimplifyFilterPredicate;
 import io.trino.sql.planner.iterative.rule.SingleDistinctAggregationToGroupBy;
 import io.trino.sql.planner.iterative.rule.TransformCorrelatedDistinctAggregationWithProjection;
@@ -641,6 +642,14 @@ public class PlanOptimizers
                                 .add(new PruneTableScanColumns(metadata))
                                 .addAll(new PushPredicateIntoTableScan(plannerContext, false).rules())
                                 .build()));
+        // Run after redirection, which can replace a table scan with one reading columns in other zones
+        builder.add(new IterativeOptimizer(
+                "SimplifyExpressionsWithStaticTimeZones",
+                plannerContext,
+                ruleStats,
+                statsCalculator,
+                costCalculator,
+                new SimplifyExpressionsWithStaticTimeZones().rules()));
 
         Set<Rule<?>> pushIntoTableScanRulesExceptJoins = ImmutableSet.<Rule<?>>builder()
                 .addAll(columnPruningRules)
