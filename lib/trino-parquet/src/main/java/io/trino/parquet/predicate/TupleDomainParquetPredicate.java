@@ -479,7 +479,13 @@ public class TupleDomainParquetPredicate
                         return Domain.create(ValueSet.all(type), hasNullValue);
                     }
 
-                    rangesBuilder.addValue(timestampEncoder.getTimestamp(decodeInt96Timestamp(Binary.fromConstantByteArray(minSlice.getBytes()))));
+                    try {
+                        rangesBuilder.addValue(timestampEncoder.getTimestamp(decodeInt96Timestamp(Binary.fromConstantByteArray(minSlice.getBytes()))));
+                    }
+                    catch (ArithmeticException e) {
+                        // The conversion overflows for values near the limits of the type, so these statistics are not used
+                        return Domain.create(ValueSet.all(type), hasNullValue);
+                    }
                 }
                 return Domain.create(rangesBuilder.build(), hasNullValue);
             }
@@ -512,7 +518,13 @@ public class TupleDomainParquetPredicate
                         }
                     }
 
-                    rangesBuilder.addRangeInclusive(timestampEncoder.getTimestamp(min), timestampEncoder.getTimestamp(max));
+                    try {
+                        rangesBuilder.addRangeInclusive(timestampEncoder.getTimestamp(min), timestampEncoder.getTimestamp(max));
+                    }
+                    catch (ArithmeticException e) {
+                        // The conversion overflows for values near the limits of the type, so these statistics are not used
+                        return Domain.create(ValueSet.all(type), hasNullValue);
+                    }
                 }
                 return Domain.create(rangesBuilder.build(), hasNullValue);
             }
