@@ -134,6 +134,10 @@ public class VariantBlockBuilder
             appendNull();
             return;
         }
+        if (variantBlock.isShredded()) {
+            writeEntry(variantBlock.getVariant(position));
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
@@ -162,6 +166,12 @@ public class VariantBlockBuilder
 
         VariantBlock variantBlock = (VariantBlock) block;
         ensureCapacity(positionCount + length);
+        if (variantBlock.isShredded()) {
+            for (int i = 0; i < length; i++) {
+                append(variantBlock, offset + i);
+            }
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
@@ -212,6 +222,18 @@ public class VariantBlockBuilder
 
         VariantBlock variantBlock = (VariantBlock) block;
         ensureCapacity(positionCount + count);
+        if (variantBlock.isShredded()) {
+            Variant variant = variantBlock.isNull(position) ? null : variantBlock.getVariant(position);
+            for (int i = 0; i < count; i++) {
+                if (variant == null) {
+                    appendNull();
+                }
+                else {
+                    writeEntry(variant);
+                }
+            }
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
@@ -257,6 +279,12 @@ public class VariantBlockBuilder
 
         VariantBlock variantBlock = (VariantBlock) block;
         ensureCapacity(positionCount + length);
+        if (variantBlock.isShredded()) {
+            for (int i = 0; i < length; i++) {
+                append(variantBlock, positions[offset + i]);
+            }
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();

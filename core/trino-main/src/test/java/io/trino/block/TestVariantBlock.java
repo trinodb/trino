@@ -15,28 +15,94 @@ package io.trino.block;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.array.BlockBigArray;
 import io.trino.array.ReferenceCountMap;
+import io.trino.operator.FlatHashStrategy;
 import io.trino.spi.block.ArrayBlock;
+import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShreddedVariantNode;
+import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
+import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
+import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
+import io.trino.spi.block.ShreddedVariantNode.UntypedNode;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariantBlock;
+import io.trino.spi.block.VariantBlock.VariantNestedBlocks;
 import io.trino.spi.block.VariantBlockBuilder;
+import io.trino.spi.block.VariantShreddingSchema;
+import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
+import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
+import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
+import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
+import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
+import io.trino.spi.variant.Header;
+import io.trino.spi.variant.Header.PrimitiveType;
+import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 
+import java.lang.invoke.MethodHandle;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.createIntsBlock;
+import static io.trino.block.ShreddedVariantTesting.assertNotConverted;
+import static io.trino.block.ShreddedVariantTesting.randomShreddingSchema;
+import static io.trino.block.ShreddedVariantTesting.randomVariant;
+import static io.trino.block.ShreddedVariantTesting.shred;
+import static io.trino.operator.FlatHashStrategyCompiler.compileFlatHashStrategy;
+import static io.trino.spi.block.VariantBlock.getNullSuppressedNestedFields;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.InvocationConvention.simpleConvention;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
+import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.util.Arrays.copyOfRange;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestVariantBlock
         extends AbstractTestBlock
 {
+    private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
+    private static final FlatHashStrategy FLAT_HASH_STRATEGY = compileFlatHashStrategy(ImmutableList.of(VARIANT), TYPE_OPERATORS);
+    private static final MethodHandle EQUAL_BLOCK_BLOCK = TYPE_OPERATORS.getEqualOperator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+    private static final MethodHandle EQUAL_BLOCK_STACK = TYPE_OPERATORS.getEqualOperator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL));
+    private static final MethodHandle HASH_BLOCK = TYPE_OPERATORS.getXxHash64Operator(VARIANT, simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL));
+
     @Test
     void test()
     {
@@ -131,6 +197,530 @@ class TestVariantBlock
         bigArray.set(0, null);
         bigArray.set(1, null);
         assertThat(bigArray.sizeOf()).isEqualTo(initialSize);
+    }
+
+    @Test
+    void testShreddedMatchesUnshredded()
+            throws Throwable
+    {
+        for (int seed = 0; seed < 300; seed++) {
+            try {
+                assertShreddedMatchesUnshredded(new Random(seed));
+            }
+            catch (Throwable e) {
+                throw new AssertionError("Failed for seed " + seed, e);
+            }
+        }
+    }
+
+    private static void assertShreddedMatchesUnshredded(Random random)
+            throws Throwable
+    {
+        VariantShreddingSchema schema = randomShreddingSchema(random, 3);
+        Variant[] values = new Variant[random.nextInt(1, 40)];
+        for (int position = 0; position < values.length; position++) {
+            values[position] = random.nextInt(8) == 0 ? null : randomVariant(random, schema);
+        }
+        // Reconstruction is byte for byte identical when the stored metadata holds all names of the row
+        boolean completeMetadata = random.nextInt(4) != 0;
+        VariantBlock shredded = shred(Arrays.asList(values), schema, completeMetadata);
+        VariantBlock unshredded = (VariantBlock) createBlockBuilderWithValues(values).build();
+        assertSameVariants(shredded, unshredded, completeMetadata);
+
+        // Block operations keep the typed columns
+        for (int i = 0; i < 4 && shredded.getPositionCount() > 0; i++) {
+            int offset = random.nextInt(shredded.getPositionCount());
+            int length = random.nextInt(shredded.getPositionCount() - offset + 1);
+            switch (random.nextInt(6)) {
+                case 0 -> {
+                    shredded = shredded.getRegion(offset, length);
+                    unshredded = unshredded.getRegion(offset, length);
+                }
+                case 1 -> {
+                    long regionSize = shredded.getRegionSizeInBytes(offset, length);
+                    shredded = shredded.copyRegion(offset, length);
+                    unshredded = unshredded.copyRegion(offset, length);
+                    assertThat(shredded.getSizeInBytes()).isEqualTo(regionSize);
+                }
+                case 2 -> {
+                    int[] positions = random.ints(20, 0, shredded.getPositionCount()).toArray();
+                    shredded = shredded.copyPositions(positions, 3, 15);
+                    unshredded = unshredded.copyPositions(positions, 3, 15);
+                }
+                case 3 -> assertSameVariants(shredded.getSingleValueBlock(offset), unshredded.getSingleValueBlock(offset), completeMetadata);
+                case 4 -> {
+                    shredded = shredded.copyWithAppendedNull();
+                    unshredded = unshredded.copyWithAppendedNull();
+                }
+                case 5 -> {
+                    shredded = (VariantBlock) copyBlockViaBlockSerde(shredded);
+                    assertThat(shredded.getShreddingSchema()).isEqualTo(schema);
+                }
+            }
+            assertThat(shredded.isShredded()).isTrue();
+            assertSameVariants(shredded, unshredded, completeMetadata);
+        }
+
+        if (shredded.getPositionCount() > 0) {
+            assertSameBuilderAppends(random, shredded, unshredded, completeMetadata);
+            assertSameEqualAndHash(random, shredded, unshredded);
+            if (completeMetadata) {
+                assertSameFlat(shredded, unshredded);
+            }
+        }
+
+        assertNotConverted(shredded);
+
+        // Code that is not aware of shredding reads the binary metadata and values
+        VariantNestedBlocks nestedBlocks = getNullSuppressedNestedFields(shredded);
+        int nonNullCount = nestedBlocks.valueBlock().getPositionCount();
+        VariantNestedBlocks expectedNestedBlocks = getNullSuppressedNestedFields(unshredded);
+        assertSameVariants(
+                VariantBlock.create(nonNullCount, nestedBlocks.metadataBlock(), nestedBlocks.valueBlock(), Optional.empty()),
+                VariantBlock.create(nonNullCount, expectedNestedBlocks.metadataBlock(), expectedNestedBlocks.valueBlock(), Optional.empty()),
+                completeMetadata);
+    }
+
+    private static void assertSameVariants(VariantBlock actual, VariantBlock expected, boolean sameBytes)
+    {
+        assertThat(actual.getPositionCount()).isEqualTo(expected.getPositionCount());
+        for (int position = 0; position < expected.getPositionCount(); position++) {
+            assertThat(actual.isNull(position)).isEqualTo(expected.isNull(position));
+            if (!expected.isNull(position)) {
+                Variant actualValue = actual.getVariant(position);
+                Variant expectedValue = expected.getVariant(position);
+                // Variant equality ignores differences such as the width of integers, and NaN is not equal to itself
+                assertThat(actualValue.toObject()).isEqualTo(expectedValue.toObject());
+                if (sameBytes) {
+                    assertThat(actualValue.data()).isEqualTo(expectedValue.data());
+                    assertThat(actualValue.metadata()).isEqualTo(expectedValue.metadata());
+                }
+            }
+        }
+    }
+
+    private static void assertSameBuilderAppends(Random random, VariantBlock shredded, VariantBlock unshredded, boolean sameBytes)
+    {
+        int offset = random.nextInt(shredded.getPositionCount());
+        int length = random.nextInt(shredded.getPositionCount() - offset + 1);
+        int[] positions = random.ints(20, 0, shredded.getPositionCount()).toArray();
+        VariantBlock[] blocks = new VariantBlock[2];
+        for (int i = 0; i < blocks.length; i++) {
+            VariantBlock source = i == 0 ? shredded : unshredded;
+            VariantBlockBuilder blockBuilder = new VariantBlockBuilder(null, 1);
+            blockBuilder.append(source, offset);
+            blockBuilder.appendRange(source, offset, length);
+            blockBuilder.appendRepeated(source, offset, 3);
+            blockBuilder.appendPositions(source, positions, 3, 15);
+            blocks[i] = blockBuilder.buildValueBlock();
+        }
+        assertThat(blocks[0].isShredded()).isFalse();
+        assertSameVariants(blocks[0], blocks[1], sameBytes);
+    }
+
+    private static void assertSameEqualAndHash(Random random, VariantBlock shredded, VariantBlock unshredded)
+            throws Throwable
+    {
+        for (int left = 0; left < shredded.getPositionCount(); left++) {
+            if (shredded.isNull(left)) {
+                continue;
+            }
+            assertThat((long) HASH_BLOCK.invokeExact((ValueBlock) shredded, left)).isEqualTo((long) HASH_BLOCK.invokeExact((ValueBlock) unshredded, left));
+
+            for (int right : new int[] {left, random.nextInt(shredded.getPositionCount())}) {
+                if (shredded.isNull(right)) {
+                    continue;
+                }
+                boolean expected = (boolean) EQUAL_BLOCK_BLOCK.invokeExact((ValueBlock) unshredded, left, (ValueBlock) unshredded, right);
+                assertThat((boolean) EQUAL_BLOCK_BLOCK.invokeExact((ValueBlock) shredded, left, (ValueBlock) shredded, right)).isEqualTo(expected);
+                assertThat((boolean) EQUAL_BLOCK_BLOCK.invokeExact((ValueBlock) shredded, left, (ValueBlock) unshredded, right)).isEqualTo(expected);
+                assertThat((boolean) EQUAL_BLOCK_BLOCK.invokeExact((ValueBlock) unshredded, left, (ValueBlock) shredded, right)).isEqualTo(expected);
+                assertThat((boolean) EQUAL_BLOCK_STACK.invokeExact((ValueBlock) shredded, left, unshredded.getVariant(right))).isEqualTo(expected);
+            }
+        }
+    }
+
+    private static void assertSameFlat(VariantBlock shredded, VariantBlock unshredded)
+    {
+        Block[] shreddedBlocks = {shredded};
+        Block[] unshreddedBlocks = {unshredded};
+        for (int position = 0; position < shredded.getPositionCount(); position++) {
+            int variableWidth = FLAT_HASH_STRATEGY.getTotalVariableWidth(shreddedBlocks, position);
+            assertThat(variableWidth).isEqualTo(FLAT_HASH_STRATEGY.getTotalVariableWidth(unshreddedBlocks, position));
+
+            byte[] fixedChunk = new byte[FLAT_HASH_STRATEGY.getTotalFlatFixedLength()];
+            byte[] variableChunk = new byte[variableWidth];
+            FLAT_HASH_STRATEGY.writeFlat(shreddedBlocks, position, fixedChunk, 0, variableChunk, 0);
+            byte[] expectedFixedChunk = new byte[FLAT_HASH_STRATEGY.getTotalFlatFixedLength()];
+            byte[] expectedVariableChunk = new byte[variableWidth];
+            FLAT_HASH_STRATEGY.writeFlat(unshreddedBlocks, position, expectedFixedChunk, 0, expectedVariableChunk, 0);
+            assertThat(fixedChunk).isEqualTo(expectedFixedChunk);
+            assertThat(variableChunk).isEqualTo(expectedVariableChunk);
+            // A variant holding NaN is not identical to itself, so compare with the unshredded block instead of expecting true
+            assertThat(FLAT_HASH_STRATEGY.valueIdentical(fixedChunk, 0, variableChunk, 0, shreddedBlocks, position))
+                    .isEqualTo(FLAT_HASH_STRATEGY.valueIdentical(fixedChunk, 0, variableChunk, 0, unshreddedBlocks, position));
+        }
+    }
+
+    @Test
+    void testShreddedObject()
+    {
+        Variant yes = Variant.ofBoolean(true);
+        Slice a = utf8Slice("a");
+        Slice z = utf8Slice("z");
+        // {"a": 9, "z": true} is invalid as a residual object because "a" has its own column
+        Variant residualWithColumnField = Variant.ofObject(ImmutableMap.of(a, Variant.ofInt(9), z, yes));
+        Variant onlyZ = Variant.ofObject(ImmutableMap.of(z, yes));
+        Variant onlyA = Variant.ofObject(ImmutableMap.of(a, Variant.ofInt(5)));
+
+        // Metadata is only complete for the names used by untyped values, so the name "a" must be added to rows 4 to 7
+        Block metadata = metadataBlock(onlyA, onlyA, onlyA, onlyA, yes, yes, yes, onlyZ, residualWithColumnField, onlyA);
+        Block untypedValues = untypedBlock(null, null, Variant.ofInt(7), null, null, null, null, onlyZ, residualWithColumnField, onlyA);
+        long[] objectIsPresent = bitmap(0, 0, 0, 1, 1, 1, 1, 1, 1, 0);
+        Block typedA = createIntsBlock(null, null, null, null, 1, null, null, 1, null, null);
+        Block untypedA = untypedBlock(null, null, null, null, null, Variant.ofString("x"), Variant.NULL_VALUE, null, null, null);
+        VariantBlock block = VariantBlock.createShredded(
+                10,
+                metadata,
+                new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(a, new PrimitiveSchema(INTEGER, true))), true),
+                new ObjectNode(10, untypedValues, objectIsPresent, new ShreddedVariantNode[] {new PrimitiveNode(untypedA, typedA)}),
+                Optional.of(bitmap(0, 1, 1, 1, 1, 1, 1, 1, 1, 1)));
+
+        assertVariants(
+                block,
+                null, // SQL null, even though the row has metadata
+                Variant.NULL_VALUE, // neither an object nor an untyped value
+                Variant.ofInt(7), // not an object
+                Variant.EMPTY_OBJECT,
+                Variant.ofObject(ImmutableMap.of(a, Variant.ofInt(1))),
+                Variant.ofObject(ImmutableMap.of(a, Variant.ofString("x"))),
+                Variant.ofObject(ImmutableMap.of(a, Variant.NULL_VALUE)),
+                Variant.ofObject(ImmutableMap.of(a, Variant.ofInt(1), z, yes)),
+                onlyZ, // the column says that "a" is missing, and hides the residual field
+                onlyA); // an object that is not shredded at all
+
+        // Reading one field follows the same rules
+        assertThat(block.getShreddedObjectField(3, a)).isEmpty();
+        assertThat(block.getShreddedObjectField(6, a)).contains(Variant.NULL_VALUE);
+        assertThat(block.getShreddedObjectField(7, z)).contains(yes);
+        assertThat(block.getShreddedObjectField(8, a)).isEmpty();
+
+        // The added names can need wider offsets than the stored metadata
+        Slice longName = utf8Slice("n".repeat(300));
+        assertVariants(
+                VariantBlock.createShredded(
+                        1,
+                        metadataBlock(onlyZ),
+                        new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(longName, new PrimitiveSchema(INTEGER, true))), true),
+                        new ObjectNode(1, untypedBlock(onlyZ), null, new ShreddedVariantNode[] {new PrimitiveNode(null, createIntsBlock(1))}),
+                        Optional.empty()),
+                Variant.ofObject(ImmutableMap.of(longName, Variant.ofInt(1), z, yes)));
+    }
+
+    @Test
+    void testShreddedArray()
+    {
+        // [1, "x", null, null], where the last element has neither a typed nor an untyped value, then [] and null
+        PrimitiveNode elements = new PrimitiveNode(
+                untypedBlock(null, Variant.ofString("x"), Variant.NULL_VALUE, null),
+                createIntsBlock(1, null, null, null));
+        VariantBlock block = VariantBlock.createShredded(
+                3,
+                metadataBlock(Variant.NULL_VALUE, Variant.NULL_VALUE, Variant.NULL_VALUE),
+                new ArraySchema(new PrimitiveSchema(INTEGER, true), false),
+                new ArrayNode(3, null, bitmap(1, 1, 0), new int[] {0, 4, 4, 4}, elements),
+                Optional.empty());
+
+        assertVariants(
+                block,
+                Variant.ofArray(ImmutableList.of(Variant.ofInt(1), Variant.ofString("x"), Variant.NULL_VALUE, Variant.NULL_VALUE)),
+                Variant.EMPTY_ARRAY,
+                Variant.NULL_VALUE);
+    }
+
+    @Test
+    void testShreddedTypedValueEncoding()
+    {
+        // The start of the range does not fit in a long while it is being converted, but the result does
+        long microsOfMinNanos = floorDiv(Long.MIN_VALUE, NANOSECONDS_PER_MICROSECOND);
+        int picosOfMinMicro = floorMod(Long.MIN_VALUE, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
+        assertThat(readTypedValue(TIMESTAMP_NANOS, new LongTimestamp(microsOfMinNanos, picosOfMinMicro)))
+                .isEqualTo(Variant.ofTimestampNanosNtz(Long.MIN_VALUE));
+        assertThatThrownBy(() -> readTypedValue(TIMESTAMP_NANOS, new LongTimestamp(microsOfMinNanos, picosOfMinMicro - PICOSECONDS_PER_NANOSECOND)))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> readTypedValue(TIMESTAMP_NANOS, new LongTimestamp(-microsOfMinNanos, 0)))
+                .isInstanceOf(ArithmeticException.class);
+
+        long millisOfMinNanos = floorDiv(Long.MIN_VALUE, NANOSECONDS_PER_MILLISECOND);
+        int picosOfMinMilli = floorMod(Long.MIN_VALUE, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND;
+        assertThat(readTypedValue(TIMESTAMP_TZ_NANOS, fromEpochMillisAndFraction(millisOfMinNanos, picosOfMinMilli, UTC_KEY)))
+                .isEqualTo(Variant.ofTimestampNanosUtc(Long.MIN_VALUE));
+        assertThatThrownBy(() -> readTypedValue(TIMESTAMP_TZ_NANOS, fromEpochMillisAndFraction(millisOfMinNanos, picosOfMinMilli - PICOSECONDS_PER_NANOSECOND, UTC_KEY)))
+                .isInstanceOf(ArithmeticException.class);
+        assertThatThrownBy(() -> readTypedValue(TIMESTAMP_TZ_NANOS, fromEpochMillisAndFraction(-millisOfMinNanos, 0, UTC_KEY)))
+                .isInstanceOf(ArithmeticException.class);
+
+        // The width of a decimal comes from the precision of the column, even if the value would fit in fewer bytes
+        Variant longDecimal = readTypedValue(createDecimalType(18, 2), 150L);
+        assertThat(longDecimal.primitiveType()).isEqualTo(PrimitiveType.DECIMAL8);
+        assertThat(longDecimal.getDecimal()).isEqualTo(new BigDecimal("1.50"));
+        Variant int128Decimal = readTypedValue(createDecimalType(38, 2), Int128.valueOf(150));
+        assertThat(int128Decimal.primitiveType()).isEqualTo(PrimitiveType.DECIMAL16);
+        assertThat(int128Decimal.getDecimal()).isEqualTo(new BigDecimal("1.50"));
+    }
+
+    private static Variant readTypedValue(Type type, Object value)
+    {
+        return shreddedRow(EMPTY_METADATA_SLICE, new PrimitiveSchema(type, true), new PrimitiveNode(null, RunLengthEncodedBlock.create(type, value, 1))).getVariant(0);
+    }
+
+    @Test
+    void testShreddedMalformedUntypedValue()
+    {
+        Slice a = utf8Slice("a");
+        Slice b = utf8Slice("b");
+        Slice metadata = Metadata.of(ImmutableList.of(a, b, utf8Slice("c"))).toSlice();
+        PrimitiveSchema integerSchema = new PrimitiveSchema(INTEGER, true);
+        ObjectSchema objectSchema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(a, integerSchema), new ObjectSchema.Field(b, integerSchema)), true);
+        PrimitiveNode sibling = new PrimitiveNode(null, createIntsBlock(7));
+
+        Slice truncatedObject = Slices.wrappedBuffer(Header.objectHeader(1, 1, false));
+        Slice truncatedEmptyObject = Slices.wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 0);
+        // {"a": ""}, where the end offset of the values is 10 instead of 1
+        Slice objectTruncatedValues = Slices.wrappedBuffer(
+                Header.objectHeader(1, 1, false),
+                (byte) 1,
+                (byte) 0,
+                (byte) 0,
+                (byte) 10,
+                Header.shortStringHeader(0));
+        // An object that claims a number of fields that would not fit in memory
+        Slice hugeObject = Slices.allocate(8);
+        hugeObject.setByte(0, Header.objectHeader(1, 1, true));
+        hugeObject.setInt(1, 1_500_000_000);
+
+        // An untyped value that ends early must not continue into its sibling
+        for (Slice truncatedValue : List.of(
+                Slices.EMPTY_SLICE,
+                Slices.wrappedBuffer(Header.primitiveHeader(PrimitiveType.DATE)),
+                Slices.wrappedBuffer(Header.arrayHeader(1, false)),
+                Slices.wrappedBuffer(Header.arrayHeader(1, false), (byte) 1),
+                truncatedObject,
+                truncatedEmptyObject,
+                objectTruncatedValues,
+                hugeObject)) {
+            PrimitiveNode truncatedNode = new PrimitiveNode(RunLengthEncodedBlock.create(VARBINARY, truncatedValue, 1), createIntsBlock((Integer) null));
+            VariantBlock objectBlock = shreddedRow(metadata, objectSchema, new ObjectNode(1, null, null, new ShreddedVariantNode[] {truncatedNode, sibling}));
+            assertOutOfBounds(() -> objectBlock.getVariant(0));
+            assertOutOfBounds(objectBlock::getValues);
+            assertOutOfBounds(() -> objectBlock.getShreddedObjectField(0, a));
+            assertThat(objectBlock.getShreddedObjectField(0, b)).contains(Variant.ofInt(7));
+
+            VariantBlock arrayBlock = shreddedRow(metadata, new ArraySchema(integerSchema, true), new ArrayNode(1, null, null, new int[] {0, 1}, truncatedNode));
+            assertOutOfBounds(() -> arrayBlock.getVariant(0));
+        }
+
+        // The residual object {"a": <short string of 6 bytes>, "c": "y"}, where the value of "a" has only one byte
+        Slice residualTruncatedField = Slices.wrappedBuffer(
+                Header.objectHeader(1, 1, false),
+                (byte) 2,
+                (byte) 0,
+                (byte) 2,
+                (byte) 0,
+                (byte) 1,
+                (byte) 3,
+                Header.shortStringHeader(6),
+                Header.shortStringHeader(1),
+                (byte) 'y');
+        ObjectSchema onlyB = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(b, integerSchema)), true);
+        for (Slice truncatedResidual : List.of(truncatedObject, truncatedEmptyObject, objectTruncatedValues, hugeObject, residualTruncatedField)) {
+            VariantBlock objectBlock = shreddedRow(metadata, onlyB, new ObjectNode(1, RunLengthEncodedBlock.create(VARBINARY, truncatedResidual, 1), null, new ShreddedVariantNode[] {sibling}));
+            assertOutOfBounds(() -> objectBlock.getVariant(0));
+            assertOutOfBounds(() -> objectBlock.getShreddedObjectField(0, a));
+        }
+
+        // Bytes after a complete value are ignored
+        PrimitiveNode trailingBytes = new PrimitiveNode(RunLengthEncodedBlock.create(VARBINARY, Slices.wrappedBuffer(Header.shortStringHeader(1), (byte) 'x', (byte) 99), 1), createIntsBlock((Integer) null));
+        assertThat(shreddedRow(metadata, objectSchema, new ObjectNode(1, null, null, new ShreddedVariantNode[] {trailingBytes, sibling})).getVariant(0).toObject())
+                .isEqualTo(ImmutableMap.of("a", "x", "b", 7));
+    }
+
+    private static VariantBlock shreddedRow(Slice metadata, VariantShreddingSchema schema, ShreddedVariantNode root)
+    {
+        return VariantBlock.createShredded(1, RunLengthEncodedBlock.create(VARBINARY, metadata, 1), schema, root, Optional.empty());
+    }
+
+    private static void assertOutOfBounds(ThrowingCallable read)
+    {
+        assertThatThrownBy(read).isInstanceOf(IndexOutOfBoundsException.class);
+    }
+
+    @Test
+    void testCreateShreddedRejectsInconsistentColumns()
+    {
+        Slice a = utf8Slice("a");
+        Block one = untypedBlock(Variant.ofInt(1));
+        PrimitiveSchema integerSchema = new PrimitiveSchema(INTEGER, true);
+        PrimitiveNode typedOne = new PrimitiveNode(null, createIntsBlock(1));
+        ObjectSchema objectSchema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(a, integerSchema)), true);
+        ArraySchema arraySchema = new ArraySchema(integerSchema, true);
+
+        assertThatThrownBy(() -> new PrimitiveSchema(TIMESTAMP_MILLIS, true))
+                .hasMessage("Variant values cannot be shredded as timestamp(3)");
+        assertThatThrownBy(() -> new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(a, integerSchema), new ObjectSchema.Field(a, arraySchema)), true))
+                .hasMessage("Duplicate field name: a");
+
+        // The nodes must have the shape of the schema
+        assertShreddedRejected("The root of a shredded variant must have typed values", UntypedSchema.INSTANCE, new UntypedNode(one));
+        assertShreddedRejected("Expected PrimitiveSchema, but schema is " + arraySchema, arraySchema, typedOne);
+        assertShreddedRejected("Expected 1 field nodes, but found 0", objectSchema, new ObjectNode(1, null, null, new ShreddedVariantNode[0]));
+
+        // Only an object may have both a typed and an untyped value, and then the untyped value must be an object too
+        assertShreddedRejected("Untyped values are not allowed by schema " + new PrimitiveSchema(INTEGER, false), new PrimitiveSchema(INTEGER, false), new PrimitiveNode(one, createIntsBlock((Integer) null)));
+        assertShreddedRejected("Only an object may have both a typed value and an untyped object: position 0", integerSchema, new PrimitiveNode(one, createIntsBlock(1)));
+        assertShreddedRejected("Only an object may have both a typed value and an untyped object: position 0", objectSchema, new ObjectNode(1, one, null, new ShreddedVariantNode[] {typedOne}));
+
+        // Everything below a missing value is missing
+        assertShreddedRejected("Typed value must be null when the parent has no value: position 0", objectSchema, new ObjectNode(1, null, bitmap(0), new ShreddedVariantNode[] {typedOne}));
+        assertShreddedRejected("Typed value must be null when the parent has no value: position 64", objectSchema, new ObjectNode(65, null, new long[] {-1, 0}, new ShreddedVariantNode[] {new PrimitiveNode(null, createIntsBlock(nCopies(65, 1)))}));
+        assertShreddedRejected(
+                "Untyped value must be null when the parent has no value: position 0",
+                objectSchema,
+                new ObjectNode(1, null, bitmap(0), new ShreddedVariantNode[] {new PrimitiveNode(one, createIntsBlock((Integer) null))}));
+        assertShreddedRejected(
+                "Object must be missing when the parent has no value: position 0",
+                new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(a, objectSchema)), true),
+                new ObjectNode(1, null, bitmap(0), new ShreddedVariantNode[] {new ObjectNode(1, null, bitmap(1), new ShreddedVariantNode[] {typedOne})}));
+        assertShreddedRejected(
+                "Array must be missing when the parent has no value: position 0",
+                new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(a, arraySchema)), true),
+                new ObjectNode(1, null, bitmap(0), new ShreddedVariantNode[] {new ArrayNode(1, null, bitmap(1), new int[] {0, 1}, typedOne)}));
+        assertShreddedRejected("A missing array must have no elements: position 0", arraySchema, new ArrayNode(1, null, bitmap(0), new int[] {0, 1}, typedOne));
+        assertShreddedRejected("Offsets are not ascending: position 1", arraySchema, new ArrayNode(3, null, null, new int[] {0, Integer.MAX_VALUE, -2, 1}, typedOne));
+
+        assertThatThrownBy(() -> VariantBlock.createShredded(1, metadataBlock(Variant.NULL_VALUE), integerSchema, typedOne, Optional.of(bitmap(0))))
+                .hasMessage("Typed value must be null when the parent has no value: position 0");
+        assertThatThrownBy(() -> VariantBlock.createShredded(1, untypedBlock((Variant) null), integerSchema, typedOne, Optional.empty()))
+                .hasMessage("Metadata for non-null variant must not be null: position 0");
+    }
+
+    private static void assertShreddedRejected(String expectedMessage, VariantShreddingSchema schema, ShreddedVariantNode root)
+    {
+        Block metadata = RunLengthEncodedBlock.create(VARBINARY, EMPTY_METADATA_SLICE, root.getPositionCount());
+        assertThatThrownBy(() -> VariantBlock.createShredded(root.getPositionCount(), metadata, schema, root, Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(expectedMessage);
+    }
+
+    @Test
+    void testShreddedRetainedSize()
+    {
+        List<Variant> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(Variant.ofObject(ImmutableMap.of(
+                    utf8Slice("id"), Variant.ofInt(i),
+                    utf8Slice("tags"), Variant.ofArray(ImmutableList.of(Variant.ofInt(i), Variant.ofString("item"))))));
+        }
+        VariantBlock block = shred(
+                values,
+                new ObjectSchema(
+                        ImmutableList.of(
+                                new ObjectSchema.Field(utf8Slice("id"), new PrimitiveSchema(INTEGER, true)),
+                                new ObjectSchema.Field(utf8Slice("tags"), new ArraySchema(new PrimitiveSchema(INTEGER, true), true))),
+                        true),
+                true);
+        assertRetainedSizeIsSumOfParts(block);
+        long coldRetainedSize = block.getRetainedSizeInBytes();
+
+        // Building the unshredded copy while the block is tracked must not leave parts behind
+        ReferenceCountMap referenceCountMap = new ReferenceCountMap();
+        block.retainedBytesForEachPart((part, _) -> referenceCountMap.incrementAndGet(part));
+        assertThat(block.getValues().getPositionCount()).isEqualTo(100);
+        block.retainedBytesForEachPart((part, _) -> referenceCountMap.decrementAndGet(part));
+        assertThat(referenceCountMap).isEmpty();
+        assertThat(block.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(coldRetainedSize + block.getValues().getRetainedSizeInBytes());
+        assertRetainedSizeIsSumOfParts(block);
+
+        // The value of a run length encoded column is itself the column of a region with one position. It must be counted
+        // with the same size for both regions, whichever comes first.
+        VariantBlock runLengthBlock = VariantBlock.createShredded(
+                4,
+                RunLengthEncodedBlock.create(VARBINARY, EMPTY_METADATA_SLICE, 4),
+                new PrimitiveSchema(VARCHAR, true),
+                new PrimitiveNode(null, RunLengthEncodedBlock.create(VARCHAR, utf8Slice("x".repeat(1000)), 4)),
+                Optional.empty());
+        assertRetainedSizeIsSumOfParts(runLengthBlock);
+        for (List<Block> regions : List.<List<Block>>of(
+                List.of(runLengthBlock.getRegion(0, 1), runLengthBlock.getRegion(1, 3)),
+                List.of(runLengthBlock.getRegion(1, 3), runLengthBlock.getRegion(0, 1)))) {
+            BlockBigArray regionArray = new BlockBigArray();
+            regionArray.ensureCapacity(2);
+            long emptySize = regionArray.sizeOf();
+            regionArray.set(0, regions.get(0));
+            regionArray.set(1, regions.get(1));
+            regionArray.set(0, null);
+            regionArray.set(1, null);
+            assertThat(regionArray.sizeOf()).isEqualTo(emptySize);
+        }
+
+        // Regions share the arrays of the block, which must be counted once
+        BlockBigArray bigArray = new BlockBigArray();
+        bigArray.ensureCapacity(100);
+        long initialSize = bigArray.sizeOf();
+        for (int i = 0; i < 100; i++) {
+            bigArray.set(i, block.getRegion(i, 1));
+        }
+        assertThat(bigArray.sizeOf() - initialSize).isLessThan(100 * coldRetainedSize / 4);
+        for (int i = 0; i < 100; i++) {
+            bigArray.set(i, null);
+        }
+        assertThat(bigArray.sizeOf()).isEqualTo(initialSize);
+    }
+
+    private static void assertRetainedSizeIsSumOfParts(VariantBlock block)
+    {
+        AtomicLong size = new AtomicLong();
+        block.retainedBytesForEachPart((_, partSize) -> size.addAndGet(partSize));
+        assertThat(size.get()).isEqualTo(block.getRetainedSizeInBytes());
+    }
+
+    private static void assertVariants(VariantBlock block, Variant... expected)
+    {
+        VariantBlock expectedBlock = (VariantBlock) createBlockBuilderWithValues(expected).build();
+        assertSameVariants(block, expectedBlock, false);
+
+        // The binary form can be used to create an equal block, even if null rows have metadata
+        VariantBlock binaryBlock = VariantBlock.create(block.getPositionCount(), block.getMetadata(), block.getValues(), Optional.ofNullable(block.getRawValueIsValid()));
+        assertSameVariants(binaryBlock, expectedBlock, false);
+    }
+
+    private static Block metadataBlock(Variant... rows)
+    {
+        BlockBuilder blockBuilder = VARBINARY.createBlockBuilder(null, rows.length);
+        for (Variant row : rows) {
+            VARBINARY.writeSlice(blockBuilder, row.metadata().toSlice());
+        }
+        return blockBuilder.build();
+    }
+
+    private static Block untypedBlock(Variant... values)
+    {
+        BlockBuilder blockBuilder = VARBINARY.createBlockBuilder(null, values.length);
+        for (Variant value : values) {
+            writeNativeValue(VARBINARY, blockBuilder, value == null ? null : value.data());
+        }
+        return blockBuilder.build();
+    }
+
+    private static long[] bitmap(int... bits)
+    {
+        long[] words = new long[Bitmap.wordsForBits(bits.length)];
+        for (int i = 0; i < bits.length; i++) {
+            if (bits[i] == 1) {
+                Bitmap.set(words, 0, i);
+            }
+        }
+        return words;
     }
 
     private void assertFixedWithValues(Variant[] expectedValues)

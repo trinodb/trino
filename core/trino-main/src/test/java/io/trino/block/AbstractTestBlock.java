@@ -191,6 +191,9 @@ public abstract class AbstractTestBlock
                 }
 
                 field.setAccessible(true);
+                if (field.get(block) == null) {
+                    continue;
+                }
 
                 if (type == Slice.class) {
                     Slice slice = (Slice) field.get(block);
@@ -365,7 +368,7 @@ public abstract class AbstractTestBlock
         return block.copyRegion(0, block.getPositionCount());
     }
 
-    private static Block copyBlockViaBlockSerde(Block block)
+    protected static Block copyBlockViaBlockSerde(Block block)
     {
         DynamicSliceOutput sliceOutput = new DynamicSliceOutput(1024);
         TESTING_BLOCK_ENCODING_SERDE.writeBlock(sliceOutput, block);
