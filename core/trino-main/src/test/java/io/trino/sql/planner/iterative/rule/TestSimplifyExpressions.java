@@ -27,6 +27,7 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
 import io.trino.sql.ir.ExpressionTreeRewriter;
+import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
@@ -50,7 +51,9 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -576,6 +579,36 @@ public class TestSimplifyExpressions
     {
         Expression rewritten = extractCommonPredicates(expression);
         assertThat(extractCommonPredicates(rewritten)).isEqualTo(rewritten);
+    }
+
+    @Test
+    public void testPropagateConstantEqualityIntoSiblingConjunct()
+    {
+        ResolvedFunction length = FUNCTIONS.resolveFunction("length", fromTypes(VARCHAR));
+        Reference s = new Reference(VARCHAR, "s");
+        Expression predicate = new Logical(
+                AND,
+                ImmutableList.of(
+                        comparison(EQUAL, s, new Constant(VARCHAR, utf8Slice(""))),
+                        comparison(GREATER_THAN_OR_EQUAL, new Call(length, ImmutableList.of(s)), new Constant(BIGINT, 3L))));
+        assertSimplifies(predicate, FALSE);
+
+        Expression reversedOrder = new Logical(
+                AND,
+                ImmutableList.of(
+                        comparison(GREATER_THAN_OR_EQUAL, new Call(length, ImmutableList.of(s)), new Constant(BIGINT, 3L)),
+                        comparison(EQUAL, s, new Constant(VARCHAR, utf8Slice("")))));
+        assertSimplifies(reversedOrder, FALSE);
+
+        RowType rowType = RowType.anonymous(ImmutableList.of(VARCHAR));
+        Reference m = new Reference(rowType, "m");
+        FieldReference field = new FieldReference(m, 0);
+        Expression structPredicate = new Logical(
+                AND,
+                ImmutableList.of(
+                        comparison(EQUAL, field, new Constant(VARCHAR, utf8Slice(""))),
+                        comparison(GREATER_THAN_OR_EQUAL, new Call(length, ImmutableList.of(field)), new Constant(BIGINT, 3L))));
+        assertSimplifies(structPredicate, FALSE);
     }
 
     @Test
