@@ -458,6 +458,23 @@ public class TestTupleDomainParquetPredicate
     }
 
     @Test
+    public void testShortDecimalInLongByteArray()
+            throws Exception
+    {
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(FIXED_LEN_BYTE_ARRAY, decimalType(2, 5), "ShortDecimalColumn");
+
+        // the statistics have 16 bytes
+        Type type = createDecimalType(5, 2);
+        assertThat(getDomain(columnDescriptor, type, 10, binaryColumnStats(-12345L, 12345L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(type, -12345L, true, 12345L, true)), false));
+
+        Type typeWithSmallerScale = createDecimalType(5, 1);
+        assertThat(getDomain(columnDescriptor, typeWithSmallerScale, 10, binaryColumnStats(-12340L, 12340L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(typeWithSmallerScale, -1234L, true, 1234L, true)), false));
+
+        Type longType = createDecimalType(20, 3);
+        assertThat(getDomain(columnDescriptor, longType, 10, binaryColumnStats(-12345L, 12345L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(longType, Int128.valueOf(-123450L), true, Int128.valueOf(123450L), true)), false));
+    }
+
+    @Test
     public void testLongDecimal()
             throws Exception
     {
