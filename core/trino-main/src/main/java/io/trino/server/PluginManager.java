@@ -23,6 +23,7 @@ import io.trino.connector.CatalogStoreManager;
 import io.trino.eventlistener.EventListenerManager;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.resourcegroups.ResourceGroupManager;
+import io.trino.execution.v2.spill.SpillObjectStoreRegistry;
 import io.trino.metadata.BlockEncodingManager;
 import io.trino.metadata.GlobalFunctionCatalog;
 import io.trino.metadata.HandleResolver;
@@ -52,6 +53,7 @@ import io.trino.spi.security.HeaderAuthenticatorFactory;
 import io.trino.spi.security.PasswordAuthenticatorFactory;
 import io.trino.spi.security.SystemAccessControlFactory;
 import io.trino.spi.session.SessionPropertyConfigurationManagerFactory;
+import io.trino.spi.spill.SpillObjectStoreFactory;
 import io.trino.spi.spool.SpoolingManagerFactory;
 import io.trino.spi.type.ParametricType;
 import io.trino.spi.type.Type;
@@ -116,6 +118,7 @@ public class PluginManager
     private final GroupProviderManager groupProviderManager;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final SpoolingManagerRegistry spoolingManagerRegistry;
+    private final SpillObjectStoreRegistry spillObjectStoreRegistry;
     private final CacheManagerRegistry cacheManagerRegistry;
     private final SessionPropertyDefaults sessionPropertyDefaults;
     private final TypeRegistry typeRegistry;
@@ -143,6 +146,7 @@ public class PluginManager
             HandleResolver handleResolver,
             ExchangeManagerRegistry exchangeManagerRegistry,
             SpoolingManagerRegistry spoolingManagerRegistry,
+            SpillObjectStoreRegistry spillObjectStoreRegistry,
             CacheManagerRegistry cacheManagerRegistry)
     {
         this.pluginsProvider = requireNonNull(pluginsProvider, "pluginsProvider is null");
@@ -163,6 +167,7 @@ public class PluginManager
         this.handleResolver = requireNonNull(handleResolver, "handleResolver is null");
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
         this.spoolingManagerRegistry = requireNonNull(spoolingManagerRegistry, "spoolingManagerRegistry is null");
+        this.spillObjectStoreRegistry = requireNonNull(spillObjectStoreRegistry, "spillObjectStoreRegistry is null");
         this.cacheManagerRegistry = requireNonNull(cacheManagerRegistry, "cacheManagerRegistry is null");
     }
 
@@ -310,6 +315,11 @@ public class PluginManager
         for (SpoolingManagerFactory spoolingManagerFactory : plugin.getSpoolingManagerFactories()) {
             log.info("Registering spooling manager %s", spoolingManagerFactory.getName());
             spoolingManagerRegistry.addSpoolingManagerFactory(spoolingManagerFactory);
+        }
+
+        for (SpillObjectStoreFactory spillObjectStoreFactory : plugin.getSpillObjectStoreFactories()) {
+            log.info("Registering spill object store %s", spillObjectStoreFactory.getName());
+            spillObjectStoreRegistry.addSpillObjectStoreFactory(spillObjectStoreFactory);
         }
 
         for (BlobCacheManagerFactory factory : plugin.getBlobCacheManagerFactories()) {

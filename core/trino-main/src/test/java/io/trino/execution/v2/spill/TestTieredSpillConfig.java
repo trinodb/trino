@@ -35,6 +35,7 @@ public class TestTieredSpillConfig
     public void testDefaults()
     {
         assertRecordedDefaults(recordDefaults(TieredSpillConfig.class)
+                .setEnabled(false)
                 .setMaxRemoteSpillPerNode(DataSize.of(1, TERABYTE))
                 .setQueryMaxRemoteSpillPerNode(DataSize.of(1, TERABYTE))
                 .setMaxConcurrentUploads(4)
@@ -51,6 +52,7 @@ public class TestTieredSpillConfig
     public void testExplicitPropertyMappings()
     {
         Map<String, String> properties = ImmutableMap.<String, String>builder()
+                .put("spill.tier.enabled", "true")
                 .put("max-remote-spill-per-node", "20GB")
                 .put("query-max-remote-spill-per-node", "10GB")
                 .put("spill.tier.max-concurrent-uploads", "8")
@@ -64,6 +66,7 @@ public class TestTieredSpillConfig
                 .buildOrThrow();
 
         TieredSpillConfig expected = new TieredSpillConfig()
+                .setEnabled(true)
                 .setMaxRemoteSpillPerNode(DataSize.of(20, GIGABYTE))
                 .setQueryMaxRemoteSpillPerNode(DataSize.of(10, GIGABYTE))
                 .setMaxConcurrentUploads(8)
