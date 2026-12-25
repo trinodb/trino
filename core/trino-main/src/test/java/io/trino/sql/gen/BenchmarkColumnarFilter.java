@@ -377,7 +377,7 @@ public class BenchmarkColumnarFilter
                             Optional.of(filter),
                             layout,
                             FUNCTION_RESOLUTION.getColumnarFilterCompiler(),
-                            expression -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, layout, getCharVarcharCoercion(TEST_SESSION), Optional.empty()),
+                            (expression, filterLayout) -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, filterLayout, getCharVarcharCoercion(TEST_SESSION), Optional.empty()),
                             true).isPresent(),
                     "%s on %s is not evaluated columnar",
                     filterProvider,

@@ -96,6 +96,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
@@ -887,7 +888,7 @@ public class TestColumnarFilters
                 comparison(NOT_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)),
                 comparison(GREATER_THAN, quotient, new Reference(INTEGER, COL_INT_B))));
 
-        Function<Expression, Supplier<PageFilter>> pageFilterCompiler = expression -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, LAYOUT, CHAR_VARCHAR_COERCION, Optional.empty());
+        BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler = (expression, layout) -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, layout, CHAR_VARCHAR_COERCION, Optional.empty());
         for (Expression filter : filters.build()) {
             assertThatColumnarFilterEvaluationIsNotSupported(filter);
             assertThat(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, true, Optional.of(filter), LAYOUT, COMPILER, pageFilterCompiler, true)).isPresent();
@@ -1291,9 +1292,9 @@ public class TestColumnarFilters
     private static Optional<List<Expression>> compiledPageFilters(Expression filter, ColumnarFilterCompiler columnarFilterCompiler)
     {
         List<Expression> compiled = new ArrayList<>();
-        Function<Expression, Supplier<PageFilter>> pageFilterCompiler = expression -> {
+        BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler = (expression, layout) -> {
             compiled.add(expression);
-            return FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, LAYOUT, CHAR_VARCHAR_COERCION, Optional.empty());
+            return FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, layout, CHAR_VARCHAR_COERCION, Optional.empty());
         };
         Optional<Supplier<FilterEvaluator>> evaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, true, Optional.of(filter), LAYOUT, columnarFilterCompiler, pageFilterCompiler, true);
         if (evaluator.isEmpty()) {

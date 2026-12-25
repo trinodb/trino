@@ -13,11 +13,9 @@
  */
 package io.trino.sql.gen.columnar;
 
-import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
-import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
@@ -25,7 +23,6 @@ import io.trino.type.CharVarcharCoercion;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -37,12 +34,12 @@ import static io.trino.sql.gen.columnar.LogicalTermEvaluators.createTermEvaluato
 public final class OrFilterEvaluator
         implements FilterEvaluator
 {
-    public static Optional<Supplier<FilterEvaluator>> createOrExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<Function<Expression, Supplier<PageFilter>>> pageFilterCompiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
+    public static Optional<Supplier<FilterEvaluator>> createOrExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<FallbackFilterCompiler> fallbackCompiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
     {
         checkArgument(logical.operator() == Logical.Operator.OR, "logical %s should be OR", logical);
         checkArgument(logical.terms().size() >= 2, "OR expression %s should have at least 2 arguments", logical);
 
-        Optional<List<Supplier<FilterEvaluator>>> termEvaluators = createTermEvaluators(charVarcharCoercion, compiler, pageFilterCompiler, logical.operator(), logical.terms(), layout, filterReorderingEnabled, dynamicFilter);
+        Optional<List<Supplier<FilterEvaluator>>> termEvaluators = createTermEvaluators(charVarcharCoercion, compiler, fallbackCompiler, logical.operator(), logical.terms(), layout, filterReorderingEnabled, dynamicFilter);
         if (termEvaluators.isEmpty()) {
             return Optional.empty();
         }

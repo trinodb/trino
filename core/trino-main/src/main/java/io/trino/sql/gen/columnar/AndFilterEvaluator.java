@@ -13,7 +13,6 @@
  */
 package io.trino.sql.gen.columnar;
 
-import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -26,7 +25,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -37,14 +35,14 @@ import static java.util.Objects.requireNonNull;
 public final class AndFilterEvaluator
         implements FilterEvaluator
 {
-    public static Optional<Supplier<FilterEvaluator>> createAndExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<Function<Expression, Supplier<PageFilter>>> pageFilterCompiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
+    public static Optional<Supplier<FilterEvaluator>> createAndExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<FallbackFilterCompiler> fallbackCompiler, Logical logical, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
     {
         checkArgument(logical.operator() == Logical.Operator.AND, "logical %s should be AND", logical);
         checkArgument(logical.terms().size() >= 2, "AND expression %s should have at least 2 arguments", logical);
 
         // both bounds of a range on one column become a single kernel, see SameColumnRange
         List<Expression> terms = SameColumnRange.fuseTerms(logical.terms());
-        Optional<List<Supplier<FilterEvaluator>>> termEvaluators = createTermEvaluators(charVarcharCoercion, compiler, pageFilterCompiler, logical.operator(), terms, layout, filterReorderingEnabled, dynamicFilter);
+        Optional<List<Supplier<FilterEvaluator>>> termEvaluators = createTermEvaluators(charVarcharCoercion, compiler, fallbackCompiler, logical.operator(), terms, layout, filterReorderingEnabled, dynamicFilter);
         if (termEvaluators.isEmpty()) {
             return Optional.empty();
         }

@@ -42,6 +42,7 @@ import io.trino.sql.gen.columnar.PageFilterEvaluator;
 import io.trino.sql.gen.variant.VariantExpressionTesting.FailingSourcePage;
 import io.trino.sql.gen.variant.VariantExpressionTesting.Path;
 import io.trino.sql.gen.variant.VariantExpressionTesting.TestingColumn;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
@@ -56,11 +57,13 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -82,10 +85,19 @@ import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.isExactCast;
+import static io.trino.sql.gen.variant.ShreddedVariantConversions.toShreddedConstant;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.CAST_TYPES;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.columnsWithOneSeven;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.copyViaExchange;
@@ -194,18 +206,25 @@ final class TestShreddedVariantPageProjection
     }
 
     @Test
-    void testExactCasts()
+    void testExactCastsAndComparisons()
     {
         Random random = new Random(1);
+        List<Variant> constants = PRIMITIVE_TYPES.stream()
+                .flatMap(type -> boundaryValues(type).stream())
+                .collect(toImmutableList());
+        Set<Type> comparedTypes = new HashSet<>();
         for (Type shreddedType : PRIMITIVE_TYPES) {
-            PrimitiveSchema schema = new PrimitiveSchema(shreddedType, true);
-            List<Variant> values = new ArrayList<>(boundaryValues(shreddedType));
+            PrimitiveSchema fieldSchema = new PrimitiveSchema(shreddedType, true);
+            List<Variant> fieldValues = new ArrayList<>(boundaryValues(shreddedType));
             for (int i = 0; i < 1000; i++) {
-                values.add(randomVariant(random, schema));
+                fieldValues.add(randomVariant(random, fieldSchema));
             }
-            VariantBlock shredded = shred(values, schema, true);
+            List<Variant> values = fieldValues.stream()
+                    .map(value -> Variant.ofObject(ImmutableMap.of(utf8Slice("a"), value)))
+                    .collect(toImmutableList());
+            VariantBlock shredded = shred(values, new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(utf8Slice("a"), fieldSchema)), true), true);
             // The other values would be evaluated as written
-            Block typedValues = ((PrimitiveNode) shredded.getShreddedRoot()).getTypedValues();
+            Block typedValues = ((PrimitiveNode) ((ObjectNode) shredded.getShreddedRoot()).getFieldNode(0)).getTypedValues();
             SelectedPositions positions = toList(IntStream.range(0, values.size()).filter(position -> !typedValues.isNull(position)).toArray());
             assertThat(positions.size()).isGreaterThan(boundaryValues(shreddedType).size());
 
@@ -213,15 +232,30 @@ final class TestShreddedVariantPageProjection
                 if (!isExactCast(shreddedType, castType)) {
                     continue;
                 }
-                Expression expression = new Cast(V, castType);
+                Expression expression = new Cast(field(V, "a"), castType);
                 Outcome expected = project(compile(expression, false), castType, new Page(unshredded(values)), positions);
                 assertThat(expected.failure()).isEmpty();
                 assertThat(project(compile(expression, true), castType, new Page(shredded), positions))
                         .describedAs("%s to %s", shreddedType, castType)
                         .isEqualTo(expected);
             }
+
+            for (Variant constant : constants) {
+                if (toShreddedConstant(constant, shreddedType).isEmpty()) {
+                    continue;
+                }
+                comparedTypes.add(shreddedType);
+                List<Expression> arguments = ImmutableList.of(field(V, "a"), new Constant(VARIANT, constant));
+                Expression expression = new Call(FUNCTIONS.resolveOperator(EQUAL, ImmutableList.of(VARIANT, VARIANT)), random.nextBoolean() ? arguments : arguments.reversed());
+                Outcome expected = project(compile(expression, false), BOOLEAN, new Page(unshredded(values)), positions);
+                assertThat(expected.failure()).isEmpty();
+                assertThat(project(compile(expression, true), BOOLEAN, new Page(shredded), positions))
+                        .describedAs("%s = %s", shreddedType, constant.toObject())
+                        .isEqualTo(expected);
+            }
             assertNotConverted(shredded);
         }
+        assertThat(comparedTypes).containsExactlyInAnyOrder(BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, DOUBLE, DATE, TIMESTAMP_MICROS, VARCHAR, UUID);
     }
 
     private static List<Variant> boundaryValues(Type type)
