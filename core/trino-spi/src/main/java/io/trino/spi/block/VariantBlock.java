@@ -32,7 +32,9 @@ import static io.trino.spi.block.BlockUtil.checkArrayRange;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.checkValidRegion;
 import static io.trino.spi.block.ShreddedVariantNode.reportBlockParts;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
 import static java.util.Objects.requireNonNull;
 
 public final class VariantBlock
@@ -129,7 +131,7 @@ public final class VariantBlock
             VariantShreddingSchema shreddingSchema,
             ShreddedVariantNode shreddedRoot)
     {
-        return new VariantBlock(positionCount, valueIsValid, metadata, shreddingSchema, shreddedRoot);
+        return new VariantBlock(positionCount, valueIsValid, metadata, shreddingSchema, shreddedRoot, null);
     }
 
     private VariantBlock(
@@ -174,7 +176,8 @@ public final class VariantBlock
             @Nullable long[] valueIsValid,
             Block metadata,
             VariantShreddingSchema shreddingSchema,
-            ShreddedVariantNode shreddedRoot)
+            ShreddedVariantNode shreddedRoot,
+            @Nullable VariantMetadataCache metadataCache)
     {
         if (positionCount < 0) {
             throw new IllegalArgumentException("positionCount is negative");
@@ -196,7 +199,7 @@ public final class VariantBlock
         this.values = null;
         this.shreddingSchema = shreddingSchema;
         this.shreddedRoot = shreddedRoot;
-        this.metadataCache = new VariantMetadataCache(metadata);
+        this.metadataCache = metadataCache != null ? metadataCache : new VariantMetadataCache(metadata);
     }
 
     /// Returns whether the values are held in the typed columns of [#getShreddedRoot()].
@@ -248,6 +251,43 @@ public final class VariantBlock
             throw new IllegalArgumentException("Position %d is not a shredded object".formatted(position));
         }
         return ShreddedVariantReconstructor.reconstructField(metadataCache, (VariantShreddingSchema.ObjectSchema) shreddingSchema, objectNode, position, fieldName);
+    }
+
+    /// Returns a field of the shredded objects as a block that shares the columns of this block.
+    ///
+    /// The result is null where this block is null, where the object does not have the field, and where this block does not
+    /// hold a shredded object. A field that is Variant null is not null in the result. A field without typed values gives an
+    /// unshredded block.
+    ///
+    /// Callers must evaluate the rows without a shredded object another way, because their value is Variant null or is only
+    /// stored in binary form. These are the rows that are not null, and for which [ShreddedVariantNode.ObjectNode#hasTypedValue]
+    /// is false. There are none when [ShreddedVariantNode.ObjectNode#getRawObjectIsPresent()] is null. To read a field of a
+    /// field, test this at each level.
+    ///
+    /// The untyped values are not checked, so a truncated value only fails when it is read from the result.
+    ///
+    /// @param fieldIndex the index of the field in [VariantShreddingSchema.ObjectSchema#fields()]
+    /// @throws IllegalStateException if this block is not shredded into objects
+    public VariantBlock getShreddedObjectFieldBlock(int fieldIndex)
+    {
+        if (!(shreddedRoot instanceof ShreddedVariantNode.ObjectNode objectNode)) {
+            throw new IllegalStateException("Block is not shredded into objects");
+        }
+        VariantShreddingSchema fieldSchema = ((VariantShreddingSchema.ObjectSchema) shreddingSchema).fields().get(fieldIndex).schema();
+        ShreddedVariantNode fieldNode = objectNode.getFieldNode(fieldIndex);
+        long[] objectIsPresent = objectNode.getRawObjectIsPresent();
+        long[] fieldIsPresent = fieldNode.getValueIsPresent(objectIsPresent == null ? valueIsValid : objectIsPresent);
+        Block fieldMetadata = metadata;
+        VariantMetadataCache fieldMetadataCache = metadataCache;
+        if (!fieldNode.mayHoldContainers()) {
+            // The metadata has the names of all fields of the variant, which would count towards the size of this field
+            fieldMetadata = RunLengthEncodedBlock.create(VARBINARY, EMPTY_METADATA_SLICE, positionCount);
+            fieldMetadataCache = null;
+        }
+        if (fieldNode instanceof ShreddedVariantNode.UntypedNode) {
+            return new VariantBlock(0, positionCount, fieldIsPresent, fieldMetadata, fieldNode.getUntypedValues(), fieldMetadataCache);
+        }
+        return new VariantBlock(positionCount, fieldIsPresent, fieldMetadata, fieldSchema, fieldNode, fieldMetadataCache);
     }
 
     private VariantBlock unshredded()

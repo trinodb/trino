@@ -24,6 +24,7 @@ import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShreddedVariantNode;
 import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
@@ -58,6 +59,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -269,6 +271,7 @@ class TestVariantBlock
             }
         }
 
+        assertSameFields(shredded);
         assertNotConverted(shredded);
 
         // Code that is not aware of shredding reads the binary metadata and values
@@ -297,6 +300,57 @@ class TestVariantBlock
                 }
             }
         }
+    }
+
+    /// Verifies that reading a field as a block returns the same values as reading it one row at a time.
+    private static void assertSameFields(VariantBlock block)
+    {
+        if (!(block.getShreddedRoot() instanceof ObjectNode objectNode)) {
+            return;
+        }
+        List<ObjectSchema.Field> fields = ((ObjectSchema) block.getShreddingSchema()).fields();
+        for (int fieldIndex = 0; fieldIndex < fields.size(); fieldIndex++) {
+            VariantBlock fieldBlock = block.getShreddedObjectFieldBlock(fieldIndex);
+            assertThat(fieldBlock.getPositionCount()).isEqualTo(block.getPositionCount());
+            for (int position = 0; position < block.getPositionCount(); position++) {
+                Optional<Variant> expected = Optional.empty();
+                if (!block.isNull(position) && objectNode.hasTypedValue(position)) {
+                    expected = block.getShreddedObjectField(position, fields.get(fieldIndex).name());
+                }
+                assertThat(fieldBlock.isNull(position)).isEqualTo(expected.isEmpty());
+                if (expected.isPresent()) {
+                    assertThat(fieldBlock.getVariant(position).data()).isEqualTo(expected.orElseThrow().data());
+                    assertThat(fieldBlock.getVariant(position).metadata()).isEqualTo(expected.orElseThrow().metadata());
+                }
+            }
+            assertSameFields(fieldBlock);
+        }
+    }
+
+    @Test
+    void testShreddedObjectFieldBlock()
+    {
+        // Encoded columns with nulls, for values that are typed, untyped, and in a field without a typed column
+        ObjectSchema schema = new ObjectSchema(
+                ImmutableList.of(
+                        new ObjectSchema.Field(utf8Slice("a"), new PrimitiveSchema(INTEGER, true)),
+                        new ObjectSchema.Field(utf8Slice("b"), new PrimitiveSchema(INTEGER, true)),
+                        new ObjectSchema.Field(utf8Slice("c"), UntypedSchema.INSTANCE)),
+                true);
+        ObjectNode root = new ObjectNode(3, null, null, new ShreddedVariantNode[] {
+                new PrimitiveNode(null, DictionaryBlock.create(3, createIntsBlock(1, null), new int[] {0, 0, 1})),
+                new PrimitiveNode(untypedBlock(null, Variant.ofString("x"), null), RunLengthEncodedBlock.create(createIntsBlock((Integer) null), 3)),
+                new UntypedNode(DictionaryBlock.create(3, untypedBlock(Variant.ofInt(1), null), new int[] {0, 0, 1})),
+        });
+        List<Long> sizes = new ArrayList<>();
+        for (String name : ImmutableList.of("n", "n".repeat(1000))) {
+            Variant names = Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofInt(1), utf8Slice("b"), Variant.ofInt(1), utf8Slice("c"), Variant.ofInt(1), utf8Slice(name), Variant.ofInt(1)));
+            VariantBlock block = VariantBlock.createShredded(3, metadataBlock(names, names, names), schema, root, Optional.empty());
+            assertSameFields(block);
+            IntStream.range(0, 3).forEach(field -> sizes.add(block.getShreddedObjectFieldBlock(field).getSizeInBytes()));
+        }
+        // The names of the other fields do not count towards the size of a field
+        assertThat(sizes.subList(0, 3)).isEqualTo(sizes.subList(3, 6));
     }
 
     private static void assertSameBuilderAppends(Random random, VariantBlock shredded, VariantBlock unshredded, boolean sameBytes)
@@ -404,6 +458,18 @@ class TestVariantBlock
         assertThat(block.getShreddedObjectField(6, a)).contains(Variant.NULL_VALUE);
         assertThat(block.getShreddedObjectField(7, z)).contains(yes);
         assertThat(block.getShreddedObjectField(8, a)).isEmpty();
+        assertVariants(
+                block.getShreddedObjectFieldBlock(0),
+                null,
+                null,
+                null,
+                null,
+                Variant.ofInt(1),
+                Variant.ofString("x"),
+                Variant.NULL_VALUE,
+                Variant.ofInt(1),
+                null,
+                null); // the object has the field, but is not shredded
 
         // The added names can need wider offsets than the stored metadata
         Slice longName = utf8Slice("n".repeat(300));

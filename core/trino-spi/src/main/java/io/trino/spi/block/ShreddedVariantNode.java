@@ -31,7 +31,11 @@ import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBitmapAndAppendUnset;
 import static io.trino.spi.block.Bitmap.copyBitmapPositions;
 import static io.trino.spi.block.Bitmap.getBits;
+import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.lowBitsMask;
+import static io.trino.spi.block.Bitmap.orPackedBits;
+import static io.trino.spi.block.Bitmap.setBits;
+import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.block.BlockUtil.arraySame;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.compactOffsets;
@@ -96,6 +100,79 @@ public abstract sealed class ShreddedVariantNode
             return null;
         }
         return VARBINARY.getSlice(untypedValues, position);
+    }
+
+    /// Returns the positions that hold a typed or an untyped value, using the [Bitmap] encoding, or null if all of them do.
+    ///
+    /// @param parentHasValue the positions where the parent has a typed value, or null if it has one at every position
+    @Nullable
+    final long[] getValueIsPresent(@Nullable long[] parentHasValue)
+    {
+        long[] valueIsPresent = new long[wordsForBits(positionCount)];
+        switch (this) {
+            case UntypedNode _ -> {}
+            case PrimitiveNode primitiveNode -> setNonNullPositions(primitiveNode.typedValues, valueIsPresent);
+            case ObjectNode objectNode -> setBitmapPositions(objectNode.objectIsPresent == null ? parentHasValue : objectNode.objectIsPresent, 0, valueIsPresent, positionCount);
+            case ArrayNode arrayNode -> setBitmapPositions(arrayNode.arrayIsPresent == null ? parentHasValue : arrayNode.arrayIsPresent, 0, valueIsPresent, positionCount);
+        }
+        if (untypedValues != null) {
+            setNonNullPositions(untypedValues, valueIsPresent);
+        }
+        return hasUnsetBit(valueIsPresent, 0, positionCount) ? valueIsPresent : null;
+    }
+
+    /// Returns whether some value may be an object or an array, which are the only values that use the metadata.
+    final boolean mayHoldContainers()
+    {
+        return switch (this) {
+            case UntypedNode _, PrimitiveNode _ -> untypedValues != null && holdsContainer(untypedValues);
+            case ObjectNode _, ArrayNode _ -> true;
+        };
+    }
+
+    private static boolean holdsContainer(Block untypedValues)
+    {
+        VariableWidthBlock values = (VariableWidthBlock) untypedValues.getUnderlyingValueBlock();
+        for (int position = 0; position < untypedValues.getPositionCount(); position++) {
+            int valuePosition = untypedValues.getUnderlyingValuePosition(position);
+            if (!values.isNull(valuePosition) &&
+                    values.getSliceLength(valuePosition) > 0 &&
+                    Header.getBasicType(values.getRawSlice().getByte(values.getRawSliceOffset(valuePosition))).isContainer()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void setNonNullPositions(Block block, long[] output)
+    {
+        int positionCount = block.getPositionCount();
+        if (!block.mayHaveNull()) {
+            setBits(output, 0, 0, positionCount);
+            return;
+        }
+        if (block instanceof ValueBlock valueBlock) {
+            Bitmap validity = valueBlock.getValidityBitmap().orElseThrow();
+            setBitmapPositions(validity.getRawWords(), validity.getRawBitOffset(), output, positionCount);
+            return;
+        }
+        for (int position = 0; position < positionCount; position++) {
+            if (!block.isNull(position)) {
+                Bitmap.set(output, 0, position);
+            }
+        }
+    }
+
+    private static void setBitmapPositions(@Nullable long[] rawWords, int rawBitOffset, long[] output, int positionCount)
+    {
+        if (rawWords == null) {
+            setBits(output, 0, 0, positionCount);
+            return;
+        }
+        for (int position = 0; position < positionCount; position += Long.SIZE) {
+            int count = Math.min(Long.SIZE, positionCount - position);
+            orPackedBits(output, 0, position, getBits(rawWords, rawBitOffset, position, count), count);
+        }
     }
 
     abstract ShreddedVariantNode getRegion(int offset, int length);
