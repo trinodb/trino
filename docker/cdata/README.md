@@ -256,6 +256,7 @@ Local deployment, in `docker/cdata/`:
 | `etc/worker.properties` | Trino configuration of a worker |
 | `bin/validate.sh` | Read-only validation of a running catalog |
 | `bin/registry.py` | Catalog templates and the inventory from the driver registry |
+| `bin/salesforce_mock_data.py` | Adds mock accounts, contacts and opportunities to a Salesforce test organization, and deletes them with `--delete` |
 | `Makefile` | `start`, `dev`, `image`, `logs`, `stop` |
 | `catalog/zendesk.properties` | The `zendesk` catalog definition |
 | `.env` | Your values, including secrets. Ignored by git. Create it locally; it is not in the repo |
