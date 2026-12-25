@@ -53,6 +53,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,7 +62,6 @@ import java.util.Queue;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.intersection;
@@ -183,11 +183,7 @@ public final class CommonFragmentDeduplicator
         Map<PlanFragmentId, Set<DynamicFilterId>> allowedDynamicFilters = new HashMap<>();
         for (Map.Entry<PlanFragmentId, List<PlanFragmentId>> entry : consumers.entrySet()) {
             if (entry.getValue().size() > 1) {
-                Set<DynamicFilterId> allowed = ImmutableSet.<DynamicFilterId>builder()
-                        .addAll(producedDynamicFilters.get(entry.getKey()))
-                        .addAll(commonDynamicFilters.getOrDefault(entry.getKey(), ImmutableSet.of()))
-                        .build();
-                restrictDynamicFilters(subPlans.get(entry.getKey()), allowed, allowedDynamicFilters);
+                restrictDynamicFilters(entry.getKey(), allowedDynamicFilters);
             }
         }
 
@@ -433,13 +429,38 @@ public final class CommonFragmentDeduplicator
                 .collect(onlyElement());
     }
 
-    private void restrictDynamicFilters(SubPlan subPlan, Set<DynamicFilterId> produced, Map<PlanFragmentId, Set<DynamicFilterId>> allowed)
+    /**
+     * Allows a shared fragment, and all fragments below it, only the dynamic filters that hold for all of its consumers.
+     */
+    private void restrictDynamicFilters(PlanFragmentId sharedId, Map<PlanFragmentId, Set<DynamicFilterId>> allowed)
     {
-        PlanFragmentId id = subPlan.getFragment().getId();
-        allowed.merge(id, produced, (existing, added) -> existing.stream().filter(added::contains).collect(toImmutableSet()));
-        for (SubPlan child : subPlan.getChildren()) {
-            restrictDynamicFilters(child, produced, allowed);
+        Set<PlanFragmentId> subtree = withFragmentsBelow(sharedId);
+        ImmutableSet.Builder<DynamicFilterId> builder = ImmutableSet.builder();
+        builder.addAll(commonDynamicFilters.getOrDefault(sharedId, ImmutableSet.of()));
+        subtree.forEach(id -> builder.addAll(producedDynamicFilters.get(id)));
+        Set<DynamicFilterId> allowedInSubtree = builder.build();
+        subtree.forEach(id -> allowed.merge(id, allowedInSubtree, (existing, added) -> ImmutableSet.copyOf(intersection(existing, added))));
+    }
+
+    /**
+     * Returns the fragment and all fragments that it reads directly or indirectly, after the duplicates were replaced.
+     * A fragment below it can be a shared copy that was kept in another subtree.
+     */
+    private Set<PlanFragmentId> withFragmentsBelow(PlanFragmentId root)
+    {
+        Set<PlanFragmentId> result = new LinkedHashSet<>();
+        Queue<PlanFragmentId> queue = new ArrayDeque<>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            PlanFragmentId id = queue.remove();
+            if (result.add(id)) {
+                subPlans.get(id).getChildren().stream()
+                        .map(child -> child.getFragment().getId())
+                        .map(childId -> replacements.getOrDefault(childId, childId))
+                        .forEach(queue::add);
+            }
         }
+        return result;
     }
 
     private SubPlan rebuild(SubPlan subPlan, Map<PlanFragmentId, Set<DynamicFilterId>> allowedDynamicFilters, Map<PlanFragmentId, SubPlan> rebuilt)
