@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.slice.Slices.utf8Slice;
 import static java.util.Objects.requireNonNull;
 
 /// The columns for one value of a variant: the root value, a shredded object field, or a shredded array element. The value
@@ -87,6 +88,12 @@ public sealed interface VariantValueField
                     fields.stream().map(VariantValueField::schema).toList().equals(schema.fields().stream().map(ObjectSchema.Field::schema).toList()),
                     "fields do not match schema %s",
                     schema);
+        }
+
+        public Optional<VariantValueField> field(String name)
+        {
+            int index = schema.fieldIndex(utf8Slice(name));
+            return index < 0 ? Optional.empty() : Optional.of(fields.get(index));
         }
     }
 
