@@ -33,6 +33,7 @@ import static io.trino.spi.block.Bitmap.copyBitmapAndAppendUnset;
 import static io.trino.spi.block.Bitmap.copyBitmapPositions;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.lowBitsMask;
+import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.block.BlockUtil.arraySame;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.compactOffsets;
@@ -97,6 +98,89 @@ public abstract sealed class ShreddedVariantNode
             return null;
         }
         return VARBINARY.getSlice(untypedValues, position);
+    }
+
+    /// Returns the positions that hold a typed or an untyped value, using the [Bitmap] encoding, or null if all of them do.
+    ///
+    /// @param parentHasValue the positions where the parent has a typed value, or null if it has one at every position
+    @Nullable
+    final long[] getValueIsPresent(@Nullable long[] parentHasValue)
+    {
+        long[] typedValueIsPresent;
+        switch (this) {
+            case UntypedNode _ -> {
+                return getNonNullPositions(untypedValues);
+            }
+            case PrimitiveNode primitiveNode -> typedValueIsPresent = getNonNullPositions(primitiveNode.typedValues);
+            case ObjectNode objectNode -> typedValueIsPresent = compactBitmap(objectNode.objectIsPresent == null ? parentHasValue : objectNode.objectIsPresent, 0, positionCount);
+            case ArrayNode arrayNode -> typedValueIsPresent = compactBitmap(arrayNode.arrayIsPresent == null ? parentHasValue : arrayNode.arrayIsPresent, 0, positionCount);
+        }
+        if (typedValueIsPresent == null || untypedValues == null) {
+            return typedValueIsPresent;
+        }
+        long[] untypedValueIsPresent = getNonNullPositions(untypedValues);
+        if (untypedValueIsPresent == null) {
+            return null;
+        }
+        long[] valueIsPresent = new long[wordsForBits(positionCount)];
+        for (int i = 0; i < valueIsPresent.length; i++) {
+            valueIsPresent[i] = typedValueIsPresent[i] | untypedValueIsPresent[i];
+        }
+        return compactBitmap(valueIsPresent, 0, positionCount);
+    }
+
+    /// Returns the positions that are not null, using the [Bitmap] encoding, or null if all of them are. The result may be the
+    /// validity bitmap of the block, so it must not be changed.
+    @Nullable
+    private static long[] getNonNullPositions(Block block)
+    {
+        if (!block.mayHaveNull()) {
+            return null;
+        }
+        int positionCount = block.getPositionCount();
+        if (block instanceof ValueBlock valueBlock) {
+            return valueBlock.getValidityBitmap()
+                    .map(validity -> compactBitmap(validity.getRawWords(), validity.getRawBitOffset(), positionCount))
+                    .orElse(null);
+        }
+        long[] valueIsValid = new long[wordsForBits(positionCount)];
+        if (block instanceof RunLengthEncodedBlock) {
+            // The value is null
+            return valueIsValid;
+        }
+        for (int position = 0; position < positionCount; position++) {
+            if (!block.isNull(position)) {
+                Bitmap.set(valueIsValid, 0, position);
+            }
+        }
+        return compactBitmap(valueIsValid, 0, positionCount);
+    }
+
+    /// Returns whether some value may be an object or an array, which are the only values that use the metadata.
+    final boolean mayHoldContainers()
+    {
+        return switch (this) {
+            case UntypedNode _, PrimitiveNode _ -> untypedValues != null && holdsContainer(untypedValues);
+            case ObjectNode _, ArrayNode _ -> true;
+        };
+    }
+
+    private static boolean holdsContainer(Block untypedValues)
+    {
+        VariableWidthBlock values = (VariableWidthBlock) untypedValues.getUnderlyingValueBlock();
+        if (values.getPositionCount() < untypedValues.getPositionCount()) {
+            // An unused dictionary entry can only keep metadata that is not needed
+            untypedValues = values;
+        }
+        for (int position = 0; position < untypedValues.getPositionCount(); position++) {
+            int valuePosition = untypedValues.getUnderlyingValuePosition(position);
+            if (!values.isNull(valuePosition) &&
+                    values.getSliceLength(valuePosition) > 0 &&
+                    Header.getBasicType(values.getRawSlice().getByte(values.getRawSliceOffset(valuePosition))).isContainer()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     abstract ShreddedVariantNode getRegion(int offset, int length);
