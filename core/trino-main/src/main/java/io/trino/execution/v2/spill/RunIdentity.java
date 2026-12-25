@@ -15,6 +15,7 @@ package io.trino.execution.v2.spill;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.execution.TaskId;
+import io.trino.execution.buffer.CompressionCodec;
 import io.trino.spi.QueryId;
 import io.trino.spi.type.Type;
 
@@ -26,13 +27,14 @@ import static java.util.Objects.requireNonNull;
 
 /// What a run is, from before its first byte until it is deleted, wherever its
 /// bytes are. The run id is the one its frames are bound to.
-record RunIdentity(String runId, TaskId taskId, List<Type> types, SecretKey encryptionKey)
+record RunIdentity(String runId, TaskId taskId, List<Type> types, CompressionCodec compressionCodec, SecretKey encryptionKey)
 {
     RunIdentity
     {
         requireNonNull(runId, "runId is null");
         requireNonNull(taskId, "taskId is null");
         types = ImmutableList.copyOf(types);
+        requireNonNull(compressionCodec, "compressionCodec is null");
         requireNonNull(encryptionKey, "encryptionKey is null");
     }
 

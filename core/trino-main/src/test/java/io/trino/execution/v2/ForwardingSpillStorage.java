@@ -14,13 +14,16 @@
 package io.trino.execution.v2;
 
 import io.trino.execution.TaskId;
+import io.trino.execution.v2.spill.SpillRunDescriptor;
 import io.trino.execution.v2.spill.SpillRunHandle;
 import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
+import io.trino.spi.QueryId;
 import io.trino.spi.type.Type;
 
+import java.util.Collection;
 import java.util.List;
 
 import static java.util.Objects.requireNonNull;
@@ -82,5 +85,23 @@ class ForwardingSpillStorage
     public boolean isRemote(SpillRunHandle handle)
     {
         return delegate.isRemote(handle);
+    }
+
+    @Override
+    public List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context)
+    {
+        return delegate.publishRuns(handles, context);
+    }
+
+    @Override
+    public SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode)
+    {
+        return delegate.attachRun(descriptor, types, taskId, mode);
+    }
+
+    @Override
+    public void deleteQueryRuns(QueryId queryId, Collection<String> publishedRemoteKeys)
+    {
+        delegate.deleteQueryRuns(queryId, publishedRemoteKeys);
     }
 }

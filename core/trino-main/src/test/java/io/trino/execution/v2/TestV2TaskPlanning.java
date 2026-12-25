@@ -35,6 +35,7 @@ import io.trino.execution.buffer.BufferState;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
+import io.trino.execution.v2.spill.SpillRunDescriptor;
 import io.trino.execution.v2.spill.SpillRunHandle;
 import io.trino.execution.v2.spill.SpillRunHints;
 import io.trino.execution.v2.spill.SpillRunReader;
@@ -74,6 +75,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -360,6 +362,24 @@ final class TestV2TaskPlanning
 
             @Override
             public boolean isRemote(SpillRunHandle handle)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public List<SpillRunDescriptor> publishRuns(List<SpillRunHandle> handles, ExecutionContext context)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public SpillRunHandle attachRun(SpillRunDescriptor descriptor, List<Type> types, TaskId taskId, AttachMode mode)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void deleteQueryRuns(QueryId queryId, Collection<String> publishedRemoteKeys)
             {
                 throw new UnsupportedOperationException();
             }
