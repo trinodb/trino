@@ -15,6 +15,8 @@ package io.trino.block;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.block.Bitmap;
@@ -46,6 +48,7 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
@@ -56,6 +59,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -80,6 +84,7 @@ import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.spi.variant.VariantEncoder.encodeObject;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static java.lang.Float.floatToIntBits;
@@ -115,7 +120,47 @@ public final class ShreddedVariantTesting
             VARBINARY,
             UUID);
 
+    /// Valid values at the limits of a variant, which can be beyond the limits of the Trino type.
+    private static final Map<Type, List<Variant>> BOUNDARY_VALUES = ImmutableMap.<Type, List<Variant>>builder()
+            .put(BIGINT, ImmutableList.of(Variant.ofLong(Long.MIN_VALUE), Variant.ofLong(Long.MAX_VALUE)))
+            .put(REAL, ImmutableList.of(Variant.ofFloat(-0.0f), Variant.ofFloat(Float.NEGATIVE_INFINITY)))
+            .put(DOUBLE, ImmutableList.of(Variant.ofDouble(-0.0), Variant.ofDouble(Double.NEGATIVE_INFINITY)))
+            .put(DATE, ImmutableList.of(Variant.ofDate(Integer.MIN_VALUE), Variant.ofDate(Integer.MAX_VALUE)))
+            .put(TIME_MICROS, ImmutableList.of(Variant.ofTimeMicrosNtz(0), Variant.ofTimeMicrosNtz(MICROSECONDS_PER_DAY - 1)))
+            .put(TIMESTAMP_MICROS, ImmutableList.of(Variant.ofTimestampMicrosNtz(Long.MIN_VALUE), Variant.ofTimestampMicrosNtz(Long.MAX_VALUE)))
+            .put(TIMESTAMP_NANOS, ImmutableList.of(Variant.ofTimestampNanosNtz(Long.MIN_VALUE), Variant.ofTimestampNanosNtz(Long.MAX_VALUE)))
+            .put(TIMESTAMP_TZ_MICROS, ImmutableList.of(Variant.ofTimestampMicrosUtc(Long.MIN_VALUE), Variant.ofTimestampMicrosUtc(Long.MAX_VALUE)))
+            .put(TIMESTAMP_TZ_NANOS, ImmutableList.of(Variant.ofTimestampNanosUtc(Long.MIN_VALUE), Variant.ofTimestampNanosUtc(Long.MAX_VALUE)))
+            .buildOrThrow();
+
     private ShreddedVariantTesting() {}
+
+    /// Creates a block that is not shredded, where a null element is a SQL null.
+    public static VariantBlock createVariantBlock(List<Variant> values)
+    {
+        BlockBuilder builder = VARIANT.createBlockBuilder(null, values.size());
+        for (Variant value : values) {
+            if (value == null) {
+                builder.appendNull();
+            }
+            else {
+                VARIANT.writeObject(builder, value);
+            }
+        }
+        return (VariantBlock) builder.build();
+    }
+
+    /// Replaces the integers in the result of [Variant#toObject()] with values of type long. An integer can be written to a
+    /// column of a larger type, which does not change the value of a variant.
+    public static Object widenIntegers(Object value)
+    {
+        return switch (value) {
+            case Byte _, Short _, Integer _ -> ((Number) value).longValue();
+            case List<?> list -> Lists.transform(list, ShreddedVariantTesting::widenIntegers);
+            case Map<?, ?> map -> Maps.transformValues(map, ShreddedVariantTesting::widenIntegers);
+            case null, default -> value;
+        };
+    }
 
     /// Shreds the values, where a null element is a SQL null.
     ///
@@ -330,7 +375,11 @@ public final class ShreddedVariantTesting
                     yield null;
                 }
                 long micros = value.getTimestampMicros();
-                yield fromEpochMillisAndFraction(floorDiv(micros, MICROSECONDS_PER_MILLISECOND), floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND, UTC_KEY);
+                long millis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                if (millis < unpackMillisUtc(Long.MIN_VALUE) || millis > unpackMillisUtc(Long.MAX_VALUE)) {
+                    yield null;
+                }
+                yield fromEpochMillisAndFraction(millis, floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND, UTC_KEY);
             }
             case TIMESTAMP_UTC_NANOS -> {
                 if (type != TIMESTAMP_TZ_NANOS) {
@@ -378,6 +427,27 @@ public final class ShreddedVariantTesting
         return new ObjectSchema(fields, true);
     }
 
+    /// Returns a random schema that can be stored in a Parquet file, which does not have groups without columns.
+    public static VariantShreddingSchema randomFileSchema(Random random, int maxDepth)
+    {
+        while (true) {
+            VariantShreddingSchema schema = randomShreddingSchema(random, maxDepth);
+            if (!hasObjectWithoutFields(schema)) {
+                return schema;
+            }
+        }
+    }
+
+    private static boolean hasObjectWithoutFields(VariantShreddingSchema schema)
+    {
+        return switch (schema) {
+            case UntypedSchema _, PrimitiveSchema _ -> false;
+            case ObjectSchema objectSchema -> objectSchema.fields().isEmpty() ||
+                    objectSchema.fields().stream().anyMatch(field -> hasObjectWithoutFields(field.schema()));
+            case ArraySchema(VariantShreddingSchema elementSchema, _) -> hasObjectWithoutFields(elementSchema);
+        };
+    }
+
     private static VariantShreddingSchema randomNestedSchema(Random random, int maxDepth)
     {
         return random.nextInt(6) == 0 ? UntypedSchema.INSTANCE : randomShreddingSchema(random, maxDepth);
@@ -420,6 +490,10 @@ public final class ShreddedVariantTesting
 
     private static Variant randomPrimitive(Random random, Type type)
     {
+        List<Variant> boundaryValues = BOUNDARY_VALUES.getOrDefault(type, ImmutableList.of());
+        if (!boundaryValues.isEmpty() && random.nextInt(8) == 0) {
+            return boundaryValues.get(random.nextInt(boundaryValues.size()));
+        }
         long maxEpochMicros = 200L * 365 * MICROSECONDS_PER_DAY;
         return switch (type) {
             case Type _ when type == BOOLEAN -> Variant.ofBoolean(random.nextBoolean());

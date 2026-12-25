@@ -51,7 +51,7 @@ public class ParquetWriterOptions
     private final double bloomFilterFpp;
     // Set of column dot paths to columns with bloom filters
     private final Set<String> bloomFilterColumns;
-    // Set of column dot paths to columns written without dictionary encoding
+    // Set of column dot paths to columns written without dictionary encoding. The path of a variant stands for all of its columns.
     private final Set<String> dictionaryDisabledColumns;
     private final boolean useDeltaLengthByteArrayEncoding;
 

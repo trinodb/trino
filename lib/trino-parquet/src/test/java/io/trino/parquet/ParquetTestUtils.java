@@ -34,10 +34,14 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.variant.Header;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.io.MessageColumnIO;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.Type.Repetition;
+import org.apache.parquet.schema.Types;
 import org.joda.time.DateTimeZone;
 
 import java.io.ByteArrayOutputStream;
@@ -71,6 +75,8 @@ import static io.trino.spi.block.MapBlock.fromKeyValueBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static java.util.Locale.ENGLISH;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.variantType;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.joda.time.DateTimeZone.UTC;
 
 public class ParquetTestUtils
@@ -103,6 +109,15 @@ public class ParquetTestUtils
             }
         }
         return Slices.wrappedBuffer(outputStream.toByteArray());
+    }
+
+    /// Returns the type of a variant column that is not shredded.
+    public static GroupType createVariantGroup(String name, Repetition repetition)
+    {
+        return Types.buildGroup(repetition).as(variantType(Header.VERSION))
+                .required(BINARY).named("metadata")
+                .required(BINARY).named("value")
+                .named(name);
     }
 
     public static ParquetWriter createParquetWriter(OutputStream outputStream, ParquetWriterOptions writerOptions, List<Type> types, List<String> columnNames, CompressionCodec compression)

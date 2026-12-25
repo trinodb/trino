@@ -56,6 +56,9 @@ import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
+import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
+import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
@@ -71,6 +74,7 @@ import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.variant.Header;
+import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
 import org.apache.parquet.VersionParser;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -121,6 +125,7 @@ import java.util.zip.GZIPOutputStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
@@ -133,10 +138,12 @@ import static io.trino.parquet.ParquetTestUtils.createMapBlock;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.createParquetWriter;
 import static io.trino.parquet.ParquetTestUtils.createRowBlock;
+import static io.trino.parquet.ParquetTestUtils.createVariantGroup;
 import static io.trino.parquet.ParquetTestUtils.generateInputPages;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.metadata.HiddenColumnChunkMetadata.isHiddenColumn;
+import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.shredVariantType;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -159,11 +166,15 @@ import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.spi.variant.VariantEncoder.encodeObject;
+import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.type.JsonType.JSON;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
+import static java.util.Collections.nCopies;
+import static java.util.function.Function.identity;
 import static java.util.stream.Collectors.toList;
 import static org.apache.parquet.filter2.predicate.FilterApi.eq;
 import static org.apache.parquet.filter2.predicate.FilterApi.longColumn;
@@ -175,6 +186,7 @@ import static org.apache.parquet.schema.LogicalTypeAnnotation.variantType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
+import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1170,6 +1182,27 @@ public class TestParquetWriter
     }
 
     @Test
+    public void testDictionaryDisabledVariant()
+            throws IOException
+    {
+        // The path of a variant stands for all of its columns, but not for other columns with the same prefix
+        PrimitiveSchema shreddingSchema = new PrimitiveSchema(INTEGER, true);
+        MessageType schema = new MessageType("schema", shredVariantType(createVariantGroup("v", OPTIONAL), shreddingSchema), shredVariantType(createVariantGroup("v2", OPTIONAL), shreddingSchema));
+        Block variants = variantBlock(nCopies(100, Variant.ofInt(42)));
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder().setDictionaryDisabledColumns(ImmutableSet.of("v")).build(),
+                schema,
+                ImmutableMap.of(),
+                ImmutableList.of(new Page(variants, variants)));
+        BlockMetadata block = getOnlyElement(MetadataReader.readFooter(new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions()), Optional.empty()).getBlocks());
+        assertThat(block.columns().stream()
+                .filter(column -> column.getEncodingStats().hasDictionaryPages())
+                .map(column -> column.getPath().toDotString()))
+                .contains("v2.metadata", "v2.typed_value")
+                .allMatch(column -> column.startsWith("v2."));
+    }
+
+    @Test
     public void testBloomFilterKeptForLargeDictionary()
             throws IOException
     {
@@ -1762,6 +1795,35 @@ public class TestParquetWriter
 
         assertThat(writeAndReadColumn(VARIANT_SCHEMA, ImmutableMap.of(), VARIANT, variantBlock(values)))
                 .containsExactlyElementsOf(values);
+    }
+
+    @Test
+    public void testUnusualVariantsRoundTrip()
+            throws IOException
+    {
+        // A row can have two fields with the same name, and the cast to a variant keeps both
+        Slice object = Slices.allocate(encodedObjectSize(1, 4, 8));
+        encodeObject(4, field -> field / 2, field -> Variant.ofByte((byte) field).data(), object, 0);
+        Variant value = Variant.from(Metadata.of(ImmutableList.of(Slices.utf8Slice("a"), Slices.utf8Slice("b"))), object);
+
+        // The first value is written, both for a field with its own column and for the other fields
+        ObjectSchema schema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(Slices.utf8Slice("a"), new PrimitiveSchema(TINYINT, true))), true);
+        MessageType shredded = new MessageType("schema", shredVariantType(createVariantGroup("v", OPTIONAL), schema));
+        assertThat(writeAndReadColumn(shredded, ImmutableMap.of(), VARIANT, variantBlock(ImmutableList.of(value))))
+                .containsExactly(Variant.ofObject(ImmutableMap.of(Slices.utf8Slice("a"), Variant.ofByte((byte) 0), Slices.utf8Slice("b"), Variant.ofByte((byte) 2))));
+
+        // The columns below an array have a place for every element, which is too much for an array where most elements are not objects
+        List<Slice> fields = IntStream.range(0, 250).mapToObj(field -> Slices.utf8Slice("field" + field)).toList();
+        Variant sparse = Variant.ofArray(ImmutableList.<Variant>builder()
+                .addAll(nCopies(2_500_000, Variant.NULL_VALUE))
+                .add(Variant.ofObject(fields.stream().collect(toImmutableMap(identity(), _ -> Variant.ofLong(42)))))
+                .build());
+        ArraySchema arraySchema = new ArraySchema(
+                new ObjectSchema(fields.stream().sorted().map(field -> new ObjectSchema.Field(field, new PrimitiveSchema(BIGINT, true))).toList(), true),
+                true);
+        shredded = new MessageType("schema", shredVariantType(createVariantGroup("v", OPTIONAL), arraySchema));
+        assertThat(writeAndReadColumn(shredded, ImmutableMap.of(), VARIANT, variantBlock(ImmutableList.of(sparse))))
+                .containsExactly(sparse);
     }
 
     @Test
