@@ -47,6 +47,7 @@ public class TestHudiConfig
                 .setSplitGeneratorParallelism(4)
                 .setPerTransactionMetastoreCacheMaximumSize(2000)
                 .setQueryPartitionFilterRequired(false)
+                .setQueryPartitionFilterRequiredSchemas(ImmutableList.of())
                 .setIgnoreAbsentPartitions(false)
                 .setMaxSplitSize(DataSize.of(120, MEGABYTE)));
     }
@@ -66,6 +67,7 @@ public class TestHudiConfig
                 .put("hudi.split-generator-parallelism", "32")
                 .put("hudi.per-transaction-metastore-cache-maximum-size", "1000")
                 .put("hudi.query-partition-filter-required", "true")
+                .put("hudi.query-partition-filter-required-schemas", "foo, bar")
                 .put("hudi.ignore-absent-partitions", "true")
                 .put("hudi.max-split-size", "128MB")
                 .buildOrThrow();
@@ -82,6 +84,7 @@ public class TestHudiConfig
                 .setSplitGeneratorParallelism(32)
                 .setPerTransactionMetastoreCacheMaximumSize(1000)
                 .setQueryPartitionFilterRequired(true)
+                .setQueryPartitionFilterRequiredSchemas(ImmutableList.of("foo", "bar"))
                 .setIgnoreAbsentPartitions(true)
                 .setMaxSplitSize(DataSize.of(128, MEGABYTE));
 

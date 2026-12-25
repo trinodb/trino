@@ -14,6 +14,7 @@
 package io.trino.plugin.deltalake;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.ConfigHidden;
@@ -27,12 +28,15 @@ import io.airlift.units.MinDuration;
 import io.airlift.units.MinRatio;
 import io.airlift.units.Ratio;
 import io.trino.plugin.base.configuration.ThreadCountParser;
+import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import io.trino.plugin.hive.HiveCompressionOption;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 import org.joda.time.DateTimeZone;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
 
@@ -94,6 +98,7 @@ public class DeltaLakeConfig
     private boolean registerTableProcedureEnabled;
     private boolean projectionPushdownEnabled = true;
     private boolean queryPartitionFilterRequired;
+    private Set<String> queryPartitionFilterRequiredSchemas = ImmutableSet.of();
     private boolean deletionVectorsEnabled;
     private boolean objectStoreLayoutEnabled;
     private boolean deltaLogBlobCacheDisabled;
@@ -564,6 +569,19 @@ public class DeltaLakeConfig
     public DeltaLakeConfig setQueryPartitionFilterRequired(boolean queryPartitionFilterRequired)
     {
         this.queryPartitionFilterRequired = queryPartitionFilterRequired;
+        return this;
+    }
+
+    public Set<String> getQueryPartitionFilterRequiredSchemas()
+    {
+        return queryPartitionFilterRequiredSchemas;
+    }
+
+    @Config("delta.query-partition-filter-required-schemas")
+    @ConfigDescription("List of schemas for which filter on partition column is enforced")
+    public DeltaLakeConfig setQueryPartitionFilterRequiredSchemas(List<String> queryPartitionFilterRequiredSchemas)
+    {
+        this.queryPartitionFilterRequiredSchemas = QueryPartitionFilterRequiredProperties.normalizeSchemas(queryPartitionFilterRequiredSchemas);
         return this;
     }
 

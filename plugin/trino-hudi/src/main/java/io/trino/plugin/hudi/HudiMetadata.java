@@ -23,7 +23,6 @@ import io.trino.metastore.Table;
 import io.trino.metastore.TableInfo;
 import io.trino.plugin.base.classloader.ClassLoaderSafeSystemTable;
 import io.trino.plugin.base.partitionfilter.PartitionFilterValidator;
-import io.trino.plugin.base.partitionfilter.QueryPartitionFilterRequiredProperties;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
@@ -271,10 +270,9 @@ public class HudiMetadata
     public void validateScan(ConnectorSession session, ConnectorTableHandle handle)
     {
         HudiTableHandle hudiTableHandle = (HudiTableHandle) handle;
-        if (!QueryPartitionFilterRequiredProperties.isRequired(session)) {
-            return;
-        }
         PartitionFilterValidator.validatePartitionFilterRequired(
+                session,
+                hudiTableHandle.getSchemaName(),
                 hudiTableHandle.getSchemaTableName(),
                 hudiTableHandle.getPartitionColumns().stream().map(HiveColumnHandle::getName).toList(),
                 hudiTableHandle.getConstraintColumns().stream().map(HiveColumnHandle::getBaseColumnName).collect(toImmutableSet()));

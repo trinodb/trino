@@ -263,6 +263,7 @@ public final class DeltaLakeSessionProperties
                         deltaLakeConfig.isProjectionPushdownEnabled(),
                         false),
                 QueryPartitionFilterRequiredProperties.requiredProperty(deltaLakeConfig.isQueryPartitionFilterRequired()),
+                QueryPartitionFilterRequiredProperties.requiredSchemasProperty(deltaLakeConfig.getQueryPartitionFilterRequiredSchemas()),
                 booleanProperty(
                         LOAD_METADATA_FROM_CHECKSUM_FILE,
                         "Read table metadata and protocol from the Delta version checksum file when available, falling back to the transaction log",

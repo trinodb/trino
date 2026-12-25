@@ -136,6 +136,7 @@ public class HudiSessionProperties
                         hudiConfig.getSplitGeneratorParallelism(),
                         false),
                 QueryPartitionFilterRequiredProperties.requiredProperty(hudiConfig.isQueryPartitionFilterRequired()),
+                QueryPartitionFilterRequiredProperties.requiredSchemasProperty(hudiConfig.getQueryPartitionFilterRequiredSchemas()),
                 booleanProperty(
                         IGNORE_ABSENT_PARTITIONS,
                         "Ignore absent partitions",

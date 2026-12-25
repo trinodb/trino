@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.deltalake;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -79,6 +80,7 @@ public class TestDeltaLakeConfig
                 .setRegisterTableProcedureEnabled(false)
                 .setProjectionPushdownEnabled(true)
                 .setQueryPartitionFilterRequired(false)
+                .setQueryPartitionFilterRequiredSchemas(ImmutableList.of())
                 .setDeletionVectorsEnabled(false)
                 .setObjectStoreLayoutEnabled(false)
                 .setDeltaLogBlobCacheDisabled(false)
@@ -126,6 +128,7 @@ public class TestDeltaLakeConfig
                 .put("delta.register-table-procedure.enabled", "true")
                 .put("delta.projection-pushdown-enabled", "false")
                 .put("delta.query-partition-filter-required", "true")
+                .put("delta.query-partition-filter-required-schemas", "foo, bar")
                 .put("delta.deletion-vectors-enabled", "true")
                 .put("delta.object-store-layout.enabled", "true")
                 .put("delta.fs.cache.disable-transaction-log-caching", "true")
@@ -170,6 +173,7 @@ public class TestDeltaLakeConfig
                 .setRegisterTableProcedureEnabled(true)
                 .setProjectionPushdownEnabled(false)
                 .setQueryPartitionFilterRequired(true)
+                .setQueryPartitionFilterRequiredSchemas(ImmutableList.of("foo", "bar"))
                 .setDeletionVectorsEnabled(true)
                 .setObjectStoreLayoutEnabled(true)
                 .setDeltaLogBlobCacheDisabled(true)

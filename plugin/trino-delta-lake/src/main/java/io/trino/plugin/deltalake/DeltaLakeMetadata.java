@@ -4104,7 +4104,7 @@ public class DeltaLakeMetadata
     {
         DeltaLakeTableHandle deltaLakeTableHandle = (DeltaLakeTableHandle) handle;
 
-        if (!QueryPartitionFilterRequiredProperties.isRequired(session)) {
+        if (!QueryPartitionFilterRequiredProperties.isRequiredForSchema(session, deltaLakeTableHandle.getSchemaName())) {
             return;
         }
         List<String> partitionColumns = deltaLakeTableHandle.getMetadataEntry().getOriginalPartitionColumns();
