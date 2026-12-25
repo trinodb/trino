@@ -25,6 +25,7 @@ import io.trino.connector.TestingTableFunctions.SimpleTableFunction;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.SqlAggregationFunction;
 import io.trino.plugin.tpch.TpchConnectorFactory;
+import io.trino.plugin.tpch.TpchTableHandle;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorTableHandle;
@@ -43,6 +44,7 @@ import io.trino.spi.type.FunctionType;
 import io.trino.sql.DynamicFilters.Descriptor;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -65,11 +67,13 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.Unit.PETABYTE;
+import static io.trino.SystemSessionProperties.COLLECT_PLAN_STATISTICS_FOR_ALL_QUERIES;
 import static io.trino.SystemSessionProperties.DEFAULT_FILTER_FACTOR_ENABLED;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
+import static io.trino.SystemSessionProperties.USE_EXACT_PARTITIONING;
 import static io.trino.SystemSessionProperties.USE_TABLE_SCAN_NODE_PARTITIONING;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.execution.warnings.WarningCollector.NOOP;
@@ -198,6 +202,57 @@ public class TestCommonFragmentDeduplicator
         Set<ComparisonOperator> lowerBound = ImmutableSet.of(LESS_THAN_OR_EQUAL);
         assertThat(scanBounds(sql, false)).containsExactlyInAnyOrder(bothBounds, bothBounds, lowerBound);
         assertThat(scanBounds(sql, true)).containsExactlyInAnyOrder(bothBounds, lowerBound);
+    }
+
+    @Test
+    public void testDynamicFilterOfNestedSharedFragment()
+    {
+        // The dynamic filter of the join applies to both references of s in the union, but not to the last reference of p,
+        // which reads the same copy of s.
+        assertLineitemScanFilterCounts(
+                """
+                WITH
+                    s AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey),
+                    p AS (SELECT partkey, quantity FROM s WHERE quantity > 10)
+                SELECT sum(u.quantity)
+                FROM (SELECT partkey, quantity FROM s UNION ALL SELECT partkey, quantity FROM p) u
+                JOIN part ON u.partkey = part.partkey
+                WHERE part.size = 1
+                UNION ALL
+                SELECT sum(p.quantity) FROM partsupp JOIN p ON partsupp.partkey = p.partkey
+                """,
+                ImmutableList.of(0, 1, 1),
+                ImmutableList.of(0));
+    }
+
+    /**
+     * Checks how many dynamic filters each scan of lineitem has, without and with sharing.
+     */
+    private void assertLineitemScanFilterCounts(@Language("SQL") String sql, List<Integer> notShared, List<Integer> shared)
+    {
+        Session session = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(USE_EXACT_PARTITIONING, "true")
+                // the size of the output has to be known
+                .setSystemProperty(COLLECT_PLAN_STATISTICS_FOR_ALL_QUERIES, "true")
+                .build();
+        assertThat(lineitemScanFilters(session, false, sql).stream().map(Set::size).sorted()).containsExactlyElementsOf(notShared);
+        assertThat(lineitemScanFilters(session, true, sql).stream().map(Set::size).sorted()).containsExactlyElementsOf(shared);
+    }
+
+    /**
+     * Returns the dynamic filters of each scan of lineitem.
+     */
+    private List<Set<DynamicFilterId>> lineitemScanFilters(Session session, boolean share, @Language("SQL") String sql)
+    {
+        return fragments(session, share, sql).stream()
+                .filter(fragment -> searchFrom(fragment.getRoot()).where(node -> node instanceof TableScanNode scan && scan.getTable().connectorHandle() instanceof TpchTableHandle table && table.tableName().equals("lineitem")).matches())
+                .map(fragment -> searchFrom(fragment.getRoot()).whereIsInstanceOfAny(FilterNode.class).findAll().stream()
+                        .map(FilterNode.class::cast)
+                        .flatMap(filter -> extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().stream())
+                        .map(Descriptor::getId)
+                        .collect(toImmutableSet()))
+                .collect(toImmutableList());
     }
 
     @Test

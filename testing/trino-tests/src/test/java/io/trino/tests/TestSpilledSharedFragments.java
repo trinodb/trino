@@ -56,6 +56,7 @@ import static io.trino.SystemSessionProperties.EXECUTION_POLICY;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
+import static io.trino.SystemSessionProperties.USE_EXACT_PARTITIONING;
 import static io.trino.SystemSessionProperties.USE_TABLE_SCAN_NODE_PARTITIONING;
 import static io.trino.execution.TaskState.CANCELED;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_BYTES_METRIC_NAME;
@@ -170,6 +171,29 @@ final class TestSpilledSharedFragments
                 SELECT 'ab', count(*), max(a.comment), max(b.comment) FROM a JOIN b ON a.partkey = b.partkey
                 UNION ALL
                 SELECT 'ba', count(*), max(a.comment), min(b.comment) FROM b JOIN a ON a.partkey = b.partkey
+                """,
+                2L,
+                2L);
+    }
+
+    @Test
+    void testNestedSharedFragments()
+    {
+        // s is shared by the union and by p, which is shared itself
+        assertSpilledAndSameResults(
+                Session.builder(getSession())
+                        .setSystemProperty(USE_EXACT_PARTITIONING, "true")
+                        .build(),
+                """
+                WITH
+                    s AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey),
+                    p AS (SELECT partkey, quantity FROM s WHERE quantity > 10)
+                SELECT sum(u.quantity)
+                FROM (SELECT partkey, quantity FROM s UNION ALL SELECT partkey, quantity FROM p) u
+                JOIN part ON u.partkey = part.partkey
+                WHERE part.size = 1
+                UNION ALL
+                SELECT sum(p.quantity) FROM partsupp JOIN p ON partsupp.partkey = p.partkey
                 """,
                 2L,
                 2L);
