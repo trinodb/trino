@@ -205,6 +205,11 @@ public class BigintGroupByHash
             if (nullGroupId < 0) {
                 // set null group id
                 nullGroupId = nextGroupId++;
+
+                // increase capacity, if necessary
+                if (needRehash()) {
+                    tryRehash();
+                }
             }
 
             return nullGroupId;
