@@ -48,7 +48,7 @@ final class TestYdbConnectorTest
     @Override
     protected SqlExecutor onRemoteDatabase()
     {
-        return new JdbcSqlExecutor(ydbServer.getJdbcUrl());
+        return new JdbcSqlExecutor(ydbServer.jdbcUrl());
     }
 
     @Override
@@ -86,6 +86,22 @@ final class TestYdbConnectorTest
         assertThat(computeActual("SHOW TABLES FROM default").getOnlyColumnAsSet()).contains("orders");
         assertQueryFails("SELECT * FROM missing.orders", ".*Schema 'missing' does not exist");
         assertQueryFails("SELECT * FROM \"%\".orders", ".*Schema '%' does not exist");
+        assertQueryFails("SELECT * FROM \"%\"", ".*Table 'ydb.default.\"%\"' does not exist");
+    }
+
+    @Test
+    void testTableInDirectory()
+    {
+        String tableName = "test_dir_" + randomNameSuffix() + "/test_table";
+        onRemoteDatabase().execute("CREATE TABLE `" + tableName + "` (id Int32 NOT NULL, PRIMARY KEY (id))");
+        try {
+            onRemoteDatabase().execute("INSERT INTO `" + tableName + "` (id) VALUES (1)");
+            assertThat(computeActual("SHOW TABLES").getOnlyColumnAsSet()).contains(tableName);
+            assertQuery("SELECT id FROM \"" + tableName + "\"", "VALUES 1");
+        }
+        finally {
+            onRemoteDatabase().execute("DROP TABLE `" + tableName + "`");
+        }
     }
 
     @Test
@@ -255,7 +271,6 @@ final class TestYdbConnectorTest
         }
     }
 
-    // YDB limits table and column names to 255 characters
     @Override
     protected OptionalInt maxTableNameLength()
     {

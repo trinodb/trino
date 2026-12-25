@@ -19,8 +19,8 @@ To connect to YDB, you need:
 
 ## Configuration
 
-To configure the YDB connector as the ``example`` catalog, create a file
-named ``example.properties`` in ``etc/catalog``. Include the following
+To configure the YDB connector as the `example` catalog, create a file
+named `example.properties` in `etc/catalog`. Include the following
 connection properties in the file:
 
 ```text
@@ -28,7 +28,7 @@ connector.name=ydb
 connection-url=jdbc:ydb:grpcs://ydb.example.net:2135/database/path
 ```
 
-The ``connection-url`` defines the connection information and parameters to
+The `connection-url` defines the connection information and parameters to
 pass to the JDBC driver. Use `grpc` only for an endpoint that does not require
 TLS. See the [YDB JDBC driver documentation](https://github.com/ydb-platform/ydb-jdbc-driver)
 for the supported authentication options. You can use

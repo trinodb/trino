@@ -19,6 +19,12 @@ import io.airlift.log.Level;
 import io.airlift.log.Logger;
 import io.airlift.log.Logging;
 import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.spi.type.BigintType;
+import io.trino.spi.type.DateType;
+import io.trino.spi.type.DoubleType;
+import io.trino.spi.type.IntegerType;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.MaterializedRow;
@@ -35,7 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static io.trino.plugin.ydb.YdbColumnMappings.YDB_DATE32_SQL_TYPE;
+import static io.trino.plugin.ydb.YdbClient.YDB_DATE32_SQL_TYPE;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.Collections.nCopies;
@@ -55,7 +61,7 @@ public final class YdbQueryRunner
 
     public static Builder builder(TestingYdbServer server)
     {
-        return new Builder(server.getJdbcUrl());
+        return new Builder(server.jdbcUrl());
     }
 
     public static class Builder
@@ -120,8 +126,7 @@ public final class YdbQueryRunner
                     .map(TpchColumn::getSimplifiedColumnName)
                     .toList();
             String declarations = range(0, columns.size())
-                    .mapToObj(index -> "`" + columns.get(index) + "` " + YdbTypeUtils.toTypeHandle(rows.getTypes().get(index))
-                            .orElseThrow().jdbcTypeName().orElseThrow())
+                    .mapToObj(index -> "`" + columns.get(index) + "` " + toYdbType(rows.getTypes().get(index)))
                     .collect(joining(", "));
             String primaryKeys = switch (tableName) {
                 case "region" -> "regionkey";
@@ -164,6 +169,18 @@ public final class YdbQueryRunner
                     statement.executeBatch();
                 }
             }
+        }
+
+        private static String toYdbType(Type type)
+        {
+            return switch (type) {
+                case BigintType _ -> "Int64";
+                case IntegerType _ -> "Int32";
+                case DoubleType _ -> "Double";
+                case VarcharType _ -> "Text";
+                case DateType _ -> "Date32";
+                default -> throw new IllegalArgumentException("Unsupported type: " + type);
+            };
         }
     }
 

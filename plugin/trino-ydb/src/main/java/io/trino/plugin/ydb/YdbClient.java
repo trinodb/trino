@@ -25,6 +25,8 @@ import io.trino.plugin.jdbc.JdbcColumnHandle;
 import io.trino.plugin.jdbc.JdbcOutputTableHandle;
 import io.trino.plugin.jdbc.JdbcTableHandle;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
+import io.trino.plugin.jdbc.LongWriteFunction;
+import io.trino.plugin.jdbc.ObjectWriteFunction;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.WriteMapping;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
@@ -35,10 +37,14 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
@@ -51,29 +57,36 @@ import java.util.function.Consumer;
 
 import static io.trino.plugin.jdbc.StandardColumnMappings.bigintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.booleanColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.dateReadFunctionUsingLocalDate;
 import static io.trino.plugin.jdbc.StandardColumnMappings.doubleColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.integerColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.longDecimalReadFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.realColumnMapping;
+import static io.trino.plugin.jdbc.StandardColumnMappings.shortDecimalReadFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.smallintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.varcharColumnMapping;
 import static io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties.getUnsupportedTypeHandling;
 import static io.trino.plugin.jdbc.UnsupportedTypeHandling.CONVERT_TO_VARCHAR;
-import static io.trino.plugin.ydb.YdbColumnMappings.dateColumnMapping;
-import static io.trino.plugin.ydb.YdbColumnMappings.decimalColumnMapping;
-import static io.trino.plugin.ydb.YdbColumnMappings.unsignedBigintColumnMapping;
+import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static java.lang.Math.max;
+import static tech.ydb.jdbc.YdbConst.SQL_KIND_DECIMAL;
+import static tech.ydb.jdbc.YdbConst.SQL_KIND_PRIMITIVE;
 
 public class YdbClient
         extends BaseJdbcClient
 {
     static final String DEFAULT_SCHEMA = "default";
+    // https://github.com/ydb-platform/ydb-jdbc-driver/blob/v2.4.2/jdbc/src/main/java/tech/ydb/jdbc/common/YdbTypes.java#L64-L77
+    static final int YDB_DATE32_SQL_TYPE = SQL_KIND_PRIMITIVE + 25;
     private static final int YDB_DEFAULT_DECIMAL_PRECISION = 22;
     private static final int YDB_DEFAULT_DECIMAL_SCALE = 9;
+    private static final BigInteger MAX_UINT64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
 
     @Inject
     public YdbClient(
@@ -124,7 +137,11 @@ public class YdbClient
     @Override
     public Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName table)
     {
-        return filterRemoteSchema(table.getSchemaName()) ? super.getTableHandle(session, table) : Optional.empty();
+        // The driver treats '%' as a wildcard
+        if (!filterRemoteSchema(table.getSchemaName()) || table.getTableName().equals("%")) {
+            return Optional.empty();
+        }
+        return super.getTableHandle(session, table);
     }
 
     @Override
@@ -190,6 +207,78 @@ public class YdbClient
         }
 
         return getUnsupportedTypeHandling(session) == CONVERT_TO_VARCHAR ? mapToUnboundedVarchar(typeHandle) : Optional.empty();
+    }
+
+    // Date and Date32 parameters are bound as Date32, which YQL compares with both column types, so predicates
+    // such as d > DATE '1960-01-01' on a Date column push down correctly
+    // https://ydb.tech/docs/en/yql/reference/types/primitive#datetime
+    private static ColumnMapping dateColumnMapping()
+    {
+        return ColumnMapping.longMapping(
+                DATE,
+                dateReadFunctionUsingLocalDate(),
+                LongWriteFunction.of(YDB_DATE32_SQL_TYPE, (statement, index, value) -> statement.setObject(index, value, YDB_DATE32_SQL_TYPE)));
+    }
+
+    private static ColumnMapping unsignedBigintColumnMapping()
+    {
+        DecimalType type = createDecimalType(20, 0);
+        int sqlType = SQL_KIND_PRIMITIVE + 8;
+        return ColumnMapping.objectMapping(
+                type,
+                longDecimalReadFunction(type),
+                objectWriteFunction(sqlType, (statement, index, value) -> {
+                    // The driver binds a long as Uint64 without a range check, so u > -1 would silently become
+                    // u > 18446744073709551615. Reject such values eagerly, like the ClickHouse connector does.
+                    BigInteger unsigned = value.toBigInteger();
+                    if (unsigned.signum() < 0 || unsigned.compareTo(MAX_UINT64) > 0) {
+                        throw new TrinoException(INVALID_ARGUMENTS, "Value must be between 0 and %s in YDB: %s".formatted(MAX_UINT64, unsigned));
+                    }
+                    statement.setObject(index, unsigned.longValue(), sqlType);
+                }));
+    }
+
+    private static ColumnMapping decimalColumnMapping(DecimalType type)
+    {
+        int sqlType = SQL_KIND_DECIMAL + (type.getPrecision() << 6) + type.getScale();
+        if (type.isShort()) {
+            return ColumnMapping.longMapping(
+                    type,
+                    shortDecimalReadFunction(type),
+                    LongWriteFunction.of(sqlType, (statement, index, value) ->
+                            statement.setObject(index, BigDecimal.valueOf(value, type.getScale()), sqlType)));
+        }
+        return ColumnMapping.objectMapping(
+                type,
+                longDecimalReadFunction(type),
+                objectWriteFunction(sqlType, (statement, index, value) ->
+                        statement.setObject(index, new BigDecimal(value.toBigInteger(), type.getScale()), sqlType)));
+    }
+
+    private static ObjectWriteFunction objectWriteFunction(int sqlType, ObjectWriteFunction.ObjectWriteFunctionImplementation<Int128> implementation)
+    {
+        return new ObjectWriteFunction()
+        {
+            @Override
+            public Class<?> getJavaType()
+            {
+                return Int128.class;
+            }
+
+            @Override
+            public void set(PreparedStatement statement, int index, Object value)
+                    throws SQLException
+            {
+                implementation.set(statement, index, (Int128) value);
+            }
+
+            @Override
+            public void setNull(PreparedStatement statement, int index)
+                    throws SQLException
+            {
+                statement.setNull(index, sqlType);
+            }
+        };
     }
 
     @Override

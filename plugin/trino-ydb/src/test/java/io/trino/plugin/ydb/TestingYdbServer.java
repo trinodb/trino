@@ -19,8 +19,6 @@ import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
 
-import static java.lang.String.format;
-
 public class TestingYdbServer
         implements AutoCloseable
 {
@@ -41,10 +39,10 @@ public class TestingYdbServer
         container.start();
     }
 
-    public String getJdbcUrl()
+    public String jdbcUrl()
     {
         // Discovery returns the address inside the container, which is not reachable from the host
-        return format("jdbc:ydb:grpc://%s:%s/local?useDiscovery=false", container.getHost(), container.getMappedPort(GRPC_PORT));
+        return "jdbc:ydb:grpc://%s:%s/local?useDiscovery=false".formatted(container.getHost(), container.getMappedPort(GRPC_PORT));
     }
 
     @Override

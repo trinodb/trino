@@ -27,9 +27,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Properties;
 
-/**
- * YDB product test environment.
- */
+/// YDB product test environment.
 public class YdbEnvironment
         extends ProductTestEnvironment
 {

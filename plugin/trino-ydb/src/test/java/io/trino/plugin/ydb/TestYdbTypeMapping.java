@@ -144,6 +144,6 @@ final class TestYdbTypeMapping
 
     private DataSetup ydbCreateAndInsert(String tableNamePrefix)
     {
-        return new YdbCreateAndInsertDataSetup(new JdbcSqlExecutor(ydbServer.getJdbcUrl()), tableNamePrefix);
+        return new YdbCreateAndInsertDataSetup(new JdbcSqlExecutor(ydbServer.jdbcUrl()), tableNamePrefix);
     }
 }
