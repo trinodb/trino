@@ -56,6 +56,7 @@ import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariantBlockBuilder;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
@@ -1760,6 +1761,18 @@ public class TestParquetWriter
 
         assertThat(writeAndReadColumn(VARIANT_SCHEMA, ImmutableMap.of(), JSON, variantBlock(values)))
                 .containsExactly("{\"key\":\"value\"}", null, "42", "\"hello\"");
+    }
+
+    @Test
+    public void testMalformedVariantReadAsJson()
+    {
+        // an array whose two elements share one value
+        VariantBlockBuilder blockBuilder = (VariantBlockBuilder) VARIANT.createBlockBuilder(null, 1);
+        blockBuilder.writeEntry(Slices.wrappedBuffer(new byte[] {1, 0, 0}), Slices.wrappedBuffer(new byte[] {3, 2, 0, 0, 1, 0}));
+
+        assertThatThrownBy(() -> writeAndReadColumn(VARIANT_SCHEMA, ImmutableMap.of(), JSON, blockBuilder.build()))
+                .hasCauseInstanceOf(ParquetCorruptionException.class)
+                .hasRootCauseMessage("Malformed variant: array element 0 has offsets 0 to 0, values size 1");
     }
 
     @Test
