@@ -282,6 +282,12 @@
         </artifact>
     </artifactSet>
 
+    <artifactSet to="plugin/salesforce">
+        <artifact id="${project.groupId}:trino-salesforce:zip:${project.version}">
+            <unpack />
+        </artifact>
+    </artifactSet>
+
     <artifactSet to="plugin/singlestore">
         <artifact id="${project.groupId}:trino-singlestore:zip:${project.version}">
             <unpack />
