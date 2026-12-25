@@ -22,6 +22,7 @@ import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.spi.Page;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Bitmap;
@@ -69,10 +70,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.ObjIntConsumer;
@@ -90,6 +93,7 @@ import static io.trino.block.ShreddedVariantTesting.widenIntegers;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.createVariantGroup;
+import static io.trino.parquet.ParquetTestUtils.getShreddedVariants;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.reader.ShreddedVariantGroups.toParquetType;
 import static io.trino.parquet.reader.ShreddedVariantGroups.writeVariant;
@@ -219,17 +223,20 @@ class TestParquetReaderShreddedVariant
     @Test
     void testWriteRandomVariants()
     {
+        Set<String> inferredColumns = new HashSet<>();
         for (int seed = 0; seed < 300; seed++) {
             try {
-                assertWriteRandomVariants(new Random(seed));
+                assertWriteRandomVariants(new Random(seed), inferredColumns);
             }
             catch (Throwable e) {
                 throw new AssertionError("Failed for seed " + seed, e);
             }
         }
+        assertThat(inferredColumns).containsExactlyInAnyOrder("v", "r.v", "a.list.element", "m.key_value.value");
     }
 
-    private static void assertWriteRandomVariants(Random random)
+    /// @param inferredColumns collects the paths of the variants that the writer decided to shred
+    private static void assertWriteRandomVariants(Random random, Set<String> inferredColumns)
             throws IOException
     {
         VariantShreddingSchema schema = randomFileSchema(random, 3);
@@ -255,8 +262,14 @@ class TestParquetReaderShreddedVariant
             startRow = endRow;
         }
 
-        MessageType messageType = createMessageType(name -> shredVariantType(createVariantGroup(name, repetition), schema));
+        VariantShreddingMode mode = VariantShreddingMode.values()[random.nextInt(VariantShreddingMode.values().length)];
+        MessageType messageType = createMessageType(name -> createVariantGroup(name, repetition));
+        if (mode == VariantShreddingMode.DISABLED) {
+            // Without a mode the writer can still be given a schema
+            messageType = createMessageType(name -> shredVariantType(createVariantGroup(name, repetition), schema));
+        }
         ParquetWriterOptions writerOptions = ParquetWriterOptions.builder()
+                .setVariantShreddingMode(mode)
                 .setMaxRowGroupRowCount(random.nextInt(20, 200))
                 .setMaxPageValueCount(random.nextInt(1, 100))
                 .setBatchSize(random.nextInt(1, 100))
@@ -267,9 +280,24 @@ class TestParquetReaderShreddedVariant
                 .withMaxReadBlockRowCount(random.nextInt(1, 100))
                 .build();
         ParquetDataSource dataSource = new TestingParquetDataSource(file, options);
+        Consumer<SourcePage> assertColumns = switch (mode) {
+            case DISABLED -> page -> assertShredded(page, Optional.of(withAllValues(schema)));
+            case PRESERVE -> {
+                Optional<VariantShreddingSchema> firstSchema = pages.stream()
+                        .map(page -> (VariantBlock) page.getBlock(1).getUnderlyingValueBlock())
+                        .filter(VariantBlock::isShredded)
+                        .findFirst()
+                        .map(block -> withAllValues(block.getShreddingSchema()));
+                yield page -> assertShredded(page, firstSchema);
+            }
+            case AUTO -> {
+                inferredColumns.addAll(getShreddedVariants(MetadataReader.readFooter(dataSource, Optional.empty()).getFileMetaData().getSchema()));
+                yield _ -> {};
+            }
+        };
         List<Integer> rows = readRows(dataSource, options, TupleDomain.all(), random, false, values, false, page -> {
             assertMetadataIsComplete(page, values);
-            assertShredded(page, Optional.of(withAllValues(schema)));
+            assertColumns.accept(page);
         });
         assertThat(rows).containsExactlyElementsOf(IntStream.range(0, rowCount).boxed().toList());
     }
