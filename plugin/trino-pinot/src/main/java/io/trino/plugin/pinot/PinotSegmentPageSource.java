@@ -130,7 +130,8 @@ public class PinotSegmentPageSource
 
         long pageSizeBytes = 0L;
         PageBuilder pageBuilder = new PageBuilder(columnTypes);
-        while (!pinotDataFetcher.endOfData() && pageSizeBytes < targetSegmentPageSizeBytes) {
+        while ((pageBuilder.isEmpty() || (pageSizeBytes < targetSegmentPageSizeBytes && pageBuilder.getSizeInBytes() < targetSegmentPageSizeBytes))
+                && !pinotDataFetcher.endOfData()) {
             // To reduce memory usage, remove dataTable from dataTableList once it's processed.
             if (currentDataTable != null) {
                 estimatedMemoryUsageInBytes -= currentDataTable.estimatedSizeInBytes();
@@ -177,6 +178,9 @@ public class PinotSegmentPageSource
             return;
         }
         closed = true;
+        currentDataTable = null;
+        estimatedMemoryUsageInBytes = 0;
+        pinotDataFetcher.close();
     }
 
     /**

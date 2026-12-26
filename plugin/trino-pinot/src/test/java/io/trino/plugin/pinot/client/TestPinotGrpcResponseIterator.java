@@ -19,6 +19,9 @@ import io.trino.plugin.pinot.PinotException;
 import io.trino.plugin.pinot.client.PinotGrpcDataFetcher.PinotGrpcServerQueryClient.ResponseIterator;
 import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.proto.Server;
+import org.apache.pinot.common.utils.DataSchema;
+import org.apache.pinot.common.utils.DataSchema.ColumnDataType;
+import org.apache.pinot.core.common.datatable.DataTableBuilder;
 import org.apache.pinot.core.common.datatable.DataTableBuilderFactory;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Response.MetadataKeys;
 import org.apache.pinot.spi.utils.CommonConstants.Query.Response.ResponseType;
@@ -67,6 +70,30 @@ class TestPinotGrpcResponseIterator
                 .build();
         ResponseIterator iterator = new ResponseIterator(responses(response), QUERY);
 
+        assertThat(iterator.hasNext()).isFalse();
+    }
+
+    @Test
+    void testDataResponseReportsPayloadSize()
+            throws IOException
+    {
+        DataSchema schema = new DataSchema(new String[] {"value"}, new ColumnDataType[] {ColumnDataType.STRING});
+        DataTableBuilder builder = DataTableBuilderFactory.getDataTableBuilder(schema);
+        builder.startRow();
+        builder.setColumn(0, "hello");
+        builder.finishRow();
+        byte[] payload = builder.build().toBytes();
+
+        Server.ServerResponse dataResponse = Server.ServerResponse.newBuilder()
+                .putMetadata(MetadataKeys.RESPONSE_TYPE, ResponseType.DATA)
+                .setPayload(ByteString.copyFrom(payload))
+                .build();
+        ResponseIterator iterator = new ResponseIterator(responses(dataResponse, metadataResponse(DataTableBuilderFactory.getEmptyDataTable())), QUERY);
+
+        assertThat(iterator.hasNext()).isTrue();
+        PinotDataTableWithSize result = iterator.next();
+        assertThat(result.estimatedSizeInBytes()).isEqualTo(payload.length);
+        assertThat(result.dataTable().getNumberOfRows()).isEqualTo(1);
         assertThat(iterator.hasNext()).isFalse();
     }
 
