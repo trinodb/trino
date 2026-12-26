@@ -237,7 +237,7 @@ public class TestDeltaLakeSplitManager
                 fileSystemFactory,
                 new ParquetReaderConfig(),
                 newDirectExecutorService(),
-                new FileSystemTransactionLogReaderFactory(fileSystemFactory))
+                new FileSystemTransactionLogReaderFactory(fileSystemFactory, newDirectExecutorService(), new DeltaLakeConfig()))
         {
             @Override
             public Stream<AddFileEntry> getActiveFiles(
@@ -262,7 +262,7 @@ public class TestDeltaLakeSplitManager
                 new ParquetWriterConfig(),
                 newDirectExecutorService());
 
-        TransactionLogReaderFactory transactionLogReaderFactory = new FileSystemTransactionLogReaderFactory(fileSystemFactory);
+        TransactionLogReaderFactory transactionLogReaderFactory = new FileSystemTransactionLogReaderFactory(fileSystemFactory, newDirectExecutorService(), new DeltaLakeConfig());
         HiveMetastoreFactory hiveMetastoreFactory = HiveMetastoreFactory.ofInstance(createTestingFileHiveMetastore(new MemoryFileSystemFactory(), Location.of("memory:///")), false);
         CachingExtendedStatisticsAccess statisticsAccess = new CachingExtendedStatisticsAccess(new MetaDirStatisticsAccess(new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()), new JsonCodecFactory().jsonCodec(ExtendedStatistics.class)), new DeltaLakeConfig());
         DeltaLakeMetadataFactory metadataFactory = new DeltaLakeMetadataFactory(

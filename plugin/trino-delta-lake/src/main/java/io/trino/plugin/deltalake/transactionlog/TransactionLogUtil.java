@@ -32,6 +32,7 @@ public final class TransactionLogUtil
     public static final String TRANSACTION_LOG_DIRECTORY = "_delta_log";
 
     private static final Pattern TRANSACTION_LOG_PATTERN = Pattern.compile("^(\\d{20})\\.json$");
+    private static final Pattern CHECKSUM_PATTERN = Pattern.compile("^(\\d{20})\\.crc$");
 
     public static String getTransactionLogDir(String tableLocation)
     {
@@ -50,7 +51,17 @@ public final class TransactionLogUtil
 
     public static OptionalLong extractCommitVersion(String fileName)
     {
-        Matcher matcher = TRANSACTION_LOG_PATTERN.matcher(fileName);
+        return extractVersion(TRANSACTION_LOG_PATTERN, fileName);
+    }
+
+    public static OptionalLong extractChecksumVersion(String fileName)
+    {
+        return extractVersion(CHECKSUM_PATTERN, fileName);
+    }
+
+    private static OptionalLong extractVersion(Pattern pattern, String fileName)
+    {
+        Matcher matcher = pattern.matcher(fileName);
         if (!matcher.matches()) {
             return OptionalLong.empty();
         }

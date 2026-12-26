@@ -34,7 +34,7 @@ import io.trino.plugin.deltalake.statistics.CachingTableStatisticsProvider;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
-import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReader;
+import io.trino.plugin.deltalake.transactionlog.reader.TransactionLogReaderFactory;
 import io.trino.spi.TrinoException;
 import io.trino.spi.classloader.ThreadContextClassLoader;
 import io.trino.spi.connector.ConnectorAccessControl;
@@ -88,6 +88,7 @@ public class RegisterTableProcedure
     private final CachingExtendedStatisticsAccess statisticsAccess;
     private final CachingTableStatisticsProvider tableStatisticsProvider;
     private final DeltaLakeFileSystemFactory fileSystemFactory;
+    private final TransactionLogReaderFactory transactionLogReaderFactory;
     private final boolean registerTableProcedureEnabled;
 
     @Inject
@@ -97,6 +98,7 @@ public class RegisterTableProcedure
             CachingExtendedStatisticsAccess statisticsAccess,
             CachingTableStatisticsProvider tableStatisticsProvider,
             DeltaLakeFileSystemFactory fileSystemFactory,
+            TransactionLogReaderFactory transactionLogReaderFactory,
             DeltaLakeConfig deltaLakeConfig)
     {
         this.metadataFactory = requireNonNull(metadataFactory, "metadataFactory is null");
@@ -104,6 +106,7 @@ public class RegisterTableProcedure
         this.statisticsAccess = requireNonNull(statisticsAccess, "statisticsAccess is null");
         this.tableStatisticsProvider = requireNonNull(tableStatisticsProvider, "tableStatisticsProvider is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
+        this.transactionLogReaderFactory = requireNonNull(transactionLogReaderFactory, "transactionLogReaderFactory is null");
         this.registerTableProcedureEnabled = deltaLakeConfig.isRegisterTableProcedureEnabled();
     }
 
@@ -184,7 +187,7 @@ public class RegisterTableProcedure
                 Optional<DeltaLakeTableCredentials> tableCredentials = metadata.getTableCredentials(VendedCredentialsHandle.empty(tableLocation));
                 tableSnapshot = transactionLogAccess.loadSnapshot(
                         session,
-                        new FileSystemTransactionLogReader(tableLocation, tableCredentials, fileSystemFactory),
+                        transactionLogReaderFactory.createReader(tableLocation, tableCredentials),
                         schemaTableName,
                         tableLocation,
                         Optional.empty(),
