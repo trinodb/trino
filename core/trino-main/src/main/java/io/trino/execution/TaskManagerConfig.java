@@ -59,6 +59,8 @@ public class TaskManagerConfig
     private boolean threadPerDriverSchedulerEnabled = true;
     private boolean v2ExecutionEnabled;
     private int v2SpillMaxMergeFanIn = 64;
+    private boolean v2AdaptiveJoinEnabled;
+    private DataSize v2AdaptiveJoinBroadcastPromotionMaxSize = DataSize.of(32, Unit.MEGABYTE);
     private boolean perOperatorCpuTimerEnabled = true;
     private boolean taskCpuTimerEnabled = true;
     private DataSize maxPartialAggregationMemoryUsage = DataSize.of(16, Unit.MEGABYTE);
@@ -200,6 +202,33 @@ public class TaskManagerConfig
     public TaskManagerConfig setV2SpillMaxMergeFanIn(int v2SpillMaxMergeFanIn)
     {
         this.v2SpillMaxMergeFanIn = v2SpillMaxMergeFanIn;
+        return this;
+    }
+
+    public boolean isV2AdaptiveJoinEnabled()
+    {
+        return v2AdaptiveJoinEnabled;
+    }
+
+    @Config("experimental.v2-adaptive-join-enabled")
+    @ConfigDescription("Let a join choose between broadcasting and partitioning from the size its build side really has")
+    public TaskManagerConfig setV2AdaptiveJoinEnabled(boolean v2AdaptiveJoinEnabled)
+    {
+        this.v2AdaptiveJoinEnabled = v2AdaptiveJoinEnabled;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getV2AdaptiveJoinBroadcastPromotionMaxSize()
+    {
+        return v2AdaptiveJoinBroadcastPromotionMaxSize;
+    }
+
+    @Config("experimental.v2-adaptive-join-broadcast-promotion-max-size")
+    @ConfigDescription("Maximum build size at which an adaptive join planned as partitioned broadcasts instead, never above join-max-broadcast-table-size")
+    public TaskManagerConfig setV2AdaptiveJoinBroadcastPromotionMaxSize(DataSize v2AdaptiveJoinBroadcastPromotionMaxSize)
+    {
+        this.v2AdaptiveJoinBroadcastPromotionMaxSize = v2AdaptiveJoinBroadcastPromotionMaxSize;
         return this;
     }
 

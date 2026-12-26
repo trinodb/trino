@@ -38,7 +38,7 @@ public final class TestingV2Tasks
     public static SessionPropertyManager v2SessionPropertyManager()
     {
         SessionPropertyManager sessionPropertyManager = new SessionPropertyManager();
-        sessionPropertyManager.addSystemSessionProperties(new V2SessionProperties().getSessionProperties());
+        sessionPropertyManager.addSystemSessionProperties(new V2SessionProperties(new TaskManagerConfig()).getSessionProperties());
         return sessionPropertyManager;
     }
 

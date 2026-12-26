@@ -622,7 +622,7 @@ public class DynamicFilterService
                 .collect(toImmutableSet());
     }
 
-    private static Set<DynamicFilterId> getProducedDynamicFilters(PlanNode planNode)
+    public static Set<DynamicFilterId> getProducedDynamicFilters(PlanNode planNode)
     {
         return PlanNodeSearcher.searchFrom(planNode)
                 .whereIsInstanceOfAny(JoinNode.class, SemiJoinNode.class, DynamicFilterSourceNode.class)
