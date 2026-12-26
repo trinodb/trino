@@ -14,7 +14,6 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
-import io.airlift.slice.Slice;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
@@ -56,29 +55,38 @@ public class TestFlatHash
         int keyCount = 3_000;
         testKeysStartingInSameBucket(ImmutableList.of(BIGINT), keyCount, createLongSequenceBlock(0, keyCount));
 
-        // two consecutive keys differ only in the last byte of the last string
+        // Two consecutive keys differ only in the last byte of the last string. The strings make the table large, so that
+        // it probes for a batch in several passes.
         testKeysStartingInSameBucket(
                 ImmutableList.of(VARCHAR, new ArrayType(BIGINT), VARCHAR),
                 keyCount,
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0100d".formatted(key / 2)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0200d".formatted(key / 2)).toList()),
                 createArrayBigintBlock(IntStream.range(0, keyCount).mapToObj(key -> ImmutableList.of(key / 2L)).toList()),
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0100d"::formatted).toList()));
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0200d"::formatted).toList()));
 
         // the same with too many strings for slots, some of them null, empty, or short
         testKeysStartingInSameBucket(
                 ImmutableList.of(VARCHAR, VARCHAR, new ArrayType(BIGINT), VARCHAR, VARCHAR),
                 keyCount,
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0100d".formatted(key / 2)).toList()),
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> "%0200d".formatted(key / 2)).toList()),
                 createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> key / 2 % 3 == 0 ? null : "x".repeat(key / 2 % 14)).toList()),
                 createArrayBigintBlock(IntStream.range(0, keyCount).mapToObj(key -> ImmutableList.of(key / 2L)).toList()),
                 createStringsBlock(IntStream.range(0, keyCount).mapToObj(key -> String.valueOf(key / 2)).toList()),
-                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0100d"::formatted).toList()));
+                createStringsBlock(IntStream.range(0, keyCount).mapToObj("%0200d"::formatted).toList()));
     }
 
     private static void testKeysStartingInSameBucket(List<Type> types, int keyCount, Block... blocks)
     {
-        int batchSize = 100;
-        FlatHash flatHash = createFlatHash(types, true, 1);
+        testKeysStartingInSameBucket(types, false, keyCount, blocks);
+        testKeysStartingInSameBucket(types, true, keyCount, blocks);
+    }
+
+    private static void testKeysStartingInSameBucket(List<Type> types, boolean cacheHashValue, int keyCount, Block... blocks)
+    {
+        // a large table splits this into two full batches and a part of one
+        int batchSize = 300;
+        FlatHashStrategy flatHashStrategy = COMPILER.getFlatHashStrategy(types);
+        FlatHash flatHash = createFlatHash(types, cacheHashValue, 1);
         int initialCapacity = flatHash.getCapacity();
 
         int[] groupIds = new int[keyCount];
@@ -87,10 +95,18 @@ public class TestFlatHash
             Arrays.fill(groupIds, -1);
             for (int offset = 0; offset < keyCount; offset += batchSize) {
                 int length = min(batchSize, keyCount - offset);
-                // The bits of the mixed hash just above the low 7 pick the bucket a key starts in. They are zero for every
-                // key, so all keys start in the first bucket at any capacity. Two consecutive keys have the same hash.
                 long[] hashes = IntStream.range(offset, offset + length)
-                        .mapToLong(key -> invMix(((long) (key / 2) << 40) | (key / 2 % 128)))
+                        .mapToLong(key -> {
+                            if (!cacheHashValue) {
+                                // A growth computes the hashes again from the keys, so these are the real ones. Some buckets
+                                // still get more keys than they have slots, and some keys share a bucket and a control byte.
+                                return flatHashStrategy.hash(blocks, key);
+                            }
+                            // Keys 0 and 1 have the same hash, as do 2 and 3, and so on. In the mixed hash, the low 7 bits are the
+                            // control byte, and the bits above them pick the bucket a key starts in. Those are zero at any
+                            // capacity, so all keys start in the first bucket.
+                            return invMix(((long) (key / 2) << 40) | (key / 2 % 128));
+                        })
                         .toArray();
                 assertThat(flatHash.ensureAvailableCapacity(length)).isTrue();
                 flatHash.putIfAbsent(blocks, offset, length, hashes, groupIds);
@@ -99,6 +115,7 @@ public class TestFlatHash
             assertThat(flatHash.size()).isEqualTo(keyCount);
         }
         assertThat(flatHash.getCapacity()).isGreaterThan(initialCapacity * 4);
+        assertThat(flatHash.hasProbedInBatches()).isEqualTo(types.contains(VARCHAR));
 
         BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, keyCount)).toArray(BlockBuilder[]::new);
         for (int groupId = 0; groupId < keyCount; groupId++) {
@@ -182,8 +199,9 @@ public class TestFlatHash
     public void testInvalidCalls()
     {
         Block[] blocks = {createLongSequenceBlock(0, 10)};
+        Block[] newBlocks = {createLongSequenceBlock(10, 20)};
         BlockBuilder[] blockBuilders = {BIGINT.createFixedSizeBlockBuilder(10)};
-        FlatHash flatHash = createFlatHash(ImmutableList.of(BIGINT), false, 10);
+        FlatHash flatHash = createFlatHash(ImmutableList.of(BIGINT), false, 20);
         for (int position = 0; position < 10; position++) {
             flatHash.putIfAbsent(blocks, position);
         }
@@ -192,6 +210,15 @@ public class TestFlatHash
         assertThatThrownBy(() -> flatHash.appendTo(9, 2, UNLIMITED_PAGE, blockBuilders)).isInstanceOf(IndexOutOfBoundsException.class);
         assertThatThrownBy(() -> flatHash.hashPosition(-1)).isInstanceOf(IllegalArgumentException.class).hasMessage("groupId out of range: -1");
         assertThatThrownBy(() -> flatHash.hashPosition(10)).isInstanceOf(IllegalArgumentException.class).hasMessage("groupId out of range: 10");
+        // a negative offset or length, and more positions than the blocks, the hashes, or the group ids have
+        for (int[] range : new int[][] {{-1, 1}, {0, -1}, {9, 2}}) {
+            assertThatThrownBy(() -> flatHash.putIfAbsent(newBlocks, range[0], range[1], new long[10])).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> flatHash.putIfAbsent(newBlocks, range[0], range[1], new long[10], new int[20])).isInstanceOf(IndexOutOfBoundsException.class);
+        }
+        assertThatThrownBy(() -> flatHash.putIfAbsent(newBlocks, 0, 2, new long[1])).isInstanceOf(IllegalArgumentException.class).hasMessage("1 hashes for 2 positions");
+        assertThatThrownBy(() -> flatHash.putIfAbsent(newBlocks, 0, 2, new long[1], new int[10])).isInstanceOf(IllegalArgumentException.class).hasMessage("1 hashes for 2 positions");
+        assertThatThrownBy(() -> flatHash.putIfAbsent(newBlocks, 8, 2, new long[2], new int[9])).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(flatHash.size()).isEqualTo(10);
 
         flatHash.startReleasingOutput();
         for (ThrowingCallable call : ImmutableList.<ThrowingCallable>of(
@@ -347,29 +374,59 @@ public class TestFlatHash
     @Test
     public void testCopyIsIndependent()
     {
-        Block[] blocks = {createLongSequenceBlock(0, 12), createStringsBlock(IntStream.range(0, 12).mapToObj("%0100d"::formatted).toList())};
-        FlatHash original = createFlatHash(ImmutableList.of(BIGINT, VARCHAR), false, 100);
-        for (int position = 0; position < 10; position++) {
-            original.putIfAbsent(blocks, position);
+        testCopyIsIndependent(10, false);
+        // large enough to probe in batches
+        testCopyIsIndependent(10_000, true);
+    }
+
+    private static void testCopyIsIndependent(int groupCount, boolean probesInBatches)
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        Block[] blocks = {
+                createLongSequenceBlock(0, groupCount + 2),
+                createStringsBlock(IntStream.range(0, groupCount + 2).mapToObj("%0100d"::formatted).toList()),
+        };
+        FlatHashStrategy flatHashStrategy = COMPILER.getFlatHashStrategy(types);
+        long[] hashes = IntStream.range(0, groupCount).mapToLong(position -> flatHashStrategy.hash(blocks, position)).toArray();
+        FlatHash original = createFlatHash(types, false, groupCount + 2);
+        // the second pass finds every key again, in batches if the table is large by then
+        for (int pass = 0; pass < 2; pass++) {
+            assertThat(original.ensureAvailableCapacity(groupCount)).isTrue();
+            original.putIfAbsent(blocks, 0, groupCount, hashes);
         }
+        assertThat(original.size()).isEqualTo(groupCount);
+        assertThat(original.hasProbedInBatches()).isEqualTo(probesInBatches);
 
         FlatHash copy = original.copy();
         assertThat(copy.getEstimatedSize()).isEqualTo(original.getEstimatedSize());
 
         // each adds a different key under the same group id
-        assertThat(original.putIfAbsent(blocks, 10)).isEqualTo(10);
-        assertThat(copy.getIfPresent(blocks, 10)).isEqualTo(-1);
-        assertThat(copy.putIfAbsent(blocks, 11)).isEqualTo(10);
-        assertThat(original.getIfPresent(blocks, 11)).isEqualTo(-1);
+        assertThat(original.putIfAbsent(blocks, groupCount)).isEqualTo(groupCount);
+        assertThat(copy.getIfPresent(blocks, groupCount)).isEqualTo(-1);
+        assertThat(copy.putIfAbsent(blocks, groupCount + 1)).isEqualTo(groupCount);
+        assertThat(original.getIfPresent(blocks, groupCount + 1)).isEqualTo(-1);
 
         original.startReleasingOutput();
-        for (int position = 0; position < 10; position++) {
+        assertThat(original.hasProbedInBatches()).isFalse();
+        int[] groupIds = new int[groupCount];
+        assertThat(copy.ensureAvailableCapacity(groupCount)).isTrue();
+        copy.putIfAbsent(blocks, 0, groupCount, hashes, groupIds);
+        assertThat(groupIds).isEqualTo(IntStream.range(0, groupCount).toArray());
+        for (int position = 0; position < groupCount; position++) {
             assertThat(copy.getIfPresent(blocks, position)).isEqualTo(position);
-            assertGroup(original, position, position, "%0100d".formatted(position));
-            assertGroup(copy, position, position, "%0100d".formatted(position));
         }
-        assertGroup(original, 10, 10, "%0100d".formatted(10));
-        assertGroup(copy, 10, 11, "%0100d".formatted(11));
+
+        // the original releases its records as it writes them, and the copy still has all of its own
+        BlockBuilder[] originalOutput = types.stream().map(type -> type.createBlockBuilder(null, groupCount + 1)).toArray(BlockBuilder[]::new);
+        original.appendTo(0, groupCount + 1, UNLIMITED_PAGE, originalOutput);
+        BlockBuilder[] copyOutput = types.stream().map(type -> type.createBlockBuilder(null, groupCount + 1)).toArray(BlockBuilder[]::new);
+        copy.appendTo(0, groupCount + 1, UNLIMITED_PAGE, copyOutput);
+        // the last group of the copy has the key that the original does not have
+        int[] copyPositions = IntStream.range(0, groupCount + 1).map(groupId -> groupId == groupCount ? groupCount + 1 : groupId).toArray();
+        for (int i = 0; i < blocks.length; i++) {
+            assertBlockEquals(types.get(i), originalOutput[i].build(), blocks[i].getRegion(0, groupCount + 1));
+            assertBlockEquals(types.get(i), copyOutput[i].build(), blocks[i].copyPositions(copyPositions, 0, copyPositions.length));
+        }
     }
 
     @Test
@@ -380,15 +437,6 @@ public class TestFlatHash
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessage("flatHashStrategy has no columns");
         }
-    }
-
-    private static void assertGroup(FlatHash flatHash, int groupId, long expectedLong, String expectedString)
-    {
-        BlockBuilder[] blockBuilders = {BIGINT.createFixedSizeBlockBuilder(1), VARCHAR.createBlockBuilder(null, 1)};
-        flatHash.appendTo(groupId, 1, UNLIMITED_PAGE, blockBuilders);
-        assertThat(BIGINT.getLong(blockBuilders[0].build(), 0)).isEqualTo(expectedLong);
-        Slice string = VARCHAR.getSlice(blockBuilders[1].build(), 0);
-        assertThat(string.toStringUtf8()).isEqualTo(expectedString);
     }
 
     private static FlatHash createFlatHash(List<Type> types, boolean cacheHashValue, int expectedSize)
