@@ -72,7 +72,7 @@ public class TestV2ControlPlaneQueries
     // Statements that divide by a sum or count that is zero in the tiny schema, so both schedulers fail them
     private static final Set<String> FAILING = ImmutableSet.of("tpcds/q12", "tpcds/q90");
     // Statements with a fragment V2 does not run, so the control plane declines the whole query
-    private static final Set<String> DECLINED = ImmutableSet.of("tpcds/q23a", "tpcds/q23b", "tpcds/q39a", "tpcds/q39b", "tpcds/q72", "tpcds/q75", "tpcds/q77");
+    private static final Set<String> DECLINED = ImmutableSet.of("tpcds/q23a", "tpcds/q23b", "tpcds/q39a", "tpcds/q39b", "tpcds/q72", "tpcds/q75");
 
     @Override
     protected QueryRunner createQueryRunner()

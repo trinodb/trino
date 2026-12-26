@@ -53,6 +53,7 @@ import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.function.table.TableFunctionProcessorProvider;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
+import io.trino.spi.type.BigintType;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.IntegerType;
@@ -126,6 +127,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -592,6 +594,33 @@ public class TestEngineParity
             .runsOnV2("HashBuilderSink", "HashJoinOperator")
             .build();
 
+    // TPC-DS Q95 keeps the web orders in two sets of orders. Each set reads a join partitioned on the order key,
+    // so it stays in the join's stage, and the build joins one set with the orders. Here the build keeps only
+    // the finished urgent orders with a MAIL line item.
+    private static final QualificationCase GROUPED_JOIN_BUILD_JOIN = statement(
+            "grouped_join_build_join",
+            JOIN,
+            """
+            SELECT count(*), sum(x.extendedprice)
+            FROM memory.default.v2_lineitem x
+            JOIN (
+                SELECT y.orderkey
+                FROM (SELECT DISTINCT l.orderkey FROM memory.default.v2_lineitem l JOIN memory.default.v2_orders o ON l.orderkey = o.orderkey
+                        WHERE l.shipmode = 'MAIL' AND o.orderpriority = '1-URGENT') y
+                JOIN memory.default.v2_orders z ON y.orderkey = z.orderkey
+                WHERE z.orderstatus = 'F') b
+            ON x.orderkey = b.orderkey
+            """)
+            .setup(
+                    "CREATE TABLE IF NOT EXISTS memory.default.v2_orders AS SELECT * FROM tpch.tiny.orders",
+                    "CREATE TABLE IF NOT EXISTS memory.default.v2_lineitem AS SELECT * FROM tpch.tiny.lineitem")
+            .session(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+            .session(JOIN_REORDERING_STRATEGY, "NONE")
+            .session(TASK_CONCURRENCY, "4")
+            .operators("DynamicFilterSourceOperator", "HashBuilderOperator", "LookupJoinOperator", "HashAggregationOperator")
+            .runsOnV2("HashBuilderSink", "HashJoinOperator", "HashAggregationOperator")
+            .build();
+
     // TPC-DS Q30 and Q81 compare each customer's returns with the average of its CHAR state. Here each order
     // meets the MAIL line item count of its CHAR(16) clerk, and the build counts only some of the clerks.
     private static final QualificationCase GROUPED_BUILD_CHAR_LEFT_JOIN = leftJoin(
@@ -920,6 +949,7 @@ public class TestEngineParity
             CHAINED_KEY_JOIN,
             GROUPED_PROBE_KEY_JOIN,
             GROUPED_BUILD_KEY_JOIN,
+            GROUPED_JOIN_BUILD_JOIN,
             GROUPED_BUILD_CHAR_LEFT_JOIN,
             EMPTY_GROUPED_BUILD_LEFT_JOIN,
             NULL_KEY_GROUPED_BUILD_LEFT_JOIN,
@@ -4269,6 +4299,7 @@ public class TestEngineParity
     public void testGroupedBuildKeyJoinRoute()
     {
         assertKeyJoinStageOnV2(GROUPED_BUILD_KEY_JOIN, CharType.class, 1, true);
+        assertKeyJoinStageOnV2(GROUPED_JOIN_BUILD_JOIN, BigintType.class, 3, true);
     }
 
     /**
@@ -6716,7 +6747,7 @@ public class TestEngineParity
         try (DistributedQueryRunner runner = tightBudgetRunner(session, tightSpillDir)) {
             EngineParity tightParity = new EngineParity(runner, session, Optional.of(tightSpillDir));
 
-            List<PlanFragment> rightDeep = assertSpilledJoin(
+            Outcome rightDeep = assertSpilledJoin(
                     tightParity,
                     "right_deep_grouped_build_spilled",
                     """
@@ -6728,11 +6759,28 @@ public class TestEngineParity
                         JOIN (SELECT orderkey + 1 k, comment || comment pad FROM orders CROSS JOIN UNNEST(sequence(1, 24)) t(copy)) c ON b.k = c.k
                     ) bc ON a.k = bc.k
                     """);
-            assertThat(rightDeep).anyMatch(fragment -> searchFrom(fragment.getRoot())
-                    .where(node -> node instanceof JoinNode join && searchFrom(join.getRight()).whereIsInstanceOfAny(JoinNode.class).matches())
-                    .matches());
+            assertRightDeepBuildersSpill(tightParity, rightDeep);
 
-            List<PlanFragment> correlated = assertSpilledJoin(
+            // As in TPC-DS Q95, the build also joins a set of orders that another join of its stage feeds
+            Outcome rightDeepJoin = assertSpilledJoin(
+                    tightParity,
+                    "right_deep_grouped_join_build_spilled",
+                    """
+                    SELECT count(*), sum(a.s + bc.bs + length(a.ac || bc.pad))
+                    FROM (SELECT orderkey + 1 k, sum(length(comment)) s, min(comment) ac FROM orders GROUP BY 1) a
+                    JOIN (
+                        SELECT b.k, b.s bs, c.pad
+                        FROM (
+                            SELECT y.k, sum(y.n) s
+                            FROM (SELECT orderkey + 1 k, length(comment) n FROM lineitem) y
+                            JOIN (SELECT orderkey + 1 k FROM orders) z ON y.k = z.k
+                            GROUP BY y.k) b
+                        JOIN (SELECT orderkey + 1 k, comment || comment pad FROM orders CROSS JOIN UNNEST(sequence(1, 24)) t(copy)) c ON b.k = c.k
+                    ) bc ON a.k = bc.k
+                    """);
+            assertRightDeepBuildersSpill(tightParity, rightDeepJoin);
+
+            Outcome correlated = assertSpilledJoin(
                     tightParity,
                     "unique_id_non_streamable_agg_spilled",
                     """
@@ -6745,7 +6793,7 @@ public class TestEngineParity
                         FROM (SELECT orderkey + 1 k, min(comment) comment FROM orders GROUP BY 1) o
                     )
                     """);
-            assertThat(correlated).anyMatch(fragment -> searchFrom(fragment.getRoot())
+            assertThat(tightParity.stages(correlated)).anyMatch(stage -> searchFrom(stage.plan().getRoot())
                     .where(node -> node instanceof AggregationNode aggregation && aggregation.getStep() == AggregationNode.Step.SINGLE && !aggregation.isStreamable() &&
                             searchFrom(aggregation.getSource()).whereIsInstanceOfAny(AssignUniqueId.class).matches())
                     .matches());
@@ -6753,16 +6801,18 @@ public class TestEngineParity
     }
 
     // Matches stock, which runs without the limit, while the join spills and reads its runs back
-    private static List<PlanFragment> assertSpilledJoin(EngineParity tightParity, String name, String sql)
+    private static Outcome assertSpilledJoin(EngineParity tightParity, String name, String sql)
     {
         QualificationCase reference = statement(name + "_ref", JOIN, sql)
                 .session(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
                 .session(JOIN_REORDERING_STRATEGY, "NONE")
+                .session(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
                 .session(TASK_CONCURRENCY, "4")
                 .build();
         QualificationCase spilled = statement(name, JOIN, sql)
                 .session(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
                 .session(JOIN_REORDERING_STRATEGY, "NONE")
+                .session(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
                 .session(TASK_CONCURRENCY, "4")
                 .session(SPILL_ENABLED, "true")
                 .session(QUERY_MAX_MEMORY_PER_NODE, "18MB")
@@ -6772,7 +6822,22 @@ public class TestEngineParity
         assertExactRoute(v2.queryId().toString(), v2, ImmutableMap.of());
         assertThat(spillTotal(tightParity, v2, ImmutableSet.of("HashBuilderSink", "HashBuildStagingSink", "HashBuildFinalizer", "HashJoinOperator"), "Spill runs written")).isPositive();
         assertThat(spillTotal(tightParity, v2, ImmutableSet.of("HashJoinOperator"), "Spill disk bytes read")).isPositive();
-        return tightParity.stages(v2).stream().map(StageInfo::plan).toList();
+        return v2;
+    }
+
+    // The outer join of a right-deep build runs one builder for each partition of the exchange below its build,
+    // and they spill their rows
+    private static void assertRightDeepBuildersSpill(EngineParity tightParity, Outcome v2)
+    {
+        Predicate<PlanNode> rightDeep = node -> node instanceof JoinNode join && searchFrom(join.getRight()).whereIsInstanceOfAny(JoinNode.class).matches();
+        StageInfo stage = getOnlyElement(tightParity.stages(v2).stream().filter(info -> searchFrom(info.plan().getRoot()).where(rightDeep).matches()).toList());
+        PlanNodeId outer = searchFrom(stage.plan().getRoot()).where(rightDeep).findOnlyElement().getId();
+        assertThat(drivers(v2, stage, "HashBuilderSink")).isNotEmpty().containsOnly(4);
+        assertThat(tightParity.queryInfo(v2).getQueryStats().getOperatorSummaries().stream()
+                .filter(summary -> summary.getPlanNodeId().equals(outer) && summary.getOperatorType().equals("HashBuilderSink"))
+                .toList())
+                .singleElement()
+                .satisfies(sink -> assertThat(((LongCount) sink.getMetrics().getMetrics().get("Spill runs written")).getTotal()).isPositive());
     }
 
     @Test
