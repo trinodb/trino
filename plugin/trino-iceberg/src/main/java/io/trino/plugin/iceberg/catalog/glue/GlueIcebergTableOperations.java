@@ -80,9 +80,10 @@ public class GlueIcebergTableOperations
             String table,
             Optional<String> owner,
             Optional<String> location,
-            EncryptionManagerFactory encryptionManagerFactory)
+            EncryptionManagerFactory encryptionManagerFactory,
+            TableMetadataReader tableMetadataReader)
     {
-        super(fileIo, session, database, table, owner, location, encryptionManagerFactory, TableMetadataReader.uncached());
+        super(fileIo, session, database, table, owner, location, encryptionManagerFactory, tableMetadataReader);
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.cacheTableMetadata = cacheTableMetadata;
         this.glueClient = requireNonNull(glueClient, "glueClient is null");

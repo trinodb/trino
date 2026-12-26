@@ -86,12 +86,6 @@ public class TestTrinoGlueCatalog
     }
 
     @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return false;
-    }
-
-    @Override
     protected void createNamespaceWithProperties(TrinoCatalog catalog, String namespace, Map<String, String> properties)
     {
         try (GlueClient glueClient = floci.createGlueClient()) {
@@ -122,7 +116,8 @@ public class TestTrinoGlueCatalog
                         catalogConfig,
                         new GlueMetastoreStats(),
                         glueClient,
-                        ENCRYPTION_MANAGER_FACTORY),
+                        ENCRYPTION_MANAGER_FACTORY,
+                        tableMetadataReader),
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 useSystemSecurity,
@@ -130,7 +125,8 @@ public class TestTrinoGlueCatalog
                 useUniqueTableLocations,
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                tableMetadataReader);
     }
 
     /**
