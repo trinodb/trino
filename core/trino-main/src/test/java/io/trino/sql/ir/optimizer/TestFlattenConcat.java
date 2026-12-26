@@ -97,14 +97,56 @@ public class TestFlattenConcat
     }
 
     @Test
+    void testVarbinaryAndArray()
+    {
+        for (Type type : ImmutableList.of(VARBINARY, new ArrayType(BIGINT), new ArrayType(new ArrayType(BIGINT)))) {
+            Reference a = new Reference(type, "a");
+            Reference b = new Reference(type, "b");
+            Reference c = new Reference(type, "c");
+            Reference d = new Reference(type, "d");
+            Constant nullValue = new Constant(type, null);
+
+            assertThat(optimize(concat(concat(a, b), c))).contains(concat(a, b, c));
+            assertThat(optimize(concat(a, concat(b, c)))).contains(concat(a, b, c));
+            assertThat(optimize(concat(concat(a, b), concat(c, d)))).contains(concat(a, b, c, d));
+            assertThat(optimize(concat(concat(a, nullValue), b))).contains(concat(a, nullValue, b));
+
+            Expression nested = concat(concat(concat(a, b), c), concat(d, a));
+            assertThat(IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT)
+                    .process(nested, testSession(), emptySymbolAllocator(), ImmutableMap.of()))
+                    .contains(concat(a, b, c, d, a));
+
+            Call atLimit = concat(expressions().add(concat(a, b)).addAll(nCopies(125, c)).build());
+            assertThat(optimize(atLimit))
+                    .contains(concat(expressions().add(a, b).addAll(nCopies(125, c)).build()));
+
+            Call aboveLimit = concat(expressions().add(concat(a, b)).addAll(nCopies(126, c)).build());
+            assertThat(optimize(aboveLimit)).isEmpty();
+        }
+    }
+
+    @Test
     void testOtherOverloads()
     {
-        for (Type type : ImmutableList.of(VARBINARY, new ArrayType(BIGINT))) {
-            Reference value = new Reference(type, "x");
-            assertThat(optimize(concat(concat(value, value), value))).isEmpty();
+        for (Type type : ImmutableList.of(createCharType(0), createCharType(1))) {
+            Reference character = new Reference(type, "x");
+            assertThat(optimize(concat(concat(character, character), character))).isEmpty();
         }
-        Reference character = new Reference(createCharType(1), "x");
-        assertThat(optimize(concat(concat(character, character), character))).isEmpty();
+
+        // element || array and array || element are binary-only and non-uniform
+        Reference element = new Reference(BIGINT, "e");
+        Reference arrayA = new Reference(new ArrayType(BIGINT), "a");
+        Reference arrayB = new Reference(new ArrayType(BIGINT), "b");
+        assertThat(optimize(concat(concat(element, arrayA), arrayB))).isEmpty();
+        assertThat(optimize(concat(concat(arrayA, element), arrayB))).isEmpty();
+        assertThat(optimize(concat(element, concat(arrayA, arrayB)))).isEmpty();
+        assertThat(optimize(concat(concat(arrayA, arrayB), element))).isEmpty();
+
+        // array(T) || array(array(T)) uses the element-prepend overload and must not be flattened
+        Reference nestedArrayA = new Reference(new ArrayType(new ArrayType(BIGINT)), "na");
+        Reference nestedArrayB = new Reference(new ArrayType(new ArrayType(BIGINT)), "nb");
+        assertThat(optimize(concat(concat(arrayA, nestedArrayA), nestedArrayB))).isEmpty();
+        assertThat(optimize(concat(arrayA, concat(nestedArrayA, nestedArrayB)))).isEmpty();
 
         Call lower = new Call(FUNCTIONS.resolveFunction("lower", fromTypes(VARCHAR)), ImmutableList.of(concat(A, B)));
         assertThat(optimize(lower)).isEmpty();
@@ -114,8 +156,12 @@ public class TestFlattenConcat
     @Test
     void testInvalidArityIsNotHidden()
     {
-        assertThat(optimize(concat(concat(A), B))).isEmpty();
-        assertThat(optimize(concat(concat(A, B)))).isEmpty();
+        for (Type type : ImmutableList.of(VARCHAR, VARBINARY, new ArrayType(BIGINT))) {
+            Reference a = new Reference(type, "a");
+            Reference b = new Reference(type, "b");
+            assertThat(optimize(concat(concat(a), b))).isEmpty();
+            assertThat(optimize(concat(concat(a, b)))).isEmpty();
+        }
     }
 
     private static ImmutableList.Builder<Expression> expressions()

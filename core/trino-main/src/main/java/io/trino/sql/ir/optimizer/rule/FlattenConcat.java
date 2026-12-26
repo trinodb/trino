@@ -17,6 +17,9 @@ import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Expression;
@@ -30,16 +33,23 @@ import java.util.Optional;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Collections.nCopies;
 
-/// Flattens nested varchar concat calls, avoiding intermediate string allocations.
-/// Argument order and null short-circuiting are preserved. The final concat still
-/// enforces the output length limit, but a later null or failure can now be reached
-/// before an oversized intermediate result would have failed its length check.
+/// Flattens nested uniform variadic `concat` calls (`varchar`, `varbinary`, and `array`),
+/// avoiding intermediate allocations. Argument order and null short-circuiting are preserved.
+/// For `varchar` and `varbinary`, the final concat still enforces the output length limit,
+/// but a later null or failure can now be reached before an oversized intermediate result
+/// would have failed its length check.
+///
+/// Non-variadic overloads such as `char` concatenation and `element || array` / `array || element`
+/// are left intact.
 public class FlattenConcat
         implements IrOptimizerRule
 {
+    private static final CatalogSchemaFunctionName CONCAT_NAME = builtinFunctionName("concat");
+
     // Keep generated calls within the argument limit enforced by ExpressionAnalyzer.
     private static final int MAX_ARGUMENTS = 127;
 
@@ -53,14 +63,16 @@ public class FlattenConcat
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {
-        if (!(expression instanceof Call call) || !isVarcharConcat(call)) {
+        if (!(expression instanceof Call call) || !isFlattenableConcat(call)) {
             return Optional.empty();
         }
 
+        Type returnType = call.type();
         int argumentCount = call.arguments().size();
         ImmutableList.Builder<Expression> builder = ImmutableList.builder();
         for (Expression argument : call.arguments()) {
-            if (argument instanceof Call nested && isVarcharConcat(nested) &&
+            if (argument instanceof Call nested && isFlattenableConcat(nested) &&
+                    nested.type().equals(returnType) &&
                     (argumentCount + (nested.arguments().size() - 1)) <= MAX_ARGUMENTS) {
                 builder.addAll(nested.arguments());
                 argumentCount += nested.arguments().size() - 1;
@@ -75,15 +87,16 @@ public class FlattenConcat
         }
 
         List<Expression> arguments = builder.build();
-        ResolvedFunction function = metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "concat", nCopies(arguments.size(), VARCHAR));
+        ResolvedFunction function = metadata.resolveBuiltinFunction(getCharVarcharCoercion(session), "concat", nCopies(arguments.size(), returnType));
         return Optional.of(new Call(function, arguments));
     }
 
-    private static boolean isVarcharConcat(Call call)
+    private static boolean isFlattenableConcat(Call call)
     {
-        return call.function().name().equals(builtinFunctionName("concat")) &&
-                call.type().equals(VARCHAR) &&
+        Type returnType = call.type();
+        return call.function().name().equals(CONCAT_NAME) &&
+                (returnType.equals(VARCHAR) || returnType.equals(VARBINARY) || returnType instanceof ArrayType) &&
                 call.arguments().size() >= 2 &&
-                call.function().signature().getArgumentTypes().stream().allMatch(VARCHAR::equals);
+                call.function().signature().getArgumentTypes().stream().allMatch(returnType::equals);
     }
 }
