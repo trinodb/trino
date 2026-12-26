@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.SetMultimap;
+import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.inject.Inject;
@@ -3666,6 +3667,22 @@ public final class V2LocalExecutionPlanner
                 Pipeline input = prepared.bind(this);
                 List<Symbol> output = fragment.getOutputPartitioningScheme().getOutputLayout();
                 var serdeFactory = createExchangePagesSerdeFactory(plannerContext.getBlockEncodingSerde(), session);
+                if (buffer.getUndecidedOutput().isPresent()) {
+                    checkState(!spooledOutput, "Spooled output cannot be undecided");
+                    PlanNodeId rootId = fragment.getRoot().getId();
+                    AdaptiveOutput adaptive = outputs.adaptiveOutput(task, fragment, serdeFactory, spillStorage, buffer);
+                    finish(input, true, adaptive.writerFactory(input.nextOperatorId, rootId, Ints.toArray(input.layout.channels(output))));
+                    // One task-lifecycle driver spills the rows until the output type is chosen, and then sends them
+                    pipelines.add(new PipelinePlan.Builder().build(
+                            pipelines.size(),
+                            false,
+                            true,
+                            Optional.empty(),
+                            onFailure.register(adaptive.drainSourceFactory(rootId)),
+                            onFailure.register(adaptive.drainSinkFactory(rootId)),
+                            OptionalInt.of(1)));
+                    return new V2LocalExecutionPlan(pipelines, fragment.getPartitionedSources());
+                }
                 EndpointFactory<Sink> sink = spooledOutput
                         ? TaskOutputEndpoints.spooledSink(input.nextOperatorId, task, fragment, serdeFactory, buffer)
                         : outputs.sink(input.nextOperatorId, task, fragment, input.layout.select(output), input.layout.channels(output), serdeFactory, buffer);

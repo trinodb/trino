@@ -18,12 +18,14 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonValue;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.units.DataSize;
 import io.trino.sql.planner.PartitioningHandle;
 
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -33,6 +35,7 @@ import static com.google.common.collect.Sets.difference;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.UNDECIDED;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static java.lang.Integer.parseInt;
@@ -42,6 +45,8 @@ public class PipelinedOutputBuffers
         extends OutputBuffers
 {
     public static final int BROADCAST_PARTITION_ID = 0;
+    // Older than the first version of any real type, so the choice always replaces it
+    private static final long UNDECIDED_VERSION = -1;
 
     private final BufferType type;
     private final Map<OutputBufferId, Integer> buffers;
@@ -50,6 +55,17 @@ public class PipelinedOutputBuffers
     private final Set<OutputBufferId> abandonedBufferIds;
     // set when consumers of the buffer may wait for each other, so the producer must not wait for them
     private final boolean noBlockOnFull;
+    // the uncompressed output size above which an undecided task never broadcasts
+    private final Optional<DataSize> broadcastLimit;
+
+    /**
+     * The buffers of a task that starts before the coordinator chooses between broadcasting and
+     * partitioning its output. The first buffers of the chosen type replace them.
+     */
+    public static PipelinedOutputBuffers createUndecided(DataSize broadcastLimit)
+    {
+        return new PipelinedOutputBuffers(UNDECIDED_VERSION, UNDECIDED, ImmutableMap.of(), false, ImmutableSet.of(), false, Optional.of(broadcastLimit));
+    }
 
     public static PipelinedOutputBuffers createInitial(BufferType type)
     {
@@ -71,6 +87,11 @@ public class PipelinedOutputBuffers
         return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of(), false);
     }
 
+    public PipelinedOutputBuffers(long version, BufferType type, Map<OutputBufferId, Integer> buffers, boolean noMoreBufferIds, Set<OutputBufferId> abandonedBufferIds, boolean noBlockOnFull)
+    {
+        this(version, type, buffers, noMoreBufferIds, abandonedBufferIds, noBlockOnFull, Optional.empty());
+    }
+
     // Visible only for Jackson... Use the "with" methods instead
     @JsonCreator
     public PipelinedOutputBuffers(
@@ -79,7 +100,8 @@ public class PipelinedOutputBuffers
             @JsonProperty("buffers") Map<OutputBufferId, Integer> buffers,
             @JsonProperty("noMoreBufferIds") boolean noMoreBufferIds,
             @JsonProperty("abandonedBufferIds") Set<OutputBufferId> abandonedBufferIds,
-            @JsonProperty("noBlockOnFull") boolean noBlockOnFull)
+            @JsonProperty("noBlockOnFull") boolean noBlockOnFull,
+            @JsonProperty("broadcastLimit") Optional<DataSize> broadcastLimit)
     {
         super(version);
         this.type = requireNonNull(type, "type is null");
@@ -87,6 +109,11 @@ public class PipelinedOutputBuffers
         this.noMoreBufferIds = noMoreBufferIds;
         this.abandonedBufferIds = ImmutableSet.copyOf(requireNonNull(abandonedBufferIds, "abandonedBufferIds is null"));
         this.noBlockOnFull = noBlockOnFull;
+        this.broadcastLimit = requireNonNull(broadcastLimit, "broadcastLimit is null");
+        checkArgument((type == UNDECIDED) == broadcastLimit.isPresent(), "Only undecided buffers have a broadcast limit");
+        checkArgument(
+                type != UNDECIDED || (version == UNDECIDED_VERSION && buffers.isEmpty() && !noMoreBufferIds),
+                "Undecided buffers cannot change before their type is chosen");
     }
 
     @JsonProperty
@@ -131,6 +158,12 @@ public class PipelinedOutputBuffers
         return new PipelinedOutputBuffers(getVersion() + 1, type, buffers, noMoreBufferIds, abandonedBufferIds, true);
     }
 
+    @JsonProperty
+    public Optional<DataSize> getBroadcastLimit()
+    {
+        return broadcastLimit;
+    }
+
     @Override
     public void checkValidTransition(OutputBuffers outputBuffers)
     {
@@ -138,6 +171,9 @@ public class PipelinedOutputBuffers
         checkArgument(outputBuffers instanceof PipelinedOutputBuffers, "outputBuffers is expected to be an instance of PipelinedOutputBuffers");
 
         PipelinedOutputBuffers newOutputBuffers = (PipelinedOutputBuffers) outputBuffers;
+        if (type == UNDECIDED && (newOutputBuffers.getType() == BROADCAST || newOutputBuffers.getType() == PARTITIONED)) {
+            return;
+        }
         checkState(type == newOutputBuffers.getType(), "newOutputBuffers has a different type %s, expected %s", newOutputBuffers.getType(), type);
         checkState(!noBlockOnFull || newOutputBuffers.isNoBlockOnFull(), "noBlockOnFull cannot be unset");
 
@@ -269,6 +305,8 @@ public class PipelinedOutputBuffers
         PARTITIONED,
         BROADCAST,
         ARBITRARY,
+        // The coordinator has not chosen between BROADCAST and PARTITIONED yet
+        UNDECIDED,
     }
 
     public record OutputBufferId(int id)
@@ -314,13 +352,14 @@ public class PipelinedOutputBuffers
                 type == that.type &&
                 buffers.equals(that.buffers) &&
                 abandonedBufferIds.equals(that.abandonedBufferIds) &&
-                noBlockOnFull == that.noBlockOnFull;
+                noBlockOnFull == that.noBlockOnFull &&
+                broadcastLimit.equals(that.broadcastLimit);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(getVersion(), type, buffers, noMoreBufferIds, abandonedBufferIds, noBlockOnFull);
+        return Objects.hash(getVersion(), type, buffers, noMoreBufferIds, abandonedBufferIds, noBlockOnFull, broadcastLimit);
     }
 
     @Override

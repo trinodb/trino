@@ -2605,7 +2605,8 @@ public class TestHttpRemoteTask
                     runtimeConstraintContributions.map(RuntimeConstraintContributionBatch::sequence).orElse(0L),
                     runtimeConstraintUpdates.isEmpty() ? 0 : runtimeConstraintUpdates.getLast().sequence(),
                     ImmutableSet.of(),
-                    outputSkew);
+                    outputSkew,
+                    Optional.empty());
         }
 
         private record DynamicFiltersFetchRequest(

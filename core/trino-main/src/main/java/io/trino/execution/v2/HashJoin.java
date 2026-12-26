@@ -122,8 +122,8 @@ import static java.util.Objects.requireNonNull;
 /// lookup, is written to spill runs and lends an empty lookup instead.
 public final class HashJoin
 {
-    // A spilling build partition or probe buffer writes a run under a maintenance headroom ticket in this range,
-    // plus the buffers of the writer's page serde
+    // A spilling build partition, probe buffer or undecided output writes a run under a maintenance headroom ticket
+    // in this range, plus the buffers of the writer's page serde
     private static final long MIN_SPILL_WRITE_BYTES = DataSize.of(64, KILOBYTE).toBytes();
     private static final long MAX_SPILL_WRITE_BYTES = DataSize.of(1, MEGABYTE).toBytes();
     // Each run reader buffers this much, next to the buffers of its page serde, funded by its operator
@@ -1804,26 +1804,47 @@ public final class HashJoin
     // The least headroom that funds a spill write
     static long minSpillWriteBytes(SpillStorage storage)
     {
-        return MIN_SPILL_WRITE_BYTES + storage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return minSpillWriteBytes(storage, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+    }
+
+    // The least headroom that funds a spill write of pages up to this size
+    static long minSpillWriteBytes(SpillStorage storage, long pageBytes)
+    {
+        return MIN_SPILL_WRITE_BYTES + storage.writerSerdeBufferBytes(pageBytes);
     }
 
     MaintenanceHeadroom.Ticket acquireSpillWriteHeadroom(OperatorMemory memory)
     {
+        return acquireSpillWriteHeadroom(spillStorage, memory, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+    }
+
+    static MaintenanceHeadroom.Ticket acquireSpillWriteHeadroom(SpillStorage storage, OperatorMemory memory, long pageBytes)
+    {
         return memory.acquireHeadroom(
-                minSpillWriteBytes(spillStorage),
-                MAX_SPILL_WRITE_BYTES + spillStorage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES));
+                minSpillWriteBytes(storage, pageBytes),
+                MAX_SPILL_WRITE_BYTES + storage.writerSerdeBufferBytes(pageBytes));
+    }
+
+    long spillWriterBufferBytes(MaintenanceHeadroom.Ticket ticket)
+    {
+        return spillWriterBufferBytes(spillStorage, ticket, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     // What a spill write's ticket leaves for the writer's IO buffers
-    long spillWriterBufferBytes(MaintenanceHeadroom.Ticket ticket)
+    static long spillWriterBufferBytes(SpillStorage storage, MaintenanceHeadroom.Ticket ticket, long pageBytes)
     {
-        return ticket.bytes() - spillStorage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return ticket.bytes() - storage.writerSerdeBufferBytes(pageBytes);
+    }
+
+    long spillReaderBytes()
+    {
+        return spillReaderBytes(spillStorage, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
     }
 
     // What a run reader holds besides the pages it returns
-    long spillReaderBytes()
+    static long spillReaderBytes(SpillStorage storage, long pageBytes)
     {
-        return SPILL_BUFFER_BYTES + spillStorage.readerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        return SPILL_BUFFER_BYTES + storage.readerSerdeBufferBytes(pageBytes);
     }
 
     private <T> T readRun(SpillRunHandle run, ExecutionContext context, Allocation readBuffer, Function<SlabRunReader, T> read)

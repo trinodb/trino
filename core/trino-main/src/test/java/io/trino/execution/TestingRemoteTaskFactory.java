@@ -294,6 +294,7 @@ public class TestingRemoteTaskFactory
                     0,
                     0,
                     ImmutableSet.of(),
+                    Optional.empty(),
                     Optional.empty());
         }
 

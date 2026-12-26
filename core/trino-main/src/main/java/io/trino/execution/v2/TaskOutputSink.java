@@ -216,17 +216,22 @@ final class TaskOutputSink
         long reserved = pending.getRetainedSizeInBytes() + page.getSizeInBytes();
         pendingMemory.reserve(reserved);
 
-        pending.declarePositions(page.getPositionCount());
-        for (int channel = 0; channel < page.getChannelCount(); channel++) {
-            Block block = page.getBlock(channel);
-            pending.getBlockBuilder(channel).appendBlockRange(block, 0, block.getPositionCount());
-        }
+        append(pending, page);
 
         // Expanding a compact block or growing the builder can exceed the reservation
         long retained = pending.getRetainedSizeInBytes();
         pendingMemory.set(retained);
         if (retained > reserved) {
             context.waitForMemory();
+        }
+    }
+
+    static void append(PageBuilder builder, Page page)
+    {
+        builder.declarePositions(page.getPositionCount());
+        for (int channel = 0; channel < page.getChannelCount(); channel++) {
+            Block block = page.getBlock(channel);
+            builder.getBlockBuilder(channel).appendBlockRange(block, 0, block.getPositionCount());
         }
     }
 

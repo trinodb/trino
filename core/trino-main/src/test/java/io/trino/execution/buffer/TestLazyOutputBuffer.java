@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
+import io.airlift.json.JsonCodec;
 import io.airlift.tracing.Tracing;
 import io.airlift.units.DataSize;
 import io.opentelemetry.api.OpenTelemetry;
@@ -37,8 +38,11 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.execution.buffer.BufferTestUtils.NO_WAIT;
 import static io.trino.execution.buffer.BufferTestUtils.addPage;
@@ -49,10 +53,14 @@ import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_SEGMENTS_METRIC_NAME;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.createUndecided;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static java.lang.Math.min;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.params.provider.EnumSource.Mode.EXCLUDE;
 
 public class TestLazyOutputBuffer
 {
@@ -133,7 +141,7 @@ public class TestLazyOutputBuffer
 
     /// Only a buffer whose producer must not wait for its consumers spills, and only where it can.
     @ParameterizedTest
-    @EnumSource(BufferType.class)
+    @EnumSource(value = BufferType.class, names = "UNDECIDED", mode = EXCLUDE)
     public void testSpillableBufferSelection(BufferType type)
     {
         PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(type)
@@ -143,13 +151,101 @@ public class TestLazyOutputBuffer
         OutputBufferSpill spill = new OutputBufferSpill(new TestingSpillSegmentStore(), _ -> {}, Optional::empty, MaintenanceHeadroom.NONE, DataSize.of(1, MEGABYTE), DataSize.of(1, MEGABYTE));
         for (boolean noBlockOnFull : new boolean[] {false, true}) {
             for (Optional<OutputBufferSpill> optionalSpill : ImmutableList.of(Optional.<OutputBufferSpill>empty(), Optional.of(spill))) {
-                LazyOutputBuffer buffer = createUninitializedBuffer(DataSize.of(1, MEGABYTE), optionalSpill);
+                LazyOutputBuffer buffer = createUninitializedBuffer(DataSize.of(1, MEGABYTE), () -> {}, optionalSpill);
                 buffer.setOutputBuffers(noBlockOnFull ? outputBuffers.withNoBlockOnFull() : outputBuffers);
                 OutputBufferInfo info = buffer.getInfo();
                 assertThat(info.type()).isEqualTo(type.name());
                 assertThat(info.metrics().orElseThrow().getMetrics().containsKey(SPILLED_SEGMENTS_METRIC_NAME))
                         .isEqualTo(noBlockOnFull && optionalSpill.isPresent() && type != ARBITRARY);
             }
+        }
+    }
+
+    @Test
+    public void testUndecidedTypeIsChosen()
+            throws Exception
+    {
+        PipelinedOutputBuffers undecided = createUndecided(DataSize.ofBytes(10));
+        JsonCodec<OutputBuffers> codec = jsonCodec(OutputBuffers.class);
+        assertThat(codec.fromJson(codec.toJson(undecided))).isEqualTo(undecided);
+        for (BufferType type : List.of(BROADCAST, PARTITIONED)) {
+            AtomicInteger notifications = new AtomicInteger();
+            LazyOutputBuffer buffer = createUninitializedBuffer(DataSize.of(1, MEGABYTE), notifications::incrementAndGet, Optional.empty());
+            buffer.setOutputBuffers(undecided);
+            assertThat(buffer.usesExternalStorage()).isFalse();
+            assertThat(buffer.getUtilization()).isZero();
+            assertThat(buffer.getStatus()).isEqualTo(OutputBufferStatus.initial());
+            assertThat(buffer.getInfo().type()).isEqualTo("UNDECIDED");
+            assertThat(buffer.getPeakMemoryUsage()).isZero();
+            ListenableFuture<BufferResult> read = buffer.get(new OutputBufferId(0), 0, DataSize.of(1, MEGABYTE));
+            assertThat(read.isDone()).isFalse();
+
+            // Whatever can settle the choice is announced once
+            UndecidedOutput output = buffer.getUndecidedOutput().orElseThrow();
+            output.addBufferedBytes(10);
+            assertThat(notifications).hasValue(0);
+            output.addBufferedBytes(1);
+            output.addBufferedBytes(1);
+            assertThat(notifications).hasValue(1);
+            output.setCannotBufferMore();
+            output.setCannotBufferMore();
+            assertThat(notifications).hasValue(2);
+            output.setInputFinished();
+            output.setInputFinished();
+            assertThat(notifications).hasValue(3);
+            assertThat(output.getStatus()).isEqualTo(new UndecidedOutputStatus(DataSize.ofBytes(12), true, true));
+
+            PipelinedOutputBuffers arbitrary = PipelinedOutputBuffers.createInitial(ARBITRARY);
+            assertThatThrownBy(() -> undecided.checkValidTransition(arbitrary)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> buffer.setOutputBuffers(arbitrary)).isInstanceOf(IllegalStateException.class);
+            assertThat(output.getDecision().isDone()).isFalse();
+
+            PipelinedOutputBuffers chosen = PipelinedOutputBuffers.createInitial(type)
+                    .withBuffer(new OutputBufferId(0), 0)
+                    .withNoMoreBufferIds();
+            undecided.checkValidTransition(chosen);
+            assertThatThrownBy(() -> chosen.checkValidTransition(undecided)).isInstanceOf(IllegalStateException.class);
+            buffer.setOutputBuffers(chosen);
+            assertThat(output.getDecision().get()).contains(type);
+            // A late repeat of the first update changes nothing
+            buffer.setOutputBuffers(undecided);
+            addPage(buffer, createPage(0), 0);
+            assertThat(read.get().serializedPages()).hasSize(1);
+        }
+    }
+
+    @Test
+    public void testUndecidedBroadcastBufferSize()
+    {
+        // The task can lower the configured size but not raise it
+        for (int limit : List.of(2, 4)) {
+            LazyOutputBuffer buffer = createUninitializedBuffer(sizeOfPages(3));
+            buffer.setOutputBuffers(createUndecided(DataSize.ofBytes(10)));
+            buffer.getUndecidedOutput().orElseThrow().setMaxBroadcastBufferSize(sizeOfPages(limit));
+            buffer.setOutputBuffers(PipelinedOutputBuffers.createInitial(BROADCAST)
+                    .withBuffer(new OutputBufferId(0), 0)
+                    .withNoMoreBufferIds());
+            int capacity = min(limit, 3);
+            for (int page = 0; page < capacity; page++) {
+                addPage(buffer, createPage(page), 0);
+            }
+            assertThat(enqueuePage(buffer, createPage(capacity), 0).isDone()).isFalse();
+        }
+    }
+
+    @Test
+    public void testUndecidedBufferEnds()
+            throws Exception
+    {
+        for (Consumer<OutputBuffer> end : List.<Consumer<OutputBuffer>>of(OutputBuffer::abort, OutputBuffer::destroy)) {
+            LazyOutputBuffer buffer = createUninitializedBuffer();
+            buffer.setOutputBuffers(createUndecided(DataSize.ofBytes(10)));
+            ListenableFuture<BufferResult> read = buffer.get(new OutputBufferId(0), 0, DataSize.of(1, MEGABYTE));
+            end.accept(buffer);
+            assertThat(buffer.getUndecidedOutput().orElseThrow().getDecision().get()).isEmpty();
+            assertThat(read.get().serializedPages()).isEmpty();
+            // The canceled task still ends its output
+            buffer.setNoMorePages();
         }
     }
 
@@ -160,10 +256,10 @@ public class TestLazyOutputBuffer
 
     private static LazyOutputBuffer createUninitializedBuffer(DataSize maxBufferSize)
     {
-        return createUninitializedBuffer(maxBufferSize, Optional.empty());
+        return createUninitializedBuffer(maxBufferSize, () -> {}, Optional.empty());
     }
 
-    private static LazyOutputBuffer createUninitializedBuffer(DataSize maxBufferSize, Optional<OutputBufferSpill> spill)
+    private static LazyOutputBuffer createUninitializedBuffer(DataSize maxBufferSize, Runnable notifyStatusChanged, Optional<OutputBufferSpill> spill)
     {
         return new LazyOutputBuffer(
                 new TaskId(new StageId(new QueryId("query"), 0), 0, 0),
@@ -172,7 +268,7 @@ public class TestLazyOutputBuffer
                 maxBufferSize,
                 maxBufferSize,
                 Lazy.from(() -> new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), TestLazyOutputBuffer.class.getSimpleName())),
-                () -> {},
+                notifyStatusChanged,
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
                 spill);
     }

@@ -23,6 +23,7 @@ import io.trino.spi.block.ValueBlock;
 
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.ToLongFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.Math.min;
@@ -49,10 +50,18 @@ public final class PageSplitterUtil
      */
     public static List<Page> splitPage(Page page, long maxPageSizeInBytes)
     {
+        return splitPage(page, maxPageSizeInBytes, PageSplitterUtil::getSplittableSizeInBytes);
+    }
+
+    /**
+     * Splits the page in halves until the given size of each page is within the limit or it has a single position.
+     */
+    public static List<Page> splitPage(Page page, long maxPageSizeInBytes, ToLongFunction<Page> pageSizeInBytes)
+    {
         checkArgument(page.getPositionCount() > 0, "page is empty");
         checkArgument(maxPageSizeInBytes > 0, "maxPageSizeInBytes must be > 0");
 
-        if (getSplittableSizeInBytes(page) <= maxPageSizeInBytes || page.getPositionCount() == 1) {
+        if (pageSizeInBytes.applyAsLong(page) <= maxPageSizeInBytes || page.getPositionCount() == 1) {
             return ImmutableList.of(page);
         }
 
@@ -61,10 +70,10 @@ public final class PageSplitterUtil
         int half = positionCount / 2;
 
         Page leftHalf = page.getRegion(0, half);
-        outputPages.addAll(splitPage(leftHalf, maxPageSizeInBytes));
+        outputPages.addAll(splitPage(leftHalf, maxPageSizeInBytes, pageSizeInBytes));
 
         Page rightHalf = page.getRegion(half, positionCount - half);
-        outputPages.addAll(splitPage(rightHalf, maxPageSizeInBytes));
+        outputPages.addAll(splitPage(rightHalf, maxPageSizeInBytes, pageSizeInBytes));
 
         return outputPages.build();
     }
