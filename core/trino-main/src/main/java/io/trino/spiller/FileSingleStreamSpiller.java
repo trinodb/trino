@@ -38,28 +38,39 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.Iterators.transform;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.plugin.base.disk.DiskSpaceReservations.reserveAndWait;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.trino.spi.StandardErrorCode.OUT_OF_SPILL_SPACE;
 import static io.trino.spiller.FileSingleStreamSpillerFactory.SPILL_FILE_PREFIX;
 import static io.trino.spiller.FileSingleStreamSpillerFactory.SPILL_FILE_SUFFIX;
+import static java.lang.Math.max;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 @NotThreadSafe
 public class FileSingleStreamSpiller
         implements SingleStreamSpiller
 {
+    // Disk space reserved at once for a spill file, so that one cache reclaim covers many pages
+    private static final long DISK_EXTENT_BYTES = DataSize.of(16, MEGABYTE).toBytes();
+
+    private final List<SpillDirectory> spillDirectories;
     private final List<SpillFile> spillFiles;
+    private final AtomicLongArray reservedDiskBytes;
     private volatile int currentFileIndex;
 
     private final Closer closer = Closer.create();
@@ -82,14 +93,16 @@ public class FileSingleStreamSpiller
             PagesSerdeFactory serdeFactory,
             Optional<SecretKey> encryptionKey,
             ListeningExecutorService executor,
-            List<Path> spillPaths,
+            List<SpillDirectory> spillDirectories,
             SpillerStats spillerStats,
             SpillContext spillContext,
             LocalMemoryContext memoryContext,
             Runnable fileSystemErrorHandler)
     {
-        requireNonNull(spillPaths, "spillPaths is null");
-        checkArgument(!spillPaths.isEmpty(), "spillPaths is empty");
+        requireNonNull(spillDirectories, "spillDirectories is null");
+        checkArgument(!spillDirectories.isEmpty(), "spillDirectories is empty");
+        this.spillDirectories = ImmutableList.copyOf(spillDirectories);
+        this.reservedDiskBytes = new AtomicLongArray(spillDirectories.size());
 
         this.serdeFactory = requireNonNull(serdeFactory, "serdeFactory is null");
         this.encryptionKey = requireNonNull(encryptionKey, "encryptionKey is null");
@@ -108,12 +121,15 @@ public class FileSingleStreamSpiller
         // This means we start accounting for the memory before the spiller thread allocates it, and we release the memory reservation
         // before/after the spiller thread allocates that memory -- -- whether before or after depends on whether writePages() is in the
         // middle of execution when close() is called (note that this applies to both readPages() and writePages() methods).
-        this.memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * spillPaths.size());
+        this.memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * spillDirectories.size());
         this.fileSystemErrorHandler = requireNonNull(fileSystemErrorHandler, "filesystemErrorHandler is null");
+        // resources close in reverse order, so the space is released once the files are deleted
+        // a spill that is still writing keeps reserving until it ends
+        closer.register(() -> spillInProgress.addListener(this::releaseAllDiskSpace, directExecutor()));
         try {
-            ImmutableList.Builder<SpillFile> builder = ImmutableList.builderWithExpectedSize(spillPaths.size());
-            for (Path path : spillPaths) {
-                builder.add(closer.register(new SpillFile(Files.createTempFile(path, SPILL_FILE_PREFIX, SPILL_FILE_SUFFIX))));
+            ImmutableList.Builder<SpillFile> builder = ImmutableList.builderWithExpectedSize(spillDirectories.size());
+            for (SpillDirectory directory : spillDirectories) {
+                builder.add(closer.register(new SpillFile(Files.createTempFile(directory.path(), SPILL_FILE_PREFIX, SPILL_FILE_SUFFIX))));
             }
             this.spillFiles = builder.build();
         }
@@ -241,6 +257,7 @@ public class FileSingleStreamSpiller
         long spilledPagesBytes = 0;
         int fileIndex = currentFileIndex;
         int fileCount = spillFiles.size();
+        long[] unusedDiskBytes = new long[fileCount];
 
         try {
             while (pages.hasNext()) {
@@ -249,7 +266,11 @@ public class FileSingleStreamSpiller
                 Slice serialized = serializer.serialize(page);
                 long serializedPageSize = serialized.length();
 
+                if (unusedDiskBytes[fileIndex] < serializedPageSize) {
+                    unusedDiskBytes[fileIndex] += reserveDiskSpace(fileIndex, serializedPageSize - unusedDiskBytes[fileIndex]);
+                }
                 spillFiles.get(fileIndex).writeBytes(serialized);
+                unusedDiskBytes[fileIndex] -= serializedPageSize;
 
                 spilledPagesBytes += pageSizeInBytes;
 
@@ -271,7 +292,42 @@ public class FileSingleStreamSpiller
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to spill pages", e);
         }
 
+        for (int i = 0; i < fileCount; i++) {
+            releaseDiskSpace(i, unusedDiskBytes[i]);
+        }
         return DataSize.ofBytes(spilledPagesBytes);
+    }
+
+    // Returns the bytes reserved, which is a whole extent unless only the missing bytes fit
+    private long reserveDiskSpace(int fileIndex, long missingBytes)
+    {
+        SpillDirectory directory = spillDirectories.get(fileIndex);
+        long bytes = max(missingBytes, DISK_EXTENT_BYTES);
+        boolean granted = reserveAndWait(directory.account(), bytes);
+        if (!granted && missingBytes < bytes) {
+            bytes = missingBytes;
+            granted = reserveAndWait(directory.account(), bytes);
+        }
+        if (!granted) {
+            throw new TrinoException(OUT_OF_SPILL_SPACE, format("Not enough disk space to spill to %s", directory.path()));
+        }
+        reservedDiskBytes.addAndGet(fileIndex, bytes);
+        return bytes;
+    }
+
+    private void releaseDiskSpace(int fileIndex, long bytes)
+    {
+        if (bytes > 0) {
+            reservedDiskBytes.addAndGet(fileIndex, -bytes);
+            spillDirectories.get(fileIndex).account().release(bytes);
+        }
+    }
+
+    private void releaseAllDiskSpace()
+    {
+        for (int fileIndex = 0; fileIndex < spillDirectories.size(); fileIndex++) {
+            releaseDiskSpace(fileIndex, reservedDiskBytes.get(fileIndex));
+        }
     }
 
     @Override

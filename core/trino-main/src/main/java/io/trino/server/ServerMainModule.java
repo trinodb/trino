@@ -98,6 +98,7 @@ import io.trino.operator.index.IndexManager;
 import io.trino.operator.scalar.json.JsonExistsFunction;
 import io.trino.operator.scalar.json.JsonQueryFunction;
 import io.trino.operator.scalar.json.JsonValueFunction;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.server.PluginManager.PluginsProvider;
 import io.trino.server.SliceSerialization.SliceDeserializer;
 import io.trino.server.SliceSerialization.SliceSerializer;
@@ -112,6 +113,7 @@ import io.trino.spi.VersionEmbedder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.function.FunctionBundle;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
@@ -482,6 +484,7 @@ public class ServerMainModule
         newExporter(binder).export(SpillerStats.class).withGeneratedName();
         binder.bind(LocalSpillManager.class).in(Scopes.SINGLETON);
         configBinder(binder).bindConfig(NodeSpillConfig.class);
+        binder.bind(DiskSpaceManager.class).to(LocalDiskSpaceManager.class).in(Scopes.SINGLETON);
 
         // Dynamic Filtering
         configBinder(binder).bindConfig(DynamicFilterConfig.class);

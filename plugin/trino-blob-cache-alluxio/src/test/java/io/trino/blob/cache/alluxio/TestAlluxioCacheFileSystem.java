@@ -22,6 +22,7 @@ import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.cache.CacheFileSystem;
 import io.trino.filesystem.cache.DefaultCacheKeyProvider;
 import io.trino.filesystem.memory.MemoryFileSystem;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -61,7 +62,7 @@ public class TestAlluxioCacheFileSystem
                 .disableTTL()
                 .setMaxCacheSizes(ImmutableList.of(DataSize.valueOf("100MB")));
         memoryFileSystem = new IncompleteStreamMemoryFileSystem();
-        cache = new AlluxioCache(noopTracer(), configuration);
+        cache = new AlluxioCache(noopTracer(), configuration, new LocalDiskSpaceManager());
         fileSystem = new CacheFileSystem(memoryFileSystem, testingBlobCache(cache, new AlluxioCacheStats()), new DefaultCacheKeyProvider());
     }
 

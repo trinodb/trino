@@ -19,6 +19,7 @@ import io.airlift.configuration.secrets.SecretsResolver;
 import io.opentelemetry.api.OpenTelemetry;
 import io.trino.cache.CacheManagerConfig;
 import io.trino.cache.CacheManagerRegistry;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobCache;
 import io.trino.spi.cache.BlobCacheManager;
@@ -53,7 +54,7 @@ class TestWorkerDynamicCatalogManager
     void testPrunedCatalogCacheIsDropped()
     {
         RecordingBlobCacheManagerFactory cacheManagerFactory = new RecordingBlobCacheManagerFactory();
-        CacheManagerRegistry registry = new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new CacheManagerConfig());
+        CacheManagerRegistry registry = new CacheManagerRegistry(OpenTelemetry.noop(), noopTracer(), new LocalDiskSpaceManager(), new SecretsResolver(ImmutableMap.of()), new CacheManagerConfig());
         registry.addBlobCacheManagerFactory(cacheManagerFactory);
         registry.loadBlobCacheManager("recording", Map.of());
 

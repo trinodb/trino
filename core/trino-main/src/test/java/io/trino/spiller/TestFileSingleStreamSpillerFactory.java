@@ -19,6 +19,7 @@ import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.common.util.concurrent.UncheckedExecutionException;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.Page;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Type;
@@ -276,6 +277,7 @@ public class TestFileSingleStreamSpillerFactory
                 executor, // executor won't be closed, because we don't call destroy() on the spiller factory
                 TESTING_BLOCK_ENCODING_SERDE,
                 new SpillerStats(),
+                new LocalDiskSpaceManager(),
                 paths,
                 1,
                 maxUsedSpaceThreshold,

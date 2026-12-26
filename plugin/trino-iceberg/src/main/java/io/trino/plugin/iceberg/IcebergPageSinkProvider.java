@@ -34,6 +34,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableExecuteHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.TypeManager;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.PartitionSpec;
@@ -77,6 +78,7 @@ public class IcebergPageSinkProvider
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
     private final Executor writerCloseExecutor;
+    private final DiskSpaceManager diskSpaceManager;
 
     @Inject
     public IcebergPageSinkProvider(
@@ -89,6 +91,7 @@ public class IcebergPageSinkProvider
             IcebergConfig icebergConfig,
             TypeManager typeManager,
             PageSorter pageSorter,
+            DiskSpaceManager diskSpaceManager,
             @ForIcebergWriterClose ExecutorService writerCloseExecutor)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
@@ -105,6 +108,7 @@ public class IcebergPageSinkProvider
         this.writerCloseExecutor = new BoundedExecutor(
                 taskWrapping(requireNonNull(writerCloseExecutor, "writerCloseExecutor is null")),
                 WRITER_CLOSE_PARALLELISM);
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
     }
 
     @Override
@@ -156,6 +160,7 @@ public class IcebergPageSinkProvider
                 sortingFileWriterLocalStagingPath,
                 typeManager,
                 pageSorter,
+                diskSpaceManager,
                 writerCloseExecutor);
     }
 
@@ -195,6 +200,7 @@ public class IcebergPageSinkProvider
                         sortingFileWriterLocalStagingPath,
                         typeManager,
                         pageSorter,
+                        diskSpaceManager,
                         writerCloseExecutor);
             }
             case OPTIMIZE_MANIFESTS, DROP_EXTENDED_STATS, ROLLBACK_TO_SNAPSHOT, EXPIRE_SNAPSHOTS, REMOVE_ORPHAN_FILES, ADD_FILES, ADD_FILES_FROM_TABLE -> {

@@ -22,6 +22,7 @@ import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.Page;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Type;
@@ -81,7 +82,7 @@ public class TestBinaryFileSpiller
         featuresConfig.setSpillerSpillPaths(ImmutableList.of(spillPath.getAbsolutePath()));
         featuresConfig.setSpillMaxUsedSpaceThreshold(Ratio.ONE);
         NodeSpillConfig nodeSpillConfig = new NodeSpillConfig();
-        singleStreamSpillerFactory = new FileSingleStreamSpillerFactory(TESTING_BLOCK_ENCODING_SERDE, spillerStats, featuresConfig, nodeSpillConfig, new TaskManagerConfig());
+        singleStreamSpillerFactory = new FileSingleStreamSpillerFactory(TESTING_BLOCK_ENCODING_SERDE, spillerStats, new LocalDiskSpaceManager(), featuresConfig, nodeSpillConfig, new TaskManagerConfig());
         factory = new GenericSpillerFactory(singleStreamSpillerFactory);
         PagesSerdeFactory pagesSerdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, nodeSpillConfig.getSpillCompressionCodec());
         serializer = pagesSerdeFactory.createSerializer(Optional.empty());

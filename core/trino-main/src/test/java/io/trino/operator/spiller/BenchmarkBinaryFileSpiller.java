@@ -16,6 +16,7 @@ package io.trino.operator.spiller;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.MoreExecutors;
 import io.trino.execution.buffer.CompressionCodec;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.type.Type;
@@ -113,6 +114,7 @@ public class BenchmarkBinaryFileSpiller
                     MoreExecutors.newDirectExecutorService(),
                     TESTING_BLOCK_ENCODING_SERDE,
                     spillerStats,
+                    new LocalDiskSpaceManager(),
                     ImmutableList.of(SPILL_PATH),
                     1,
                     1.0,

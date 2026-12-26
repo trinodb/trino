@@ -23,6 +23,7 @@ import io.trino.spi.PageSorter;
 import io.trino.spi.Unstable;
 import io.trino.spi.VersionEmbedder;
 import io.trino.spi.cache.ConnectorCacheFactory;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.function.FunctionBundleFactory;
 import io.trino.spi.type.TypeManager;
 
@@ -108,5 +109,11 @@ public interface ConnectorContext
     default ConnectorCacheFactory getCacheFactory()
     {
         return _ -> Optional.empty();
+    }
+
+    @Unstable
+    default DiskSpaceManager getDiskSpaceManager()
+    {
+        throw new UnsupportedOperationException();
     }
 }

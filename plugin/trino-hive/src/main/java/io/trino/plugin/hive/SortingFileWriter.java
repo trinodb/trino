@@ -29,15 +29,19 @@ import io.trino.spi.PageSorter;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.disk.DiskSpaceManager;
+import io.trino.spi.disk.DiskSpaceReservationAccount;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.concurrent.atomic.AtomicLong;
@@ -49,9 +53,12 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.plugin.base.disk.DiskSpaceReservations.reserveAndWait;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_WRITER_CLOSE_ERROR;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_WRITER_DATA_ERROR;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.lang.String.format;
 import static java.util.Comparator.comparing;
 import static java.util.Objects.requireNonNull;
 
@@ -87,9 +94,14 @@ public final class SortingFileWriter
     private final List<DerivedSortColumn> derivedSortColumns;
     private final int originalChannelCount;
     private final int[] keepChannels;
+    // Directory of the temporary files on this node's disk, empty when they are not on local disk
+    private final Optional<Path> localTempDirectory;
+    private final DiskSpaceManager diskSpaceManager;
 
     private boolean flushed;
     private long tempFilesWrittenBytes;
+    // Reservation account for the temporary files, opened on the first temporary file when the staging directory is on local disk
+    private Optional<DiskSpaceReservationAccount> diskSpaceAccount = Optional.empty();
 
     public SortingFileWriter(
             TrinoFileSystem fileSystem,
@@ -102,7 +114,9 @@ public final class SortingFileWriter
             List<SortOrder> sortOrders,
             PageSorter pageSorter,
             TypeOperators typeOperators,
-            List<DerivedSortColumn> derivedSortColumns)
+            List<DerivedSortColumn> derivedSortColumns,
+            Optional<Path> localTempDirectory,
+            DiskSpaceManager diskSpaceManager)
     {
         checkArgument(maxOpenTempFiles >= 2, "maxOpenTempFiles must be at least two");
         this.fileSystem = requireNonNull(fileSystem, "fileSystem is null");
@@ -114,6 +128,8 @@ public final class SortingFileWriter
         this.outputWriter = requireNonNull(outputWriter, "outputWriter is null");
         this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         this.derivedSortColumns = ImmutableList.copyOf(requireNonNull(derivedSortColumns, "derivedSortColumns is null"));
+        this.localTempDirectory = requireNonNull(localTempDirectory, "localTempDirectory is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.originalChannelCount = types.size();
         this.keepChannels = derivedSortColumns.isEmpty() ? new int[0] : IntStream.range(0, types.size()).toArray();
 
@@ -178,6 +194,7 @@ public final class SortingFileWriter
         catch (UncheckedIOException e) {
             throw new TrinoException(HIVE_WRITER_CLOSE_ERROR, "Error committing write to Hive", e);
         }
+        closeDiskSpaceReservationAccount();
 
         return rollbackAction;
     }
@@ -189,6 +206,7 @@ public final class SortingFileWriter
         RollbackAction rollbackAction = createRollbackAction(fileSystem, tempFiles);
         try (Closer closer = Closer.create()) {
             closer.register(outputWriter::rollback);
+            closer.register(this::closeDiskSpaceReservationAccount);
             closer.register(rollbackAction::run);
         }
         catch (IOException e) {
@@ -220,7 +238,7 @@ public final class SortingFileWriter
 
     private void flushToTempFile()
     {
-        writeTempFile(writer -> sortBuffer.flushTo(page -> writer.writePage(stripPage(page))));
+        writeTempFile(pageConsumer -> sortBuffer.flushTo(page -> pageConsumer.accept(stripPage(page))), sortBuffer.getRetainedBytes());
     }
 
     // TODO: change connector SPI to make this resumable and have memory tracking
@@ -240,7 +258,20 @@ public final class SortingFileWriter
                     .mapToObj(_ -> tempFiles.poll())
                     .collect(toImmutableList());
 
-            writeTempFile(writer -> mergeFiles(smallestFiles, writer::writePage));
+            long inputBytes = smallestFiles.stream()
+                    .mapToLong(TempFile::size)
+                    .sum();
+            boolean merged = false;
+            try {
+                writeTempFile(pageConsumer -> mergeFiles(smallestFiles, pageConsumer), inputBytes);
+                merged = true;
+            }
+            finally {
+                if (!merged) {
+                    // rollback deletes the inputs of a failed merge
+                    tempFiles.addAll(smallestFiles);
+                }
+            }
         }
     }
 
@@ -261,26 +292,91 @@ public final class SortingFileWriter
             fileSystem.deleteFiles(files.stream()
                     .map(TempFile::location)
                     .collect(toImmutableList()));
+            releaseDiskSpace(files.stream()
+                    .mapToLong(TempFile::size)
+                    .sum());
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
-    private void writeTempFile(Consumer<TempFileWriter> consumer)
+    // Reserves the estimate before writing and settles the reservation to the written size afterwards
+    private void writeTempFile(Consumer<Consumer<Page>> pages, long estimatedBytes)
     {
         Location tempFile = getTempFileName();
+        long estimateReservedBytes = reserveDiskSpace(estimatedBytes);
+        long reservedBytes = estimateReservedBytes;
+        setUnwrittenBytes(estimateReservedBytes);
+        boolean done = false;
 
         try (TempFileWriter writer = new TempFileWriter(types, fileSystem, tempFile)) {
-            consumer.accept(writer);
+            pages.accept(page -> {
+                writer.writePage(page);
+                setUnwrittenBytes(max(0, estimateReservedBytes - writer.getWrittenBytes()));
+            });
             writer.close();
-            tempFiles.add(new TempFile(tempFile, writer.getWrittenBytes()));
-            tempFilesWrittenBytes += writer.getWrittenBytes();
+            long writtenBytes = writer.getWrittenBytes();
+            if (writtenBytes > reservedBytes) {
+                reservedBytes += reserveDiskSpace(writtenBytes - reservedBytes);
+            }
+            else {
+                releaseDiskSpace(reservedBytes - writtenBytes);
+                reservedBytes = writtenBytes;
+            }
+            tempFiles.add(new TempFile(tempFile, writtenBytes));
+            tempFilesWrittenBytes += writtenBytes;
+            done = true;
         }
         catch (IOException | UncheckedIOException e) {
-            cleanupFiles(fileSystem, ImmutableList.of(tempFile));
             throw new TrinoException(HIVE_WRITER_DATA_ERROR, "Failed to write temporary file: " + tempFile, e);
         }
+        finally {
+            if (!done) {
+                cleanupFiles(fileSystem, ImmutableList.of(tempFile));
+                releaseDiskSpace(reservedBytes);
+            }
+            setUnwrittenBytes(0);
+        }
+    }
+
+    private Optional<DiskSpaceReservationAccount> diskSpaceAccount()
+    {
+        if (diskSpaceAccount.isEmpty()) {
+            diskSpaceAccount = localTempDirectory
+                    .map(directory -> diskSpaceManager.createReservationAccount("sorting-file-writer", directory, 1.0));
+        }
+        return diskSpaceAccount;
+    }
+
+    // Returns the bytes reserved, which is zero when the temporary files are not on local disk
+    private long reserveDiskSpace(long bytes)
+    {
+        Optional<DiskSpaceReservationAccount> account = diskSpaceAccount();
+        if (account.isEmpty() || bytes == 0) {
+            return 0;
+        }
+        if (!reserveAndWait(account.get(), bytes)) {
+            throw new TrinoException(HIVE_WRITER_DATA_ERROR, format("Not enough disk space in %s for sorted write temporary files", tempFilePrefix.parentDirectory()));
+        }
+        return bytes;
+    }
+
+    private void releaseDiskSpace(long bytes)
+    {
+        if (bytes > 0) {
+            diskSpaceAccount.ifPresent(account -> account.release(bytes));
+        }
+    }
+
+    private void setUnwrittenBytes(long bytes)
+    {
+        diskSpaceAccount.ifPresent(account -> account.setUnwrittenBytes(bytes));
+    }
+
+    private void closeDiskSpaceReservationAccount()
+    {
+        diskSpaceAccount.ifPresent(DiskSpaceReservationAccount::close);
     }
 
     private Page expandPage(Page page)

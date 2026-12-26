@@ -31,6 +31,7 @@ import io.trino.metastore.Table;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.plugin.hive.HiveWritableTableHandle.BucketInfo;
 import io.trino.plugin.hive.acid.AcidTransaction;
 import io.trino.plugin.hive.metastore.HivePageSinkMetadata;
@@ -617,7 +618,8 @@ public class TestHivePageSink
                 sortingFileWriterConfig,
                 new HiveLocationService(HDFS_FILE_SYSTEM_FACTORY, config),
                 jsonCodec(PartitionUpdate.class),
-                stats);
+                stats,
+                new LocalDiskSpaceManager());
     }
 
     private static List<HiveColumnHandle> getColumnHandles()

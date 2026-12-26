@@ -23,6 +23,7 @@ import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.local.LocalFileSystem;
 import io.trino.hive.formats.compression.CompressionKind;
 import io.trino.metastore.Column;
 import io.trino.metastore.HiveType;
@@ -43,11 +44,13 @@ import io.trino.spi.PageSorter;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -137,6 +140,7 @@ public class HiveWriterFactory
     private final int maxOpenSortFiles;
     private final boolean sortedWritingTempStagingPathEnabled;
     private final String sortedWritingTempStagingPath;
+    private final DiskSpaceManager diskSpaceManager;
     private final InsertExistingPartitionsBehavior insertExistingPartitionsBehavior;
 
     private final ConnectorSession session;
@@ -169,7 +173,8 @@ public class HiveWriterFactory
             ConnectorSession session,
             HiveWriterStats hiveWriterStats,
             boolean sortedWritingTempStagingPathEnabled,
-            String sortedWritingTempStagingPath)
+            String sortedWritingTempStagingPath,
+            DiskSpaceManager diskSpaceManager)
     {
         this.fileWriterFactories = ImmutableSet.copyOf(requireNonNull(fileWriterFactories, "fileWriterFactories is null"));
         this.fileSystem = fileSystemFactory.create(session);
@@ -193,6 +198,7 @@ public class HiveWriterFactory
         this.maxOpenSortFiles = maxOpenSortFiles;
         this.sortedWritingTempStagingPathEnabled = sortedWritingTempStagingPathEnabled;
         this.sortedWritingTempStagingPath = requireNonNull(sortedWritingTempStagingPath, "sortedWritingTempStagingPath is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.insertExistingPartitionsBehavior = getInsertExistingPartitionsBehavior(session);
 
         // divide input columns into partition and data columns
@@ -486,10 +492,17 @@ public class HiveWriterFactory
         }
 
         if (!sortedBy.isEmpty()) {
+            TrinoFileSystem tempFileSystem = fileSystem;
+            Optional<Path> localTempDirectory = Optional.empty();
             Location tempFilePath;
             if (sortedWritingTempStagingPathEnabled) {
                 String stagingPath = sortedWritingTempStagingPath.replace("${USER}", session.getIdentity().getUser());
                 Location tempPrefix = setSchemeToFileIfAbsent(Location.of(stagingPath));
+                if (isLocalDiskLocation(tempPrefix)) {
+                    // Local staging writes to the configured path on this node's disk
+                    tempFileSystem = new LocalFileSystem(Path.of("/"));
+                    localTempDirectory = Optional.of(Path.of("/").resolve(tempPrefix.path()));
+                }
                 tempFilePath = tempPrefix.appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
             }
             else {
@@ -517,7 +530,7 @@ public class HiveWriterFactory
             }
 
             hiveFileWriter = new SortingFileWriter(
-                    fileSystem,
+                    tempFileSystem,
                     tempFilePath,
                     hiveFileWriter,
                     sortBufferSize,
@@ -527,7 +540,9 @@ public class HiveWriterFactory
                     sortOrders,
                     pageSorter,
                     typeManager.getTypeOperators(),
-                    ImmutableList.of());
+                    ImmutableList.of(),
+                    localTempDirectory,
+                    diskSpaceManager);
         }
 
         return new HiveWriter(
@@ -567,7 +582,9 @@ public class HiveWriterFactory
                 sortOrders,
                 pageSorter,
                 typeManager.getTypeOperators(),
-                ImmutableList.of());
+                ImmutableList.of(),
+                Optional.empty(),
+                diskSpaceManager);
     }
 
     private void validateSchema(Optional<String> partitionName, Map<String, String> schema)
@@ -697,6 +714,13 @@ public class HiveWriterFactory
             return location;
         }
         return Location.of("file:///" + location.path());
+    }
+
+    // Locations with the file or local scheme name a directory on this node's disk
+    private static boolean isLocalDiskLocation(Location location)
+    {
+        Optional<String> scheme = location.scheme();
+        return scheme.equals(Optional.of("file")) || scheme.equals(Optional.of("local"));
     }
 
     private record DataColumn(String name, HiveType hiveType)

@@ -255,6 +255,10 @@ In all cases, avoid using the root partition and disk of the node. Instead
 attach one or more dedicated storage devices for the cache on each node. Storage
 should be local, dedicated on each node, and not shared.
 
+A cache directory can use the same disk as the spill directories of the node. The
+cache then gives space back to spill, and the disk stays within
+`spiller-max-used-space-threshold`.
+
 Your deployment method for Trino decides how to attach storage and create the
 directories for caching. Typically you need to connect a fast storage system,
 like an SSD drive, and ensure that it is mounted on the configured path.

@@ -22,6 +22,7 @@ import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.local.LocalFileSystem;
 import io.trino.geospatial.serde.JtsGeometrySerde;
 import io.trino.plugin.hive.RollbackAction;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
@@ -41,6 +42,7 @@ import io.trino.spi.block.SqlRow;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.LongTimestamp;
@@ -63,6 +65,7 @@ import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -152,10 +155,13 @@ public class IcebergPageSink
     private final boolean sortedWritingEnabled;
     private final DataSize sortingFileWriterBufferSize;
     private final Integer sortingFileWriterMaxOpenFiles;
+    private final TrinoFileSystem tempFileSystem;
     private final Location tempDirectory;
+    private final Optional<Path> localTempDirectory;
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
     private final IcebergWriterCloser writerCloser;
+    private final DiskSpaceManager diskSpaceManager;
     private final List<Type> columnTypes;
     // Per sort field: index path from root struct to the leaf field (e.g. [1, 0] for top.nested)
     private final List<List<Integer>> sortIndexPaths;
@@ -194,6 +200,7 @@ public class IcebergPageSink
             Optional<String> sortedWritingLocalStagingPath,
             TypeManager typeManager,
             PageSorter pageSorter,
+            DiskSpaceManager diskSpaceManager,
             Executor writerCloseExecutor)
     {
         requireNonNull(partitionColumns, "partitionColumns is null");
@@ -225,6 +232,7 @@ public class IcebergPageSink
                 ? directExecutor()
                 : writerCloseExecutor;
         this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.columnTypes = getTopLevelColumns(outputSchema, typeManager).stream()
                 .map(IcebergColumnHandle::getType)
                 .collect(toImmutableList());
@@ -244,10 +252,18 @@ public class IcebergPageSink
         this.columnsWithGeometry = columnsWithGeometry.buildOrThrow();
         this.fixedLengthChecks = fixedLengthChecks.buildOrThrow();
 
-        this.tempDirectory = sortedWritingLocalStagingPath
-                .map(path -> path.replace("${USER}", session.getIdentity().getUser()))
-                .map(IcebergPageSink::createLocalSchemeIfAbsent)
-                .orElseGet(() -> Location.of(locationProvider.newDataLocation("trino-tmp-files")));
+        if (sortedWritingLocalStagingPath.isPresent()) {
+            // Local staging writes to the configured path on this node's disk
+            this.tempFileSystem = new LocalFileSystem(Path.of("/"));
+            String stagingPath = sortedWritingLocalStagingPath.get().replace("${USER}", session.getIdentity().getUser());
+            this.tempDirectory = createLocalSchemeIfAbsent(stagingPath);
+            this.localTempDirectory = Optional.of(Path.of("/").resolve(tempDirectory.path()));
+        }
+        else {
+            this.tempFileSystem = fileSystem;
+            this.tempDirectory = Location.of(locationProvider.newDataLocation("trino-tmp-files"));
+            this.localTempDirectory = Optional.empty();
+        }
 
         if (sortedWritingEnabled) {
             ImmutableList.Builder<List<Integer>> sortIndexPaths = ImmutableList.builder();
@@ -591,7 +607,7 @@ public class IcebergPageSink
                 Location tempFilePrefix = tempDirectory.appendPath(fileNameProvider.newSortTempFilePrefix(session));
                 WriteContext writerContext = createWriter(outputPath, partitionData);
                 IcebergFileWriter sortedFileWriter = new IcebergSortingFileWriter(
-                        fileSystem,
+                        tempFileSystem,
                         tempFilePrefix,
                         writerContext.getWriter(),
                         sortingFileWriterBufferSize,
@@ -600,7 +616,9 @@ public class IcebergPageSink
                         sortIndexPaths,
                         sortFields,
                         pageSorter,
-                        typeManager.getTypeOperators());
+                        typeManager.getTypeOperators(),
+                        localTempDirectory,
+                        diskSpaceManager);
                 writer = new WriteContext(sortedFileWriter, outputPath, partitionData);
             }
             else {

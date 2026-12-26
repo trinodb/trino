@@ -38,6 +38,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableExecuteHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.TypeManager;
 
 import java.util.List;
@@ -68,6 +69,7 @@ public class HivePageSinkProvider
     private final long perTransactionMetastoreCacheMaximumSize;
     private final boolean temporaryStagingDirectoryEnabled;
     private final String temporaryStagingDirectoryPath;
+    private final DiskSpaceManager diskSpaceManager;
 
     @Inject
     public HivePageSinkProvider(
@@ -81,7 +83,8 @@ public class HivePageSinkProvider
             SortingFileWriterConfig sortingFileWriterConfig,
             LocationService locationService,
             JsonCodec<PartitionUpdate> partitionUpdateCodec,
-            HiveWriterStats hiveWriterStats)
+            HiveWriterStats hiveWriterStats,
+            DiskSpaceManager diskSpaceManager)
     {
         this.fileWriterFactories = ImmutableSet.copyOf(requireNonNull(fileWriterFactories, "fileWriterFactories is null"));
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
@@ -98,6 +101,7 @@ public class HivePageSinkProvider
         this.perTransactionMetastoreCacheMaximumSize = config.getPerTransactionMetastoreCacheMaximumSize();
         this.temporaryStagingDirectoryEnabled = config.isTemporaryStagingDirectoryEnabled();
         this.temporaryStagingDirectoryPath = config.getTemporaryStagingDirectoryPath();
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
     }
 
     @Override
@@ -186,7 +190,8 @@ public class HivePageSinkProvider
                 session,
                 hiveWriterStats,
                 temporaryStagingDirectoryEnabled,
-                temporaryStagingDirectoryPath);
+                temporaryStagingDirectoryPath,
+                diskSpaceManager);
 
         return new HivePageSink(
                 writerFactory,

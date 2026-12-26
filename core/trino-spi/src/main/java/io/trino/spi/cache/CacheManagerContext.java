@@ -15,10 +15,18 @@ package io.trino.spi.cache;
 
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.spi.Unstable;
+import io.trino.spi.disk.DiskSpaceManager;
 
 public interface CacheManagerContext
 {
     OpenTelemetry getOpenTelemetry();
 
     Tracer getTracer();
+
+    @Unstable
+    default DiskSpaceManager getDiskSpaceManager()
+    {
+        throw new UnsupportedOperationException();
+    }
 }

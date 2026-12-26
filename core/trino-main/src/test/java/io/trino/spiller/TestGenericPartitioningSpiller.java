@@ -25,6 +25,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.PartitionFunction;
 import io.trino.operator.SpillContext;
 import io.trino.operator.TestingOperatorContext;
+import io.trino.plugin.base.disk.LocalDiskSpaceManager;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.spiller.PartitioningSpiller.PartitioningSpillResult;
@@ -86,6 +87,7 @@ public class TestGenericPartitioningSpiller
         SingleStreamSpillerFactory singleStreamSpillerFactory = new FileSingleStreamSpillerFactory(
                 TESTING_BLOCK_ENCODING_SERDE,
                 new SpillerStats(),
+                new LocalDiskSpaceManager(),
                 featuresConfig,
                 new NodeSpillConfig(),
                 new TaskManagerConfig());
