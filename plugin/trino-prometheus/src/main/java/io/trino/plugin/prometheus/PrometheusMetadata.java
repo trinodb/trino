@@ -31,6 +31,7 @@ import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.predicate.TupleDomain;
 
 import java.util.HashMap;
 import java.util.Iterator;
@@ -173,8 +174,12 @@ public class PrometheusMetadata
     @Override
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle handle, Constraint constraint)
     {
-        PrometheusTableHandle tableHandle = ((PrometheusTableHandle) handle)
-                .withPredicate(constraint.getSummary());
-        return Optional.of(new ConstraintApplicationResult<>(tableHandle, constraint.getSummary(), constraint.getExpression(), false));
+        PrometheusTableHandle tableHandle = (PrometheusTableHandle) handle;
+        TupleDomain<ColumnHandle> oldPredicate = tableHandle.predicate().orElse(TupleDomain.all());
+        TupleDomain<ColumnHandle> newPredicate = oldPredicate.intersect(constraint.getSummary());
+        if (oldPredicate.equals(newPredicate)) {
+            return Optional.empty();
+        }
+        return Optional.of(new ConstraintApplicationResult<>(tableHandle.withPredicate(newPredicate), constraint.getSummary(), constraint.getExpression(), false));
     }
 }
