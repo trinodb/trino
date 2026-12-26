@@ -6262,6 +6262,25 @@ public abstract class BaseHiveConnectorTest
     }
 
     @Test
+    public void testParquetCollectionsWithMissingElementFields()
+    {
+        String sourceTable = "test_parquet_element_fields_" + randomNameSuffix();
+        String tableName = "test_parquet_missing_element_fields_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + sourceTable + " (id integer, an_array array(row(x integer)), a_map map(varchar, row(x integer))) WITH (format = 'PARQUET')");
+        assertUpdate("INSERT INTO " + sourceTable + " VALUES (1, array[row(1), row(2)], map(array['a', 'b'], array[row(1), row(2)])), (2, array[], map()), (3, NULL, NULL)", 3);
+        assertUpdate("CREATE TABLE " + tableName + " (id integer, an_array array(row(y integer)), a_map map(varchar, row(y integer))) " +
+                "WITH (format = 'PARQUET', external_location = '" + getTableLocation(sourceTable) + "')");
+
+        assertThat(query("SELECT id, an_array FROM " + tableName))
+                .matches("SELECT id, CAST(NULL AS array(row(y integer))) FROM (VALUES 1, 2, 3) t(id)");
+        assertThat(query("SELECT id, a_map FROM " + tableName))
+                .matches("VALUES (1, CAST(map(array['a', 'b'], array[NULL, NULL]) AS map(varchar, row(y integer)))), (2, map()), (3, NULL)");
+
+        assertUpdate("DROP TABLE " + tableName);
+        assertUpdate("DROP TABLE " + sourceTable);
+    }
+
+    @Test
     public void testParquetIgnoreStatistics()
     {
         for (boolean ignoreStatistics : ImmutableList.of(true, false)) {
