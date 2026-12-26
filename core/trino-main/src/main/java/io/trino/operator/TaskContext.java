@@ -27,6 +27,7 @@ import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.execution.DynamicFiltersCollector;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
+import io.trino.execution.JoinKeySalting;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStateMachine;
@@ -63,6 +64,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.Iterables.transform;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
@@ -126,6 +128,7 @@ public class TaskContext
     private final Set<PlanNodeId> abandonedRemoteSources = ConcurrentHashMap.newKeySet();
     private volatile boolean noMorePartitionedSplits;
     private final AtomicBoolean outputBufferFull = new AtomicBoolean();
+    private final Map<PlanNodeId, JoinKeySalting> joinKeySalting = new ConcurrentHashMap<>();
 
     // The collector is shared for dynamic filters collected from coordinator
     // as well as from local build-side of replicated joins. It is also shared
@@ -543,6 +546,22 @@ public class TaskContext
     public HotKeyTracker getHotKeyTracker()
     {
         return hotKeyTracker;
+    }
+
+    /**
+     * Makes the salting of a join reachable for requests to this task.
+     */
+    public void registerJoinKeySalting(PlanNodeId joinId, JoinKeySalting salting)
+    {
+        checkState(joinKeySalting.putIfAbsent(joinId, salting) == null, "Salting of join %s is already registered", joinId);
+    }
+
+    /**
+     * The salting of a join, or empty if its probe rows cannot be salted.
+     */
+    public Optional<JoinKeySalting> getJoinKeySalting(PlanNodeId joinId)
+    {
+        return Optional.ofNullable(joinKeySalting.get(joinId));
     }
 
     public long getDynamicFiltersVersion()

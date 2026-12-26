@@ -18,6 +18,7 @@ import io.trino.operator.ChannelSet;
 import io.trino.operator.ReferenceCount;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import jakarta.annotation.Nullable;
 
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.trino.execution.SplitRunner.BlockedReason.OPERATOR;
@@ -32,13 +33,17 @@ final class HashSemiJoinOperator
     private ListenableFuture<ChannelSet> build;
     private final int probeChannel;
     private final ReferenceCount references;
+    // Present when other tasks can take this join's probe rows
+    @Nullable
+    private final SemiJoinSalting salting;
 
-    HashSemiJoinOperator(ExecutionContext context, ListenableFuture<ChannelSet> build, int probeChannel, ReferenceCount references)
+    HashSemiJoinOperator(ExecutionContext context, ListenableFuture<ChannelSet> build, int probeChannel, ReferenceCount references, @Nullable SemiJoinSalting salting)
     {
         this.context = requireNonNull(context, "context is null");
         this.build = requireNonNull(build, "build is null");
         this.probeChannel = probeChannel;
         this.references = requireNonNull(references, "references is null");
+        this.salting = salting;
         memory = OperatorMemory.create(context);
         references.retain();
     }
@@ -61,7 +66,11 @@ final class HashSemiJoinOperator
 
         // Only the key is read. The other columns stay borrowed and unloaded,
         // and only the match column and any new page belong to this operator.
-        Block matches = probe(input.block(probeChannel), set);
+        Block keys = input.block(probeChannel);
+        Block matches = probe(keys, set);
+        if (salting != null) {
+            matches = salting.addMatches(keys, matches);
+        }
         Page stable = input.stablePage();
         long ownedBytes = matches.getRetainedSizeInBytes();
         if (stable != null) {

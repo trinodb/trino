@@ -24,6 +24,7 @@ import com.google.inject.Inject;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
+import io.airlift.slice.Slice;
 import io.airlift.stats.CounterStat;
 import io.airlift.stats.GcMonitor;
 import io.airlift.units.DataSize;
@@ -38,6 +39,9 @@ import io.trino.connector.ConnectorServicesProvider;
 import io.trino.connector.ConnectorServicesProvider.PrunableState;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
+import io.trino.execution.JoinKeySalting.ExtractionStatus;
+import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.ExchangeStreamProducer;
@@ -1109,6 +1113,84 @@ public class SqlTaskManager
     {
         checkState(!v2Tasks.containsKey(taskId), "Task %s runs on the V2 control plane", taskId);
         tasks.getUnchecked(taskId).addSourceTaskFailureListener(listener);
+    }
+
+    /**
+     * Gets the build rows of a key from a join of a task. Unlike other requests, this never creates the task.
+     */
+    public ListenableFuture<ExtractedKey> extractJoinKey(TaskId taskId, PlanNodeId joinId, Slice key, List<Integer> keyOrder, long maxBytes)
+    {
+        try {
+            if (!isPlannedOrDone(taskId)) {
+                return immediateFuture(ExtractedKey.withoutRows(ExtractionStatus.NOT_READY));
+            }
+            return findJoinKeySalting(taskId, joinId)
+                    .map(salting -> salting.extractKey(key, keyOrder, maxBytes))
+                    .orElseGet(() -> immediateFuture(ExtractedKey.withoutRows(ExtractionStatus.UNAVAILABLE)));
+        }
+        catch (RuntimeException e) {
+            // Salting is optional. The query is right without it.
+            log.warn(e, "Failed to extract a key from join %s of task %s", joinId, taskId);
+            return immediateFuture(ExtractedKey.withoutRows(ExtractionStatus.UNAVAILABLE));
+        }
+    }
+
+    /**
+     * Installs the build rows of a key in a join of a task. Unlike other requests, this never creates the task.
+     */
+    public InstallationStatus installJoinKey(TaskId taskId, PlanNodeId joinId, Slice rows)
+    {
+        try {
+            if (!isPlannedOrDone(taskId)) {
+                return InstallationStatus.NOT_READY;
+            }
+            return findJoinKeySalting(taskId, joinId)
+                    .map(salting -> salting.installKey(rows))
+                    .orElse(InstallationStatus.REFUSED);
+        }
+        catch (RuntimeException e) {
+            // Salting is optional. The query is right without it.
+            log.warn(e, "Failed to install a key in join %s of task %s", joinId, taskId);
+            return InstallationStatus.REFUSED;
+        }
+    }
+
+    // A task registers its joins while it is planned. A task that is not known here may still be created.
+    private boolean isPlannedOrDone(TaskId taskId)
+    {
+        if (v2Tasks.containsKey(taskId)) {
+            // The V2 control plane salts no keys, so its tasks never answer a request for one
+            return true;
+        }
+        SqlTask task = tasks.getIfPresent(taskId);
+        return task != null && (task.getTaskContext().isPresent() || task.getTaskState().isTerminatingOrDone());
+    }
+
+    private Optional<JoinKeySalting> findJoinKeySalting(TaskId taskId, PlanNodeId joinId)
+    {
+        SqlTask task = tasks.getIfPresent(taskId);
+        if (task == null) {
+            return Optional.empty();
+        }
+        task.recordHeartbeat();
+        return task.getTaskContext().flatMap(context -> context.getJoinKeySalting(joinId));
+    }
+
+    /**
+     * Return the trace token of a task that already exists
+     */
+    public Optional<String> getExistingTaskTraceToken(TaskId taskId)
+    {
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return v2Task.getTraceToken();
+        }
+
+        SqlTask task = tasks.getIfPresent(taskId);
+        if (task == null) {
+            return Optional.empty();
+        }
+        return task.getTraceToken();
     }
 
     /**

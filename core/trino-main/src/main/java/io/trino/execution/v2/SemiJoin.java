@@ -51,6 +51,9 @@ public final class SemiJoin
     @GuardedBy("this")
     private boolean buildCreated;
     private volatile SettableFuture<ChannelSet> build = SettableFuture.create();
+    // Present when other tasks can take this join's probe rows. Set before any driver binds.
+    @Nullable
+    private SemiJoinSalting salting;
 
     public SemiJoin(Type buildType, TypeOperators typeOperators)
     {
@@ -64,6 +67,15 @@ public final class SemiJoin
         this.buildType = requireNonNull(buildType, "buildType is null");
         this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         this.collector = requireNonNull(collector, "collector is null");
+    }
+
+    /// Lets other tasks take probe rows of this join, and this task take theirs. Call before any driver binds.
+    SemiJoinSalting enableSalting(SaltedKeyExchange exchange)
+    {
+        checkState(salting == null, "Salting is already enabled");
+        salting = new SemiJoinSalting(buildType, typeOperators, exchange, build, probes.getFreeFuture());
+        probes.getFreeFuture().addListener(salting::end, directExecutor());
+        return salting;
     }
 
     public EndpointFactory<Sink> buildFactory(int operatorId, PlanNodeId planNodeId, int setChannel)
@@ -105,7 +117,7 @@ public final class SemiJoin
 
     private Operator createProbe(ExecutionContext context, int probeChannel)
     {
-        return probePipelines.create(() -> new HashSemiJoinOperator(context, build, probeChannel, probes));
+        return probePipelines.create(() -> new HashSemiJoinOperator(context, build, probeChannel, probes, salting));
     }
 
     public void noMoreProbes()

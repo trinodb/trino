@@ -21,6 +21,7 @@ import io.airlift.http.server.HttpServerConfig;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.airlift.stats.TimeStat;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -28,6 +29,7 @@ import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.execution.FailureInjector;
 import io.trino.execution.FailureInjector.InjectedFailure;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.SqlTaskManager.SqlTaskOutput;
 import io.trino.execution.SqlTaskManager.SqlTaskWithResults;
@@ -40,6 +42,7 @@ import io.trino.execution.buffer.ExchangeStreamStats;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.metadata.SessionPropertyManager;
 import io.trino.server.security.ResourceSecurity;
+import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -85,6 +88,7 @@ import static io.airlift.concurrent.MoreFutures.addTimeout;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
 import static io.trino.TrinoMediaTypes.TRINO_EXCHANGE_STREAM;
 import static io.trino.TrinoMediaTypes.TRINO_PAGES;
+import static io.trino.execution.JoinKeySalting.ExtractionStatus.NOT_READY;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
 import static io.trino.execution.buffer.ExchangeStreamFrames.PROTOCOL_VERSION;
 import static io.trino.server.AsyncResponseUtils.withFallbackAfterTimeout;
@@ -95,6 +99,7 @@ import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_KEEPALIVE_IN
 import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES;
 import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES;
 import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_VERSION;
+import static io.trino.server.InternalHeaders.TRINO_JOIN_KEY_STATUS;
 import static io.trino.server.InternalHeaders.TRINO_MAX_SIZE;
 import static io.trino.server.InternalHeaders.TRINO_MAX_WAIT;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID;
@@ -120,6 +125,7 @@ public class TaskResource
 
     private static final Duration ADDITIONAL_WAIT_TIME = new Duration(5, SECONDS);
     public static final Duration DEFAULT_MAX_WAIT_TIME = new Duration(2, SECONDS);
+    private static final Duration EXTRACT_JOIN_KEY_WAIT_TIME = new Duration(10, SECONDS);
 
     private final String nodeInstanceId;
     private final StartupStatus startupStatus;
@@ -533,6 +539,75 @@ public class TaskResource
         asyncResponse.resume(Response.noContent().build());
     }
 
+    /**
+     * Returns the build rows of a key as a serialized page, with the outcome in a header. A task or join that does not exist is not an error.
+     */
+    @POST
+    @Path("{taskId}/join/{planNodeId}/extract-key")
+    @Consumes(MediaType.APPLICATION_JSON)
+    @Produces(TRINO_PAGES)
+    public void extractJoinKey(
+            @PathParam("taskId") TaskId taskId,
+            @PathParam("planNodeId") PlanNodeId planNodeId,
+            ExtractJoinKeyRequest request,
+            @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId,
+            @Suspended AsyncResponse asyncResponse)
+    {
+        requireNonNull(taskId, "taskId is null");
+        requireNonNull(planNodeId, "planNodeId is null");
+        requireNonNull(request, "request is null");
+        failRequestIfNodeInstanceMismatch(expectedNodeInstanceId);
+        if (failRequestIfInvalid(asyncResponse)) {
+            return;
+        }
+
+        if (injectFailure(taskManager.getExistingTaskTraceToken(taskId), taskId, RequestType.EXTRACT_JOIN_KEY, asyncResponse)) {
+            return;
+        }
+
+        ListenableFuture<ExtractedKey> extracted = taskManager.extractJoinKey(taskId, planNodeId, request.key(), request.keyOrder(), request.maxBytes());
+        if (!extracted.isDone()) {
+            extracted = addTimeout(extracted, () -> ExtractedKey.withoutRows(NOT_READY), EXTRACT_JOIN_KEY_WAIT_TIME, timeoutExecutor);
+        }
+
+        ListenableFuture<Response> response = Futures.transform(extracted, TaskResource::createExtractedKeyResponse, directExecutor());
+        // For hard timeout, add an additional time to max wait for thread scheduling contention and GC
+        Duration timeout = new Duration(EXTRACT_JOIN_KEY_WAIT_TIME.toMillis() + ADDITIONAL_WAIT_TIME.toMillis(), MILLISECONDS);
+        bindAsyncResponse(
+                asyncResponse,
+                withFallbackAfterTimeout(response, timeout, () -> createExtractedKeyResponse(ExtractedKey.withoutRows(NOT_READY)), timeoutExecutor),
+                responseExecutor);
+    }
+
+    /**
+     * Installs the build rows of a key, as extract-key returned them.
+     */
+    @POST
+    @Path("{taskId}/join/{planNodeId}/install-key")
+    @Consumes(TRINO_PAGES)
+    @Produces(MediaType.APPLICATION_JSON)
+    public void installJoinKey(
+            @PathParam("taskId") TaskId taskId,
+            @PathParam("planNodeId") PlanNodeId planNodeId,
+            byte[] rows,
+            @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId,
+            @Suspended AsyncResponse asyncResponse)
+    {
+        requireNonNull(taskId, "taskId is null");
+        requireNonNull(planNodeId, "planNodeId is null");
+        requireNonNull(rows, "rows is null");
+        failRequestIfNodeInstanceMismatch(expectedNodeInstanceId);
+        if (failRequestIfInvalid(asyncResponse)) {
+            return;
+        }
+
+        if (injectFailure(taskManager.getExistingTaskTraceToken(taskId), taskId, RequestType.INSTALL_JOIN_KEY, asyncResponse)) {
+            return;
+        }
+
+        asyncResponse.resume(new InstallJoinKeyResponse(taskManager.installJoinKey(taskId, planNodeId, Slices.wrappedBuffer(rows))));
+    }
+
     @POST
     @Path("pruneCatalogs")
     @Consumes(MediaType.APPLICATION_JSON)
@@ -698,6 +773,8 @@ public class TaskResource
         GET_TASK_STATUS(true),
         ACKNOWLEDGE_AND_GET_NEW_DYNAMIC_FILTER_DOMAINS(true),
         ACKNOWLEDGE_AND_GET_RUNTIME_CONSTRAINT_CONTRIBUTIONS(true),
+        EXTRACT_JOIN_KEY(true),
+        INSTALL_JOIN_KEY(true),
         GET_RESULTS(false),
         DESTROY_RESULTS(false);
 
@@ -767,6 +844,20 @@ public class TaskResource
                 .type(TRINO_PAGES)
                 .entity((StreamingOutput) output ->
                         pagesInputStreamFactory.write(output, serializedPages))
+                .build();
+    }
+
+    private static Response createExtractedKeyResponse(ExtractedKey extracted)
+    {
+        Response.ResponseBuilder response = Response.ok()
+                .header(TRINO_JOIN_KEY_STATUS, extracted.status());
+        Slice rows = extracted.rows();
+        if (rows.length() == 0) {
+            return response.build();
+        }
+        return response
+                .type(TRINO_PAGES)
+                .entity((StreamingOutput) output -> output.write(rows.byteArray(), rows.byteArrayOffset(), rows.length()))
                 .build();
     }
 

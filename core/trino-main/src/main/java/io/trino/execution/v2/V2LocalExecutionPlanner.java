@@ -32,6 +32,8 @@ import io.trino.cache.NonEvictableCache;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.ExplainAnalyzeContext;
+import io.trino.execution.JoinKeySalting;
+import io.trino.execution.SaltableJoin;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
@@ -217,6 +219,7 @@ import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isFlatSortBufferEnabled;
+import static io.trino.SystemSessionProperties.isJoinHotKeySaltingEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
@@ -3618,7 +3621,7 @@ public final class V2LocalExecutionPlanner
     public V2LocalExecutionPlan bind(TaskContext task, Prepared prepared, OutputBuffer outputBuffer)
     {
         checkArgument(task.getSession() == prepared.session, "Task session differs from the prepared session");
-        return new Binding(task).bind(prepared, outputBuffer);
+        return new Binding(task, prepared.fragment).bind(prepared, outputBuffer);
     }
 
     // One binding per task. Only exchanges and builds start a separate pipeline.
@@ -3631,13 +3634,29 @@ public final class V2LocalExecutionPlanner
         private final ListMultimap<PlanNodeId, ListenableFuture<Void>> localBuilds = ArrayListMultimap.create();
         // Shared across every AssignUniqueId operator and driver in this task so row ids stay disjoint.
         private final AtomicLong assignUniqueIdValuePool = new AtomicLong();
+        private final Optional<PlanNodeId> saltableJoin;
         // The pipeline ends in descriptions of spooled segments rather than the output layout
         private boolean spooledOutput;
 
-        private Binding(TaskContext task)
+        private Binding(TaskContext task, PlanFragment fragment)
         {
             this.task = task;
             session = task.getSession();
+            if (isJoinHotKeySaltingEnabled(session)) {
+                saltableJoin = SaltableJoin.find(fragment).map(SaltableJoin::joinId);
+            }
+            else {
+                saltableJoin = Optional.empty();
+            }
+        }
+
+        private void enableSalting(PlanNodeId joinId, Function<SaltedKeyExchange, JoinKeySalting> enable)
+        {
+            if (saltableJoin.equals(Optional.of(joinId))) {
+                long hardCap = task.getQueryContext().getDynamicQueryBudget().orElseThrow().hardCapBytes();
+                var exchange = new SaltedKeyExchange(hardCap, task.aggregateUserMemoryContext(), plannerContext.getBlockEncodingSerde(), session);
+                task.registerJoinKeySalting(joinId, enable.apply(exchange));
+            }
         }
 
         private V2LocalExecutionPlan bind(Prepared prepared, OutputBuffer buffer)
@@ -4507,6 +4526,7 @@ public final class V2LocalExecutionPlanner
                     join.getFilter().isEmpty() || isDeterministic(join.getFilter().get()),
                     sortedSearch);
             UncheckedCloseable noMoreProbes = onFailure.register(shared::noMoreProbes);
+            enableSalting(join.getId(), shared::enableSalting);
             if (staged) {
                 // Each producer stages the exchange's input columns, in the order of its outputs
                 List<List<Symbol>> inputs = ((ExchangeNode) join.getRight()).getInputs();
@@ -4725,6 +4745,7 @@ public final class V2LocalExecutionPlanner
             // Stock collects a semi join's filter with the per-driver limits, never scaled to its one build driver
             Optional<JoinDomainCollector> collector = dynamicFilters.flatMap(filters -> joinDomainCollector(filters, build.layout, false));
             var shared = new SemiJoin(join.getFilteringSourceJoinSymbol().type(), plannerContext.getTypeOperators(), collector);
+            enableSalting(join.getId(), shared::enableSalting);
             finish(build, false, shared.buildFactory(build.nextOperatorId, join.getId(), setChannel));
             return shared;
         }

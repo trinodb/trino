@@ -62,5 +62,8 @@ public final class InternalHeaders
     public static final String TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES = "X-Trino-Exchange-Stream-Max-Batch-Bytes";
     public static final HeaderName TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES_HEADER = HeaderName.of(TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES);
 
+    public static final String TRINO_JOIN_KEY_STATUS = "X-Trino-Join-Key-Status";
+    public static final HeaderName TRINO_JOIN_KEY_STATUS_HEADER = HeaderName.of(TRINO_JOIN_KEY_STATUS);
+
     private InternalHeaders() {}
 }

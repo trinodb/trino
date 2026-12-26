@@ -92,6 +92,8 @@ public class FeaturesConfig
 
     @VisibleForTesting
     public static final String SPILLER_SPILL_PATH = "spiller-spill-path";
+    // With the overhead of the page format, the rows have to fit in the HTTP client's default response limit of 16 MB
+    static final String JOIN_HOT_KEY_SALTING_BUILD_SIZE_LIMIT = "15MB";
 
     private boolean redistributeWrites = true;
     private boolean scaleWriters = true;
@@ -133,6 +135,8 @@ public class FeaturesConfig
     private boolean hideInaccessibleColumns;
     private boolean forceSpillingJoin;
     private boolean joinShortCircuitEnabled = true;
+    private boolean joinHotKeySaltingEnabled;
+    private DataSize joinHotKeySaltingMaxBuildSize = DataSize.valueOf(JOIN_HOT_KEY_SALTING_BUILD_SIZE_LIMIT);
 
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean columnarProjectionEnabled = true;
@@ -617,6 +621,34 @@ public class FeaturesConfig
     public FeaturesConfig setJoinShortCircuitEnabled(boolean joinShortCircuitEnabled)
     {
         this.joinShortCircuitEnabled = joinShortCircuitEnabled;
+        return this;
+    }
+
+    public boolean isJoinHotKeySaltingEnabled()
+    {
+        return joinHotKeySaltingEnabled;
+    }
+
+    @Config("experimental.join-hot-key-salting-enabled")
+    @ConfigDescription("Spread the probe rows of a very frequent key over several tasks of a partitioned join")
+    public FeaturesConfig setJoinHotKeySaltingEnabled(boolean joinHotKeySaltingEnabled)
+    {
+        this.joinHotKeySaltingEnabled = joinHotKeySaltingEnabled;
+        return this;
+    }
+
+    @NotNull
+    @MaxDataSize(JOIN_HOT_KEY_SALTING_BUILD_SIZE_LIMIT)
+    public DataSize getJoinHotKeySaltingMaxBuildSize()
+    {
+        return joinHotKeySaltingMaxBuildSize;
+    }
+
+    @Config("experimental.join-hot-key-salting-max-build-size")
+    @ConfigDescription("Maximum size of the build rows of a key that are copied to other tasks to spread the key's probe rows, at most " + JOIN_HOT_KEY_SALTING_BUILD_SIZE_LIMIT)
+    public FeaturesConfig setJoinHotKeySaltingMaxBuildSize(DataSize joinHotKeySaltingMaxBuildSize)
+    {
+        this.joinHotKeySaltingMaxBuildSize = joinHotKeySaltingMaxBuildSize;
         return this;
     }
 
