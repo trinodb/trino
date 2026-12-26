@@ -73,7 +73,7 @@ public class DynamicFilterSourceOperator
                     maxDistinctValues,
                     maxFilterSize,
                     minMaxCollectionLimit,
-                    createChannelOperators(channels, requireNonNull(typeOperators, "typeOperators is null")));
+                    JoinDomainAccumulator.createChannelOperators(channels, requireNonNull(typeOperators, "typeOperators is null")));
         }
 
         private DynamicFilterSourceOperatorFactory(
@@ -98,16 +98,6 @@ public class DynamicFilterSourceOperator
             this.maxFilterSize = maxFilterSize;
             this.minMaxCollectionLimit = minMaxCollectionLimit;
             this.channelOperators = requireNonNull(channelOperators, "channelOperators is null");
-        }
-
-        private static JoinDomainBuilder.Operators[] createChannelOperators(List<Channel> channels, TypeOperators typeOperators)
-        {
-            requireNonNull(channels, "channels is null");
-            JoinDomainBuilder.Operators[] operators = new JoinDomainBuilder.Operators[channels.size()];
-            for (int i = 0; i < channels.size(); i++) {
-                operators[i] = JoinDomainBuilder.Operators.create(channels.get(i).type(), typeOperators);
-            }
-            return operators;
         }
 
         @Override

@@ -15,20 +15,31 @@ package io.trino.execution.v2;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.collect.ArrayListMultimap;
+import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
+import com.google.common.collect.ListMultimap;
 import com.google.common.collect.SetMultimap;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.cache.NonEvictableCache;
 import io.trino.exchange.ExchangeManagerRegistry;
+import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.ExplainAnalyzeContext;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBuffer;
+import io.trino.execution.v2.HashJoin.DirectFilterFactory;
+import io.trino.execution.v2.HashJoin.ProbeBound;
+import io.trino.execution.v2.HashJoin.SortedSearchSpec;
+import io.trino.execution.v2.HashJoin.StagingProducer;
+import io.trino.execution.v2.join.JoinRowFormat;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableFunctionHandle;
@@ -43,12 +54,16 @@ import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.exchange.LocalExchange;
+import io.trino.operator.join.InternalJoinFilterFunction;
+import io.trino.operator.join.JoinType;
+import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.server.protocol.spooling.QueryDataEncoders;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.SqlRow;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
@@ -65,11 +80,13 @@ import io.trino.spi.type.VarcharType;
 import io.trino.split.PageSourceManager;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.gen.JoinFilterFunctionCompiler;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.gen.columnar.DynamicPageFilter;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.IrUtils;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
@@ -81,6 +98,7 @@ import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.SortExpressionContext;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.planner.plan.AdaptivePlanNode;
@@ -89,6 +107,8 @@ import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.DistinctLimitNode;
+import io.trino.sql.planner.plan.DynamicFilterId;
+import io.trino.sql.planner.plan.DynamicFilterSourceNode;
 import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.ExplainAnalyzeNode;
@@ -98,20 +118,32 @@ import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.OutputNode;
+import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.RowNumberNode;
 import io.trino.sql.planner.plan.SampleNode;
+import io.trino.sql.planner.plan.SemiJoinNode;
+import io.trino.sql.planner.plan.SortNode;
+import io.trino.sql.planner.plan.SpatialJoinNode;
 import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.TopNNode;
+import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
+import io.trino.sql.planner.plan.WindowNode;
 import io.trino.type.BlockTypeOperators;
+import io.trino.type.CharVarcharCoercion;
 
+import java.lang.reflect.Constructor;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -122,13 +154,21 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.collect.Sets.difference;
+import static com.google.common.collect.Sets.union;
+import static com.google.common.util.concurrent.Futures.allAsList;
+import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
 import static io.trino.SystemSessionProperties.getAdaptivePartialAggregationUniqueRowsRatioThreshold;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getDynamicRowFilterSelectivityThreshold;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
@@ -141,6 +181,8 @@ import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFact
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.RetryPolicy.NONE;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
+import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
+import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
@@ -155,18 +197,26 @@ import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
+import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.planner.SortExpressionExtractor.extractSortExpression;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
+import static io.trino.sql.planner.SystemPartitioningHandle.SOURCE_DISTRIBUTION;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
+import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
@@ -203,14 +253,19 @@ public final class V2LocalExecutionPlanner
     private final NonEvictableCache<ResolvedFunction, AccumulatorFactory> accumulators = buildNonEvictableCache(CacheBuilder.newBuilder()
             .maximumSize(1000)
             .expireAfterAccess(1, HOURS));
+    private final NonEvictableCache<DirectJoinFilterCacheKey, DirectFilterFactory> directJoinFilters = buildNonEvictableCache(CacheBuilder.newBuilder()
+            .maximumSize(1000)
+            .expireAfterAccess(1, HOURS));
     private final ColumnarFilterCompiler columnarFilterCompiler;
     private final PageFunctionCompiler pageFunctionCompiler;
+    private final JoinFilterFunctionCompiler joinFilterCompiler;
     private final DirectExchangeClientSupplier exchangeClients;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final OrderingCompiler orderingCompiler;
     private final FlatSortCodecCompiler flatSortCodecCompiler;
     private final NullSafeHashCompiler hashCompiler;
     private final PagesIndex.Factory pagesIndexFactory;
+    private final DynamicFilterConfig dynamicFilterConfig;
     private final Optional<SpillStorage> spillStorage;
     private final QueryDataEncoders encoders;
     private final Optional<SpoolingManager> spoolingManager;
@@ -228,12 +283,14 @@ public final class V2LocalExecutionPlanner
             CompilerConfig compilerConfig,
             ColumnarFilterCompiler columnarFilterCompiler,
             PageFunctionCompiler pageFunctionCompiler,
+            JoinFilterFunctionCompiler joinFilterCompiler,
             DirectExchangeClientSupplier exchangeClients,
             ExchangeManagerRegistry exchangeManagerRegistry,
             OrderingCompiler orderingCompiler,
             FlatSortCodecCompiler flatSortCodecCompiler,
             NullSafeHashCompiler hashCompiler,
             PagesIndex.Factory pagesIndexFactory,
+            DynamicFilterConfig dynamicFilterConfig,
             Optional<SpillStorage> spillStorage,
             QueryDataEncoders encoders,
             Optional<SpoolingManager> spoolingManager,
@@ -251,12 +308,14 @@ public final class V2LocalExecutionPlanner
         this.specializeAggregationLoops = compilerConfig.isSpecializeAggregationLoops();
         this.columnarFilterCompiler = requireNonNull(columnarFilterCompiler, "columnarFilterCompiler is null");
         this.pageFunctionCompiler = requireNonNull(pageFunctionCompiler, "pageFunctionCompiler is null");
+        this.joinFilterCompiler = requireNonNull(joinFilterCompiler, "joinFilterCompiler is null");
         this.exchangeClients = requireNonNull(exchangeClients, "exchangeClients is null");
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.flatSortCodecCompiler = requireNonNull(flatSortCodecCompiler, "flatSortCodecCompiler is null");
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         this.pagesIndexFactory = requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
+        this.dynamicFilterConfig = requireNonNull(dynamicFilterConfig, "dynamicFilterConfig is null");
         this.spillStorage = requireNonNull(spillStorage, "spillStorage is null");
         this.encoders = requireNonNull(encoders, "encoders is null");
         this.spoolingManager = requireNonNull(spoolingManager, "spoolingManager is null");
@@ -279,6 +338,30 @@ public final class V2LocalExecutionPlanner
         PER_SPLIT,
     }
 
+    private record JoinKeys(List<Symbol> probe, List<Symbol> build) {}
+
+    // The scans in the task that wait for the build, and the subset of build filters they consume locally
+    record JoinDynamicFilters(Map<DynamicFilterId, Symbol> buildSymbols, Set<DynamicFilterId> localFilters, Set<PlanNodeId> localProbes, boolean replicated)
+    {
+        JoinDynamicFilters(Map<DynamicFilterId, Symbol> buildSymbols, Set<PlanNodeId> localProbes, boolean replicated)
+        {
+            this(buildSymbols, localProbes.isEmpty() ? ImmutableSet.of() : buildSymbols.keySet(), localProbes, replicated);
+        }
+    }
+
+    // How a hash join binds its build streams, dynamic filters, streaming distinct, and sorted-link build symbol
+    record JoinBinding(StreamRequirement buildStreams, Optional<JoinDynamicFilters> dynamicFilters, Optional<PlanNodeId> streamingDistinct, Optional<Symbol> sortSymbol)
+    {
+        JoinBinding(StreamRequirement buildStreams, Optional<JoinDynamicFilters> dynamicFilters, Optional<PlanNodeId> streamingDistinct)
+        {
+            this(buildStreams, dynamicFilters, streamingDistinct, Optional.empty());
+        }
+    }
+
+    private record ExtractedBound(Expression probeExpression, boolean upper, boolean inclusive) {}
+
+    private record SortedBounds(Symbol sortSymbol, List<ExtractedBound> bounds) {}
+
     // A local exchange hashing a stream, and the nodes from the stream down to it
     private record LocalStream(ExchangeNode exchange, List<PlanNode> path) {}
 
@@ -297,12 +380,27 @@ public final class V2LocalExecutionPlanner
         private PlanFragment fragment;
         private final Function<Binding, Pipeline> source;
         private final List<BiConsumer<Binding, Pipeline>> operations = new ArrayList<>();
+        // The RIGHT or FULL join whose outer pipeline will run the operations appended above it
+        private Optional<JoinNode> outerJoin = Optional.empty();
+        // The pipeline runs one driver per split
+        private boolean splitDriven;
+        // The pipeline's rows arrive in an order the plan relies on
+        private boolean ordered;
 
         private Prepared(Session session, PlanFragment fragment, Function<Binding, Pipeline> source)
         {
             this.session = session;
             this.fragment = fragment;
             this.source = source;
+        }
+
+        // A join or a probe bound inside another binding continues its probe's pipeline
+        private Prepared continuing(Prepared probe)
+        {
+            outerJoin = probe.outerJoin;
+            splitDriven = probe.splitDriven;
+            ordered = probe.ordered;
+            return this;
         }
 
         private Pipeline bind(Binding binding)
@@ -336,6 +434,13 @@ public final class V2LocalExecutionPlanner
         if (!planning.scans.isEmpty()) {
             return new Declined("Missing split sources: " + planning.scans);
         }
+        // An exchange sibling can be visited before or after a producer. Every local
+        // consumer must be the direct probe scan for which we bind a build dependency.
+        for (var entry : planning.expectedConsumers.entrySet()) {
+            if (!planning.consumers.get(entry.getKey()).equals(entry.getValue())) {
+                return new Declined("Unsupported local dynamic filter");
+            }
+        }
         // Keep the original fragment so the output sink uses its root node id, matching stock.
         prepared.fragment = fragment;
         return prepared;
@@ -362,6 +467,15 @@ public final class V2LocalExecutionPlanner
         var planning = new Planning(session, unwrapAdaptivePlan(fragment));
         AggregationNode current = (AggregationNode) unwrapAdaptivePlan(node);
         return planning.supportsStreamingAggregation(current) || planning.supportsSingleGlobal(current) || planning.supports(current);
+    }
+
+    @VisibleForTesting
+    static Map<PlanNodeId, JoinBinding> joinBindings(Session session, PlanFragment fragment)
+    {
+        PlanFragment current = unwrapAdaptivePlan(fragment);
+        var planning = new Planning(session, current);
+        planning.prepare(current.getRoot(), StreamRequirement.ANY);
+        return ImmutableMap.copyOf(planning.joinBindings);
     }
 
     private static final class Planning
@@ -392,18 +506,119 @@ public final class V2LocalExecutionPlanner
         private final Session session;
         private final PlanFragment fragment;
         private final Set<PlanNodeId> scans;
+        // Filters this fragment consumes that another stage produces
+        private final Set<DynamicFilterId> remoteFilters;
+        // Filters the cross joins of this fragment produce
+        private final Set<DynamicFilterId> crossJoinFilters;
         private final Map<FilterNode, DynamicFilters.ExtractResult> predicates = new IdentityHashMap<>();
+        private final Map<DynamicFilterId, Set<PlanNodeId>> expectedConsumers = new HashMap<>();
+        private final Map<PlanNodeId, JoinBinding> joinBindings = new HashMap<>();
+        private final SetMultimap<DynamicFilterId, PlanNodeId> consumers = HashMultimap.create();
+        // A spilled join defers rows to its replay, and a probe driven by splits replays them on
+        // one extra branch driver. From the consumers above a node in its pipeline: whether a
+        // join below may spill, and whether one may replay on a branch driver.
+        private boolean allowJoinSpill = true;
+        private boolean allowBranchReplay = true;
 
         private Planning(Session session, PlanFragment fragment)
         {
             this.session = session;
             this.fragment = fragment;
             scans = new HashSet<>(fragment.getPartitionedSources());
+            remoteFilters = getOutboundDynamicFilters(fragment);
+            crossJoinFilters = searchFrom(fragment.getRoot())
+                    .where(node -> node instanceof JoinNode join && join.isCrossJoin())
+                    .findAll().stream()
+                    .flatMap(join -> ((JoinNode) join).getDynamicFilters().keySet().stream())
+                    .collect(toImmutableSet());
         }
 
         private Preparation prepare(PlanNode node, StreamRequirement required)
         {
-            return prepareNode(node, required);
+            // A sort establishes a fresh order, so a FIXED join below it may still spill
+            // (for example under a local merge), while allowBranchReplay stays unchanged.
+            boolean joinSpill = allowJoinSpill || node instanceof SortNode;
+            // PER_SPLIT also blocks joinSpill in defense in depth for non-split-driven sources
+            if (required == StreamRequirement.PER_SPLIT || reliesOnArrivalOrder(node)) {
+                joinSpill = false;
+            }
+            boolean branchReplay = allowBranchReplay && joinSpill && required == StreamRequirement.ANY && preservesBranchRows(node);
+            Preparation preparation = withJoinSpill(joinSpill, branchReplay, () -> prepareNode(node, required));
+            if (preparation instanceof Prepared prepared && prepared.outerJoin.filter(join -> !join.getId().equals(node.getId())).isPresent() && !preservesOuterRows(node)) {
+                JoinNode join = prepared.outerJoin.orElseThrow();
+                return new Declined("Unsupported %s above %s join %s".formatted(node.getClass().getSimpleName(), join.getType(), join.getId()));
+            }
+            return preparation;
+        }
+
+        // The outer pipeline of a RIGHT or FULL join runs the operators above the join in its pipeline
+        // over the unmatched build rows, beside the probe drivers. Each of these gives the same rows
+        // whichever driver a row reaches. An INNER or CROSS join with an empty build can stop its
+        // input early and leave the outer driver empty, which is safe because it emits no rows for
+        // any input and any outer join above it still finishes.
+        private static boolean preservesOuterRows(PlanNode node)
+        {
+            return switch (node) {
+                case ProjectNode _, FilterNode _, GroupIdNode _, JoinNode _, OutputNode _ -> true;
+                // A spatial probe handles each row on its own against a shared index, which the outer pipeline's reference keeps alive
+                case SpatialJoinNode _ -> true;
+                case AggregationNode aggregation -> aggregation.getStep() == Step.PARTIAL;
+                default -> false;
+            };
+        }
+
+        // A streaming aggregation needs each group's rows contiguous, and a row number needs the
+        // rows in arrival order, which a spilled join below would defer to its replay. Any future
+        // admission that relies on pre-grouped or arrival-ordered input must be added here.
+        private boolean reliesOnArrivalOrder(PlanNode node)
+        {
+            return switch (node) {
+                case AggregationNode aggregation -> usesStreamingAggregation(aggregation);
+                case RowNumberNode rowNumber -> rowNumber.isOrderSensitive();
+                case WindowNode window -> !window.getPrePartitionedInputs().isEmpty() || window.getPreSortedOrderPrefix() > 0;
+                case PatternRecognitionNode recognition -> !recognition.getPrePartitionedInputs().isEmpty() || recognition.getPreSortedOrderPrefix() > 0;
+                default -> false;
+            };
+        }
+
+        // A branch driver runs the operators above a join in its pipeline over the replayed rows,
+        // beside the probe drivers. Each of these gives the same rows whichever driver a row
+        // reaches, and only partial steps reduce rows on a driver.
+        private static boolean preservesBranchRows(PlanNode node)
+        {
+            return switch (node) {
+                case ProjectNode _, FilterNode _, UnnestNode _, GroupIdNode _, AssignUniqueId _, JoinNode _, SemiJoinNode _, OutputNode _ -> true;
+                case AggregationNode aggregation -> aggregation.getStep() == Step.PARTIAL || aggregation.getStep() == Step.INTERMEDIATE;
+                case TopNNode topN -> topN.getStep() == TopNNode.Step.PARTIAL;
+                case LimitNode limit -> limit.isPartial();
+                case DistinctLimitNode distinctLimit -> distinctLimit.isPartial();
+                case TopNRankingNode ranking -> ranking.isPartial();
+                default -> false;
+            };
+        }
+
+        private Preparation withJoinSpill(boolean joinSpill, boolean branchReplay, Supplier<Preparation> preparation)
+        {
+            boolean previousJoinSpill = allowJoinSpill;
+            boolean previousBranchReplay = allowBranchReplay;
+            allowJoinSpill = joinSpill;
+            allowBranchReplay = branchReplay;
+            try {
+                return preparation.get();
+            }
+            finally {
+                allowJoinSpill = previousJoinSpill;
+                allowBranchReplay = previousBranchReplay;
+            }
+        }
+
+        // The source's rows leave in the order the node establishes
+        private static Preparation ordered(Preparation preparation)
+        {
+            if (preparation instanceof Prepared prepared) {
+                prepared.ordered = true;
+            }
+            return preparation;
         }
 
         // Trino's AddLocalExchanges optimizer has already inserted the local GATHER and REPARTITION
@@ -445,6 +660,8 @@ public final class V2LocalExecutionPlanner
                         uniqueId.getSource(),
                         required,
                         (binding, input) -> binding.assignUniqueId(uniqueId, input));
+                // With task retries, a join's filters are collected at the root of its build's fragment
+                case DynamicFilterSourceNode filterSource -> append(filterSource.getSource(), required, (binding, input) -> binding.dynamicFilterSource(filterSource, input));
                 case GroupIdNode groupId when supports(groupId) -> append(groupId.getSource(), required, (binding, input) -> binding.groupId(groupId, input));
                 case UnnestNode unnest when supports(unnest) -> append(unnest.getSource(), required, (_, input) -> {
                     List<Symbol> unnestSymbols = unnest.getMappings().stream()
@@ -513,9 +730,12 @@ public final class V2LocalExecutionPlanner
                     if (required == StreamRequirement.SINGLE && readers != 1) {
                         yield new Declined("Single stream required above remote source " + remote.getId());
                     }
-                    yield new Prepared(session, fragment, binding -> binding.remote(remote, readers));
+                    Preparation prepared = new Prepared(session, fragment, binding -> binding.remote(remote, readers));
+                    yield remote.getOrderingScheme().isPresent() ? ordered(prepared) : prepared;
                 }
                 case ExchangeNode exchange when exchange.getScope() == LOCAL && exchange.getType() != REPLICATE -> exchange(exchange, required);
+                case JoinNode join when !join.getCriteria().isEmpty() -> hashJoin(join, required);
+                case JoinNode join when supportsZeroKeyJoin(join) -> hashJoin(join, new JoinKeys(ImmutableList.of(), ImmutableList.of()), required);
                 // Only the coordinator plans this fragment
                 case ExplainAnalyzeNode explain -> append(explain.getSource(), StreamRequirement.SINGLE, (binding, input) -> binding.explainAnalyze(explain, input));
                 case OutputNode output when ImmutableSet.copyOf(output.getSource().getOutputSymbols()).containsAll(output.getOutputSymbols()) -> prepare(output.getSource(), required);
@@ -553,6 +773,7 @@ public final class V2LocalExecutionPlanner
                 return new Declined(unsupported.orElseThrow());
             }
             Optional<Expression> predicate = Optional.of(combineConjuncts(conjuncts.staticConjuncts())).filter(expression -> !expression.equals(TRUE));
+            descriptors.forEach(descriptor -> consumers.put(descriptor.getId(), scan.getId()));
             return scan(scan, required, binding -> binding.filterBatchScan(scan, filter.getId(), descriptors, predicate));
         }
 
@@ -582,7 +803,9 @@ public final class V2LocalExecutionPlanner
             if (!scans.remove(scan.getId())) {
                 return new Declined("Missing or duplicate split source " + scan.getId());
             }
-            return new Prepared(session, fragment, source);
+            Prepared prepared = new Prepared(session, fragment, source);
+            prepared.splitDriven = true;
+            return prepared;
         }
 
         private static boolean containsDynamicFilter(Collection<Expression> expressions)
@@ -590,7 +813,7 @@ public final class V2LocalExecutionPlanner
             return expressions.stream().flatMap(IrUtils::preOrder).anyMatch(DynamicFilters::isDynamicFilter);
         }
 
-        // The scan case checks a filter's predicate before filterBatchScan splits it, so extract it once.
+        // A join checks its probe predicate before preparing the scan that consumes it.
         private DynamicFilters.ExtractResult conjuncts(FilterNode filter)
         {
             return predicates.computeIfAbsent(filter, node -> DynamicFilters.extractDynamicFilters(node.getPredicate()));
@@ -619,13 +842,14 @@ public final class V2LocalExecutionPlanner
             StreamRequirement width = merge ? StreamRequirement.FIXED : StreamRequirement.ANY;
             List<Prepared> producers = new ArrayList<>();
             for (PlanNode source : exchange.getSources()) {
-                Preparation producer = prepare(source, width);
+                Preparation producer = withJoinSpill(!merge, !merge, () -> prepare(source, width));
                 if (!(producer instanceof Prepared prepared)) {
                     return producer;
                 }
                 producers.add(prepared);
             }
-            return new Prepared(session, fragment, binding -> binding.exchange(exchange, readers, producers));
+            Preparation prepared = new Prepared(session, fragment, binding -> binding.exchange(exchange, readers, producers));
+            return merge ? ordered(prepared) : prepared;
         }
 
         private static boolean supports(RemoteSourceNode remote)
@@ -637,9 +861,473 @@ public final class V2LocalExecutionPlanner
                     .orElse(true);
         }
 
+        // A join without criteria that is outer or has a filter is, in stock, a hash join on no keys:
+        // every probe row meets every build row of its task, and the filter decides each pair once, as
+        // with keys, even when it is nondeterministic.
+        // One task holds every row of a single-task fragment. Elsewhere, an INNER or LEFT join replicates
+        // its build, so each probe row must reach one task. A RIGHT or FULL join partitions both inputs
+        // on no keys, which sends every row to one task, and there its outer driver emits the unmatched
+        // build rows, as for a key.
+        private boolean supportsZeroKeyJoin(JoinNode join)
+        {
+            if (!join.getCriteria().isEmpty() || join.isCrossJoin() || !join.getDynamicFilters().isEmpty() ||
+                    join.getFilter().map(filter -> containsDynamicFilter(ImmutableList.of(filter))).orElse(false) || !hasDistinctChannels(join)) {
+                return false;
+            }
+            if (fragment.getPartitioning().equals(SINGLE_DISTRIBUTION)) {
+                return true;
+            }
+            return switch (join.getType()) {
+                case INNER, LEFT -> join.getDistributionType().equals(Optional.of(REPLICATED)) && isBuildSideReplicated(join) && readsPartitionedRows(join.getLeft());
+                case RIGHT, FULL -> join.getDistributionType().equals(Optional.of(PARTITIONED)) && !isBuildSideReplicated(join) && readsPartitionedRows(join.getRight()) &&
+                        (join.getType() == RIGHT || readsPartitionedRows(join.getLeft()));
+            };
+        }
+
+        private boolean supportsCrossJoin(JoinNode join)
+        {
+            if (!join.isCrossJoin() || !join.getDistributionType().equals(Optional.of(REPLICATED))) {
+                return false;
+            }
+            // A broadcast delivers the full build to every hash or round-robin task, and at most
+            // one ProjectNode preserves row count while prepare validates its expressions and
+            // remote retry policy. A probe without a scan leaves the join's filters to other
+            // stages.
+            if (fragment.getPartitioning().equals(FIXED_HASH_DISTRIBUTION) && isGatheredBroadcast(join.getRight())) {
+                return join.getDynamicFilters().isEmpty() || !searchFrom(join.getLeft()).whereIsInstanceOfAny(TableScanNode.class).matches();
+            }
+            if (fragment.getPartitioning().equals(FIXED_ARBITRARY_DISTRIBUTION) && isGatheredBroadcast(join.getRight())) {
+                return !searchFrom(join.getLeft()).whereIsInstanceOfAny(TableScanNode.class).matches();
+            }
+            // A source or connector-partitioned chain probes in the scan's split drivers, which
+            // wait for nothing but the builds. Each preceding join checks its own
+            // build when we prepare the left input.
+            if (fragment.getPartitioning().equals(SOURCE_DISTRIBUTION) || hasFixedConnectorDistribution()) {
+                Set<DynamicFilterId> filters = join.getDynamicFilters().keySet();
+                return isGatheredBroadcast(join.getRight()) &&
+                        isCrossJoinScanProbe(join.getLeft(), filters, union(remoteFilters, difference(crossJoinFilters, filters)), hasFixedConnectorDistribution());
+            }
+            // A single-node fragment has one task, and NestedLoopJoin prunes a pending probe when
+            // its build finishes empty, so any single-stream build without dynamic filters is safe.
+            return fragment.getPartitioning().equals(SINGLE_DISTRIBUTION) && join.getDynamicFilters().isEmpty();
+        }
+
+        private static boolean isGatheredBroadcast(PlanNode node)
+        {
+            if (!(node instanceof ExchangeNode gather) || !isSingleLocalGather(gather)) {
+                return false;
+            }
+            PlanNode source = getOnlyElement(gather.getSources());
+            if (source instanceof ProjectNode project) {
+                source = project.getSource();
+            }
+            return source instanceof RemoteSourceNode remote &&
+                    remote.getExchangeType() == REPLICATE &&
+                    remote.getOrderingScheme().isEmpty() &&
+                    remote.getSourceFragmentIds().size() == 1;
+        }
+
+        // The chain ends in a scan whose filter consumes all of the join's own dynamic filters and
+        // otherwise only those of joins in the chain. A join with its own filters may reach its
+        // scan through static filters and broadcast links, so the scan waits for no build that
+        // scans in this stage. The scan may also consume the filters of other cross joins, which
+        // the consumer check in prepare leaves to joins above this one that wait for the same
+        // scan, and filters from other stages, such as the build stage that collects this join's
+        // filters with task retries. As in stock, the connector bounds its wait for those.
+        private static boolean isCrossJoinScanProbe(PlanNode probe, Set<DynamicFilterId> filters, Set<DynamicFilterId> otherFilters, boolean connectorPartitioned)
+        {
+            PlanNode source = probe;
+            Set<DynamicFilterId> allowed = new HashSet<>(filters);
+            while (true) {
+                if (source instanceof ProjectNode || source instanceof AssignUniqueId) {
+                    source = getOnlyElement(source.getSources());
+                }
+                else if (source instanceof AggregationNode aggregation && aggregation.getStep() == Step.PARTIAL && filters.isEmpty()) {
+                    source = aggregation.getSource();
+                }
+                else if (source instanceof FilterNode filter && DynamicFilters.extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().isEmpty()) {
+                    source = filter.getSource();
+                }
+                else if (source instanceof JoinNode join && isScanProbeJoinLink(join, connectorPartitioned && filters.isEmpty())) {
+                    allowed.addAll(join.getDynamicFilters().keySet());
+                    source = join.getLeft();
+                }
+                else if (source instanceof ExchangeNode exchange && exchange.getScope() == LOCAL && exchange.getType() != REPLICATE && filters.isEmpty()) {
+                    return exchange.getSources().stream().allMatch(child -> isCrossJoinScanProbe(child, ImmutableSet.of(), otherFilters, connectorPartitioned));
+                }
+                else {
+                    break;
+                }
+            }
+            if (source instanceof FilterNode filter) {
+                Set<DynamicFilterId> consumed = DynamicFilters.extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().stream()
+                        .map(DynamicFilters.Descriptor::getId)
+                        .filter(id -> !otherFilters.contains(id))
+                        .collect(toImmutableSet());
+                if (!consumed.containsAll(filters) || !allowed.containsAll(consumed)) {
+                    return false;
+                }
+                source = filter.getSource();
+            }
+            else if (!filters.isEmpty()) {
+                return false;
+            }
+            return source instanceof TableScanNode;
+        }
+
+        // Source fragments only have replicated joins; connector-partitioned fragments also run
+        // bucket-key partitioned equi-joins whose probe scans live in the same stage.
+        private static boolean isScanProbeJoinLink(JoinNode join, boolean connectorPartitioned)
+        {
+            if (join.getDistributionType().equals(Optional.of(REPLICATED))) {
+                return join.isCrossJoin() || (!join.getCriteria().isEmpty() && (join.getType() == INNER || join.getType() == LEFT));
+            }
+            return connectorPartitioned &&
+                    join.getDistributionType().equals(Optional.of(PARTITIONED)) &&
+                    !join.getCriteria().isEmpty();
+        }
+
+        // The probe scans below a semi join or replicated hash join whose pipelines run projections,
+        // unique ids, static filters, partial aggregations, nested semi or replicated inner/left
+        // join probes, or local round-robin unions above them. Every nested build binds as its own
+        // pipeline, so every returned scan can wait for an independent remote-replicated build
+        // before opening its splits.
+        private static Set<PlanNodeId> nestedLocalProbes(PlanNode probe)
+        {
+            return switch (probe) {
+                case ProjectNode project -> nestedLocalProbes(project.getSource());
+                case AssignUniqueId assign -> nestedLocalProbes(assign.getSource());
+                case FilterNode filter when !containsDynamicFilter(ImmutableList.of(filter.getPredicate())) -> nestedLocalProbes(filter.getSource());
+                case FilterNode filter when filter.getSource() instanceof TableScanNode -> ImmutableSet.of(filter.getSource().getId());
+                case AggregationNode aggregation when aggregation.getStep() == Step.PARTIAL -> nestedLocalProbes(aggregation.getSource());
+                case ExchangeNode exchange when isLocalRoundRobinUnion(exchange) -> {
+                    ImmutableSet.Builder<PlanNodeId> scans = ImmutableSet.builder();
+                    for (PlanNode source : exchange.getSources()) {
+                        Set<PlanNodeId> leg = nestedLocalProbes(source);
+                        if (leg.isEmpty()) {
+                            yield ImmutableSet.of();
+                        }
+                        scans.addAll(leg);
+                    }
+                    yield scans.build();
+                }
+                // The nested joins the walk may step through
+                case SemiJoinNode nested -> nestedLocalProbes(nested.getSource());
+                case JoinNode nested when (nested.getType() == INNER || nested.getType() == LEFT) &&
+                        nested.getDistributionType().equals(Optional.of(REPLICATED)) &&
+                        isReplicatedBuild(nested) &&
+                        !searchFrom(nested.getRight()).whereIsInstanceOfAny(TableScanNode.class).matches() -> nestedLocalProbes(nested.getLeft());
+                default -> ImmutableSet.of();
+            };
+        }
+
+        private static boolean isLocalRoundRobinUnion(ExchangeNode exchange)
+        {
+            return exchange.getScope() == LOCAL &&
+                    exchange.getType() == REPARTITION &&
+                    exchange.getOrderingScheme().isEmpty() &&
+                    !exchange.getPartitioningScheme().isReplicateNullsAndAny() &&
+                    exchange.getPartitioningScheme().getPartitioning().getHandle().equals(FIXED_ARBITRARY_DISTRIBUTION) &&
+                    !exchange.getSources().isEmpty();
+        }
+
+        // An independent remote-replicated build that scans nothing in this stage and can therefore
+        // complete and publish its dynamic filter before any probe scan opens. Partial aggregations
+        // pushed onto a replicated build keep it scan-free and remote even though stock's
+        // JoinUtils.isBuildSideReplicated stops at AggregationNode.
+        private static Optional<RemoteSourceNode> replicatedRemoteBuild(PlanNode build)
+        {
+            PlanNode source = build instanceof ProjectNode project ? project.getSource() : build;
+            if (!(source instanceof ExchangeNode exchange) || exchange.getScope() != LOCAL ||
+                    !exchange.getOrderingScheme().isEmpty() || exchange.getSources().size() != 1) {
+                return Optional.empty();
+            }
+            PlanNode input = getOnlyElement(exchange.getSources());
+            while (input instanceof ProjectNode || (input instanceof AggregationNode aggregation && aggregation.getStep() == Step.PARTIAL)) {
+                input = getOnlyElement(input.getSources());
+            }
+            return input instanceof RemoteSourceNode remote && remote.getExchangeType() == REPLICATE
+                    ? Optional.of(remote)
+                    : Optional.empty();
+        }
+
+        private static boolean hasReplicatedRemoteSource(PlanNode build)
+        {
+            return replicatedRemoteBuild(build).isPresent();
+        }
+
+        private static boolean isReplicatedBuild(JoinNode join)
+        {
+            return isBuildSideReplicated(join) || hasReplicatedRemoteSource(join.getRight());
+        }
+
+        // Maps each filter ID produced by a replicated join to the validated probe scans below it
+        // that consume it. Returns empty if consumed by a non-scan filter or a scan outside allowedProbes.
+        private Optional<ImmutableSetMultimap<DynamicFilterId, PlanNodeId>> localFilterConsumers(PlanNode probe, Set<DynamicFilterId> ids, Set<PlanNodeId> allowedProbes)
+        {
+            ImmutableSetMultimap.Builder<DynamicFilterId, PlanNodeId> matched = ImmutableSetMultimap.builder();
+            for (PlanNode node : searchFrom(probe).where(FilterNode.class::isInstance).findAll()) {
+                FilterNode filter = (FilterNode) node;
+                for (var descriptor : conjuncts(filter).dynamicConjuncts()) {
+                    if (!ids.contains(descriptor.getId())) {
+                        continue;
+                    }
+                    if (!(filter.getSource() instanceof TableScanNode scan) || !allowedProbes.contains(scan.getId())) {
+                        return Optional.empty();
+                    }
+                    matched.put(descriptor.getId(), scan.getId());
+                }
+            }
+            return Optional.of(matched.build());
+        }
+
+        private boolean supports(JoinNode join, JoinKeys keys)
+        {
+            int keyCount = keys.build().size();
+            if (keyCount > 1 && (!hasDistinctSymbols(keys.probe()) ||
+                    join.getCriteria().stream().anyMatch(clause -> !clause.getLeft().type().equals(clause.getRight().type())))) {
+                return false;
+            }
+
+            Type type = keys.probe().getFirst().type();
+            if (join.getType() == LEFT) {
+                // Partitioned joins bring every build row of a key to the task its probe rows
+                // reach; replicated joins deliver the full build to every task (or the sole task
+                // of a single-node fragment) while each probe row reaches one task. In both cases
+                // the cursor pads each probe row once when no build row matches and passes the filter.
+                boolean supportedDistribution = switch (join.getDistributionType().orElse(null)) {
+                    case PARTITIONED -> !isBuildSideReplicated(join) && readsPartitionedRows(join.getLeft());
+                    case REPLICATED -> fragment.getPartitioning().isSingleNode() ||
+                            (isReplicatedBuild(join) && readsPartitionedRows(join.getLeft()));
+                    case null -> false;
+                };
+                return supportedDistribution &&
+                        join.getDynamicFilters().isEmpty() &&
+                        join.getFilter().map(filter -> !containsDynamicFilter(ImmutableList.of(filter))).orElse(true) &&
+                        isOuterJoinKeys(keys) && hasDistinctChannels(join);
+            }
+            if (join.getType() == RIGHT || join.getType() == FULL) {
+                // Both sides are partitioned on the keys, so each build row reaches exactly one task,
+                // and there the one builder a probe row's keys select. Every probe of the task marks
+                // the build rows it matches in a pair the join filter passes, and one outer driver
+                // emits the rest once every probe has closed. A probe pipeline whose scan gets no
+                // splits closes once its source has no more, so the outer driver of a task without
+                // probe drivers still emits each unmatched row. A FULL join also pads each probe row,
+                // so its probe rows reach one task, and no filter may drop them. A RIGHT join drops
+                // the probe rows nothing matches, as an INNER join does, so it takes INNER's filters.
+                return join.getDistributionType().equals(Optional.of(PARTITIONED)) && !isBuildSideReplicated(join) &&
+                        join.getFilter().map(filter -> !containsDynamicFilter(ImmutableList.of(filter))).orElse(true) &&
+                        isOuterJoinKeys(keys) && readsPartitionedRows(join.getRight()) && hasDistinctChannels(join) &&
+                        (join.getType() == FULL
+                                ? join.getDynamicFilters().isEmpty() && readsPartitionedRows(join.getLeft())
+                                : keyCount == 1 ? supportsSingleKeyDynamicFilters(join, keys) : hasMultiKeyDynamicFilters(join, keys));
+            }
+            if (join.getType() != INNER) {
+                return false;
+            }
+            if (keyCount > 1) {
+                // Multi-key INNER joins run partitioned without a replicated build, or replicated
+                // with a remote replicated build. Both require supported key types, a supported
+                // join filter if present, and supported dynamic filters.
+                boolean supportedDistribution = switch (join.getDistributionType().orElse(null)) {
+                    case PARTITIONED -> !isBuildSideReplicated(join) &&
+                            (join.getFilter().isEmpty() || supportsMultiKeyJoinFilter(join));
+                    case REPLICATED -> isReplicatedBuild(join) &&
+                            (join.getFilter().isEmpty() || supportsMultiKeyJoinFilter(join));
+                    case null -> false;
+                };
+                return supportedDistribution &&
+                        keys.build().stream().allMatch(symbol -> HashJoin.isSupportedKeyType(symbol.type())) &&
+                        hasMultiKeyDynamicFilters(join, keys);
+            }
+            if (!HashJoin.isSupportedKeyType(type)) {
+                return false;
+            }
+            // A join without filters of its own takes BIGINT's routes on any key type. A replicated
+            // join on any other key type takes BIGINT's replicated routes for its own filter, which
+            // collect a domain of any type. One only labeled replicated stays out.
+            if (!type.equals(BIGINT) && !join.getDistributionType().equals(Optional.of(PARTITIONED)) && !join.getDynamicFilters().isEmpty() &&
+                    !(join.getDistributionType().equals(Optional.of(REPLICATED)) && isReplicatedBuild(join))) {
+                return false;
+            }
+            return type.equals(keys.build().getFirst().type()) &&
+                    (join.getFilter().isEmpty() || supportsJoinFilter(join)) &&
+                    supportsSingleKeyDynamicFilters(join, keys);
+        }
+
+        private static boolean hasMultiKeyDynamicFilters(JoinNode join, JoinKeys keys)
+        {
+            Map<DynamicFilterId, Symbol> filters = join.getDynamicFilters();
+            if (filters.size() <= keys.build().size() &&
+                    hasDistinctSymbols(ImmutableList.copyOf(filters.values())) &&
+                    keys.build().containsAll(filters.values())) {
+                return true;
+            }
+            return join.getFilter().isPresent() &&
+                    join.getDistributionType().equals(Optional.of(REPLICATED)) &&
+                    isReplicatedBuild(join) &&
+                    hasDistinctSymbols(ImmutableList.copyOf(filters.values())) &&
+                    filters.values().stream().allMatch(symbol -> symbol.type().isOrderable());
+        }
+
+        private boolean supportsSingleKeyDynamicFilters(JoinNode join, JoinKeys keys)
+        {
+            Map<DynamicFilterId, Symbol> filters = join.getDynamicFilters();
+            if (filters.isEmpty()) {
+                return true;
+            }
+            if (filters.size() == 1 && getOnlyElement(filters.values()).equals(keys.build().getFirst())) {
+                return true;
+            }
+            // The collector publishes each extra build-column domain (for example from a range join
+            // filter) to the coordinator, and to a local probe scan, both of which apply the
+            // consumer's comparison operator as in stock. Without that scan, nothing in this stage
+            // consumes them.
+            return join.getFilter().isPresent() &&
+                    hasDistinctSymbols(ImmutableList.copyOf(filters.values())) &&
+                    filters.values().stream().allMatch(symbol -> symbol.type().isOrderable()) &&
+                    ((join.getDistributionType().equals(Optional.of(REPLICATED)) && isReplicatedBuild(join)) ||
+                            (hasRepartitionedBuild(join) && (isRepartitionedRemoteProbe(join.getLeft()) || isScanFreeJoinProbe(join.getLeft()))) ||
+                            colocatedProbe(join, keys) instanceof ColocatedScans);
+        }
+
+        // One to three keys of the types the hash join supports, of one type on both sides of each clause
+        private static boolean isOuterJoinKeys(JoinKeys keys)
+        {
+            List<Type> types = types(keys.probe());
+            return types.equals(types(keys.build())) && types.size() <= 3 && types.stream().allMatch(HashJoin::isSupportedKeyType);
+        }
+
+        // A LEFT join pads a probe row in the task it reaches, so each row must reach exactly one
+        // task. It comes from a repartitioned remote source or a scan split, through nodes that
+        // keep each output row in the task of the rows it came from. A global aggregation emits
+        // a row in every task, even one that read no rows.
+        private static boolean readsPartitionedRows(PlanNode node)
+        {
+            return switch (node) {
+                case RemoteSourceNode remote -> remote.getExchangeType() == REPARTITION;
+                case TableScanNode _ -> true;
+                case ProjectNode project -> readsPartitionedRows(project.getSource());
+                case FilterNode filter -> readsPartitionedRows(filter.getSource());
+                case AssignUniqueId unique -> readsPartitionedRows(unique.getSource());
+                case TopNNode topN -> readsPartitionedRows(topN.getSource());
+                case WindowNode window -> readsPartitionedRows(window.getSource());
+                case AggregationNode aggregation -> !aggregation.hasEmptyGroupingSet() && readsPartitionedRows(aggregation.getSource());
+                case JoinNode join -> switch (join.getType()) {
+                    case INNER, LEFT -> readsPartitionedRows(join.getLeft());
+                    case RIGHT, FULL -> readsPartitionedRows(join.getLeft()) && readsPartitionedRows(join.getRight());
+                };
+                case ExchangeNode exchange -> exchange.getScope() == LOCAL && exchange.getSources().stream().allMatch(Planning::readsPartitionedRows);
+                default -> false;
+            };
+        }
+
+        // Each layout names a channel once, including the build and probe inputs the join filter
+        // reads side by side. A local exchange under the build can rename or reorder its inputs,
+        // so the keys must still come from distinct channels of the declared types.
+        private static boolean hasDistinctChannels(JoinNode join)
+        {
+            List<Symbol> joined = ImmutableList.<Symbol>builder().addAll(join.getRight().getOutputSymbols()).addAll(join.getLeft().getOutputSymbols()).build();
+            if (!hasDistinctSymbols(joined) || !hasDistinctSymbols(join.getOutputSymbols())) {
+                return false;
+            }
+            if (join.getRight() instanceof ExchangeNode exchange) {
+                for (int i = 0; i < exchange.getSources().size(); i++) {
+                    List<Symbol> inputs = exchange.getInputs().get(i);
+                    if (!hasDistinctSymbols(inputs) || !types(inputs).equals(types(exchange.getOutputSymbols())) ||
+                            !hasDistinctSymbols(exchange.getSources().get(i).getOutputSymbols())) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private boolean supportsMultiKeyJoinFilter(JoinNode join)
+        {
+            if (!supportsJoinFilter(join)) {
+                return false;
+            }
+            if (join.getDistributionType().equals(Optional.of(REPLICATED))) {
+                return true;
+            }
+            if (!isScanFreeMultiKeyJoin(join)) {
+                return false;
+            }
+            Set<Symbol> inputs = SymbolsExtractor.extractUnique(join.getFilter().orElseThrow());
+            return join.getLeft().getOutputSymbols().stream().anyMatch(inputs::contains) ||
+                    (join.getRight() instanceof ExchangeNode gather && isSingleLocalGather(gather));
+        }
+
+        private boolean isScanFreeMultiKeyJoin(JoinNode join)
+        {
+            return join.getDistributionType().equals(Optional.of(PARTITIONED)) &&
+                    (isScanFreeMultiKeySide(join.getLeft()) || isScanFreeJoinProbe(join.getLeft())) &&
+                    isScanFreeMultiKeySide(join.getRight());
+        }
+
+        private boolean isScanFreeMultiKeySide(PlanNode side)
+        {
+            if (isRepartitionedRemoteProbe(side)) {
+                return true;
+            }
+            if (searchFrom(side).whereIsInstanceOfAny(TableScanNode.class).matches()) {
+                return false;
+            }
+            // A scan-free multi-key side may contain REPLICATE remotes only inside the build of a
+            // validated DF-free broadcast cross join (as in TPC-DS q14b stage 1), never as a bare remote.
+            return hasRepartitionedMainStream(side);
+        }
+
+        private boolean hasRepartitionedMainStream(PlanNode node)
+        {
+            return switch (node) {
+                case RemoteSourceNode remote -> remote.getExchangeType() == REPARTITION;
+                case JoinNode join when supportsCrossJoin(join) && join.getDynamicFilters().isEmpty() -> hasRepartitionedMainStream(join.getLeft());
+                case TableScanNode _ -> false;
+                default -> !node.getSources().isEmpty() && node.getSources().stream().allMatch(this::hasRepartitionedMainStream);
+            };
+        }
+
+        private static boolean isReplicatedRemoteBuildOnScanFreeProbe(JoinNode join)
+        {
+            return join.getDistributionType().equals(Optional.of(REPLICATED)) &&
+                    (isRepartitionedRemoteProbe(join.getLeft()) || isScanFreeReplicatedProbe(join.getLeft())) &&
+                    replicatedRemoteBuild(join.getRight())
+                            .filter(remote -> remote.getOrderingScheme().isEmpty() && remote.getSourceFragmentIds().size() == 1)
+                            .isPresent();
+        }
+
+        private static boolean isScanFreeReplicatedProbe(PlanNode node)
+        {
+            return switch (node) {
+                case RemoteSourceNode remote -> remote.getExchangeType() == REPARTITION;
+                case JoinNode nested when nested.getDistributionType().equals(Optional.of(REPLICATED)) &&
+                        !searchFrom(nested.getRight()).whereIsInstanceOfAny(TableScanNode.class).matches() -> isScanFreeReplicatedProbe(nested.getLeft());
+                case SemiJoinNode nested when !searchFrom(nested.getFilteringSource()).whereIsInstanceOfAny(TableScanNode.class).matches() -> isScanFreeReplicatedProbe(nested.getSource());
+                case TableScanNode _ -> false;
+                default -> !node.getSources().isEmpty() && node.getSources().stream().allMatch(Planning::isScanFreeReplicatedProbe);
+            };
+        }
+
         private static boolean hasDistinctSymbols(List<Symbol> symbols)
         {
             return ImmutableSet.copyOf(symbols).size() == symbols.size();
+        }
+
+        private static boolean hasRepartitionedBuild(JoinNode join)
+        {
+            return join.getDistributionType().equals(Optional.of(PARTITIONED)) &&
+                    join.getRight() instanceof ExchangeNode exchange && exchange.getScope() == LOCAL &&
+                    exchange.getOrderingScheme().isEmpty() && exchange.getSources().size() == 1 &&
+                    isRepartitionedRemoteSource(getOnlyElement(exchange.getSources()));
+        }
+
+        private static boolean isSingleLocalGather(ExchangeNode exchange)
+        {
+            return exchange.getScope() == LOCAL && exchange.getType() == GATHER &&
+                    exchange.getPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION) &&
+                    exchange.getOrderingScheme().isEmpty() && exchange.getSources().size() == 1;
         }
 
         private static boolean isRepartitionedRemoteSource(PlanNode node)
@@ -647,11 +1335,224 @@ public final class V2LocalExecutionPlanner
             return node instanceof RemoteSourceNode remote && remote.getExchangeType() == REPARTITION && remote.getSourceFragmentIds().size() == 1;
         }
 
+        private StreamRequirement buildStreams(JoinNode join, JoinKeys keys)
+        {
+            PlanNode source = join.getRight();
+            Optional<ExchangeNode> grouped = groupedFinalBuild(join, keys.build());
+            if (grouped.isPresent() && hasGroupedBuildDynamicFilters(join, keys.build())) {
+                source = grouped.get();
+            }
+            else if (colocatedAggregatedBuild(join, keys).orElse(null) instanceof ColocatedAggregatedBuild(ExchangeNode exchange, _)) {
+                source = exchange;
+            }
+            // Other nodes that keep each row and its key on its stream, such as a final ranking, also
+            // leave each builder whole partitions, and each node's own arm keeps it correct per stream.
+            // The exchange must be unordered and read one repartitioned remote input unchanged, and the
+            // join must follow a grouped build's rules for dynamic filters and a join filter.
+            else if (localStream(join.getRight(), keys.build()).orElse(null) instanceof LocalStream(ExchangeNode exchange, List<PlanNode> path) &&
+                    path.stream().allMatch(Planning::isGroupedBuildLink) &&
+                    exchange.getOrderingScheme().isEmpty() && readsOneInputUnchanged(exchange) &&
+                    isRepartitionedRemoteSource(getOnlyElement(exchange.getSources())) &&
+                    hasGroupedBuildDynamicFilters(join, keys.build()) && filtersWithinPartition(join, keys.build())) {
+                source = exchange;
+            }
+            // Multiple builders require an exchange hashing the exact join keys in order.
+            if (source instanceof ExchangeNode exchange && exchange.getType() == REPARTITION &&
+                    exchange.getPartitioningScheme().getPartitioning().equals(Partitioning.create(FIXED_HASH_DISTRIBUTION, keys.build()))) {
+                return StreamRequirement.FIXED;
+            }
+            return StreamRequirement.SINGLE;
+        }
+
+        // An INNER or RIGHT join publishes one domain of its key (or at least one for multi-key builds). A LEFT or
+        // FULL join publishes none, and so may an INNER join on any number of keys: as for a LEFT join, its builders
+        // then fill no collector and no probe scan waits for them.
+        private static boolean hasGroupedBuildDynamicFilters(JoinNode join, List<Symbol> keys)
+        {
+            return (join.getType() == LEFT || join.getType() == FULL)
+                    ? join.getDynamicFilters().isEmpty()
+                    : keys.size() == 1
+                      ? join.getDynamicFilters().size() == 1 || (join.getType() == INNER && join.getDynamicFilters().isEmpty())
+                      : !join.getDynamicFilters().isEmpty() || join.getType() == INNER;
+        }
+
+        // A probe row looks up only the partition of its key, which holds every build row with
+        // that key, so the filter of a single-key INNER join sees every candidate pair there.
+        private static boolean filtersWithinPartition(JoinNode join, List<Symbol> keys)
+        {
+            return join.getFilter().isEmpty() || (join.getType() == INNER && keys.size() == 1);
+        }
+
+        // Holds a build's path to the grouped walk's bounds: partitioned scan-free INNER joins
+        // (which stay on their own build partition driver, including across non-branch spill replay),
+        // and deterministic filters without dynamic filters.
+        private static boolean isGroupedBuildLink(PlanNode link)
+        {
+            return switch (link) {
+                case JoinNode join -> join.getType() == INNER &&
+                        join.getDistributionType().equals(Optional.of(PARTITIONED)) &&
+                        !searchFrom(join.getRight()).whereIsInstanceOfAny(TableScanNode.class).matches();
+                case FilterNode filter -> isDeterministic(filter.getPredicate()) && !containsDynamicFilter(ImmutableList.of(filter.getPredicate()));
+                default -> true;
+            };
+        }
+
+        private static boolean readsOneInputUnchanged(ExchangeNode exchange)
+        {
+            return exchange.getSources().size() == 1 &&
+                    getOnlyElement(exchange.getInputs()).equals(exchange.getOutputSymbols()) &&
+                    getOnlyElement(exchange.getSources()).getOutputSymbols().equals(exchange.getOutputSymbols());
+        }
+
+        private record GroupedBuild(AggregationNode aggregation, ExchangeNode exchange) {}
+
+        private record ColocatedAggregatedBuild(ExchangeNode exchange, Set<PlanNodeId> probeScans) {}
+
+        // A FINAL grouped on the join keys, or a SINGLE distinct of them, keeps each group on its
+        // exchange reader, and its builder on that reader's partition. A deterministic filter
+        // above it only drops groups.
+        private Optional<AggregationNode> groupedBuildAggregation(JoinNode join, List<Symbol> keys, boolean allowCrossJoin)
+        {
+            PlanNode aggregation = join.getRight();
+            while (true) {
+                if (aggregation instanceof ProjectNode project && keys.stream().allMatch(project.getAssignments()::isIdentity)) {
+                    aggregation = project.getSource();
+                }
+                else if (aggregation instanceof FilterNode filter && isDeterministic(filter.getPredicate()) && !containsDynamicFilter(ImmutableList.of(filter.getPredicate()))) {
+                    aggregation = filter.getSource();
+                }
+                else if (allowCrossJoin && aggregation instanceof JoinNode cross && supportsCrossJoin(cross) &&
+                        cross.getDynamicFilters().isEmpty() && cross.getLeftOutputSymbols().containsAll(keys)) {
+                    aggregation = cross.getLeft();
+                }
+                else {
+                    break;
+                }
+            }
+            if (aggregation instanceof AggregationNode grouped && grouped.getGroupingSetCount() == 1 &&
+                    (grouped.getStep() == Step.FINAL || (grouped.getStep() == Step.SINGLE && grouped.getAggregations().isEmpty())) &&
+                    grouped.getGroupingKeys().containsAll(keys)) {
+                return Optional.of(grouped);
+            }
+            return Optional.empty();
+        }
+
+        private Optional<GroupedBuild> groupedBuildExchange(JoinNode join, List<Symbol> keys)
+        {
+            return groupedBuildAggregation(join, keys, false)
+                    .flatMap(Planning::singleInputGroupedExchange);
+        }
+
+        private static Optional<GroupedBuild> singleInputGroupedExchange(AggregationNode grouped)
+        {
+            if (localStream(grouped.getSource(), grouped.getGroupingKeys()).orElse(null) instanceof LocalStream(ExchangeNode exchange, _) &&
+                    readsOneInputUnchanged(exchange)) {
+                return Optional.of(new GroupedBuild(grouped, exchange));
+            }
+            return Optional.empty();
+        }
+
+        // Replication detection stops at the aggregation, so the exchange must read one
+        // repartitioned remote input, unchanged, or a PARTIAL over repartitioned remote
+        // inputs that scans nothing in this stage. In a single-node fragment it may instead
+        // read only VALUES, for a join without dynamic filters, and in a fixed connector
+        // fragment the PARTIAL may read its only scan for a remote probe. Multi-key INNER joins may also
+        // pass through DF-free broadcast cross joins (whose replicated build preserves each
+        // probe stream's keys) and a multi-input local hash exchange whose inputs are all
+        // repartitioned remotes.
+        private Optional<ExchangeNode> groupedFinalBuild(JoinNode join, List<Symbol> keys)
+        {
+            if (!filtersWithinPartition(join, keys)) {
+                return Optional.empty();
+            }
+            boolean multiKeyInner = join.getType() == INNER && keys.size() > 1;
+            Optional<AggregationNode> aggregation = groupedBuildAggregation(join, keys, multiKeyInner);
+            if (aggregation.isEmpty()) {
+                return Optional.empty();
+            }
+            AggregationNode grouped = aggregation.get();
+            Optional<ExchangeNode> singleInput = singleInputGroupedExchange(grouped)
+                    .map(GroupedBuild::exchange)
+                    .filter(exchange -> isRepartitionedRemoteSource(getOnlyElement(exchange.getSources())) ||
+                            (getOnlyElement(exchange.getSources()) instanceof AggregationNode partial && partial.getStep() == Step.PARTIAL &&
+                                    partial.getGroupingSetCount() == 1 && isRepartitionedRemoteProbe(partial.getSource())) ||
+                            (fragment.getPartitioning().isSingleNode() && join.getDynamicFilters().isEmpty() &&
+                                    readsOnlyValues(getOnlyElement(exchange.getSources()), grouped.getGroupingKeys())) ||
+                            aggregatesOnlyBucketedScan(join, getOnlyElement(exchange.getSources())));
+            if (singleInput.isPresent() || !multiKeyInner) {
+                return singleInput;
+            }
+            if (grouped.getSource() instanceof ExchangeNode exchange &&
+                    exchange.getScope() == LOCAL && exchange.getType() == REPARTITION &&
+                    exchange.getOrderingScheme().isEmpty() && !exchange.getPartitioningScheme().isReplicateNullsAndAny() &&
+                    partitionedOn(exchange, grouped.getGroupingKeys()) &&
+                    !exchange.getSources().isEmpty() &&
+                    exchange.getSources().stream().allMatch(Planning::isRepartitionedRemoteSource)) {
+                return Optional.of(exchange);
+            }
+            return Optional.empty();
+        }
+
+        // The one task of a single-node fragment holds every VALUES row, so a build reading only
+        // them is whole, and its pipelines start with the task, with no splits to admit
+        private static boolean readsOnlyValues(PlanNode node, List<Symbol> keys)
+        {
+            return switch (node) {
+                case ValuesNode _ -> true;
+                case AggregationNode partial when partial.getStep() == Step.PARTIAL && partial.getGroupingSetCount() == 1 -> readsOnlyValues(partial.getSource(), keys);
+                case ProjectNode project when keys.stream().allMatch(project.getAssignments()::isIdentity) -> readsOnlyValues(project.getSource(), keys);
+                case FilterNode filter when isGroupedBuildLink(filter) -> readsOnlyValues(filter.getSource(), keys);
+                default -> false;
+            };
+        }
+
+        // A task of a fixed connector fragment reads only its buckets of the scan, and the
+        // probe brings the rows of the same buckets. With a remote probe no scan waits for the
+        // build, and nothing in the build applies a dynamic filter, so the build finishes alone.
+        private boolean aggregatesOnlyBucketedScan(JoinNode join, PlanNode input)
+        {
+            if (!(input instanceof AggregationNode partial) || partial.getStep() != Step.PARTIAL || partial.getGroupingSetCount() != 1) {
+                return false;
+            }
+            PlanNode source = partial.getSource() instanceof FilterNode filter && isGroupedBuildLink(filter) ? filter.getSource() : partial.getSource();
+            return source instanceof TableScanNode scan && scan.getUseConnectorNodePartitioning().orElse(false) &&
+                    hasFixedConnectorDistribution() && fragment.getPartitionedSources().equals(ImmutableList.of(scan.getId())) &&
+                    join.getDistributionType().equals(Optional.of(PARTITIONED)) && isRepartitionedRemoteProbe(join.getLeft());
+        }
+
+        // A colocated leaf build whose FINAL runs on task-lifecycle readers of a LOCAL HASH
+        // exchange fed by PARTIAL over the build scan, with a probe the colocated rule admits.
+        // Its readers are the build drivers, one per partition, so the build is not staged.
+        private Optional<ColocatedAggregatedBuild> colocatedAggregatedBuild(JoinNode join, JoinKeys keys)
+        {
+            Map<DynamicFilterId, Symbol> filters = join.getDynamicFilters();
+            if (join.getType() != INNER || join.getFilter().isPresent() ||
+                    keys.build().size() != 1 || !keys.build().getFirst().type().equals(BIGINT) ||
+                    !join.getDistributionType().equals(Optional.of(PARTITIONED)) || filters.size() != 1 ||
+                    !hasFixedConnectorDistribution() || !fragment.isLeaf() ||
+                    !(colocatedProbeScans(join.getRight(), join.getLeft(), filters.keySet()) instanceof ColocatedScans(Set<PlanNodeId> scans))) {
+                return Optional.empty();
+            }
+            Symbol key = keys.build().getFirst();
+            return groupedBuildExchange(join, ImmutableList.of(key))
+                    .filter(build -> build.aggregation().getStep() == Step.FINAL &&
+                            build.aggregation().getSource() == build.exchange() &&
+                            build.exchange().getOrderingScheme().isEmpty() &&
+                            build.exchange().getPartitioningScheme().getPartitioning().equals(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(key))) &&
+                            getOnlyElement(build.exchange().getSources()) instanceof AggregationNode partial &&
+                            partial.getStep() == Step.PARTIAL && partial.getGroupingSetCount() == 1 &&
+                            partial.getGroupingKeys().contains(key) &&
+                            partial.getSource() instanceof TableScanNode buildScan &&
+                            buildScan.getUseConnectorNodePartitioning().orElse(false))
+                    .map(build -> new ColocatedAggregatedBuild(build.exchange(), scans));
+        }
+
         // Each stream of a LOCAL exchange hashing some of the keys holds complete groups of them,
         // since every input of the exchange hashes its rows to the same readers. The nodes between
         // keep each stream's rows and the hashed symbols: projections that are identity on them,
-        // filters, mark distinct, final and single aggregations grouped on them, grouping sets that
-        // all hold them, unnests that replicate them, and unique ids.
+        // filters, mark distinct, final and single aggregations grouped on them, the probe of an
+        // inner or left join, grouping sets that all hold them, unnests that replicate them, and
+        // unique ids.
         private static Optional<LocalStream> localStream(PlanNode source, List<Symbol> keys)
         {
             if (keys.isEmpty()) {
@@ -666,6 +1567,7 @@ public final class V2LocalExecutionPlanner
                     case FilterNode filter -> node = filter.getSource();
                     case MarkDistinctNode mark -> node = mark.getSource();
                     case AggregationNode grouped when grouped.getStep() == Step.FINAL || grouped.getStep() == Step.SINGLE -> node = grouped.getSource();
+                    case JoinNode join when join.getType() == INNER || join.getType() == LEFT -> node = join.getLeft();
                     case GroupIdNode groupId -> node = groupId.getSource();
                     case UnnestNode unnest -> node = unnest.getSource();
                     case AssignUniqueId uniqueId -> node = uniqueId.getSource();
@@ -693,6 +1595,7 @@ public final class V2LocalExecutionPlanner
             return switch (link) {
                 case ProjectNode project -> hashed.stream().allMatch(project.getAssignments()::isIdentity);
                 case AggregationNode grouped -> grouped.getGroupingKeys().containsAll(hashed);
+                case JoinNode join -> join.getLeftOutputSymbols().containsAll(hashed);
                 // Every set copies its rows to the same stream, but a set without a grouping column
                 // nulls it, so like stock only the columns common to every set stay hashed. Unlike
                 // stock, V2 also requires each to keep its input symbol rather than track a rename.
@@ -708,10 +1611,510 @@ public final class V2LocalExecutionPlanner
             };
         }
 
+        // Compiled join filters run strictly after a key match on every HashJoinCursor path
+        // (including one-sided probe-only or build-only expressions that can throw on unmatched rows).
+        private static boolean supportsJoinFilter(JoinNode join)
+        {
+            Expression filter = join.getFilter().orElseThrow();
+            if (containsDynamicFilter(ImmutableList.of(filter)) || !hasDistinctChannels(join)) {
+                return false;
+            }
+            Set<Symbol> inputs = SymbolsExtractor.extractUnique(filter);
+            return join.getLeft().getOutputSymbols().stream().anyMatch(inputs::contains) ||
+                    join.getRight().getOutputSymbols().stream().anyMatch(inputs::contains);
+        }
+
+        private Preparation hashJoin(JoinNode join, StreamRequirement required)
+        {
+            var keys = new JoinKeys(
+                    join.getCriteria().stream().map(JoinNode.EquiJoinClause::getLeft).collect(toImmutableList()),
+                    join.getCriteria().stream().map(JoinNode.EquiJoinClause::getRight).collect(toImmutableList()));
+            if (!supports(join, keys)) {
+                return new Declined("Unsupported JoinNode at " + join.getId());
+            }
+            return hashJoin(join, keys, required);
+        }
+
+        private Preparation hashJoin(JoinNode join, JoinKeys keys, StreamRequirement required)
+        {
+            boolean zeroKey = keys.probe().isEmpty();
+            StreamRequirement buildStreams = zeroKey ? StreamRequirement.SINGLE : buildStreams(join, keys);
+            // The outer driver adds a stream of rows beside the probe streams
+            boolean outerBuild = join.getType() == RIGHT || join.getType() == FULL;
+            if (outerBuild && required != StreamRequirement.ANY) {
+                return new Declined("Incompatible stream requirement above %s join %s".formatted(join.getType(), join.getId()));
+            }
+
+            Symbol key = zeroKey ? null : keys.probe().getFirst();
+            boolean integer = key != null && key.type().equals(INTEGER);
+            Map<DynamicFilterId, Symbol> filters = join.getDynamicFilters();
+            boolean collectorReplicated = isBuildSideReplicated(join);
+            boolean replicatedBuild = collectorReplicated ||
+                    (join.getDistributionType().equals(Optional.of(REPLICATED)) && hasReplicatedRemoteSource(join.getRight()));
+            boolean replicated = ((keys.build().size() == 1 && integer) || !filters.isEmpty()) && replicatedBuild;
+            if (integer && replicated && !join.getDistributionType().equals(Optional.of(REPLICATED))) {
+                return new Declined("Unsupported replicated INTEGER join at " + join.getId());
+            }
+            Optional<AggregationNode> streamingDistinct = Optional.empty();
+            Optional<JoinDynamicFilters> dynamicFilters;
+            if (filters.isEmpty()) {
+                dynamicFilters = Optional.empty();
+            }
+            else {
+                ImmutableSetMultimap<DynamicFilterId, PlanNodeId> filterConsumers = null;
+                Set<PlanNodeId> localProbes = ImmutableSet.of();
+                if (required != StreamRequirement.PER_SPLIT && replicated && isReplicatedRemoteBuildOnScanFreeProbe(join)) {
+                    // Only other stages consume the filter. Task partition zero collects the
+                    // whole replicated build for them, as stock does, for any key type the hash
+                    // join reads.
+                    localProbes = ImmutableSet.of();
+                }
+                else if (required != StreamRequirement.PER_SPLIT && replicated) {
+                    // An independent remote-fed build can run before the probe scans open.
+                    // Match each filter individually to the probe scans that consume it,
+                    // leaving unconsumed filters coordinator-only as stock LEP does.
+                    Set<PlanNodeId> probes = nestedLocalProbes(join.getLeft());
+                    if (probes.isEmpty() || !hasReplicatedRemoteSource(join.getRight())) {
+                        return new Declined("Unsupported replicated dynamic filter at " + join.getId());
+                    }
+                    Optional<ImmutableSetMultimap<DynamicFilterId, PlanNodeId>> matched = localFilterConsumers(join.getLeft(), filters.keySet(), probes);
+                    if (matched.isEmpty()) {
+                        return new Declined("Unsupported replicated dynamic filter at " + join.getId());
+                    }
+                    filterConsumers = matched.get();
+                }
+                else if (keys.build().size() > 1) {
+                    List<Type> keyTypes = types(keys.build());
+                    if (isScanFreeMultiKeyJoin(join) &&
+                            (buildStreams == StreamRequirement.FIXED ||
+                                    (join.getRight() instanceof ExchangeNode gather && isSingleLocalGather(gather)))) {
+                        localProbes = ImmutableSet.of();
+                    }
+                    else if (keys.build().size() == 2 && filters.size() == 2 && buildStreams == StreamRequirement.FIXED &&
+                            keyTypes.stream().allMatch(key.type()::equals) &&
+                            (key.type().equals(INTEGER) || key.type().equals(BIGINT)) &&
+                            join.getLeft() instanceof FilterNode filter && filter.getSource() instanceof TableScanNode scan &&
+                            scan.getUseConnectorNodePartitioning().orElse(false) && supportsRemoteBuild(join, key, scan) &&
+                            hasDirectKeyFilters(keys, filters, filter)) {
+                        localProbes = ImmutableSet.of(scan.getId());
+                    }
+                    else if (required == StreamRequirement.PER_SPLIT) {
+                        return new Declined("Unsupported split aggregation probe at " + join.getId());
+                    }
+                    else {
+                        switch (colocatedProbe(join, keys)) {
+                            case ColocatedScans(Set<PlanNodeId> scans) -> localProbes = scans;
+                            case NotColocated(String subject) -> {
+                                return new Declined("Unsupported %s at %s".formatted(subject, join.getId()));
+                            }
+                        }
+                    }
+                }
+                else if (required == StreamRequirement.PER_SPLIT) {
+                    if (!isSplitLocalJoinProbe(join.getLeft(), keys.probe())) {
+                        return new Declined("Unsupported split aggregation probe at " + join.getId());
+                    }
+                    switch (colocatedProbe(join, keys)) {
+                        case ColocatedScans(Set<PlanNodeId> scans) -> localProbes = scans;
+                        case NotColocated(String subject) -> {
+                            return new Declined("Unsupported %s at %s".formatted(subject, join.getId()));
+                        }
+                    }
+                }
+                else if (isRepartitionedRemoteProbe(join.getLeft())) {
+                    // A remote source, or an aggregation or a union over repartitioned remote
+                    // sources, scans nothing in this stage, so only other stages consume the filter.
+                    localProbes = ImmutableSet.of();
+                }
+                else if (isScanFreeJoinProbe(join.getLeft())) {
+                    // The join below plans its own probe. With no scan in this probe, only
+                    // other stages consume the filter, as for a remote probe.
+                    localProbes = ImmutableSet.of();
+                }
+                else if (buildStreams == StreamRequirement.FIXED && join.getLeft() instanceof AggregationNode partial && partial.getSource() instanceof FilterNode filter &&
+                        filter.getSource() instanceof TableScanNode scan && partial.getStep() == Step.PARTIAL &&
+                        partial.getGroupingKeys().equals(keys.probe()) && isJoinKeyFilter(key, filters, filter) &&
+                        supportsRemoteBuild(join, key, scan)) {
+                    localProbes = ImmutableSet.of(scan.getId());
+                }
+                else if (buildStreams == StreamRequirement.FIXED && join.getLeft() instanceof FilterNode filter && filter.getSource() instanceof TableScanNode scan &&
+                        supportsRemoteBuild(join, key, scan) && hasDirectKeyFilters(keys, filters, filter)) {
+                    localProbes = ImmutableSet.of(scan.getId());
+                }
+                else {
+                    switch (colocatedProbe(join, keys)) {
+                        case ColocatedScans(Set<PlanNodeId> scans) -> {
+                            localProbes = scans;
+                            streamingDistinct = streamingDistinct(join, keys);
+                        }
+                        case NotColocated(String subject) -> {
+                            return new Declined("Unsupported %s at %s".formatted(subject, join.getId()));
+                        }
+                    }
+                }
+                ImmutableSet.Builder<DynamicFilterId> localFilters = ImmutableSet.builder();
+                ImmutableSet.Builder<PlanNodeId> awaitedProbes = ImmutableSet.builder();
+                for (DynamicFilterId id : filters.keySet()) {
+                    Set<PlanNodeId> expected = filterConsumers != null ? filterConsumers.get(id) : localProbes;
+                    if (expectedConsumers.putIfAbsent(id, expected) != null) {
+                        return new Declined("Duplicate dynamic filter " + id);
+                    }
+                    if (!expected.isEmpty()) {
+                        localFilters.add(id);
+                        awaitedProbes.addAll(expected);
+                    }
+                }
+                // Stock's LocalExecutionPlanner passes !isBuildSideReplicated(join) as the collector's
+                // partitioned flag, so a partial-aggregated replicated build reports like a partitioned build.
+                dynamicFilters = Optional.of(new JoinDynamicFilters(filters, localFilters.build(), awaitedProbes.build(), collectorReplicated));
+            }
+            Optional<SortedBounds> sortedBounds = extractSortedBounds(join);
+            joinBindings.put(join.getId(), new JoinBinding(buildStreams, dynamicFilters, streamingDistinct.map(AggregationNode::getId), sortedBounds.map(SortedBounds::sortSymbol)));
+            // The join partitions the rows of a local exchange on its build keys itself: the exchange's
+            // producers, each prepared as the exchange would prepare it, stage into shared partition
+            // builders, and a finalizer driver builds each partition. A build already partitioned
+            // below an aggregation keeps one build driver per partition.
+            boolean staged = buildStreams == StreamRequirement.FIXED && isBuildExchange(join.getRight(), keys.build());
+            List<Prepared> builds = new ArrayList<>();
+            for (PlanNode source : staged ? join.getRight().getSources() : List.of(join.getRight())) {
+                Preparation build = withJoinSpill(true, true, () -> prepare(source, staged ? StreamRequirement.ANY : buildStreams));
+                if (!(build instanceof Prepared prepared)) {
+                    return build;
+                }
+                builds.add(prepared);
+            }
+            // Only the validated colocated probe can stream distinct keys. Its projection
+            // already emits the single key, so the operator preserves the layout.
+            // Defense in depth: the distinct needs each split's equal keys contiguous
+            Preparation probe = streamingDistinct
+                    .map(distinct -> withJoinSpill(false, false, () -> append(distinct.getSource(), required, (_, input) -> input.builder.add(
+                            StreamingDistinctOperator.createOperatorFactory(input.nextOperatorId++, distinct.getId(), input.layout.channel(key))))))
+                    .orElseGet(() -> prepare(join.getLeft(), required));
+            if (!(probe instanceof Prepared preparedProbe)) {
+                return probe;
+            }
+            // A spilled join would scramble an ordered probe. Probes that cannot wait for each other, one
+            // per split or beside an outer driver, replay on a branch driver instead. As in stock, a join
+            // without criteria spills only where the planner marks it spillable, and never with an outer
+            // build: its one key leaves one partition, which spilling cannot split.
+            boolean branchReplay = preparedProbe.splitDriven || preparedProbe.outerJoin.isPresent();
+            boolean spillAllowed = allowJoinSpill && !preparedProbe.ordered && (!branchReplay || allowBranchReplay) &&
+                    (!zeroKey || (!outerBuild && join.isSpillable().orElse(false)));
+            JoinSpill spill = new JoinSpill(spillAllowed, branchReplay);
+            Set<PlanNodeId> localProbes = dynamicFilters.map(JoinDynamicFilters::localProbes).orElse(ImmutableSet.of());
+            // Bind the probe first, in stock's pipeline order, after registering any local build waits for its scans.
+            Prepared prepared = new Prepared(session, fragment, binding -> {
+                SettableFuture<Void> buildReady = binding.awaitBuild(localProbes);
+                return binding.hashJoin(join, keys, builds, staged, preparedProbe.bind(binding), dynamicFilters, spill, sortedBounds, buildReady);
+            });
+            prepared.continuing(preparedProbe);
+            if (outerBuild) {
+                prepared.outerJoin = Optional.of(join);
+            }
+            return prepared;
+        }
+
+        // Extracts deterministic top-level AND inequality bounds on one scalar orderable build
+        // symbol via stock's SortExpressionExtractor. Skipping NULL/NaN build values and stopping
+        // at the first failed upper bound are sound because every extracted search expression is a
+        // deterministic top-level AND conjunct of the join filter (so false or NULL makes the full
+        // filter non-true), and the full residual filter still runs on every surviving pair.
+        private static Optional<SortedBounds> extractSortedBounds(JoinNode join)
+        {
+            if (join.getFilter().isEmpty()) {
+                return Optional.empty();
+            }
+            Optional<SortExpressionContext> context = extractSortExpression(
+                    ImmutableSet.copyOf(join.getRight().getOutputSymbols()),
+                    join.getFilter().orElseThrow());
+            if (context.isEmpty()) {
+                return Optional.empty();
+            }
+            Reference sortReference = (Reference) context.get().getSortExpression();
+            Symbol sortSymbol = Symbol.from(sortReference);
+            Type sortType = sortSymbol.type();
+            if (!JoinRowFormat.isScalarOrderable(sortType)) {
+                return Optional.empty();
+            }
+            ImmutableList.Builder<ExtractedBound> bounds = ImmutableList.builder();
+            for (Expression search : context.get().getSearchExpressions()) {
+                Comparison comparison = matchComparison(search);
+                boolean inclusive;
+                if (comparison instanceof Comparison.LessThan) {
+                    inclusive = false;
+                }
+                else if (comparison instanceof Comparison.LessThanOrEqual) {
+                    inclusive = true;
+                }
+                else {
+                    return Optional.empty();
+                }
+                if (comparison.right().equals(sortReference)) {
+                    Expression probeExpression = comparison.left();
+                    if (!isCompatibleBoundType(sortType, probeExpression.type())) {
+                        return Optional.empty();
+                    }
+                    bounds.add(new ExtractedBound(probeExpression, false, inclusive));
+                }
+                else if (comparison.left().equals(sortReference)) {
+                    Expression probeExpression = comparison.right();
+                    if (!isCompatibleBoundType(sortType, probeExpression.type())) {
+                        return Optional.empty();
+                    }
+                    bounds.add(new ExtractedBound(probeExpression, true, inclusive));
+                }
+                else {
+                    return Optional.empty();
+                }
+            }
+            List<ExtractedBound> extracted = bounds.build();
+            if (extracted.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(new SortedBounds(sortSymbol, extracted));
+        }
+
+        private static boolean isCompatibleBoundType(Type sortType, Type probeType)
+        {
+            return probeType.equals(sortType) || (sortType instanceof VarcharType && probeType instanceof VarcharType);
+        }
+
+        private static boolean isBuildExchange(PlanNode build, List<Symbol> keys)
+        {
+            return build instanceof ExchangeNode exchange &&
+                    exchange.getScope() == LOCAL &&
+                    exchange.getType() == REPARTITION &&
+                    exchange.getOrderingScheme().isEmpty() &&
+                    !exchange.getPartitioningScheme().isReplicateNullsAndAny() &&
+                    exchange.getPartitioningScheme().getPartitioning().equals(Partitioning.create(FIXED_HASH_DISTRIBUTION, keys));
+        }
+
+        // Whether the probe, under optional projects, is a join with no TableScanNode anywhere
+        // in its subtree, so only other stages consume its dynamic filters.
+        private static boolean isScanFreeJoinProbe(PlanNode probe)
+        {
+            PlanNode source = probe;
+            while (source instanceof ProjectNode project) {
+                source = project.getSource();
+            }
+            return source instanceof JoinNode && !searchFrom(probe).whereIsInstanceOfAny(TableScanNode.class).matches();
+        }
+
+        private static boolean isRepartitionedRemoteProbe(PlanNode probe)
+        {
+            List<PlanNode> remotes = searchFrom(probe).whereIsInstanceOfAny(RemoteSourceNode.class).findAll();
+            return !remotes.isEmpty() && remotes.stream().allMatch(remote -> ((RemoteSourceNode) remote).getExchangeType() == REPARTITION) &&
+                    !searchFrom(probe).whereIsInstanceOfAny(TableScanNode.class).matches();
+        }
+
+        private boolean supportsRemoteBuild(JoinNode join, Symbol key, TableScanNode scan)
+        {
+            // Every builder runs on task-lifecycle drivers, independently of the sole scan.
+            return key.type().equals(BIGINT) && join.getFilter().isEmpty() &&
+                    join.getDistributionType().equals(Optional.of(PARTITIONED)) &&
+                    hasFixedConnectorDistribution() && fragment.getPartitionedSources().equals(ImmutableList.of(scan.getId())) &&
+                    join.getRight() instanceof ExchangeNode exchange && exchange.getScope() == LOCAL && exchange.getOrderingScheme().isEmpty() &&
+                    exchange.getSources().size() == 1 && getOnlyElement(exchange.getInputs()).equals(exchange.getOutputSymbols()) &&
+                    getOnlyElement(exchange.getSources()) instanceof RemoteSourceNode remote && isRepartitionedRemoteSource(remote) &&
+                    exchange.getOutputSymbols().equals(remote.getOutputSymbols()) && fragment.getRemoteSourceNodes().size() == 1 &&
+                    !getOnlyElement(remote.getSourceFragmentIds()).equals(fragment.getId());
+        }
+
+        private boolean hasDirectKeyFilters(JoinKeys keys, Map<DynamicFilterId, Symbol> filters, FilterNode probe)
+        {
+            // Only a single-key probe can also consume unrelated coordinator domains.
+            var conjuncts = conjuncts(probe);
+            if (!conjuncts.staticConjuncts().isEmpty() || (filters.size() > 1 && conjuncts.dynamicConjuncts().size() != filters.size())) {
+                return false;
+            }
+            Set<DynamicFilterId> ids = new HashSet<>();
+            for (var descriptor : conjuncts.dynamicConjuncts()) {
+                if (!ids.add(descriptor.getId()) || !(descriptor.getInput() instanceof Reference input) ||
+                        !input.type().equals(BIGINT) || descriptor.getOperator() != EQUAL || descriptor.isNullAllowed()) {
+                    return false;
+                }
+                // Each local ID names a build key, independently of the order of the markers.
+                Symbol build = filters.get(descriptor.getId());
+                if (build != null && !keys.probe().get(keys.build().indexOf(build)).equals(Symbol.from(input))) {
+                    return false;
+                }
+            }
+            return ids.containsAll(filters.keySet());
+        }
+
         private boolean hasFixedConnectorDistribution()
         {
             PartitioningHandle distribution = fragment.getPartitioning();
             return distribution.getCatalogHandle().isPresent() && !distribution.isScaleWriters() && !distribution.isSingleNode();
+        }
+
+        private boolean isJoinKeyFilter(Symbol key, Map<DynamicFilterId, Symbol> filters, FilterNode probe)
+        {
+            return filters.size() == 1 && DynamicFilters.isDynamicFilter(probe.getPredicate()) &&
+                    conjuncts(probe).dynamicConjuncts().equals(ImmutableList.of(new DynamicFilters.Descriptor(getOnlyElement(filters.keySet()), key.toSymbolReference())));
+        }
+
+        // The probe scans that consume the dynamic filters of a join in their task, or the part of
+        // the join that rules them out
+        private sealed interface ColocatedProbe
+                permits ColocatedScans, NotColocated {}
+
+        private record ColocatedScans(Set<PlanNodeId> scans)
+                implements ColocatedProbe {}
+
+        private record NotColocated(String subject)
+                implements ColocatedProbe {}
+
+        // In a fragment its connector partitions, a PARTITIONED join has both inputs partitioned on
+        // some of its keys, and the planner places the join's filters only on columns equal to a
+        // probe key. So the domain the build of a task collects covers every match of the probe rows
+        // in that task, and its probe scans can wait for the build, then read with that domain. The
+        // build is gathered, or staged from a local exchange hashing exactly its keys. Nothing in the
+        // build applies or collects a dynamic filter, so it never waits on a probe. It reads scans
+        // the connector partitions in a leaf fragment, or the one repartitioned remote source of the
+        // fragment. colocatedProbeScans keeps the wait of each probe scan live.
+        private ColocatedProbe colocatedProbe(JoinNode join, JoinKeys keys)
+        {
+            if (colocatedAggregatedBuild(join, keys).orElse(null) instanceof ColocatedAggregatedBuild(_, Set<PlanNodeId> scans)) {
+                return new ColocatedScans(scans);
+            }
+            if (!hasFixedConnectorDistribution() || !join.getDistributionType().equals(Optional.of(PARTITIONED))) {
+                // Not a colocated join at all
+                return new NotColocated(keys.build().size() == 1 ? "partitioned dynamic filter" : "JoinNode");
+            }
+            PlanNode build = join.getRight();
+            if (!(build instanceof ExchangeNode exchange && (isSingleLocalGather(exchange) || isBuildExchange(exchange, keys.build()))) ||
+                    hasDynamicFilters(build) || !readsColocatedBuild(build)) {
+                return new NotColocated("partitioned dynamic filter build");
+            }
+            return colocatedProbeScans(build, join.getLeft(), join.getDynamicFilters().keySet());
+        }
+
+        // Whether a node of the subtree applies a dynamic filter or collects one
+        private static boolean hasDynamicFilters(PlanNode node)
+        {
+            return searchFrom(node)
+                    .where(candidate -> switch (candidate) {
+                        case FilterNode filter -> containsDynamicFilter(ImmutableList.of(filter.getPredicate()));
+                        case JoinNode join -> !join.getDynamicFilters().isEmpty();
+                        case SemiJoinNode join -> join.getDynamicFilterId().isPresent();
+                        default -> false;
+                    })
+                    .matches();
+        }
+
+        // Scans the connector partitions in a leaf fragment, or the fragment's one remote source,
+        // repartitioned from another fragment
+        private boolean readsColocatedBuild(PlanNode build)
+        {
+            List<PlanNode> leaves = searchFrom(build).where(node -> node.getSources().isEmpty()).findAll();
+            if (leaves.stream().allMatch(leaf -> leaf instanceof TableScanNode scan && scan.getUseConnectorNodePartitioning().orElse(false))) {
+                return fragment.isLeaf();
+            }
+            return leaves.size() == 1 && getOnlyElement(leaves) instanceof RemoteSourceNode remote && isRepartitionedRemoteSource(remote) &&
+                    fragment.getRemoteSourceNodes().size() == 1 && !getOnlyElement(remote.getSourceFragmentIds()).equals(fragment.getId());
+        }
+
+        // The scans under the probe of a colocated join that wait for its build and then read with its
+        // domain, or the part of the probe that rules them out. The caller has shown the build's domain
+        // covers every probe row of the task, registers the wait of each scan before the scan binds,
+        // and expects exactly these scans to consume each of the filters. Each scan consumes every
+        // filter once, and reaches the join only through nodes that keep its wait live and add none of
+        // their own: projections, unique ids, static filters and aggregations, which run in the driver
+        // of the stream they read, and unordered local exchanges, whose readers are task-lifecycle
+        // drivers. A join or semi join on the path would add its own wait, and a remote source scans
+        // nothing here. Every scan of the build, including the probe scan of a join inside it, is
+        // listed before every probe scan. The task enqueues the splits of a source only once the
+        // source before it has no more, and admits leaf splits in order, so a waiting probe scan never
+        // holds a leaf slot its build still needs. Past its scans, the build runs on task-lifecycle
+        // drivers: the readers of a local exchange or a remote source, and the finalizers of a staged
+        // build.
+        private ColocatedProbe colocatedProbeScans(PlanNode build, PlanNode probe, Set<DynamicFilterId> filters)
+        {
+            ImmutableSet.Builder<PlanNodeId> scans = ImmutableSet.builder();
+            Deque<PlanNode> links = new ArrayDeque<>();
+            links.push(probe);
+            while (!links.isEmpty()) {
+                switch (links.pop()) {
+                    case ProjectNode project -> links.push(project.getSource());
+                    case AssignUniqueId unique -> links.push(unique.getSource());
+                    case AggregationNode aggregation -> links.push(aggregation.getSource());
+                    case ExchangeNode exchange when exchange.getScope() == LOCAL && exchange.getType() != REPLICATE && exchange.getOrderingScheme().isEmpty() -> exchange.getSources().forEach(links::push);
+                    case FilterNode filter when conjuncts(filter).dynamicConjuncts().isEmpty() -> links.push(filter.getSource());
+                    case FilterNode filter when filter.getSource() instanceof TableScanNode scan && scan.getUseConnectorNodePartitioning().orElse(false) -> {
+                        // The scan consumes each filter of the join once
+                        List<DynamicFilterId> consumed = conjuncts(filter).dynamicConjuncts().stream()
+                                .map(DynamicFilters.Descriptor::getId)
+                                .filter(filters::contains)
+                                .collect(toImmutableList());
+                        if (consumed.size() != filters.size() || !consumed.containsAll(filters)) {
+                            return new NotColocated("partitioned dynamic filter consumer");
+                        }
+                        scans.add(scan.getId());
+                    }
+                    case TableScanNode _ -> {
+                        return new NotColocated("partitioned dynamic filter consumer");
+                    }
+                    default -> {
+                        return new NotColocated("partitioned dynamic filter probe");
+                    }
+                }
+            }
+            List<PlanNodeId> sources = fragment.getPartitionedSources();
+            int lastBuildScan = searchFrom(build).whereIsInstanceOfAny(TableScanNode.class).findAll().stream()
+                    .mapToInt(scan -> sources.indexOf(scan.getId()))
+                    .max()
+                    .orElse(-1);
+            Set<PlanNodeId> probeScans = scans.build();
+            if (!probeScans.stream().allMatch(scan -> sources.indexOf(scan) > lastBuildScan)) {
+                return new NotColocated("partitioned dynamic filter source order");
+            }
+            return new ColocatedScans(probeScans);
+        }
+
+        // A streaming distinct over a colocated probe runs in the scan's driver, as it needs the equal
+        // keys of each split contiguous. The operator reads one BIGINT key, which the projection below
+        // it already emits alone. Any other aggregation in the probe prepares as it would elsewhere.
+        private static Optional<AggregationNode> streamingDistinct(JoinNode join, JoinKeys keys)
+        {
+            if (join.getLeft() instanceof AggregationNode distinct && keys.probe().size() == 1 && keys.probe().getFirst().type().equals(BIGINT) &&
+                    distinct.getStep() == Step.SINGLE && distinct.producesDistinctRows() && distinct.isStreamable() &&
+                    distinct.getGroupIdSymbol().isEmpty() && distinct.getGroupingKeys().equals(keys.probe()) &&
+                    distinct.getSource() instanceof ProjectNode project && project.isIdentity() && project.getOutputSymbols().equals(distinct.getGroupingKeys()) &&
+                    project.getSource() instanceof FilterNode filter && filter.getSource() instanceof TableScanNode) {
+                return Optional.of(distinct);
+            }
+            return Optional.empty();
+        }
+
+        // Keeps each connector-partitioned split in its own driver and preserves the join keys from the scan.
+        private static boolean isSplitLocalJoinProbe(PlanNode probe, List<Symbol> keys)
+        {
+            List<Symbol> current = keys;
+            PlanNode node = probe;
+            while (true) {
+                switch (node) {
+                    case ProjectNode project -> {
+                        ImmutableList.Builder<Symbol> mapped = ImmutableList.builderWithExpectedSize(current.size());
+                        for (Symbol key : current) {
+                            if (!(project.getAssignments().get(key) instanceof Reference reference)) {
+                                return false;
+                            }
+                            mapped.add(Symbol.from(reference));
+                        }
+                        current = mapped.build();
+                        node = project.getSource();
+                    }
+                    case FilterNode filter -> node = filter.getSource();
+                    case TableScanNode scan -> {
+                        return scan.getUseConnectorNodePartitioning().orElse(false) &&
+                                scan.getOutputSymbols().containsAll(current);
+                    }
+                    default -> {
+                        return false;
+                    }
+                }
+            }
         }
 
         private static boolean supports(UnnestNode node)
@@ -886,7 +2289,7 @@ public final class V2LocalExecutionPlanner
             }
             return (node.getStep() == Step.PARTIAL || node.getStep() == Step.FINAL ||
                     (node.getStep() == Step.INTERMEDIATE && !node.getGroupingKeys().isEmpty()) ||
-                    (node.getStep() == Step.SINGLE && localStream(node.getSource(), node.getGroupingKeys()).isPresent())) &&
+                    (node.getStep() == Step.SINGLE && (preservesSplitGroups(node) || localStream(node.getSource(), node.getGroupingKeys()).isPresent()))) &&
                     node.getGroupingKeys().isEmpty() == node.hasEmptyGroupingSet() &&
                     node.getGroupIdSymbol().isEmpty() &&
                     (!node.isStreamable() || isBoundedStreamingDistinct(node)) &&
@@ -1304,6 +2707,36 @@ public final class V2LocalExecutionPlanner
                             .anyMatch(link -> link instanceof AggregationNode grouped && !grouped.isStreamable() && grouped.getGroupingKeys().containsAll(node.getGroupingKeys()));
         }
 
+        private static boolean preservesSplitGroups(AggregationNode node)
+        {
+            // AddLocalExchanges established complete groups before fragmentation.
+            // Preserve its per-split stream through the probe and optional projections.
+            // The connector distribution alone does not imply one split per partition.
+            if (node.getAggregations().size() != 1 || !node.getPreGroupedSymbols().isEmpty()) {
+                return false;
+            }
+            JoinNode join;
+            if (node.getSource() instanceof ProjectNode project && project.getSource() instanceof JoinNode projected) {
+                if (!node.getGroupingKeys().stream().allMatch(project.getAssignments()::isIdentity)) {
+                    return false;
+                }
+                join = projected;
+            }
+            else if (node.getSource() instanceof JoinNode direct) {
+                join = direct;
+            }
+            else {
+                return false;
+            }
+            if (join.getType() != INNER || join.getCriteria().size() != 1 || join.getDynamicFilters().isEmpty()) {
+                return false;
+            }
+            var key = getOnlyElement(join.getCriteria()).getLeft();
+            return join.getLeftOutputSymbols().contains(key) &&
+                    node.getGroupingKeys().contains(key) &&
+                    node.getSource().getOutputSymbols().containsAll(node.getGroupingKeys());
+        }
+
         private static boolean isSimpleAggregation(Aggregation aggregation)
         {
             return !aggregation.isDistinct() && aggregation.getOrderingScheme().isEmpty() && aggregation.getFilter().isEmpty() &&
@@ -1357,6 +2790,12 @@ public final class V2LocalExecutionPlanner
             }
             return (input instanceof DecimalType && DECIMAL_AGGREGATES.contains(function.name())) ||
                     (function.name().equals(builtinFunctionName("count")) && (input.equals(BIGINT) || input.equals(VARCHAR)));
+        }
+
+        private boolean usesStreamingAggregation(AggregationNode node)
+        {
+            return supportsStreamingAggregation(node) ||
+                    (!supportsSingleGlobal(node) && !supports(node) && supportsGeneralAggregation(node) && node.isStreamable());
         }
 
         private boolean supportsGeneralAggregation(AggregationNode node)
@@ -1459,6 +2898,12 @@ public final class V2LocalExecutionPlanner
                         preservesUniqueIdGroups(aggregation, !aggregation.isStreamable(), true)) {
                     streams = required;
                 }
+                else if (preservesSplitGroupsGeneral(aggregation)) {
+                    if (required != StreamRequirement.ANY) {
+                        return new Declined("Incompatible stream requirement above split aggregation " + aggregation.getId());
+                    }
+                    streams = StreamRequirement.PER_SPLIT;
+                }
                 else if (isPartitionedSplitScan(aggregation.getSource(), required)) {
                     streams = StreamRequirement.PER_SPLIT;
                 }
@@ -1473,6 +2918,38 @@ public final class V2LocalExecutionPlanner
                         (binding, input) -> binding.streamingAggregate(aggregation, input, true));
             }
             return append(aggregation.getSource(), streams, (binding, input) -> binding.generalAggregate(aggregation, input));
+        }
+
+        // Same split-local proof as preservesSplitGroups (the single INNER equi-join key
+        // partitions the probe splits and is a subset of the grouping keys), lifted to any
+        // number of general aggregate calls, including streaming aggregations whose pre-grouped
+        // order is preserved because V2 probes each split synchronously in probe arrival order
+        // and reliesOnArrivalOrder (alongside PER_SPLIT) keeps join spill disabled.
+        private static boolean preservesSplitGroupsGeneral(AggregationNode node)
+        {
+            if (node.getGroupingKeys().isEmpty()) {
+                return false;
+            }
+            JoinNode join;
+            if (node.getSource() instanceof ProjectNode project && project.getSource() instanceof JoinNode projected) {
+                if (!node.getGroupingKeys().stream().allMatch(project.getAssignments()::isIdentity)) {
+                    return false;
+                }
+                join = projected;
+            }
+            else if (node.getSource() instanceof JoinNode direct) {
+                join = direct;
+            }
+            else {
+                return false;
+            }
+            if (join.getType() != INNER || join.getCriteria().size() != 1 || join.getDynamicFilters().isEmpty()) {
+                return false;
+            }
+            var key = getOnlyElement(join.getCriteria()).getLeft();
+            return join.getLeftOutputSymbols().contains(key) &&
+                    node.getGroupingKeys().contains(key) &&
+                    node.getSource().getOutputSymbols().containsAll(node.getGroupingKeys());
         }
 
         // When a fragment uses connector node partitioning and AddLocalExchanges leaves a
@@ -1543,6 +3020,7 @@ public final class V2LocalExecutionPlanner
         private final Session session;
         private final List<PipelinePlan> pipelines = new ArrayList<>();
         private final UncheckedCloser onFailure = UncheckedCloser.create();
+        private final ListMultimap<PlanNodeId, ListenableFuture<Void>> localBuilds = ArrayListMultimap.create();
         // Shared across every AssignUniqueId operator and driver in this task so row ids stay disjoint.
         private final AtomicLong assignUniqueIdValuePool = new AtomicLong();
         // The pipeline ends in descriptions of spooled segments rather than the output layout
@@ -1578,7 +3056,33 @@ public final class V2LocalExecutionPlanner
         private void finish(Pipeline input, boolean output, EndpointFactory<Sink> sink)
         {
             onFailure.register(sink);
-            pipelines.add(input.builder.build(pipelines.size(), input.inputDriver, output, input.sourceId, input.source, sink, input.drivers));
+            if (input.branches.isEmpty()) {
+                pipelines.add(input.builder.build(pipelines.size(), input.inputDriver, output, input.sourceId, input.source, sink, input.drivers));
+                return;
+            }
+            // As in stock, branch pipelines precede the main pipeline. Each branch runs the
+            // main pipeline's operators from firstOperator into a shared sink view, and retains
+            // its own probe-pipeline reference on every join in that suffix.
+            List<EndpointFactory<Sink>> views = EndpointFactory.views(sink, 1 + input.branches.size());
+            for (int i = 0; i < input.branches.size(); i++) {
+                PipelineBranch branch = input.branches.get(i);
+                var branchBuilder = new PipelinePlan.Builder();
+                input.builder.operatorsFrom(branch.firstOperator()).forEach(branchBuilder::add);
+                for (PipelineProbe probe : input.probes) {
+                    if (probe.operatorIndex() >= branch.firstOperator()) {
+                        branchBuilder.registerFactory(onFailure.register(probe.addPipeline().get()));
+                    }
+                }
+                pipelines.add(branchBuilder.build(
+                        pipelines.size(),
+                        false,
+                        output,
+                        Optional.empty(),
+                        branch.source(),
+                        views.get(i),
+                        OptionalInt.of(branch.driverCount())));
+            }
+            pipelines.add(input.builder.build(pipelines.size(), input.inputDriver, output, input.sourceId, input.source, views.getLast(), input.drivers));
         }
 
         private Pipeline values(ValuesNode values)
@@ -1610,6 +3114,20 @@ public final class V2LocalExecutionPlanner
                     node.getId(),
                     assignUniqueIdValuePool));
             input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        private void dynamicFilterSource(DynamicFilterSourceNode node, Pipeline input)
+        {
+            JoinDomainCollector collector = JoinDomainCollector.forSource(
+                    task,
+                    dynamicFilterConfig,
+                    plannerContext.getTypeOperators(),
+                    node.getDynamicFilters().entrySet().stream()
+                            .collect(toImmutableMap(Map.Entry::getKey, entry -> input.layout.channel(entry.getValue()))),
+                    input.layout.types());
+            // Registration ends once the pipeline's last driver is created, or when the task ends
+            input.builder.registerFactory(collector::noMoreShards);
+            input.builder.add(DynamicFilterCollectorOperator.createOperatorFactory(input.nextOperatorId++, node.getId(), collector));
         }
 
         private void markDistinct(MarkDistinctNode node, Pipeline input)
@@ -1821,8 +3339,20 @@ public final class V2LocalExecutionPlanner
                     scan.getOutputSymbols().stream().map(scan.getAssignments()::get).collect(toImmutableList()),
                     types(scan.getOutputSymbols()),
                     filter,
-                    task.aggregateUserMemoryContext());
+                    task.aggregateUserMemoryContext(),
+                    allAsList(localBuilds.get(scan.getId())));
             return new Pipeline(onFailure.register(source), new ChannelLayout(scan.getOutputSymbols()), true, Optional.of(source.planNodeId()), OptionalInt.empty());
+        }
+
+        // The scans bind after this and wait for the build, which completes the future once bound. A
+        // scan below nested semi or replicated inner joins waits for every build whose filter it consumes.
+        private SettableFuture<Void> awaitBuild(Set<PlanNodeId> scans)
+        {
+            SettableFuture<Void> ready = SettableFuture.create();
+            for (PlanNodeId scan : scans) {
+                localBuilds.put(scan, nonCancellationPropagating(ready));
+            }
+            return ready;
         }
 
         private Pipeline leafTableFunction(TableFunctionProcessorNode function)
@@ -1941,6 +3471,160 @@ public final class V2LocalExecutionPlanner
             long hardCap = task.getQueryContext().getDynamicQueryBudget().orElseThrow().hardCapBytes();
             return DataSize.ofBytes(min(maxLocalExchangeBufferSize.toBytes(), max(hardCap / 4, buffers)));
         }
+
+        private record CompiledJoinFilter(DirectFilterFactory factory, List<Symbol> buildSymbols, List<Symbol> probeSymbols) {}
+
+        private Pipeline hashJoin(
+                JoinNode join,
+                JoinKeys keys,
+                List<Prepared> preparedBuilds,
+                boolean staged,
+                Pipeline probe,
+                Optional<JoinDynamicFilters> dynamicFilters,
+                JoinSpill spill,
+                Optional<SortedBounds> sortedBounds,
+                SettableFuture<Void> buildReady)
+        {
+            List<Pipeline> builds = preparedBuilds.stream().map(build -> build.bind(this)).collect(toImmutableList());
+            // A staged build has one partition for each reader its exchange would have had
+            ChannelLayout buildLayout = staged ? new ChannelLayout(join.getRight().getOutputSymbols()) : getOnlyElement(builds).layout;
+            int partitions = staged ? getTaskConcurrency(session) : getOnlyElement(builds).drivers.orElseThrow();
+            List<Type> buildTypes = buildLayout.types();
+            // Hash channels follow the criteria. Domains follow each filter's own input symbol.
+            List<Integer> buildChannels = buildLayout.channels(keys.build());
+            Optional<JoinDomainCollector> collector = dynamicFilters.flatMap(filters -> JoinDomainCollector.create(
+                    task,
+                    dynamicFilterConfig,
+                    plannerContext.getTypeOperators(),
+                    filters.buildSymbols().entrySet().stream()
+                            .collect(toImmutableMap(Map.Entry::getKey, entry -> buildLayout.channel(entry.getValue()))),
+                    buildTypes,
+                    filters.localFilters(),
+                    filters.replicated(),
+                    partitions == 1));
+            Optional<CompiledJoinFilter> compiledFilter = join.getFilter().map(filter -> {
+                Set<Symbol> referenced = SymbolsExtractor.extractUnique(filter);
+                List<Symbol> buildSymbols = buildLayout.symbols().stream()
+                        .filter(referenced::contains)
+                        .collect(toImmutableList());
+                List<Symbol> probeSymbols = join.getLeft().getOutputSymbols().stream()
+                        .filter(referenced::contains)
+                        .collect(toImmutableList());
+                // Compile directly against compact build filter channels [0..B-1] (matching
+                // UnchainedJoinTable.filterPages 1-to-1 with no unused slots) followed by
+                // referenced probe symbols [B..B+F-1] (matching HashJoinOperator's loaded
+                // probeInputPage slots 0..F-1, keeping unreferenced probe payload columns lazy).
+                var inputs = new ChannelLayout(ImmutableList.<Symbol>builder()
+                        .addAll(buildSymbols)
+                        .addAll(probeSymbols)
+                        .build());
+                return new CompiledJoinFilter(
+                        compileDirectJoinFilter(filter, inputs.channels(), buildSymbols.size(), getCharVarcharCoercion(session)),
+                        buildSymbols,
+                        probeSymbols);
+            });
+            // Only a query that spills at its budget spills a join, so a query that fails at its
+            // budget binds no replay and keeps its pipeline widths
+            SpillRuntime spillRuntime = SpillRuntime.forTask(task);
+            boolean canSpill = spill.allowed() &&
+                    spillStorage.isPresent() &&
+                    !spillRuntime.failAtBudget() &&
+                    spillRuntime.maxHeadroomTicketBytes() >= HashJoin.MIN_SPILL_WRITE_BYTES;
+            Optional<SortedSearchSpec> sortedSearch = sortedBounds.map(bounds -> {
+                ChannelLayout probeFilterLayout = new ChannelLayout(compiledFilter.orElseThrow().probeSymbols());
+                return new SortedSearchSpec(
+                        buildLayout.channel(bounds.sortSymbol()),
+                        plannerContext.getTypeOperators(),
+                        bounds.bounds().stream().map(bound -> compileProbeBound(bound, probeFilterLayout)).collect(toImmutableList()));
+            });
+            var shared = new HashJoin(
+                    hashStrategyCompiler,
+                    partitions,
+                    buildTypes,
+                    buildChannels,
+                    buildLayout.channels(join.getRightOutputSymbols()),
+                    collector,
+                    compiledFilter.map(CompiledJoinFilter::factory).orElse(null),
+                    compiledFilter.map(filter -> buildLayout.channels(filter.buildSymbols())).orElse(ImmutableList.of()),
+                    join.getType() == RIGHT || join.getType() == FULL,
+                    canSpill ? spillStorage : Optional.empty(),
+                    join.getFilter().isEmpty() || isDeterministic(join.getFilter().get()),
+                    sortedSearch);
+            UncheckedCloseable noMoreProbes = onFailure.register(shared::noMoreProbes);
+            if (staged) {
+                // Each producer stages the exchange's input columns, in the order of its outputs
+                List<List<Symbol>> inputs = ((ExchangeNode) join.getRight()).getInputs();
+                List<StagingProducer> producers = new ArrayList<>();
+                for (int i = 0; i < builds.size(); i++) {
+                    Pipeline build = builds.get(i);
+                    // The drivers of the producer's branch pipelines stage through views of its sink
+                    OptionalInt drivers = build.drivers.isPresent()
+                            ? OptionalInt.of(build.drivers.orElseThrow() + build.branches.stream().mapToInt(PipelineBranch::driverCount).sum())
+                            : OptionalInt.empty();
+                    producers.add(new StagingProducer(build.nextOperatorId, build.layout.channels(inputs.get(i)), drivers));
+                }
+                List<EndpointFactory<Sink>> sinks = shared.stagingFactories(join.getId(), producers, task.aggregateUserMemoryContext());
+                for (int i = 0; i < builds.size(); i++) {
+                    finish(builds.get(i), false, sinks.get(i));
+                }
+                // One task-lifecycle finalizer driver per partition builds and lends it once staging is done
+                var finalizer = new Pipeline(onFailure.register(shared.finalizerSourceFactory(0, join.getId())), buildLayout, false, Optional.empty(), OptionalInt.of(partitions));
+                finish(finalizer, false, shared.finalizerFactory(finalizer.nextOperatorId++, join.getId()));
+            }
+            else {
+                Pipeline build = getOnlyElement(builds);
+                checkState(build.branches.isEmpty(), "Build of join %s holds a branch", join.getId());
+                finish(build, false, shared.buildFactory(build.nextOperatorId, join.getId()));
+            }
+            // A probe scan that waits for the build opens its reader once the tables are lent, as in stock.
+            // Its wait asks for the tables when the build is ready, so only a join with such a scan asks.
+            boolean gated = dynamicFilters.map(filters -> !filters.localProbes().isEmpty()).orElse(false);
+            buildReady.setFuture(gated ? shared.localTablesLent() : shared.localBuildReady());
+            verify(spill.branchReplay() == (probe.drivers.isEmpty() || !probe.branches.isEmpty()), "Unexpected probe drivers for join %s", join.getId());
+            checkState(compiledFilter.isEmpty() || probe.layout.channels().keySet().containsAll(compiledFilter.get().probeSymbols()),
+                    "Unexpected probe layout for join filter at %s",
+                    join.getId());
+            int operatorId = probe.nextOperatorId++;
+            List<Integer> outputs = probe.layout.channels(join.getLeftOutputSymbols());
+            List<Integer> filterChannels = compiledFilter
+                    .map(filter -> probe.layout.channels(filter.probeSymbols()))
+                    .orElse(ImmutableList.of());
+            JoinType joinType = switch (join.getType()) {
+                case INNER -> JoinType.INNER;
+                case LEFT -> JoinType.PROBE_OUTER;
+                case RIGHT -> JoinType.LOOKUP_OUTER;
+                case FULL -> JoinType.FULL_OUTER;
+            };
+            if (canSpill && spill.branchReplay()) {
+                // The replay branch runs the operators above the join, as an outer driver does
+                var branchProbe = shared.branchProbeFactories(
+                        operatorId, join.getId(), joinType, probe.layout.types(), probe.layout.channels(keys.probe()), filterChannels, outputs, task.aggregateUserMemoryContext());
+                probe.addProbe(branchProbe.probe(), noMoreProbes, shared::addProbePipeline);
+                probe.branches.add(new PipelineBranch(onFailure.register(branchProbe.replaySource()), probe.builder.operatorCount(), 1));
+                probe.layout = new ChannelLayout(join.getOutputSymbols());
+                return probe;
+            }
+            var operator = shared.probeFactory(operatorId, join.getId(), joinType, probe.layout.types(), probe.layout.channels(keys.probe()), filterChannels, outputs);
+            probe.addProbe(operator, noMoreProbes, shared::addProbePipeline);
+            if (join.getType() == RIGHT || join.getType() == FULL) {
+                var source = onFailure.register(shared.outerFactory(operatorId, join.getId(), types(join.getLeftOutputSymbols())));
+                probe.branches.add(new PipelineBranch(source, probe.builder.operatorCount(), 1));
+            }
+            probe.layout = new ChannelLayout(join.getOutputSymbols());
+            return probe;
+        }
+
+        private ProbeBound compileProbeBound(ExtractedBound bound, ChannelLayout probeFilterLayout)
+        {
+            Expression expression = bound.probeExpression();
+            if (expression instanceof Reference reference) {
+                return ProbeBound.channel(probeFilterLayout.channel(Symbol.from(reference)), bound.upper(), bound.inclusive());
+            }
+            return ProbeBound.computed(
+                    pageFunctionCompiler.compileProjection(expression, probeFilterLayout.channels(), getCharVarcharCoercion(session), Optional.empty()),
+                    bound.upper(),
+                    bound.inclusive());
+        }
     }
 
     // Grouped VARCHAR min, max and any_value copy each value they keep, so no grouped state holds
@@ -1993,6 +3677,49 @@ public final class V2LocalExecutionPlanner
         return factory;
     }
 
+    private DirectFilterFactory compileDirectJoinFilter(
+            Expression filter,
+            Map<Symbol, Integer> layout,
+            int leftBlocksSize,
+            CharVarcharCoercion charVarcharCoercion)
+    {
+        Expression canonicalFilter = JoinFilterFunctionCompiler.canonicalizeReferences(filter, layout);
+        return uncheckedCacheGet(
+                directJoinFilters,
+                new DirectJoinFilterCacheKey(canonicalFilter, leftBlocksSize, charVarcharCoercion),
+                () -> {
+                    Class<? extends InternalJoinFilterFunction> filterClass = joinFilterCompiler.compileInternalJoinFilterFunction(
+                            canonicalFilter,
+                            layout,
+                            leftBlocksSize,
+                            charVarcharCoercion);
+                    Constructor<? extends InternalJoinFilterFunction> constructor;
+                    try {
+                        constructor = filterClass.getConstructor(ConnectorSession.class);
+                    }
+                    catch (NoSuchMethodException e) {
+                        throw new RuntimeException(e);
+                    }
+                    return session -> {
+                        try {
+                            return constructor.newInstance(session);
+                        }
+                        catch (ReflectiveOperationException e) {
+                            throw new RuntimeException(e);
+                        }
+                    };
+                });
+    }
+
+    private record DirectJoinFilterCacheKey(Expression filter, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
+    {
+        private DirectJoinFilterCacheKey
+        {
+            requireNonNull(filter, "filter is null");
+            requireNonNull(charVarcharCoercion, "charVarcharCoercion is null");
+        }
+    }
+
     private AccumulatorFactory stockAccumulator(ResolvedFunction function, AggregationImplementation implementation)
     {
         return uncheckedCacheGet(accumulators, function, () -> generateAccumulatorFactory(
@@ -2007,6 +3734,15 @@ public final class V2LocalExecutionPlanner
         return symbols.stream().map(Symbol::type).collect(toImmutableList());
     }
 
+    // Whether a join may spill, and whether its spilled rows replay on a branch driver
+    private record JoinSpill(boolean allowed, boolean branchReplay) {}
+
+    // An extra pipeline that starts from its own source and runs a suffix of the main pipeline's operators
+    private record PipelineBranch(EndpointFactory<Source> source, int firstOperator, int driverCount) {}
+
+    // A join probe at operatorIndex whose shared join retains a pipeline reference for each branch starting at or before it
+    private record PipelineProbe(int operatorIndex, Supplier<UncheckedCloseable> addPipeline) {}
+
     private static final class Pipeline
     {
         private final PipelinePlan.Builder builder = new PipelinePlan.Builder();
@@ -2014,6 +3750,8 @@ public final class V2LocalExecutionPlanner
         private final boolean inputDriver;
         private final Optional<PlanNodeId> sourceId;
         private final OptionalInt drivers;
+        private final List<PipelineBranch> branches = new ArrayList<>();
+        private final List<PipelineProbe> probes = new ArrayList<>();
         private ChannelLayout layout;
         private int nextOperatorId = 1;
 
@@ -2024,6 +3762,12 @@ public final class V2LocalExecutionPlanner
             this.inputDriver = inputDriver;
             this.sourceId = sourceId;
             this.drivers = drivers;
+        }
+
+        private void addProbe(OperatorFactory operator, UncheckedCloseable noMoreProbes, Supplier<UncheckedCloseable> addPipeline)
+        {
+            probes.add(new PipelineProbe(builder.operatorCount(), addPipeline));
+            builder.addProbe(operator, noMoreProbes);
         }
     }
 }
