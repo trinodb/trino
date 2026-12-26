@@ -39,6 +39,20 @@ public class OracleQueryBuilder
     }
 
     @Override
+    protected String buildJoinColumn(JdbcClient client, JdbcColumnHandle column)
+    {
+        return collateBinary(column, super.buildJoinColumn(client, column));
+    }
+
+    static String collateBinary(JdbcColumnHandle column, String expression)
+    {
+        return switch (column.getJdbcTypeHandle().jdbcType()) {
+            case OracleTypes.CHAR, OracleTypes.NCHAR, OracleTypes.VARCHAR, OracleTypes.NVARCHAR -> expression + " COLLATE BINARY";
+            default -> expression;
+        };
+    }
+
+    @Override
     protected String toPredicate(JdbcClient client, ConnectorSession session, Connection connection, JdbcColumnHandle column, ValueSet valueSet, Consumer<QueryParameter> accumulator)
     {
         // Oracle FLOAT uses decimal storage. Only BINARY_FLOAT and BINARY_DOUBLE can bind infinities.

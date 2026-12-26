@@ -516,6 +516,36 @@ include `SYNONYM`, add the following configuration property:
 oracle.synonyms.enabled=true
 ```
 
+(oracle-table-statistics)=
+### Table statistics
+
+The Oracle connector can use {doc}`table and column statistics
+</optimizer/statistics>` for {doc}`cost based optimizations
+</optimizer/cost-based-optimizations>`, to improve query processing performance
+based on the actual data in the data source.
+
+The statistics are collected by Oracle and exposed through `ALL_TABLES` and
+`ALL_TAB_COLUMNS`, and retrieved by the connector. Statistics retrieval
+is enabled by default and can be disabled by setting `statistics.enabled` to
+`false` in the catalog properties file.
+
+To collect statistics for a table, execute the following statement in Oracle:
+
+```sql
+BEGIN
+  DBMS_STATS.GATHER_TABLE_STATS(
+    ownname => 'TABLE_SCHEMA',
+    tabname => 'TABLE_NAME'
+  );
+END;
+```
+
+When `oracle.synonyms.enabled` is set to `true`, statistics for a synonym come
+from the table it points to. Synonyms over database links have no statistics.
+
+Refer to Oracle documentation for additional `DBMS_STATS.GATHER_TABLE_STATS`
+options.
+
 (oracle-pushdown)=
 ### Pushdown
 
@@ -551,7 +581,7 @@ with the following functions:
 ```{include} pushdown-correctness-behavior.fragment
 ```
 
-```{include} join-pushdown-enabled-false.fragment
+```{include} join-pushdown-enabled-true.fragment
 ```
 
 (oracle-predicate-pushdown)=
@@ -560,6 +590,11 @@ with the following functions:
 The connector does not support pushdown of any predicates on columns that use
 the `CLOB`, `NCLOB`, `BLOB`, or `RAW(n)` Oracle database types, or Trino
 data types that {ref}`map <oracle-type-mapping>` to these Oracle database types.
+
+The connector also does not push down predicates on Oracle `NUMBER` columns
+when the legacy mapping to `DECIMAL` can round values. With
+`number_rounding_mode` set to `UNNECESSARY`, the connector can push down
+predicates even when `number_default_scale` is set.
 
 In the following example, the predicate is not pushed down for either query
 since `name` is a column of type `VARCHAR`, which maps to `NCLOB` in
