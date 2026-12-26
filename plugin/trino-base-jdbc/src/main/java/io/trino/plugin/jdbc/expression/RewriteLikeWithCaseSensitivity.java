@@ -14,6 +14,7 @@
 package io.trino.plugin.jdbc.expression;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
@@ -23,11 +24,13 @@ import io.trino.plugin.jdbc.JdbcColumnHandle;
 import io.trino.plugin.jdbc.QueryParameter;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.type.VarcharType;
 
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.argument;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.argumentCount;
@@ -38,6 +41,7 @@ import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.type;
 import static io.trino.plugin.jdbc.CaseSensitivity.CASE_INSENSITIVE;
 import static io.trino.spi.expression.StandardFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.String.format;
 
 public class RewriteLikeWithCaseSensitivity
@@ -74,13 +78,23 @@ public class RewriteLikeWithCaseSensitivity
             return Optional.empty();
         }
 
-        ImmutableList.Builder<QueryParameter> parameters = ImmutableList.builder();
-        parameters.addAll(value.get().parameters());
-        Optional<ParameterizedExpression> pattern = context.defaultRewrite(captures.get(LIKE_PATTERN));
-        if (pattern.isEmpty()) {
+        // Trino LIKE without ESCAPE has no escape character, so a pattern must be known during planning to be escaped for the remote database
+        if (!(captures.get(LIKE_PATTERN) instanceof Constant constant && constant.getValue() instanceof Slice pattern)) {
             return Optional.empty();
         }
-        parameters.addAll(pattern.get().parameters());
-        return Optional.of(new ParameterizedExpression(format("%s LIKE %s", value.get().expression(), pattern.get().expression()), parameters.build()));
+
+        ImmutableList.Builder<QueryParameter> parameters = ImmutableList.builder();
+        parameters.addAll(value.get().parameters());
+        String patternString = pattern.toStringUtf8();
+        if (!patternString.contains("\\")) {
+            // a pattern without backslash does not depend on the remote database's default escape character, and ESCAPE would use an additional query parameter
+            parameters.add(new QueryParameter(constant.getType(), Optional.of(pattern)));
+            return Optional.of(new ParameterizedExpression(format("%s LIKE ?", value.get().expression()), parameters.build()));
+        }
+
+        // with an explicit ESCAPE, the result does not depend on the remote database's default escape character, such as backslash in MySQL
+        parameters.add(new QueryParameter(VARCHAR, Optional.of(utf8Slice(patternString.replace("\\", "\\\\")))));
+        parameters.add(new QueryParameter(VARCHAR, Optional.of(utf8Slice("\\"))));
+        return Optional.of(new ParameterizedExpression(format("%s LIKE ? ESCAPE ?", value.get().expression()), parameters.build()));
     }
 }

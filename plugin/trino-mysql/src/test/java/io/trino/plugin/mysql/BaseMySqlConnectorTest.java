@@ -25,7 +25,6 @@ import io.trino.testing.MaterializedResult;
 import io.trino.testing.TestingConnectorBehavior;
 import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
-import org.assertj.core.error.AssertJMultipleFailuresError;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
@@ -484,6 +483,86 @@ public abstract class BaseMySqlConnectorTest
     }
 
     @Test
+    public void testLikeWithBackslashPredicatePushdownWithCollation()
+    {
+        String noBackslashEscapesCatalog = "mysql_no_backslash_escapes";
+        getQueryRunner().createCatalog(noBackslashEscapesCatalog, "mysql", ImmutableMap.of(
+                "connection-url", mySqlServer.getJdbcUrl() + "&sessionVariables=sql_mode=NO_BACKSLASH_ESCAPES",
+                "connection-user", mySqlServer.getUsername(),
+                "connection-password", mySqlServer.getPassword()));
+
+        // no underscore in the table name, since metadata lookups escape it with a backslash, which NO_BACKSLASH_ESCAPES makes a literal character
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.testlikebackslash",
+                "(id integer, v varchar(5) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin)")) {
+            // Inserted through Trino, where backslash in a string literal has no special meaning
+            assertUpdate("INSERT INTO mysql." + table.getName() + " VALUES (1, 'a\\_b'), (2, 'a_b'), (3, 'a\\xb'), (4, 'xy_'), (5, 'x\\z')", 5);
+
+            // the same table, read with the backslash escape character of MySQL LIKE on and off
+            for (String catalog : List.of("mysql", noBackslashEscapesCatalog)) {
+                String sqlMode = (String) computeScalar("SELECT * FROM TABLE(" + catalog + ".system.query(query => 'SELECT @@SESSION.sql_mode AS session_mode'))");
+                assertThat(sqlMode.contains("NO_BACKSLASH_ESCAPES")).as("SQL mode for %s", catalog).isEqualTo(catalog.equals(noBackslashEscapesCatalog));
+                String tableName = catalog + "." + table.getName();
+                // Trino LIKE without ESCAPE has no escape character
+                assertThat(query("SELECT id FROM " + tableName + " WHERE v LIKE '%a\\_b'"))
+                        .matches("VALUES 1, 3")
+                        .isFullyPushedDown();
+                assertThat(query("SELECT id FROM " + tableName + " WHERE v LIKE '%\\_'"))
+                        .matches("VALUES 5")
+                        .isFullyPushedDown();
+            }
+        }
+    }
+
+    @Test
+    public void testLikeWithDynamicPatternWithoutEscape()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.test_like_with_dynamic_pattern",
+                "(id integer, v varchar(5) CHARACTER SET latin1 COLLATE latin1_bin, pattern longtext CHARACTER SET latin1 COLLATE latin1_bin)")) {
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, 'a\\_b', '%%a\\_b'),
+                        (2, 'a_b', '%%a\\_b'),
+                        (3, 'a\\xb', '%%a\\_b'),
+                        (4, 'axb', 'a_b')
+                    """.formatted(table.getName()),
+                    4);
+
+            // a non-constant pattern cannot be escaped during planning, so it is evaluated by Trino
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE pattern"))
+                    .matches("VALUES 1, 3, 4")
+                    .isNotFullyPushedDown(FilterNode.class);
+        }
+    }
+
+    @Test
+    public void testWritesWithLikePatternColumn()
+    {
+        // a LIKE pattern from a column is not pushed down, so the write falls back to a merge, which needs non-transactional merge and a primary key
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "tpch.test_like_pattern_column",
+                "(id integer PRIMARY KEY, n integer, v varchar(5) CHARACTER SET latin1 COLLATE latin1_bin, pattern longtext CHARACTER SET latin1 COLLATE latin1_bin)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 0, 'a\\_b', '%a\\_b'), (2, 0, 'a_b', '%a\\_b'), (3, 0, 'axb', 'a_b')", 3);
+
+            Session transactionalMerge = Session.builder(getSession())
+                    .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), NON_TRANSACTIONAL_MERGE, "false")
+                    .build();
+            assertQueryFails(transactionalMerge, "UPDATE " + table.getName() + " SET n = 1 WHERE v LIKE pattern", "This connector does not support MERGE with transactional execution");
+            assertQueryFails(transactionalMerge, "DELETE FROM " + table.getName() + " WHERE v LIKE pattern", "This connector does not support MERGE with transactional execution");
+
+            assertUpdate("UPDATE " + table.getName() + " SET n = 1 WHERE v LIKE pattern", 2);
+            assertQuery("SELECT id, n FROM " + table.getName(), "VALUES (1, 1), (2, 0), (3, 1)");
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE v LIKE pattern", 2);
+            assertQuery("SELECT id FROM " + table.getName(), "VALUES 2");
+        }
+    }
+
+    @Test
     @Override
     public void testVarcharEqualityPushdownIgnoresTrailingSpaces()
     {
@@ -858,28 +937,6 @@ public abstract class BaseMySqlConnectorTest
         TestTable testTable = super.createTestTableForWrites(namePrefix, tableDefinition, rowsToInsert, primaryKey);
         onRemoteDatabase().execute(format("ALTER TABLE %s ADD PRIMARY KEY (%s)", testTable.getName(), primaryKey));
         return testTable;
-    }
-
-    @Test
-    @Override
-    public void testCollatedVarcharPushdownCorrectness()
-    {
-        // TODO Correctness issue: MySQL treats \ in LIKE patterns as an escape character
-        assertThatThrownBy(super::testCollatedVarcharPushdownCorrectness)
-                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(2))
-                .hasMessageContaining("[Incorrect results for v LIKE '%\\_%']")
-                .hasMessageContaining("[Incorrect results for v LIKE '%a\\%b%']");
-    }
-
-    @Test
-    @Override
-    public void testDeleteWithCollatedVarcharPushdownCorrectness()
-    {
-        // TODO Correctness issue: MySQL treats \ in LIKE patterns as an escape character
-        assertThatThrownBy(super::testDeleteWithCollatedVarcharPushdownCorrectness)
-                .isInstanceOfSatisfying(AssertJMultipleFailuresError.class, error -> assertThat(error.getFailures()).hasSize(2))
-                .hasMessageContaining("[Incorrect results for v LIKE '%\\_%']")
-                .hasMessageContaining("[Incorrect results for v LIKE '%a\\%b%']");
     }
 
     @Override
