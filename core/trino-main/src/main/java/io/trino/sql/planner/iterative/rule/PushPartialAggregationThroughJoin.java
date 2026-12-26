@@ -55,8 +55,10 @@ import static com.google.common.collect.Sets.intersection;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isPushPartialAggregationThroughJoin;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.EqualityInference.extractDistinguishingSymbols;
 import static io.trino.sql.planner.iterative.rule.PushProjectionThroughJoin.pushProjectionThroughJoin;
 import static io.trino.sql.planner.iterative.rule.Util.restrictOutputs;
@@ -170,6 +172,13 @@ public class PushPartialAggregationThroughJoin
         JoinNode joinNode = (JoinNode) context.getLookup().resolve(aggregationNode.getSource());
 
         if (joinNode.getType() != JoinType.INNER) {
+            return Result.empty();
+        }
+
+        // The pushed aggregation groups by every column the join filter reads, so a deterministic filter treats all rows
+        // of a group alike. A non-deterministic one would decide once for each group instead of once for each row.
+        // TODO: keep pushing when TRY is the only non-deterministic call in the join filter, as it gives the same answer for every row of a group
+        if (!isDeterministic(joinNode.getFilter().orElse(TRUE))) {
             return Result.empty();
         }
 
