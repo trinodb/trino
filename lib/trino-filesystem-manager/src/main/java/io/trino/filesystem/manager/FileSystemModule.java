@@ -13,6 +13,7 @@
  */
 package io.trino.filesystem.manager;
 
+import com.google.common.collect.Maps;
 import com.google.inject.Binder;
 import com.google.inject.Key;
 import com.google.inject.Provides;
@@ -46,6 +47,7 @@ import io.trino.spi.cache.CacheRequirements;
 import io.trino.spi.connector.ConnectorContext;
 
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
@@ -162,8 +164,29 @@ public class FileSystemModule
             Optional<CacheKeyProvider> keyProvider,
             Tracer tracer)
     {
-        Optional<TrinoFileSystemFactory> hdfsFactory = hdfsFileSystemLoader.map(HdfsFileSystemLoader::create);
+        Optional<TrinoFileSystemFactory> hdfsFactory = hdfsFileSystemLoader.map(loader ->
+                wrapWithViewFs(loader.create(), loader.viewFsResolver(), factories));
+        return createFileSystemFactory(config, factories, hdfsFactory, blobCache, keyProvider, tracer);
+    }
 
+    static TrinoFileSystemFactory wrapWithViewFs(
+            TrinoFileSystemFactory hdfsFactory,
+            Function<Location, Optional<Entry<Location, Location>>> viewFsResolver,
+            Map<String, TrinoFileSystemFactory> factories)
+    {
+        // Exclude local/file schemes so Hadoop file:// mount links are not rebased under LocalFileSystemConfig's root directory
+        Map<String, TrinoFileSystemFactory> nativeFactories = Maps.filterKeys(factories, scheme -> !scheme.equals("file") && !scheme.equals("local"));
+        return new ViewFsFileSystemFactory(viewFsResolver, nativeFactories, hdfsFactory);
+    }
+
+    static TrinoFileSystemFactory createFileSystemFactory(
+            FileSystemConfig config,
+            Map<String, TrinoFileSystemFactory> factories,
+            Optional<TrinoFileSystemFactory> hdfsFactory,
+            Optional<BlobCache> blobCache,
+            Optional<CacheKeyProvider> keyProvider,
+            Tracer tracer)
+    {
         Function<Location, TrinoFileSystemFactory> loader = location -> location.scheme()
                 .map(factories::get)
                 .or(() -> hdfsFactory)

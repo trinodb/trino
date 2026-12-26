@@ -20,8 +20,12 @@ import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.TestingConnectorContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,5 +54,36 @@ class TestHdfsFileSystemManager
         assertThat(fileSystem.newInputFile(location).exists()).isFalse();
 
         manager.stop();
+    }
+
+    @Test
+    void testViewFsResolver(@TempDir Path directory)
+            throws IOException
+    {
+        Path coreSite = directory.resolve("core-site.xml");
+        Files.writeString(
+                coreSite,
+                """
+                <configuration>
+                    <property>
+                        <name>fs.viewfs.mounttable.cluster.link./data</name>
+                        <value>s3a://bucket/data</value>
+                    </property>
+                </configuration>
+                """);
+
+        HdfsFileSystemManager manager = new HdfsFileSystemManager(
+                ImmutableMap.of("hive.config.resources", coreSite.toString()),
+                "test",
+                new TestingConnectorContext());
+        manager.create();
+        try {
+            assertThat(manager.viewFsResolver().apply(Location.of("viewfs://cluster/data/file")))
+                    .contains(Map.entry(Location.of("viewfs://cluster/data"), Location.of("s3a://bucket/data/file")));
+            assertThat(manager.viewFsResolver().apply(Location.of("viewfs://cluster/other/file"))).isEmpty();
+        }
+        finally {
+            manager.stop();
+        }
     }
 }
