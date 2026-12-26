@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
@@ -60,6 +61,30 @@ public class TestLongStreamV2
             groups.add(group);
         }
         testWriteValue(groups);
+    }
+
+    @Test
+    public void testPatchedBaseWithLargeBase()
+            throws IOException
+    {
+        // narrow cluster of values with a few outliers, which the encoder would choose to write as PATCHED_BASE,
+        // with a base whose magnitude does not fit in the 8 bytes the PATCHED_BASE header can describe
+        testWriteValue(List.of(patchedBaseCandidate(-((1L << 56) + (1L << 50)))));
+        testWriteValue(List.of(patchedBaseCandidate(-(1L << 56))));
+        // base magnitude that still fits
+        testWriteValue(List.of(patchedBaseCandidate(-((1L << 56) - (1L << 50)))));
+    }
+
+    private static List<Long> patchedBaseCandidate(long minimum)
+    {
+        Long[] values = new Long[512];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = -30_000_000_000_000_000L + ((i * 7919L) % 512) * 30_000_000_000_000L;
+        }
+        values[100] = minimum;
+        values[200] = 500_000_000_000_000_000L;
+        values[300] = 600_000_000_000_000_000L;
+        return Arrays.asList(values);
     }
 
     @Override
