@@ -1492,6 +1492,10 @@ public interface ConnectorMetadata
      * to loop indefinitely.
      * </p>
      * <p>
+     * The assignments may contain columns that the table handle does not currently have, for example because an earlier
+     * call to this method removed them. A connector that cannot provide such columns must return {@link Optional#empty()}.
+     * </p>
+     * <p>
      * If the method returns a result, the list of projections in the result *replaces* the existing ones, and the
      * list of assignments is the new set of columns exposed by the derived table.
      * <p>
