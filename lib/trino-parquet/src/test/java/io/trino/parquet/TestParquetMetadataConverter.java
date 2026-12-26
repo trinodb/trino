@@ -52,6 +52,16 @@ class TestParquetMetadataConverter
     }
 
     @Test
+    void testSingleValueStatisticsUsedForInt96()
+    {
+        PrimitiveType type = Types.optional(PrimitiveType.PrimitiveTypeName.INT96).named("c");
+        byte[] value = new byte[12];
+        Statistics statistics = new Statistics().setMin_value(value).setMax_value(value);
+
+        assertThat(fromParquetStatistics(null, statistics, type).hasNonNullValue()).isTrue();
+    }
+
+    @Test
     void testBinaryMaxStatisticsOmittedForAllFFBytes()
     {
         // 128 bytes of 0xFF cannot be truncated for max (incrementing would overflow)
