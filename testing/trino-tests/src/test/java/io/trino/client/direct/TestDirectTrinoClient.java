@@ -13,18 +13,32 @@
  */
 package io.trino.client.direct;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.inject.Key;
+import io.airlift.http.client.HttpClient;
+import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.exchange.ExchangeManagerRegistry;
+import io.trino.execution.QueryExecution.QueryOutputInfo;
 import io.trino.execution.QueryInfo;
+import io.trino.execution.QueryManager;
 import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.QueryState;
+import io.trino.memory.ClusterMemoryManager;
+import io.trino.operator.DirectExchangeClient;
 import io.trino.operator.DirectExchangeClientSupplier;
+import io.trino.operator.ForExchange;
+import io.trino.operator.StreamingDirectExchangeBuffer;
 import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangePlugin;
 import io.trino.plugin.memory.MemoryPlugin;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryFailedException;
@@ -39,10 +53,18 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
+import static io.airlift.tracing.Tracing.noopTracer;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.FeaturesConfig.DataIntegrityVerification.ABORT;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.DIRECT_TRINO_CLIENT_FAULT_TOLERANT_EXECUTION_ENABLED;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
@@ -297,6 +319,85 @@ public class TestDirectTrinoClient
         QueryInfo queryInfo = coordinator.getQueryManager().getFullQueryInfo(result.queryId());
         assertThat(queryInfo.getSession().getSystemProperties())
                 .containsEntry(RETRY_POLICY, NONE.name());
+    }
+
+    @Test
+    @Timeout(value = 40, unit = TimeUnit.SECONDS)
+    public void testPageWakesClientAfterQueryStateChange()
+    {
+        // The exchange wakes the client only once, because the single result page fills its buffer. Before the page
+        // arrives, a state change wakes the client, which must then go back to waiting for the same wake-up.
+        TestingTrinoServer coordinator = queryRunner.getCoordinator();
+        QueryManager queryManager = coordinator.getQueryManager();
+        ScheduledExecutorService executor = coordinator.getInstance(Key.get(ScheduledExecutorService.class, ForExchange.class));
+        SettableFuture<QueryState> stateWakeUp = SettableFuture.create();
+        SettableFuture<Void> pageArrival = SettableFuture.create();
+
+        QueryManager wakingQueryManager = new QueryManager(coordinator.getInstance(Key.get(ClusterMemoryManager.class)), noopTracer(), new QueryManagerConfig())
+        {
+            private boolean stateChanged;
+
+            @Override
+            public ListenableFuture<QueryState> getStateChange(QueryId queryId, QueryState currentState)
+            {
+                if (stateChanged) {
+                    // the client is back after the state change
+                    pageArrival.set(null);
+                    return queryManager.getStateChange(queryId, currentState);
+                }
+                stateChanged = stateWakeUp.isDone();
+                return whenAnyComplete(ImmutableList.of(queryManager.getStateChange(queryId, currentState), stateWakeUp));
+            }
+
+            @Override
+            public QueryState getQueryState(QueryId queryId)
+            {
+                return queryManager.getQueryState(queryId);
+            }
+
+            @Override
+            public void setOutputInfoListener(QueryId queryId, Consumer<QueryOutputInfo> listener)
+            {
+                queryManager.setOutputInfoListener(queryId, listener);
+            }
+
+            @Override
+            public void resultsConsumed(QueryId queryId)
+            {
+                queryManager.resultsConsumed(queryId);
+            }
+        };
+
+        DirectExchangeClientSupplier exchangeClientSupplier = (queryId, _, _, memoryContext, taskFailureListener, _) -> {
+            StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(executor, DataSize.ofBytes(1))
+            {
+                private ListenableFuture<Void> blocked = immediateVoidFuture();
+
+                @Override
+                public synchronized ListenableFuture<Void> isBlocked()
+                {
+                    if (!blocked.isDone()) {
+                        queryManager.cancelQuery(queryId);
+                        throw new AssertionError("Client abandoned a pending exchange future, so it can miss the wake-up for the page");
+                    }
+                    blocked = super.isBlocked();
+                    stateWakeUp.set(queryManager.getQueryState(queryId));
+                    return blocked;
+                }
+            };
+            HttpClient httpClient = coordinator.getInstance(Key.get(HttpClient.class, ForExchange.class));
+            Executor responseExecutor = response -> pageArrival.addListener(response, executor);
+            return new DirectExchangeClient("localhost", ABORT, buffer, DataSize.of(1, MEGABYTE), DataSize.of(1, MEGABYTE), 1, new Duration(1, TimeUnit.MINUTES), true, httpClient, executor, memoryContext, responseExecutor, taskFailureListener);
+        };
+
+        TestingDirectTrinoClient directClient = new TestingDirectTrinoClient(
+                coordinator.getDispatchManager(),
+                wakingQueryManager,
+                coordinator.getInstance(Key.get(QueryManagerConfig.class)),
+                exchangeClientSupplier,
+                coordinator.getInstance(Key.get(ExchangeManagerRegistry.class)),
+                coordinator.getInstance(Key.get(BlockEncodingSerde.class)));
+        assertThat(directClient.execute(TEST_SESSION, "SELECT 1 AS col").result().get().getOnlyValue()).isEqualTo(1);
     }
 
     private Session taskRetrySession()
