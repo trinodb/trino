@@ -16,12 +16,20 @@ package io.trino.type;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.DoubleType;
 import io.trino.spi.type.IntegerType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RealType;
 import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TimeType;
+import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VariantType;
+
+import static io.trino.spi.type.TypeUtils.containsType;
 
 public final class TypeUtils
 {
@@ -42,5 +50,23 @@ public final class TypeUtils
                 type instanceof DateType ||
                 (type instanceof TimestampType timestampType && timestampType.getPrecision() == 6) ||
                 (type instanceof DecimalType decimalType && decimalType.isShort());
+    }
+
+    /**
+     * Whether values of the type that compare equal are also indistinguishable. They are not for
+     * {@code real} and {@code double} (0.0 and -0.0), types with a time zone (one instant in two
+     * zones), {@code json} and {@code variant} (member order, number form), {@code map} (entry
+     * order), and types containing these.
+     */
+    // TODO: move this property to the Type SPI, so that plugin types can declare it
+    public static boolean equalValuesAreIndistinguishable(Type type)
+    {
+        return !containsType(type, element -> element instanceof RealType ||
+                element instanceof DoubleType ||
+                element instanceof TimestampWithTimeZoneType ||
+                element instanceof TimeWithTimeZoneType ||
+                element instanceof JsonType ||
+                element instanceof VariantType ||
+                element instanceof MapType);
     }
 }
