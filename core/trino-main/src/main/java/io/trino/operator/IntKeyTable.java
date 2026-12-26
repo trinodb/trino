@@ -15,8 +15,6 @@ package io.trino.operator;
 
 import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.BlockBuilder;
-import io.trino.spi.block.ByteArrayBlock;
-import io.trino.spi.block.ByteArrayBlockBuilder;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.IntArrayBlockBuilder;
 import io.trino.spi.block.ShortArrayBlock;
@@ -32,11 +30,11 @@ import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 
 /**
- * Keys of up to 32 bits. A slot is one long, with the key in the high half and {@code groupId + 1} in the low half. The low
- * half of a used slot is never zero, so an empty slot is zero.
+ * Keys of 32 or 16 bits. Keys of 8 bits always fit in a {@link DenseKeyTable}. A slot is one long, with the key in the high half
+ * and {@code groupId + 1} in the low half. The low half of a used slot is never zero, so an empty slot is zero.
  */
 final class IntKeyTable
-        extends GroupKeyTable
+        extends HashKeyTable
 {
     private static final int INSTANCE_SIZE = instanceSize(IntKeyTable.class);
 
@@ -44,14 +42,14 @@ final class IntKeyTable
     private long[] slots;
     private int[] keysByGroupId;
 
-    // reusable array for the values of a smallint or tinyint batch
+    // reusable array for the values of a smallint batch
     private int[] convertedValues;
 
     public IntKeyTable(int expectedSize)
     {
         super(expectedSize);
         slots = new long[getCapacity()];
-        keysByGroupId = new int[getMaxFill()];
+        keysByGroupId = new int[calculateMaxFill(getCapacity())];
     }
 
     private IntKeyTable(IntKeyTable other)
@@ -73,8 +71,22 @@ final class IntKeyTable
         return INSTANCE_SIZE + sizeOf(slots) + sizeOf(keysByGroupId) + sizeOf(convertedValues);
     }
 
+    /**
+     * The size of the arrays of a new table.
+     */
+    public static long getInitialSizeInBytes(int expectedSize)
+    {
+        int capacity = calculateCapacity(expectedSize);
+        return getArraysSizeInBytes(capacity, calculateMaxFill(capacity));
+    }
+
     @Override
     protected long getSizeInBytes(int capacity, int maxFill)
+    {
+        return getArraysSizeInBytes(capacity, maxFill);
+    }
+
+    private static long getArraysSizeInBytes(int capacity, int maxFill)
     {
         return sizeOfLongArray(capacity) + sizeOfIntArray(maxFill);
     }
@@ -99,11 +111,6 @@ final class IntKeyTable
             case ShortArrayBlockBuilder shorts -> {
                 for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
                     shorts.writeShort((short) keysByGroupId[groupId]);
-                }
-            }
-            case ByteArrayBlockBuilder bytes -> {
-                for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
-                    bytes.writeByte((byte) keysByGroupId[groupId]);
                 }
             }
             default -> throw new IllegalArgumentException("Unexpected block builder: " + blockBuilder.getClass().getName());
@@ -264,7 +271,7 @@ final class IntKeyTable
 
     /**
      * Returns an array with the values of the batch, for positions relative to {@link #getValuesOffset}. This is the array of
-     * the block when it has ints, and otherwise a copy, so that the probe loop is the same for every type. The value of a null
+     * the block when it has ints, and otherwise a copy, so that the probe loop is the same for both types. The value of a null
      * position is unspecified.
      */
     private int[] readValues(ValueBlock block, int offset, int length)
@@ -277,22 +284,11 @@ final class IntKeyTable
             convertedValues = new int[length];
         }
         int[] values = convertedValues;
-        switch (block) {
-            case ShortArrayBlock shorts -> {
-                short[] rawValues = shorts.getRawValues();
-                int rawOffset = shorts.getRawValuesOffset() + offset;
-                for (int i = 0; i < length; i++) {
-                    values[i] = rawValues[rawOffset + i];
-                }
-            }
-            case ByteArrayBlock bytes -> {
-                byte[] rawValues = bytes.getRawValues();
-                int rawOffset = bytes.getRawValuesOffset() + offset;
-                for (int i = 0; i < length; i++) {
-                    values[i] = rawValues[rawOffset + i];
-                }
-            }
-            default -> throw new IllegalArgumentException("Unexpected block: " + block.getClass().getName());
+        ShortArrayBlock shorts = (ShortArrayBlock) block;
+        short[] rawValues = shorts.getRawValues();
+        int rawOffset = shorts.getRawValuesOffset() + offset;
+        for (int i = 0; i < length; i++) {
+            values[i] = rawValues[rawOffset + i];
         }
         return values;
     }

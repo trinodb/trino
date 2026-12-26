@@ -33,7 +33,7 @@ import static io.airlift.slice.SizeOf.sizeOfLongArray;
  * parallel, and packing the key and the group id together was measured to be slower.
  */
 final class LongKeyTable
-        extends GroupKeyTable
+        extends HashKeyTable
 {
     private static final int INSTANCE_SIZE = instanceSize(LongKeyTable.class);
 
@@ -47,7 +47,7 @@ final class LongKeyTable
         super(expectedSize);
         keys = new long[getCapacity()];
         groupIdsPlusOne = new int[getCapacity()];
-        keysByGroupId = new long[getMaxFill()];
+        keysByGroupId = new long[calculateMaxFill(getCapacity())];
     }
 
     private LongKeyTable(LongKeyTable other)
@@ -70,8 +70,22 @@ final class LongKeyTable
         return INSTANCE_SIZE + sizeOf(keys) + sizeOf(groupIdsPlusOne) + sizeOf(keysByGroupId);
     }
 
+    /**
+     * The size of the arrays of a new table.
+     */
+    public static long getInitialSizeInBytes(int expectedSize)
+    {
+        int capacity = calculateCapacity(expectedSize);
+        return getArraysSizeInBytes(capacity, calculateMaxFill(capacity));
+    }
+
     @Override
     protected long getSizeInBytes(int capacity, int maxFill)
+    {
+        return getArraysSizeInBytes(capacity, maxFill);
+    }
+
+    private static long getArraysSizeInBytes(int capacity, int maxFill)
     {
         return sizeOfLongArray(capacity) + sizeOfIntArray(capacity) + sizeOfLongArray(maxFill);
     }

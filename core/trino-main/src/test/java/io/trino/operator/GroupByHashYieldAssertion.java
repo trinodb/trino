@@ -57,7 +57,9 @@ public final class GroupByHashYieldAssertion
     {
         RowPagesBuilder rowPagesBuilder = rowPagesBuilder(type);
         for (int i = 0; i < pageCount; i++) {
-            rowPagesBuilder.addSequencePage(positionCountPerPage, positionCountPerPage * i);
+            // The pages are far apart, so that the second one makes LongGroupByHash replace its dense table with a hash table. The
+            // assertions on memory are for a table that doubles.
+            rowPagesBuilder.addSequencePage(positionCountPerPage, 100_000 * i);
         }
         return rowPagesBuilder.build();
     }

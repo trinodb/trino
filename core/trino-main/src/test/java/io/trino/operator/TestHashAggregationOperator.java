@@ -1346,7 +1346,7 @@ public class TestHashAggregationOperator
                 fusedAggregationCompiler,
                 Optional.empty());
 
-        DriverContext driverContext = createDriverContext(1024);
+        DriverContext driverContext = createDriverContext(DataSize.of(1, MEGABYTE).toBytes());
 
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             assertThat(operator.needsInput()).isTrue();
@@ -1412,6 +1412,8 @@ public class TestHashAggregationOperator
         DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, flatAggregationState, fusedAggregationUpdate);
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             addSequencePages(operator, 0, 500);
+            // keys so far from the others that LongGroupByHash replaces its dense table with a hash table
+            addSequencePages(operator, 1_000_000, 1_000_500);
             InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder();
             Optional<FlatStateRows> stateRows = aggregationBuilder.getStateRows();
             assertThat(stateRows.isPresent()).as("state rows").isEqualTo(!flatAggregations.isEmpty());
