@@ -1032,7 +1032,7 @@ public class PlanOptimizers
                 statsCalculator,
                 costCalculator,
                 ImmutableSet.<Rule<?>>builder()
-                        .addAll(new PushPartialAggregationThroughJoin().rules())
+                        .addAll(new PushPartialAggregationThroughJoin(plannerContext).rules())
                         .addAll(new PushPartialAggregationThroughExchange(plannerContext).rules())
                         .add(new PruneJoinColumns(),
                                 new PruneJoinChildrenColumns(),
