@@ -47,6 +47,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
 import static org.apache.iceberg.MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER;
 import static org.apache.iceberg.MetadataColumns.ROW_ID;
+import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
 
 public class IcebergAvroPageSource
         implements ConnectorPageSource
@@ -61,10 +62,10 @@ public class IcebergAvroPageSource
     private final List<Type> columnTypes;
     private final Map<String, org.apache.iceberg.types.Type> icebergTypes;
     private final boolean appendRowNumberColumn;
+    private final int rowPositionIndex;
     private final PageBuilder pageBuilder;
     private final MemoryContext memoryContext;
 
-    private int rowId;
     private long readBytes;
     private long readTimeNanos;
 
@@ -74,6 +75,7 @@ public class IcebergAvroPageSource
             long length,
             Schema fileSchema,
             Optional<NameMapping> nameMapping,
+            Set<String> fileFieldNames,
             List<String> columnNames,
             List<Type> columnTypes,
             boolean appendRowNumberColumn,
@@ -103,14 +105,20 @@ public class IcebergAvroPageSource
                 ? MetadataColumns.schemaWithRowLineage(fileSchema)
                 : fileSchema;
         // The column orders in the generated schema might be different from the original order
-        Schema readSchema = schemaForProjection.select(columnNames);
+        Schema dataSchema = schemaForProjection.select(columnNames);
+        // The reader gives the position of the row in the file, even when the split does not start at the beginning of the file
+        Schema readSchema = appendRowNumberColumn ? withRowPosition(dataSchema, fileFieldNames) : dataSchema;
+        rowPositionIndex = dataSchema.columns().size();
         Avro.ReadBuilder builder = Avro.read(file)
                 .project(readSchema)
-                .createReaderFunc(_ -> PlannedDataReader.create(readSchema, idToConstant))
-                .split(start, length);
+                .createReaderFunc(_ -> PlannedDataReader.create(readSchema, idToConstant));
+        // Without a split, the reader starts at row position 0 and does not scan for it
+        if (start != 0 || length != file.getLength()) {
+            builder.split(start, length);
+        }
         nameMapping.ifPresent(builder::withNameMapping);
         AvroIterable<Record> avroReader = builder.build();
-        icebergTypes = readSchema.columns().stream()
+        icebergTypes = dataSchema.columns().stream()
                 .collect(toImmutableMap(Types.NestedField::name, Types.NestedField::type));
         pageBuilder = new PageBuilder(appendRowNumberColumn ? ImmutableList.<Type>builder().addAll(columnTypes).add(BIGINT).build() : columnTypes);
         recordIterator = avroReader.iterator();
@@ -152,9 +160,8 @@ public class IcebergAvroPageSource
                 serializeToTrinoBlock(columnTypes.get(channel), icebergTypes.get(name), pageBuilder.getBlockBuilder(channel), record.getField(name));
             }
             if (appendRowNumberColumn) {
-                BIGINT.writeLong(pageBuilder.getBlockBuilder(columnTypes.size()), rowId);
+                BIGINT.writeLong(pageBuilder.getBlockBuilder(columnTypes.size()), record.get(rowPositionIndex, Long.class));
             }
-            rowId++;
         }
 
         Page page = pageBuilder.build();
@@ -176,5 +183,19 @@ public class IcebergAvroPageSource
             throw new UncheckedIOException(e);
         }
         memoryContext.setBytes(0);
+    }
+
+    private static Schema withRowPosition(Schema schema, Set<String> fileFieldNames)
+    {
+        // The name must differ from the projected columns, and from the file fields,
+        // which the reader matches by name in a file without field IDs
+        String name = ROW_POSITION.name();
+        while (schema.findField(name) != null || fileFieldNames.contains(name)) {
+            name = "_" + name;
+        }
+        return new Schema(ImmutableList.<Types.NestedField>builder()
+                .addAll(schema.columns())
+                .add(Types.NestedField.required(ROW_POSITION.fieldId(), name, ROW_POSITION.type()))
+                .build());
     }
 }

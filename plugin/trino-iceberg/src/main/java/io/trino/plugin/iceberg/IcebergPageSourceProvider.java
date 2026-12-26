@@ -1631,6 +1631,9 @@ public class IcebergPageSourceProvider
                     length,
                     fileSchema,
                     applyNameMapping ? nameMapping : Optional.empty(),
+                    avroSchema.getFields().stream()
+                            .map(org.apache.avro.Schema.Field::name)
+                            .collect(toImmutableSet()),
                     columnNames.build(),
                     columnTypes.build(),
                     appendRowNumberColumn,

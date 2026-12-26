@@ -90,6 +90,7 @@ import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDele
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.util.Locale.ENGLISH;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
@@ -380,6 +381,30 @@ public class TestIcebergV3
 
             assertUpdate("UPDATE " + table.getName() + " SET name = 'BOB1' WHERE name = 'BOB'", 1);
             assertThat((Long) computeScalar("SELECT \"$row_id\" FROM " + table.getName() + " WHERE name = 'BOB1'")).isEqualTo(beforeBobRowId);
+        }
+    }
+
+    @Test
+    void testUpdatePreservesRowIdsOfAvroFileWithMultipleSplits()
+    {
+        try (TestTable table = newTrinoTable("test_avro_row_ids_multiple_splits", "WITH (format = 'AVRO', format_version = 3) AS SELECT * FROM tpch.tiny.orders WITH NO DATA")) {
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "INSERT INTO " + table.getName() + " SELECT * FROM tpch.tiny.orders", 15000);
+            assertThat(computeScalar("SELECT count(*) FROM \"" + table.getName() + "$files\"")).isEqualTo(1L);
+
+            Session smallSplitSession = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "max_split_size", "100kB")
+                    .build();
+            assertThat(computeScalar(smallSplitSession, "SELECT count(DISTINCT \"$row_id\") FROM " + table.getName())).isEqualTo(15000L);
+            MaterializedResult rowIds = computeActual(smallSplitSession, "SELECT orderkey, \"$row_id\" FROM " + table.getName());
+
+            assertUpdate(smallSplitSession, "UPDATE " + table.getName() + " SET clerk = 'updated' WHERE custkey <= 100", 1018);
+            assertThat(query(smallSplitSession, "SELECT * FROM " + table.getName()))
+                    .skippingTypesCheck()
+                    .matches("SELECT orderkey, custkey, orderstatus, totalprice, orderdate, orderpriority, IF(custkey <= 100, 'updated', clerk), shippriority, comment FROM tpch.tiny.orders");
+            assertEqualsIgnoreOrder(computeActual(smallSplitSession, "SELECT orderkey, \"$row_id\" FROM " + table.getName()).getMaterializedRows(), rowIds.getMaterializedRows());
         }
     }
 
