@@ -87,6 +87,9 @@ import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.mapping.MappedField;
+import org.apache.iceberg.mapping.MappedFields;
+import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types.NestedField;
@@ -1576,5 +1579,33 @@ public final class IcebergUtil
         catch (NotFoundException | UncheckedIOException | IllegalArgumentException | IllegalStateException e) {
             throw new TrinoException(ICEBERG_INVALID_METADATA, "Error accessing manifest file for table %s".formatted(icebergTable.name()), e);
         }
+    }
+
+    /**
+     * Create a new NameMapping with the same names but converted to lowercase.
+     *
+     * @param nameMapping The original NameMapping, potentially containing non-lowercase characters
+     */
+    public static NameMapping convertToLowercase(NameMapping nameMapping)
+    {
+        return NameMapping.of(convertToLowercase(nameMapping.asMappedFields().fields()));
+    }
+
+    private static MappedFields convertToLowercase(MappedFields mappedFields)
+    {
+        if (mappedFields == null) {
+            return null;
+        }
+        return MappedFields.of(convertToLowercase(mappedFields.fields()));
+    }
+
+    private static List<MappedField> convertToLowercase(List<MappedField> fields)
+    {
+        return fields.stream()
+                .map(mappedField -> {
+                    Set<String> lowercaseNames = mappedField.names().stream().map(name -> name.toLowerCase(ENGLISH)).collect(toImmutableSet());
+                    return MappedField.of(mappedField.id(), lowercaseNames, convertToLowercase(mappedField.nestedMapping()));
+                })
+                .collect(toImmutableList());
     }
 }

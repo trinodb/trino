@@ -126,7 +126,6 @@ import org.apache.iceberg.io.IOUtil;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.mapping.MappedField;
-import org.apache.iceberg.mapping.MappedFields;
 import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.parquet.ParquetSchemaUtil;
@@ -213,6 +212,7 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFrom
 import static io.trino.plugin.iceberg.IcebergSessionProperties.useParquetBloomFilter;
 import static io.trino.plugin.iceberg.IcebergSplitSource.partitionMatchesPredicate;
 import static io.trino.plugin.iceberg.IcebergTypes.convertIcebergValueToTrino;
+import static io.trino.plugin.iceberg.IcebergUtil.convertToLowercase;
 import static io.trino.plugin.iceberg.IcebergUtil.deserializePartitionValue;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnHandle;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionFieldValues;
@@ -1713,34 +1713,6 @@ public class IcebergPageSourceProvider
             }
         }
         return fieldsById.buildOrThrow();
-    }
-
-    /**
-     * Create a new NameMapping with the same names but converted to lowercase.
-     *
-     * @param nameMapping The original NameMapping, potentially containing non-lowercase characters
-     */
-    private static NameMapping convertToLowercase(NameMapping nameMapping)
-    {
-        return NameMapping.of(convertToLowercase(nameMapping.asMappedFields().fields()));
-    }
-
-    private static MappedFields convertToLowercase(MappedFields mappedFields)
-    {
-        if (mappedFields == null) {
-            return null;
-        }
-        return MappedFields.of(convertToLowercase(mappedFields.fields()));
-    }
-
-    private static List<MappedField> convertToLowercase(List<MappedField> fields)
-    {
-        return fields.stream()
-                .map(mappedField -> {
-                    Set<String> lowercaseNames = mappedField.names().stream().map(name -> name.toLowerCase(ENGLISH)).collect(toImmutableSet());
-                    return MappedField.of(mappedField.id(), lowercaseNames, convertToLowercase(mappedField.nestedMapping()));
-                })
-                .collect(toImmutableList());
     }
 
     @Nullable
