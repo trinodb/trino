@@ -25,6 +25,7 @@ import io.trino.spi.type.FunctionType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
@@ -35,6 +36,7 @@ import io.trino.sql.ir.Match;
 import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
+import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.type.UnknownType;
 import org.junit.jupiter.api.Test;
@@ -47,11 +49,19 @@ import java.util.Set;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Predicates.not;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
@@ -68,6 +78,9 @@ public class TestEqualityInference
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
     private static final ResolvedFunction MULTIPLY_BIGINT = FUNCTIONS.resolveOperator(OperatorType.MULTIPLY, ImmutableList.of(BIGINT, BIGINT));
+    private static final ResolvedFunction AT_TIMEZONE = FUNCTIONS.resolveFunction("at_timezone", fromTypes(TIMESTAMP_TZ_MILLIS, VARCHAR));
+    private static final ResolvedFunction TO_UNIXTIME = FUNCTIONS.resolveFunction("to_unixtime", fromTypes(TIMESTAMP_TZ_MILLIS));
+    private static final ResolvedFunction DIVIDE_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.DIVIDE, ImmutableList.of(DOUBLE, DOUBLE));
 
     private final TestingFunctionResolution functionResolution = new TestingFunctionResolution();
 
@@ -146,6 +159,49 @@ public class TestEqualityInference
 
         assertThat(inference.rewrite(someExpression("a1", "a2"), symbols("b1", "c1"))).isNull();
         assertThat(inference.rewrite(someExpression("c1", "c2"), symbols("a1", "a2"))).isNull();
+    }
+
+    @Test
+    public void testSubstitutionOfDistinguishableEqualValues()
+    {
+        // 0.0 = -0.0, but 1 / 0.0 <> 1 / -0.0
+        Reference a = new Reference(DOUBLE, "a");
+        Reference b = new Reference(DOUBLE, "b");
+        EqualityInference inference = new EqualityInference(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, equals(a, b));
+        Set<Symbol> scope = ImmutableSet.of(new Symbol(DOUBLE, "b"));
+
+        assertThat(inference.rewrite(comparison(GREATER_THAN, a, new Constant(DOUBLE, 0.0)), scope))
+                .isEqualTo(comparison(GREATER_THAN, b, new Constant(DOUBLE, 0.0)));
+        assertThat(inference.rewrite(new In(a, ImmutableList.of(new Constant(DOUBLE, 1.0), new Constant(DOUBLE, 2.0))), scope))
+                .isEqualTo(new In(b, ImmutableList.of(new Constant(DOUBLE, 1.0), new Constant(DOUBLE, 2.0))));
+        assertThat(inference.rewrite(new IsNull(a), scope)).isEqualTo(new IsNull(b));
+        assertThat(inference.rewrite(dynamicFilter(a), scope)).isEqualTo(dynamicFilter(b));
+        // a coalesce returns one of its operands
+        assertThat(inference.rewrite(comparison(GREATER_THAN, new Coalesce(a, new Constant(DOUBLE, 1.0)), new Constant(DOUBLE, 0.0)), scope))
+                .isEqualTo(comparison(GREATER_THAN, new Coalesce(b, new Constant(DOUBLE, 1.0)), new Constant(DOUBLE, 0.0)));
+        assertThat(inference.rewrite(a, scope)).isNull();
+        Expression reciprocal = new Call(DIVIDE_DOUBLE, ImmutableList.of(new Constant(DOUBLE, 1.0), a));
+        assertThat(inference.rewrite(comparison(GREATER_THAN, reciprocal, new Constant(DOUBLE, 0.0)), scope))
+                .isNull();
+
+        // c = 1 / a is kept, but must not lead to c = 1 / b
+        Reference c = new Reference(DOUBLE, "c");
+        EqualityInference derived = new EqualityInference(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, equals(a, b), equals(c, reciprocal));
+        assertThat(derived.getEqualitySets())
+                .noneMatch(set -> set.contains(new Call(DIVIDE_DOUBLE, ImmutableList.of(new Constant(DOUBLE, 1.0), b))));
+        assertThat(derived.generateEqualitiesPartitionedBy(ImmutableSet.of(new Symbol(DOUBLE, "a"), new Symbol(DOUBLE, "c"))).scopeEqualities())
+                .containsAnyOf(equals(c, reciprocal), equals(reciprocal, c));
+
+        // at_timezone and to_unixtime depend only on the instant of a timestamp with time zone
+        Reference s = new Reference(TIMESTAMP_TZ_MILLIS, "s");
+        Reference t = new Reference(TIMESTAMP_TZ_MILLIS, "t");
+        EqualityInference instants = new EqualityInference(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, equals(s, t));
+        assertThat(instants.rewrite(comparison(GREATER_THAN, new Call(TO_UNIXTIME, ImmutableList.of(s)), new Constant(DOUBLE, 0.0)), ImmutableSet.of(new Symbol(TIMESTAMP_TZ_MILLIS, "t"))))
+                .isEqualTo(comparison(GREATER_THAN, new Call(TO_UNIXTIME, ImmutableList.of(t)), new Constant(DOUBLE, 0.0)));
+        Constant utc = new Constant(VARCHAR, utf8Slice("UTC"));
+        Constant epoch = new Constant(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(0, UTC_KEY));
+        assertThat(instants.rewrite(comparison(GREATER_THAN, new Call(AT_TIMEZONE, ImmutableList.of(s, utc)), epoch), ImmutableSet.of(new Symbol(TIMESTAMP_TZ_MILLIS, "t"))))
+                .isEqualTo(comparison(GREATER_THAN, new Call(AT_TIMEZONE, ImmutableList.of(t, utc)), epoch));
     }
 
     @Test
@@ -375,6 +431,11 @@ public class TestEqualityInference
             Set<Symbol> symbols = SymbolsExtractor.extractUnique(expression);
             return Iterables.any(symbols, symbolScope) && Iterables.any(symbols, not(symbolScope));
         };
+    }
+
+    private static Expression dynamicFilter(Expression input)
+    {
+        return createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), CHAR_VARCHAR_COERCION, new DynamicFilterId("df"), DOUBLE, input);
     }
 
     private static Expression someExpression(String symbol1, String symbol2)
