@@ -39,6 +39,7 @@ import io.trino.connector.TestingTableFunctions.TwoScalarArgumentsFunction;
 import io.trino.connector.TestingTableFunctions.TwoTableArgumentsFunction;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.SessionPropertyEvaluator;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.warnings.WarningCollector;
@@ -9159,7 +9160,8 @@ public class TestAnalyzer
                         new RequiredColumnsFunction()))),
                 tablePropertyManager,
                 analyzePropertyManager,
-                new TableProceduresPropertyManager(CatalogServiceProvider.fail("procedures are not supported in testing analyzer")));
+                new TableProceduresPropertyManager(CatalogServiceProvider.fail("procedures are not supported in testing analyzer")),
+                new SessionPropertyEvaluator(plannerContext, accessControl, new SessionPropertyManager(), new SqlEnvironmentConfig()));
         AnalyzerFactory analyzerFactory = new AnalyzerFactory(statementAnalyzerFactory, statementRewrite, plannerContext.getTracer());
         return analyzerFactory.createAnalyzer(
                 session,

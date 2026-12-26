@@ -32,6 +32,7 @@ import io.trino.SystemSessionProperties;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.execution.Column;
+import io.trino.execution.SessionPropertyEvaluator;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.AnalyzePropertyManager;
 import io.trino.metadata.FunctionResolver;
@@ -244,6 +245,7 @@ import io.trino.sql.tree.SampledRelation;
 import io.trino.sql.tree.SecurityCharacteristic;
 import io.trino.sql.tree.Select;
 import io.trino.sql.tree.SelectItem;
+import io.trino.sql.tree.SessionProperty;
 import io.trino.sql.tree.SetAuthorizationStatement;
 import io.trino.sql.tree.SetColumnType;
 import io.trino.sql.tree.SetDefaultValue;
@@ -471,6 +473,7 @@ class StatementAnalyzer
     private final TablePropertyManager tablePropertyManager;
     private final AnalyzePropertyManager analyzePropertyManager;
     private final TableProceduresPropertyManager tableProceduresPropertyManager;
+    private final SessionPropertyEvaluator sessionPropertyEvaluator;
     private final FunctionResolver functionResolver;
 
     private final WarningCollector warningCollector;
@@ -490,6 +493,7 @@ class StatementAnalyzer
             TablePropertyManager tablePropertyManager,
             AnalyzePropertyManager analyzePropertyManager,
             TableProceduresPropertyManager tableProceduresPropertyManager,
+            SessionPropertyEvaluator sessionPropertyEvaluator,
             WarningCollector warningCollector,
             CorrelationSupport correlationSupport)
     {
@@ -509,6 +513,7 @@ class StatementAnalyzer
         this.tablePropertyManager = requireNonNull(tablePropertyManager, "tablePropertyManager is null");
         this.analyzePropertyManager = requireNonNull(analyzePropertyManager, "analyzePropertyManager is null");
         this.tableProceduresPropertyManager = tableProceduresPropertyManager;
+        this.sessionPropertyEvaluator = requireNonNull(sessionPropertyEvaluator, "sessionPropertyEvaluator is null");
         this.warningCollector = requireNonNull(warningCollector, "warningCollector is null");
         this.correlationSupport = requireNonNull(correlationSupport, "correlationSupport is null");
         this.functionResolver = plannerContext.getFunctionResolver(warningCollector);
@@ -1457,6 +1462,21 @@ class StatementAnalyzer
             return createAndAssignScope(node, scope, Field.newUnqualified("Query Plan", VARCHAR));
         }
 
+        // A WITH SESSION clause is evaluated when the query runs, before the query is analyzed, which
+        // reports properties that do not exist and values of another type. Its values are analyzed
+        // here so that the parameters in them have types, as the parameters elsewhere in the query
+        // do: each value is coerced to the type of the property it sets.
+        private void analyzeSessionProperties(Query node, Optional<Scope> scope)
+        {
+            for (SessionProperty property : node.getSessionProperties()) {
+                Expression value = property.getValue();
+                Type type = analyzeExpression(value, createScope(scope)).getType(value);
+                sessionPropertyEvaluator.findPropertyType(session, property.getName())
+                        .filter(propertyType -> !type.equals(propertyType) && typeCoercion.canCoerce(type, propertyType))
+                        .ifPresent(propertyType -> analysis.addCoercion(value, propertyType));
+            }
+        }
+
         private Scope visitQuery(Query node, Optional<Scope> scope)
         {
             for (FunctionSpecification function : node.getFunctions()) {
@@ -1471,6 +1491,7 @@ class StatementAnalyzer
                         });
                 plannerContext.getLanguageFunctionManager().addInlineFunction(session, function, accessControl);
             }
+            analyzeSessionProperties(node, scope);
 
             Scope withScope = analyzeWith(node, scope);
             Scope queryBodyScope = process(node.getQueryBody(), withScope);

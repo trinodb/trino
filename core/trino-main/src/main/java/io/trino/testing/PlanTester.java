@@ -501,7 +501,8 @@ public class PlanTester
                 tableFunctionRegistry,
                 tablePropertyManager,
                 analyzePropertyManager,
-                tableProceduresPropertyManager);
+                tableProceduresPropertyManager,
+                new SessionPropertyEvaluator(plannerContext, accessControl, sessionPropertyManager, new SqlEnvironmentConfig()));
         this.statsCalculator = createNewStatsCalculator(plannerContext);
         this.scalarStatsCalculator = new ScalarStatsCalculator(plannerContext);
         this.taskCountEstimator = new TaskCountEstimator(() -> nodeCountForStats);
