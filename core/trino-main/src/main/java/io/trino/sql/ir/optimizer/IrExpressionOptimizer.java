@@ -73,6 +73,7 @@ import io.trino.sql.ir.optimizer.rule.SimplifyRedundantCase;
 import io.trino.sql.ir.optimizer.rule.SimplifyRedundantCast;
 import io.trino.sql.ir.optimizer.rule.SimplifyRedundantTryCast;
 import io.trino.sql.ir.optimizer.rule.SimplifyStackedArithmeticNegation;
+import io.trino.sql.ir.optimizer.rule.SimplifyStackedCast;
 import io.trino.sql.ir.optimizer.rule.SimplifyStackedNot;
 import io.trino.sql.ir.optimizer.rule.SpecializeCastWithJsonParse;
 import io.trino.sql.ir.optimizer.rule.SpecializeTransformWithJsonParse;
@@ -124,6 +125,7 @@ public class IrExpressionOptimizer
                 new RemoveRedundantArithmetic(),
                 new SimplifyContinuousInValues(context),
                 new SimplifyRedundantCast(),
+                new SimplifyStackedCast(context),
                 new UnwrapMatchingCastsInComparison(context),
                 new SimplifyRedundantTryCast(context),
                 new SimplifyCharLength(context),
