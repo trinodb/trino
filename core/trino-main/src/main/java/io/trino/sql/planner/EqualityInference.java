@@ -18,11 +18,18 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.metadata.Metadata;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.ExpressionRewriter;
+import io.trino.sql.ir.ExpressionTreeRewriter;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.IrUtils;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Reference;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.util.DisjointSet;
@@ -41,12 +48,15 @@ import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.ir.IrExpressions.isAtTimeZone;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.mayReturnNullOnNonNullInput;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
-import static io.trino.sql.planner.ExpressionNodeInliner.replaceExpression;
+import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -119,9 +129,11 @@ public class EqualityInference
                             .stream()
                             .filter(e -> !e.equals(subExpression))
                             .forEach(equivalentSubExpression -> {
-                                Expression rewritten = replaceExpression(expression, ImmutableMap.of(subExpression, equivalentSubExpression));
-                                equalities.findAndUnion(expression, rewritten);
-                                derivedExpressions.add(rewritten);
+                                Expression rewritten = substitute(expression, ImmutableMap.of(subExpression, equivalentSubExpression));
+                                if (!rewritten.equals(expression)) {
+                                    equalities.findAndUnion(expression, rewritten);
+                                    derivedExpressions.add(rewritten);
+                                }
                             }));
         }
 
@@ -358,12 +370,52 @@ public class EqualityInference
         // larger subtrees over smaller subtrees
         // TODO: this rewrite can probably be made more sophisticated
         // no substitution leaves the expression as it is
-        Expression rewritten = expressionRemap == null ? expression : replaceExpression(expression, expressionRemap);
+        Expression rewritten = expressionRemap == null ? expression : substitute(expression, expressionRemap);
         if (!isScoped(rewritten, symbolScope)) {
             // If the rewritten is still not compliant with the symbol scope, just give up
             return null;
         }
         return rewritten;
+    }
+
+    /**
+     * Replaces sub-expressions with the equal expressions in {@code mappings}. Equal values of some
+     * types can still be told apart, as {@code 0.0} and {@code -0.0} by {@code 1 / x}, so a
+     * sub-expression of such a type is replaced only where its parent gives the same result for
+     * equal values.
+     */
+    private static Expression substitute(Expression expression, Map<Expression, Expression> mappings)
+    {
+        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
+        {
+            @Override
+            protected Expression rewriteExpression(Expression node, Boolean compared, ExpressionTreeRewriter<Boolean> treeRewriter)
+            {
+                Expression replacement = mappings.get(node);
+                if (replacement != null && (compared || equalValuesAreIndistinguishable(node.type()))) {
+                    return replacement;
+                }
+                // a coalesce returns one of its operands, so they are compared when it is
+                return treeRewriter.defaultRewrite(node, dependsOnlyOnComparedValue(node) || (compared && node instanceof Coalesce));
+            }
+        }, expression, false);
+    }
+
+    /**
+     * Whether the expression gives the same result for operands that compare equal.
+     */
+    private static boolean dependsOnlyOnComparedValue(Expression expression)
+    {
+        return switch (expression) {
+            case In _, IsNull _ -> true;
+            case Call call -> matchComparison(call) != null ||
+                    // a dynamic filter compares the value with the values of the other side
+                    isDynamicFilter(call) ||
+                    // at_timezone and to_unixtime depend only on the instant of a timestamp with time zone
+                    isAtTimeZone(call) ||
+                    (call.function().name().equals(builtinFunctionName("to_unixtime")) && call.arguments().size() == 1 && call.arguments().getFirst().type() instanceof TimestampWithTimeZoneType);
+            default -> false;
+        };
     }
 
     /**
