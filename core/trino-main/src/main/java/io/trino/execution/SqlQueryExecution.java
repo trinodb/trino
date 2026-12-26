@@ -56,8 +56,8 @@ import io.trino.server.BasicQueryInfo;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.DynamicFilterService.DynamicFiltersStats;
 import io.trino.server.ResultQueryInfo;
+import io.trino.server.RuntimeConstraintService;
 import io.trino.server.protocol.Slug;
-import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.sql.PlannerContext;
@@ -144,6 +144,7 @@ public class SqlQueryExecution
     private final StatsCalculator statsCalculator;
     private final CostCalculator costCalculator;
     private final DynamicFilterService dynamicFilterService;
+    private final RuntimeConstraintService runtimeConstraintService;
     private final TableExecuteContextManager tableExecuteContextManager;
     private final SqlTaskManager coordinatorTaskManager;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
@@ -182,7 +183,7 @@ public class SqlQueryExecution
             StatsCalculator statsCalculator,
             CostCalculator costCalculator,
             DynamicFilterService dynamicFilterService,
-            RuntimeConstraintPayloadStore runtimeConstraintPayloadStore,
+            RuntimeConstraintService runtimeConstraintService,
             WarningCollector warningCollector,
             PlanOptimizersStatsCollector planOptimizersStatsCollector,
             TableExecuteContextManager tableExecuteContextManager,
@@ -216,7 +217,7 @@ public class SqlQueryExecution
             this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
             this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
             this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
-            requireNonNull(runtimeConstraintPayloadStore, "runtimeConstraintPayloadStore is null");
+            this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
             this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
 
             checkArgument(scheduleSplitBatchSize > 0, "scheduleSplitBatchSize must be greater than 0");
@@ -238,8 +239,7 @@ public class SqlQueryExecution
                 }
                 unregisterDynamicFilteringQuery(
                         dynamicFilterService.getDynamicFilteringStats(stateMachine.getQueryId()));
-                // the query's tasks no longer fetch runtime constraint payloads
-                runtimeConstraintPayloadStore.removeQuery(stateMachine.getQueryId());
+                unregisterRuntimeConstraintQuery();
 
                 tableExecuteContextManager.unregisterTableExecuteContextForQuery(stateMachine.getQueryId());
             });
@@ -270,6 +270,21 @@ public class SqlQueryExecution
         dynamicFilterService.registerQuery(getSession(), logicalPlan.getRoot(), logicalPlan.getStatsAndCosts(), plan.getRoot());
         stateMachine.setDynamicFiltersStatsSupplier(
                 () -> dynamicFilterService.getDynamicFilteringStats(stateMachine.getQueryId()));
+    }
+
+    private synchronized void registerRuntimeConstraintQuery()
+    {
+        if (isDone()) {
+            // query has finished or was cancelled asynchronously
+            return;
+        }
+        runtimeConstraintService.registerQuery(getSession());
+    }
+
+    private synchronized void unregisterRuntimeConstraintQuery()
+    {
+        checkState(isDone(), "Expected query to be in done state");
+        runtimeConstraintService.removeQuery(stateMachine.getQueryId());
     }
 
     private synchronized void unregisterDynamicFilteringQuery(DynamicFiltersStats finalDynamicFiltersStats)
@@ -484,6 +499,8 @@ public class SqlQueryExecution
                     // DynamicFilterService needs plan for query to be registered.
                     // Query should be registered before dynamic filter suppliers are requested in distribution planning.
                     registerDynamicFilteringQuery(plan);
+                    // the query's tasks exchange runtime constraints only when it is registered before they are created
+                    registerRuntimeConstraintQuery();
                     planDistribution(plan, tableStatsProvider);
                 }
                 finally {
@@ -618,6 +635,7 @@ public class SqlQueryExecution
                     tracer,
                     schedulerStats,
                     dynamicFilterService,
+                    runtimeConstraintService,
                     tableExecuteContextManager,
                     plannerContext.getMetadata(),
                     splitSourceFactory,
@@ -884,7 +902,7 @@ public class SqlQueryExecution
         private final StatsCalculator statsCalculator;
         private final CostCalculator costCalculator;
         private final DynamicFilterService dynamicFilterService;
-        private final RuntimeConstraintPayloadStore runtimeConstraintPayloadStore;
+        private final RuntimeConstraintService runtimeConstraintService;
         private final TableExecuteContextManager tableExecuteContextManager;
         private final SqlTaskManager coordinatorTaskManager;
         private final ExchangeManagerRegistry exchangeManagerRegistry;
@@ -919,7 +937,7 @@ public class SqlQueryExecution
                 StatsCalculator statsCalculator,
                 CostCalculator costCalculator,
                 DynamicFilterService dynamicFilterService,
-                RuntimeConstraintPayloadStore runtimeConstraintPayloadStore,
+                RuntimeConstraintService runtimeConstraintService,
                 TableExecuteContextManager tableExecuteContextManager,
                 SqlTaskManager coordinatorTaskManager,
                 ExchangeManagerRegistry exchangeManagerRegistry,
@@ -954,7 +972,7 @@ public class SqlQueryExecution
             this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
             this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
             this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
-            this.runtimeConstraintPayloadStore = requireNonNull(runtimeConstraintPayloadStore, "runtimeConstraintPayloadStore is null");
+            this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
             this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
             this.coordinatorTaskManager = requireNonNull(coordinatorTaskManager, "coordinatorTaskManager is null");
             this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
@@ -1005,7 +1023,7 @@ public class SqlQueryExecution
                     statsCalculator,
                     costCalculator,
                     dynamicFilterService,
-                    runtimeConstraintPayloadStore,
+                    runtimeConstraintService,
                     warningCollector,
                     planOptimizersStatsCollector,
                     tableExecuteContextManager,

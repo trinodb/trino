@@ -281,7 +281,7 @@ final class TestTaskResource
 
             // the largest filter of two partitions, two full slabs, which the coordinator encodes once for every task
             PartitionedBloomPayload filter = (PartitionedBloomPayload) fullBloomFilter(0).union(fullBloomFilter(1));
-            RuntimeConstraintSnapshotReference reference = payloadStore.publish(queryId, RuntimeConstraintSnapshot.finalSnapshot(constraintId, manager.getGeneration(), 1, filter)).orElseThrow();
+            RuntimeConstraintSnapshotReference reference = payloadStore.publish(queryId, RuntimeConstraintSnapshot.finalSnapshot(constraintId, manager.getGeneration(), 1, RuntimeConstraintPayloadStore.publishedForm(filter))).orElseThrow();
             RuntimeConstraintUpdateBatch updates = new RuntimeConstraintUpdateBatch(
                     RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
                     1,

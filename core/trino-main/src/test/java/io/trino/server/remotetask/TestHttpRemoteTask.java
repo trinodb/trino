@@ -60,9 +60,11 @@ import io.trino.metadata.InternalBlockEncodingSerde;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.FailTaskRequest;
 import io.trino.server.HttpRemoteTaskFactory;
+import io.trino.server.RuntimeConstraintService;
 import io.trino.server.TaskUpdateRequest;
 import io.trino.simd.BlockEncodingSimdSupport;
 import io.trino.spi.ErrorCode;
@@ -83,17 +85,23 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SymbolKeyDeserializer;
 import io.trino.sql.planner.plan.DynamicFilterId;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
 import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContribution;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintHub;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.CollectedConstraint;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.RemoteRequest;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.Source;
 import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import io.trino.testing.TestingSplit;
 import io.trino.type.TypeDescriptorDeserializer;
@@ -131,7 +139,6 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -146,6 +153,7 @@ import static io.airlift.json.JsonBinder.jsonBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_ADAPTIVE_UPDATE_REQUEST_SIZE_ENABLED;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_GUARANTEED_SPLITS_PER_REQUEST;
@@ -378,7 +386,7 @@ public class TestHttpRemoteTask
         HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
 
         HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
-        // a query without a runtime constraint sink exchanges no runtime constraints
+        // an unregistered query exchanges no runtime constraints
         assertThat(remoteTask.getRuntimeConstraintFetcher()).isEmpty();
 
         testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
@@ -994,6 +1002,10 @@ public class TestHttpRemoteTask
         AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
         TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
         DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        RuntimeConstraintPayloadStore payloadStore = new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory());
+        RuntimeConstraintService runtimeConstraintService = new RuntimeConstraintService(new DynamicFilterConfig(), payloadStore);
+        Session session = bloomFilterSession();
+        runtimeConstraintService.registerQuery(session);
         HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
                 testingTaskResource,
                 dynamicFilterService,
@@ -1001,10 +1013,10 @@ public class TestHttpRemoteTask
                 TASK_MANAGER_CONFIG,
                 new RemoteTaskStats(),
                 Optional.empty(),
-                Optional.of(new RecordingContributionSink()),
-                new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory()));
+                runtimeConstraintService,
+                payloadStore);
         try {
-            HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+            HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session);
             testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
             dynamicFilterService.registerQuery(
                     queryId,
@@ -1143,9 +1155,8 @@ public class TestHttpRemoteTask
             throws Exception
     {
         TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
-        RecordingContributionSink sink = new RecordingContributionSink();
         RuntimeConstraintPayloadStore payloadStore = new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory());
-        payloadStore.registerQuery(TEST_SESSION.getQueryId());
+        RuntimeConstraintService service = new RuntimeConstraintService(new DynamicFilterConfig(), payloadStore);
         HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
                 testingTaskResource,
                 createDynamicFilterService(),
@@ -1153,16 +1164,22 @@ public class TestHttpRemoteTask
                 TASK_MANAGER_CONFIG,
                 new RemoteTaskStats(),
                 Optional.empty(),
-                Optional.of(sink),
+                service,
                 payloadStore);
 
-        // a query with retries exchanges no runtime constraints, since its attempts would need separate generations
+        // a query with retries is never registered, since its attempts would need separate generations, so its tasks
+        // exchange no runtime constraints
         Session retrySession = testSessionBuilder()
+                .setQueryId(new QueryId("test"))
+                .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
                 .setSystemProperty(RETRY_POLICY, "TASK")
                 .build();
+        service.registerQuery(retrySession);
         assertThat(createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), retrySession).getRuntimeConstraintFetcher()).isEmpty();
 
-        HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+        Session session = bloomFilterSession();
+        service.registerQuery(session);
+        HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session);
         testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
         remoteTask.start();
 
@@ -1179,29 +1196,26 @@ public class TestHttpRemoteTask
                         bloomFilter(11),
                         OptionalLong.empty())));
         testingTaskResource.setRuntimeConstraintContributions(contributions);
-        assertEventually(new Duration(10, SECONDS), () -> {
-            assertThat(sink.batches).containsExactly(contributions);
-            assertThat(testingTaskResource.getRuntimeConstraintContributionAcknowledgement()).isEqualTo(1);
-        });
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(testingTaskResource.getRuntimeConstraintContributionAcknowledgement()).isEqualTo(1));
 
         // a snapshot is sent once as a reference to its payload in the store; the task's acknowledgement releases the
         // reference, while the store keeps the payload for other tasks
-        RuntimeConstraintSnapshot snapshot = RuntimeConstraintSnapshot.finalSnapshot(new RuntimeConstraintId("join"), 0, 1, bloomFilter(13));
+        RuntimeConstraintSnapshot snapshot = RuntimeConstraintSnapshot.finalSnapshot(new RuntimeConstraintId("join"), 0, 1, RuntimeConstraintPayloadStore.publishedForm(bloomFilter(13)));
         remoteTask.addRuntimeConstraintSnapshots(ImmutableList.of(snapshot));
-        RuntimeConstraintSnapshotReference reference = payloadStore.publish(TEST_SESSION.getQueryId(), snapshot).orElseThrow();
+        RuntimeConstraintSnapshotReference reference = payloadStore.publish(session.getQueryId(), snapshot).orElseThrow();
         assertEventually(new Duration(10, SECONDS), () -> assertThat(testingTaskResource.getRuntimeConstraintUpdates())
                 .singleElement()
                 .satisfies(updates -> {
                     assertThat(updates.sequence()).isEqualTo(1);
                     assertThat(updates.snapshots()).containsExactly(reference);
                 }));
-        assertThat(payloadStore.getPayload(TEST_SESSION.getQueryId(), snapshot.constraintId(), snapshot.version())).isPresent();
+        assertThat(payloadStore.getPayload(session.getQueryId(), snapshot.constraintId(), snapshot.version())).isPresent();
         addSplit(remoteTask, testingTaskResource, 1);
         assertThat(testingTaskResource.getRuntimeConstraintUpdates()).hasSize(1);
 
         // a snapshot the store cannot serve, because the query is done, goes out disabled
-        payloadStore.removeQuery(TEST_SESSION.getQueryId());
-        RuntimeConstraintSnapshot unserved = RuntimeConstraintSnapshot.finalSnapshot(new RuntimeConstraintId("unserved"), 0, 1, bloomFilter(17));
+        payloadStore.removeQuery(session.getQueryId());
+        RuntimeConstraintSnapshot unserved = RuntimeConstraintSnapshot.finalSnapshot(new RuntimeConstraintId("unserved"), 0, 1, RuntimeConstraintPayloadStore.publishedForm(bloomFilter(17)));
         remoteTask.addRuntimeConstraintSnapshots(ImmutableList.of(unserved));
         assertEventually(new Duration(10, SECONDS), () -> assertThat(testingTaskResource.getRuntimeConstraintUpdates())
                 .hasSize(2)
@@ -1224,6 +1238,72 @@ public class TestHttpRemoteTask
         assertThat(remoteTask.getRuntimeConstraintFetcher().orElseThrow().isRunning()).isFalse();
 
         httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testRuntimeConstraintWiring()
+            throws Exception
+    {
+        RuntimeConstraintPayloadStore payloadStore = new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory());
+        RuntimeConstraintService service = new RuntimeConstraintService(new DynamicFilterConfig(), payloadStore);
+        Session session = bloomFilterSession();
+        service.registerQuery(session);
+
+        // the join's task reports its build side as the source of a Bloom filter, and asks the tasks producing its probe
+        // side, those of the fragment under test, to apply it
+        PlanNodeId join = new PlanNodeId("join");
+        RuntimeConstraintRequest request = RuntimeConstraintRequest.bloomFilter(join, ImmutableList.of(0));
+        TaskId joinTask = new TaskId(new StageId(session.getQueryId(), 2), 0, 0);
+        service.addTaskRuntimeConstraintWiring(joinTask, new PlanFragmentId("2"), new RuntimeConstraintWiringReport(
+                ImmutableList.of(new Source(join, ImmutableList.of(new CollectedConstraint(request.constraintId())), Optional.empty(), OptionalLong.empty())),
+                ImmutableList.of(new RemoteRequest(ImmutableList.of(TaskTestUtils.PLAN_FRAGMENT.getId()), request)),
+                ImmutableList.of(),
+                ImmutableList.of()));
+
+        // a producer task receives the request in the request creating it, and the coordinator stops sending it once the
+        // task's output reported applying it
+        TestingTaskResource firstResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        firstResource.setRuntimeConstraintWiringReport(new RuntimeConstraintWiringReport(ImmutableList.of(), ImmutableList.of(), ImmutableList.of(request), ImmutableList.of()));
+        HttpRemoteTaskFactory firstFactory = createHttpRemoteTaskFactory(
+                firstResource,
+                createDynamicFilterService(),
+                new QueryManagerConfig(),
+                TASK_MANAGER_CONFIG,
+                new RemoteTaskStats(),
+                Optional.empty(),
+                service,
+                payloadStore);
+        HttpRemoteTask first = createRemoteTask(firstFactory, ImmutableSet.of(), session, new TaskId(new StageId(session.getQueryId(), 1), 0, 0));
+        firstResource.setInitialTaskInfo(first.getTaskInfo());
+        first.start();
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(firstResource.getTaskUpdateRequests()).first()
+                .satisfies(update -> assertThat(update.runtimeConstraintWiringRequests()).containsExactly(request)));
+        addSplit(first, firstResource, 1);
+        assertThat(firstResource.getTaskUpdateRequests().getLast().runtimeConstraintWiringRequests()).isEmpty();
+
+        // the join's only task contributes the filter of its build side, which the task that applied the request receives
+        SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
+        builder.insert(new long[] {17}, 1);
+        PartitionedBloomPayload filter = PartitionedBloomPayload.ofPartition(1, ImmutableList.of(BIGINT), 0, builder.build());
+        service.stageCannotScheduleMoreTasks(joinTask.stageId(), 1);
+        service.addTaskRuntimeConstraintContributions(joinTask, new RuntimeConstraintContributionBatch(
+                RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                1,
+                0,
+                ImmutableList.of(new RuntimeConstraintContribution(
+                        RuntimeConstraintHub.dynamicGroupId(join, Optional.empty()),
+                        RuntimeConstraintHub.dynamicBindingId(join, Optional.empty()),
+                        0,
+                        0,
+                        filter,
+                        OptionalLong.empty()))));
+        RuntimeConstraintSnapshotReference reference = payloadStore.publish(session.getQueryId(), RuntimeConstraintSnapshot.finalSnapshot(request.constraintId(), 0, 1, RuntimeConstraintPayloadStore.publishedForm(filter))).orElseThrow();
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(firstResource.getRuntimeConstraintUpdates())
+                .singleElement()
+                .satisfies(updates -> assertThat(updates.snapshots()).containsExactly(reference)));
+
+        firstFactory.stop();
     }
 
     @Test
@@ -1422,10 +1502,15 @@ public class TestHttpRemoteTask
 
     private HttpRemoteTask createRemoteTask(HttpRemoteTaskFactory httpRemoteTaskFactory, Set<DynamicFilterId> outboundDynamicFilterIds, Session session)
     {
+        return createRemoteTask(httpRemoteTaskFactory, outboundDynamicFilterIds, session, new TaskId(new StageId("test", 1), 2, 0));
+    }
+
+    private HttpRemoteTask createRemoteTask(HttpRemoteTaskFactory httpRemoteTaskFactory, Set<DynamicFilterId> outboundDynamicFilterIds, Session session, TaskId taskId)
+    {
         return httpRemoteTaskFactory.createRemoteTask(
                 session,
                 Span.getInvalid(),
-                new TaskId(new StageId("test", 1), 2, 0),
+                taskId,
                 new InternalNode("node-id", NODE_INSTANCE_ID, URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, false),
                 false,
                 TaskTestUtils.PLAN_FRAGMENT,
@@ -1436,6 +1521,15 @@ public class TestHttpRemoteTask
                 outboundDynamicFilterIds,
                 Optional.empty(),
                 true);
+    }
+
+    /// A session of the query the tasks `createRemoteTask` creates belong to, which filters joins with Bloom filters.
+    private static Session bloomFilterSession()
+    {
+        return testSessionBuilder()
+                .setQueryId(new QueryId("test"))
+                .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
+                .build();
     }
 
     private static HttpRemoteTaskFactory createHttpRemoteTaskFactory(TestingTaskResource testingTaskResource)
@@ -1485,6 +1579,7 @@ public class TestHttpRemoteTask
             RemoteTaskStats remoteTaskStats,
             Optional<ExecutorService> httpClientExecutor)
     {
+        RuntimeConstraintPayloadStore payloadStore = new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory());
         return createHttpRemoteTaskFactory(
                 testingTaskResource,
                 dynamicFilterService,
@@ -1492,8 +1587,8 @@ public class TestHttpRemoteTask
                 taskManagerConfig,
                 remoteTaskStats,
                 httpClientExecutor,
-                Optional.empty(),
-                new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory()));
+                new RuntimeConstraintService(new DynamicFilterConfig(), payloadStore),
+                payloadStore);
     }
 
     private static HttpRemoteTaskFactory createHttpRemoteTaskFactory(
@@ -1503,7 +1598,7 @@ public class TestHttpRemoteTask
             TaskManagerConfig taskManagerConfig,
             RemoteTaskStats remoteTaskStats,
             Optional<ExecutorService> httpClientExecutor,
-            Optional<RuntimeConstraintContributionSink> runtimeConstraintContributionSink,
+            RuntimeConstraintService runtimeConstraintService,
             RuntimeConstraintPayloadStore runtimeConstraintPayloadStore)
     {
         Bootstrap app = new Bootstrap(
@@ -1589,7 +1684,7 @@ public class TestHttpRemoteTask
                                 noopTracer(),
                                 remoteTaskStats,
                                 dynamicFilterService,
-                                runtimeConstraintContributionSink,
+                                runtimeConstraintService,
                                 runtimeConstraintPayloadStore);
                     }
                 });
@@ -1669,6 +1764,7 @@ public class TestHttpRemoteTask
         private Optional<RuntimeConstraintContributionBatch> runtimeConstraintContributions = Optional.empty();
         private final List<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates = new ArrayList<>();
         private long runtimeConstraintContributionAcknowledgement;
+        private RuntimeConstraintWiringReport runtimeConstraintWiringReport = RuntimeConstraintWiringReport.EMPTY;
 
         private boolean nodeRestarted;
         private boolean taskUpdateResponseLost;
@@ -2035,6 +2131,12 @@ public class TestHttpRemoteTask
             return ImmutableList.copyOf(runtimeConstraintUpdates);
         }
 
+        /// The wiring the task reports, as a worker's task does once it applied the requests the coordinator sent it.
+        public synchronized void setRuntimeConstraintWiringReport(RuntimeConstraintWiringReport runtimeConstraintWiringReport)
+        {
+            this.runtimeConstraintWiringReport = runtimeConstraintWiringReport;
+        }
+
         public synchronized long getRuntimeConstraintContributionAcknowledgement()
         {
             return runtimeConstraintContributionAcknowledgement;
@@ -2095,7 +2197,7 @@ public class TestHttpRemoteTask
                     initialTaskInfo.stats(),
                     initialTaskInfo.estimatedMemory(),
                     initialTaskInfo.needsPlan() && !planReceived,
-                    initialTaskInfo.runtimeConstraintWiringReport());
+                    runtimeConstraintWiringReport);
         }
 
         private TaskStatus buildTaskStatus()
@@ -2167,20 +2269,5 @@ public class TestHttpRemoteTask
                 requireNonNull(currentDynamicFiltersVersion, "currentDynamicFiltersVersion is null");
             }
         }
-    }
-
-    private static class RecordingContributionSink
-            implements RuntimeConstraintContributionSink
-    {
-        private final List<RuntimeConstraintContributionBatch> batches = new CopyOnWriteArrayList<>();
-
-        @Override
-        public void addTaskRuntimeConstraintContributions(TaskId taskId, RuntimeConstraintContributionBatch batch)
-        {
-            batches.add(batch);
-        }
-
-        @Override
-        public void taskRuntimeConstraintContributionsUndeliverable(TaskId taskId) {}
     }
 }

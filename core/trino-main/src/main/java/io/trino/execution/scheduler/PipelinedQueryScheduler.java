@@ -59,6 +59,7 @@ import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.operator.RetryPolicy;
 import io.trino.server.DynamicFilterService;
+import io.trino.server.RuntimeConstraintService;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -177,6 +178,7 @@ public class PipelinedQueryScheduler
     private final ExecutionPolicy executionPolicy;
     private final SplitSchedulerStats schedulerStats;
     private final DynamicFilterService dynamicFilterService;
+    private final RuntimeConstraintService runtimeConstraintService;
     private final TableExecuteContextManager tableExecuteContextManager;
     private final SplitSourceFactory splitSourceFactory;
 
@@ -215,6 +217,7 @@ public class PipelinedQueryScheduler
             Tracer tracer,
             SplitSchedulerStats schedulerStats,
             DynamicFilterService dynamicFilterService,
+            RuntimeConstraintService runtimeConstraintService,
             TableExecuteContextManager tableExecuteContextManager,
             Metadata metadata,
             SplitSourceFactory splitSourceFactory,
@@ -230,6 +233,7 @@ public class PipelinedQueryScheduler
         this.executionPolicy = requireNonNull(executionPolicy, "executionPolicy is null");
         this.schedulerStats = requireNonNull(schedulerStats, "schedulerStats is null");
         this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
+        this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
         this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
         this.splitSourceFactory = requireNonNull(splitSourceFactory, "splitSourceFactory is null");
         this.schedulerSpan = tracer.spanBuilder("scheduler")
@@ -339,6 +343,7 @@ public class PipelinedQueryScheduler
                         splitSourceFactory,
                         splitBatchSize,
                         dynamicFilterService,
+                        runtimeConstraintService,
                         tableExecuteContextManager,
                         retryPolicy,
                         attempt);
@@ -877,6 +882,7 @@ public class PipelinedQueryScheduler
         private final Map<StageId, StageScheduler> stageSchedulers;
         private final Map<StageId, StageExecution> stageExecutions;
         private final DynamicFilterService dynamicFilterService;
+        private final RuntimeConstraintService runtimeConstraintService;
 
         private final AtomicBoolean started = new AtomicBoolean();
 
@@ -893,6 +899,7 @@ public class PipelinedQueryScheduler
                 SplitSourceFactory splitSourceFactory,
                 int splitBatchSize,
                 DynamicFilterService dynamicFilterService,
+                RuntimeConstraintService runtimeConstraintService,
                 TableExecuteContextManager tableExecuteContextManager,
                 RetryPolicy retryPolicy,
                 int attempt)
@@ -991,7 +998,8 @@ public class PipelinedQueryScheduler
                     executionPolicy.createExecutionSchedule(stageExecutions.values()),
                     stageSchedulers.buildOrThrow(),
                     ImmutableMap.copyOf(stageExecutions),
-                    dynamicFilterService);
+                    dynamicFilterService,
+                    runtimeConstraintService);
             distributedStagesScheduler.initialize();
             return distributedStagesScheduler;
         }
@@ -1269,7 +1277,8 @@ public class PipelinedQueryScheduler
                 ExecutionSchedule executionSchedule,
                 Map<StageId, StageScheduler> stageSchedulers,
                 Map<StageId, StageExecution> stageExecutions,
-                DynamicFilterService dynamicFilterService)
+                DynamicFilterService dynamicFilterService,
+                RuntimeConstraintService runtimeConstraintService)
         {
             this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
             this.queryStateMachine = requireNonNull(queryStateMachine, "queryStateMachine is null");
@@ -1279,6 +1288,7 @@ public class PipelinedQueryScheduler
             this.stageSchedulers = ImmutableMap.copyOf(requireNonNull(stageSchedulers, "stageSchedulers is null"));
             this.stageExecutions = ImmutableMap.copyOf(requireNonNull(stageExecutions, "stageExecutions is null"));
             this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
+            this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
         }
 
         private void initialize()
@@ -1317,6 +1327,7 @@ public class PipelinedQueryScheduler
                     int numberOfTasks = stageExecution.getAllTasks().size();
                     if (!state.canScheduleMoreTasks()) {
                         dynamicFilterService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), stageExecution.getAttemptId(), numberOfTasks);
+                        runtimeConstraintService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), numberOfTasks);
                     }
                     if (state == FAILED) {
                         RuntimeException failureCause = stageExecution.getFailureCause()
