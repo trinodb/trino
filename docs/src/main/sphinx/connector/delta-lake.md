@@ -679,6 +679,12 @@ Write operations are supported for tables stored on the following systems:
   must make sure that no concurrent data modifications are run to avoid data
   corruption.
 
+- Local file system
+
+  Writes to the [local file system](/object-storage/file-system-local) are
+  enabled by default. Trino creates each transaction log file exclusively, and
+  detects write collisions between Trino clusters that share the file system.
+
 
 (delta-lake-schema-table-management)=
 ### Schema and table management

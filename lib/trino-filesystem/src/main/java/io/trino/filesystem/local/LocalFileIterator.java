@@ -48,6 +48,9 @@ class LocalFileIterator
             this.iterator = emptyIterator();
         }
         else {
+            // Return files in the form of the requested location, because callers match them against it
+            String scheme = location.scheme().orElseThrow();
+            String prefix = location.toString().startsWith(scheme + "://") ? scheme + ":///" : scheme + ":/";
             ImmutableList.Builder<FileEntry> files = ImmutableList.builder();
             Files.walkFileTree(path, new SimpleFileVisitor<>()
             {
@@ -61,7 +64,7 @@ class LocalFileIterator
                         }
 
                         files.add(new FileEntry(
-                                Location.of("local:///" + rootPath.relativize(file)),
+                                Location.of(prefix + rootPath.relativize(file)),
                                 attributes.size(),
                                 attributes.lastModifiedTime().toInstant(),
                                 Optional.empty()));

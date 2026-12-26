@@ -19,6 +19,7 @@ import io.trino.filesystem.TrinoOutputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static io.trino.filesystem.local.LocalUtils.handleException;
@@ -30,13 +31,15 @@ class LocalOutputStream
         extends TrinoOutputStream
 {
     private final Location location;
+    private final Path tempPath;
     private final Path path;
     private final OutputStream stream;
     private boolean closed;
 
-    public LocalOutputStream(Location location, Path path, OutputStream stream)
+    public LocalOutputStream(Location location, Path tempPath, Path path, OutputStream stream)
     {
         this.location = requireNonNull(location, "location is null");
+        this.tempPath = requireNonNull(tempPath, "tempPath is null");
         this.path = requireNonNull(path, "path is null");
         this.stream = new BufferedOutputStream(requireNonNull(stream, "stream is null"), 4 * 1024);
     }
@@ -97,7 +100,20 @@ class LocalOutputStream
         if (!closed) {
             closed = true;
             try {
-                stream.close();
+                try {
+                    stream.close();
+                    // Do not specify atomic move, as unix overwrites when atomic is enabled
+                    Files.move(tempPath, path);
+                }
+                catch (IOException e) {
+                    try {
+                        deleteIfExists(tempPath);
+                    }
+                    catch (IOException suppressed) {
+                        e.addSuppressed(suppressed);
+                    }
+                    throw e;
+                }
             }
             catch (IOException e) {
                 throw handleException(location, e);
@@ -116,8 +132,7 @@ class LocalOutputStream
                     stream.close();
                 }
                 finally {
-                    // the file is created exclusively when this stream is opened
-                    deleteIfExists(path);
+                    deleteIfExists(tempPath);
                 }
             }
             catch (IOException e) {

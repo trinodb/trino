@@ -51,12 +51,6 @@ public class TestLocalFileSystemWithPathPrefix
         fileSystem = new LocalFileSystem(tempDirectory);
     }
 
-    @Override
-    protected boolean supportsCreateExclusive()
-    {
-        return false;
-    }
-
     @AfterEach
     void afterEach()
             throws IOException
@@ -91,12 +85,6 @@ public class TestLocalFileSystemWithPathPrefix
     protected boolean isHierarchical()
     {
         return true;
-    }
-
-    @Override
-    protected boolean supportsIncompleteWriteNoClobber()
-    {
-        return false;
     }
 
     @Override

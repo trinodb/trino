@@ -3352,16 +3352,9 @@ public class DeltaLakeMetadata
 
     private boolean allowWrite(ConnectorSession session, DeltaLakeTableHandle tableHandle)
     {
-        try {
-            boolean requiresOptIn = transactionLogWriterFactory.createWriter(session, tableHandle, getTableCredentials(tableHandle.toCredentialsHandle())).isUnsafe();
-            return !requiresOptIn || unsafeWritesEnabled;
-        }
-        catch (TrinoException e) {
-            if (e.getErrorCode() == NOT_SUPPORTED.toErrorCode()) {
-                return false;
-            }
-            throw e;
-        }
+        // A file system without a synchronizer fails here with an error that says writes are not supported on it
+        boolean requiresOptIn = transactionLogWriterFactory.createWriter(session, tableHandle, getTableCredentials(tableHandle.toCredentialsHandle())).isUnsafe();
+        return !requiresOptIn || unsafeWritesEnabled;
     }
 
     private void checkWriteSupported(DeltaLakeTableHandle handle)

@@ -23,7 +23,6 @@ import io.trino.filesystem.TrinoOutputFile;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
@@ -54,7 +53,6 @@ import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
-@Disabled // remove once https://github.com/trinodb/trino/pull/29099 is merged
 @TestInstance(PER_CLASS)
 public class TestDeltaLakeLocalConcurrentWritesTest
         extends AbstractTestQueryFramework
@@ -207,7 +205,6 @@ public class TestDeltaLakeLocalConcurrentWritesTest
     }
 
     @Test
-    @Disabled // TODO https://github.com/trinodb/trino/issues/22455 Fix flaky test
     public void testConcurrentInsertsSelectingFromTheSameVersionedTable()
             throws Exception
     {
@@ -264,7 +261,6 @@ public class TestDeltaLakeLocalConcurrentWritesTest
     }
 
     @Test
-    @Disabled // TODO https://github.com/trinodb/trino/issues/22455 Fix flaky test
     void testConcurrentInsertsSelectingFromTheSameTemporalVersionedTable()
             throws Exception
     {
@@ -395,7 +391,6 @@ public class TestDeltaLakeLocalConcurrentWritesTest
 
     // Copied from BaseDeltaLakeConnectorSmokeTest
     @Test
-    @Disabled // TODO https://github.com/trinodb/trino/issues/22455 Fix flaky test
     public void testConcurrentInsertsReconciliationForMixedInserts()
             throws Exception
     {
@@ -450,7 +445,6 @@ public class TestDeltaLakeLocalConcurrentWritesTest
     }
 
     @Test
-    @Disabled // TODO https://github.com/trinodb/trino/issues/22455 Fix flaky test
     public void testConcurrentInsertsSelectingFromDifferentPartitionsOfSameTable()
             throws Exception
     {

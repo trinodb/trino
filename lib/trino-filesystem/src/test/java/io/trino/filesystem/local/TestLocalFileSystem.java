@@ -19,6 +19,8 @@ import io.trino.filesystem.AbstractTestTrinoFileSystem;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.TrinoOutputStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -26,12 +28,18 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.stream.Stream;
 
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.function.Predicate.not;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,12 +56,6 @@ public class TestLocalFileSystem
     {
         tempDirectory = Files.createTempDirectory("test");
         fileSystem = new LocalFileSystem(tempDirectory);
-    }
-
-    @Override
-    protected boolean supportsCreateExclusive()
-    {
-        return false;
     }
 
     @AfterEach
@@ -89,12 +91,6 @@ public class TestLocalFileSystem
     protected boolean isHierarchical()
     {
         return true;
-    }
-
-    @Override
-    protected boolean supportsIncompleteWriteNoClobber()
-    {
-        return false;
     }
 
     @Override
@@ -139,6 +135,88 @@ public class TestLocalFileSystem
                 builder.add(iterator.next().location());
             }
             assertThat(builder.build()).containsExactlyInAnyOrder(file1, file2);
+        }
+    }
+
+    @Test
+    void testListFilesKeepsLocationForm()
+            throws IOException
+    {
+        try (Closer closer = Closer.create()) {
+            createBlob(closer, "level0/file");
+
+            for (String prefix : List.of("local:///", "local:/", "file:///", "file:/")) {
+                for (String directory : List.of("", "level0", "level0/")) {
+                    FileIterator iterator = getFileSystem().listFiles(Location.of(prefix + directory));
+                    assertThat(iterator.next().location()).isEqualTo(Location.of(prefix + "level0/file"));
+                    assertThat(iterator.hasNext()).isFalse();
+                }
+            }
+        }
+    }
+
+    @Test
+    void testCreatePublishesOnClose()
+            throws IOException
+    {
+        try (TempBlob tempBlob = randomBlobLocation("outputFile")) {
+            try (TrinoOutputStream output = tempBlob.outputFile().create()) {
+                output.write("content".getBytes(US_ASCII));
+                output.flush();
+                assertThat(tempBlob.exists()).isFalse();
+            }
+            assertThat(tempBlob.read()).isEqualTo("content");
+        }
+    }
+
+    @Test
+    void testCreateDoesNotReplaceFileCreatedBeforeClose()
+            throws IOException
+    {
+        try (TempBlob tempBlob = randomBlobLocation("outputFile")) {
+            TrinoOutputStream output = tempBlob.outputFile().create();
+            output.write("late".getBytes(US_ASCII));
+            tempBlob.outputFile().createOrOverwrite("first".getBytes(US_ASCII));
+
+            assertThatThrownBy(output::close)
+                    .isInstanceOf(FileAlreadyExistsException.class)
+                    .hasMessageContaining(tempBlob.location().toString());
+            assertThat(tempBlob.read()).isEqualTo("first");
+
+            // The temporary file is removed
+            FileIterator iterator = getFileSystem().listFiles(getRootLocation());
+            assertThat(iterator.next().location()).isEqualTo(tempBlob.location());
+            assertThat(iterator.hasNext()).isFalse();
+        }
+    }
+
+    @Test
+    void testCreateOrOverwriteIsAtomic()
+            throws Exception
+    {
+        ExecutorService executor = newSingleThreadExecutor();
+        try (TempBlob tempBlob = randomBlobLocation("outputFile")) {
+            byte[] content = "a".repeat(1024 * 1024).getBytes(US_ASCII);
+            tempBlob.outputFile().createOrOverwrite(content);
+            Future<?> writes = executor.submit(() -> {
+                for (int i = 0; i < 100; i++) {
+                    tempBlob.outputFile().createOrOverwrite(content);
+                }
+                return null;
+            });
+            int shortReads = 0;
+            while (!writes.isDone()) {
+                try (TrinoInputStream input = tempBlob.inputFile().newStream()) {
+                    if (input.readAllBytes().length != content.length) {
+                        shortReads++;
+                    }
+                }
+            }
+            writes.get();
+            assertThat(shortReads).isZero();
+        }
+        finally {
+            executor.shutdownNow();
         }
     }
 
