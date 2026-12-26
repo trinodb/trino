@@ -82,6 +82,7 @@ import io.trino.operator.OutputSpoolingOperatorFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesSpatialIndexFactory;
 import io.trino.operator.RowNumberOperator;
+import io.trino.operator.RuntimeConstraintWiringContext;
 import io.trino.operator.ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory;
 import io.trino.operator.SetBuilderOperator.SetBuilderOperatorFactory;
 import io.trino.operator.SetBuilderOperator.SetSupplier;
@@ -337,6 +338,8 @@ import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarProjectionEnabled;
+import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
+import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
 import static io.trino.SystemSessionProperties.isFlatSortBufferEnabled;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
@@ -617,7 +620,11 @@ public class LocalExecutionPlanner
                             physicalOperation),
                     context);
 
-            return new LocalExecutionPlan(context.getDriverFactories(), partitionedSourceOrder);
+            List<DriverFactory> driverFactories = context.getDriverFactories();
+            if (isRuntimeConstraintWiringEnabled(session)) {
+                wireRuntimeConstraints(taskContext, driverFactories);
+            }
+            return new LocalExecutionPlan(driverFactories, partitionedSourceOrder);
         }
         catch (Throwable failure) {
             // A scan may already hold a reservation before it is added to a driver factory.
@@ -630,6 +637,27 @@ public class LocalExecutionPlanner
             // Operator factories can retain the visitor through callbacks.
             visitor.scanOperatorFactories.clear();
         }
+    }
+
+    /// A task is wired for runtime constraints when its session enables dynamic filtering and Bloom dynamic filtering, and its
+    /// query runs without retries. The check reads only session properties, so a task with no join to filter is wired with
+    /// nothing to route.
+    private static boolean isRuntimeConstraintWiringEnabled(Session session)
+    {
+        return isEnableDynamicFiltering(session) && isEnableBloomDynamicFiltering(session) && getRetryPolicy(session) == NONE;
+    }
+
+    /// Wires the task's operators while the task is planned, as the task reports its wiring only in its task info and the
+    /// coordinator may send requests for its output with any task update.
+    private static void wireRuntimeConstraints(TaskContext taskContext, List<DriverFactory> driverFactories)
+    {
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(taskContext.getRuntimeConstraintManager(), taskContext.getSession());
+        for (DriverFactory driverFactory : driverFactories) {
+            driverFactory.initializeRuntimeConstraints(context);
+        }
+        context.registerOutput(driverFactories.stream()
+                .filter(DriverFactory::isOutputDriver)
+                .collect(toImmutableList()));
     }
 
     private static boolean isSpooledOutput(Session session, PhysicalOperation operation)
@@ -918,7 +946,7 @@ public class LocalExecutionPlanner
                     node.getRetryPolicy(),
                     exchangeManagerRegistry,
                     outputTypes,
-                    ImmutableList.of());
+                    node.getSourceFragmentIds());
 
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
@@ -1778,11 +1806,17 @@ public class LocalExecutionPlanner
                     return new PhysicalOperation(operatorFactory, outputMappings);
                 }
 
+                // runtime constraint requests on the output reach the input through plain references
+                ImmutableList.Builder<OptionalInt> projectionInputChannels = ImmutableList.builder();
+                for (Expression projection : projections) {
+                    projectionInputChannels.add(projection instanceof Reference reference ? OptionalInt.of(sourceLayout.get(Symbol.from(reference))) : OptionalInt.empty());
+                }
                 OperatorFactory operatorFactory = FilterAndProjectOperator.createOperatorFactory(
                         context.getNextOperatorId(),
                         planNodeId,
                         () -> pageProcessor.apply(dynamicFilter),
                         getTypes(projections),
+                        projectionInputChannels.build(),
                         getFilterAndProjectMinOutputPageSize(session),
                         getFilterAndProjectMinOutputPageRowCount(session),
                         downstreamLimit);
@@ -3210,7 +3244,8 @@ public class LocalExecutionPlanner
                                         localExchange.createSinkFactory(),
                                         subContext.getNextOperatorId(),
                                         node.getId(),
-                                        pagePreprocessor),
+                                        pagePreprocessor,
+                                        getChannelsForSymbols(expectedLayout, source.getLayout())),
                                 ImmutableMap.of(),
                                 source),
                         subContext);
