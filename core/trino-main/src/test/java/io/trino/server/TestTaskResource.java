@@ -27,6 +27,7 @@ import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.ResponseHandler;
 import io.airlift.http.client.StatusResponseHandler.StatusResponse;
+import io.airlift.http.client.StringResponseHandler.StringResponse;
 import io.airlift.http.client.jetty.JettyHttpClient;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
@@ -34,6 +35,8 @@ import io.airlift.slice.Slice;
 import io.opentelemetry.api.trace.Span;
 import io.trino.Session;
 import io.trino.cost.StatsAndCosts;
+import io.trino.execution.JoinKeySalting.ExtractionStatus;
+import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.SqlTask;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
@@ -101,9 +104,13 @@ import static io.airlift.http.client.Request.Builder.prepareGet;
 import static io.airlift.http.client.Request.Builder.preparePost;
 import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerator;
 import static io.airlift.http.client.StatusResponseHandler.createStatusResponseHandler;
+import static io.airlift.http.client.StringResponseHandler.createStringResponseHandler;
+import static io.airlift.json.JsonCodec.jsonCodec;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.TrinoMediaTypes.TRINO_EXCHANGE_STREAM;
+import static io.trino.TrinoMediaTypes.TRINO_PAGES;
 import static io.trino.execution.buffer.ExchangeStreamFrames.PROTOCOL_VERSION;
 import static io.trino.execution.buffer.ExchangeStreamFrames.encodeStreamFailed;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
@@ -112,6 +119,7 @@ import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_KEEPALIVE_IN
 import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_VERSION_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_JOIN_KEY_STATUS_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_MAX_SIZE_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_PAGE_TOKEN_HEADER;
@@ -638,6 +646,49 @@ final class TestTaskResource
     }
 
     private record StreamResponse(int statusCode, ListMultimap<HeaderName, String> headers, Slice body) {}
+
+    @Test
+    void testJoinKeysOfTaskWithoutJoin()
+    {
+        // The task may still be created, but not by these requests
+        TaskId unknown = new TaskId(new StageId("join_of_unknown_task", 0), 0, 0);
+        assertJoinKeyAnswers(unknown, ExtractionStatus.NOT_READY, InstallationStatus.NOT_READY);
+        assertThat(server.getTaskManager().getAllTasks())
+                .extracting(SqlTask::getTaskId)
+                .doesNotContain(unknown);
+
+        TaskId unplanned = new TaskId(new StageId("join_of_unplanned_task", 0), 0, 0);
+        getTaskStatus(unplanned, Optional.empty());
+        assertJoinKeyAnswers(unplanned, ExtractionStatus.NOT_READY, InstallationStatus.NOT_READY);
+
+        server.getTaskManager().cancelTask(unplanned);
+        assertJoinKeyAnswers(unplanned, ExtractionStatus.UNAVAILABLE, InstallationStatus.REFUSED);
+    }
+
+    private void assertJoinKeyAnswers(TaskId taskId, ExtractionStatus extraction, InstallationStatus installation)
+    {
+        var join = uriBuilderFrom(server.getBaseUrl()).appendPath("/v1/task").appendPath(taskId.toString()).appendPath("join/5");
+        JsonCodec<ExtractJoinKeyRequest> requestCodec = server.getInstance(Key.get(JsonCodecFactory.class)).jsonCodec(ExtractJoinKeyRequest.class);
+
+        StringResponse extracted = httpClient.execute(
+                preparePost()
+                        .setUri(uriBuilderFrom(join.build()).appendPath("extract-key").build())
+                        .setHeader(CONTENT_TYPE, "application/json")
+                        .setBodyGenerator(jsonBodyGenerator(requestCodec, new ExtractJoinKeyRequest(utf8Slice("key"), ImmutableList.of(0), 1000)))
+                        .build(),
+                createStringResponseHandler());
+        assertThat(extracted.getStatusCode()).isEqualTo(OK.code());
+        assertThat(extracted.getHeader(TRINO_JOIN_KEY_STATUS_HEADER)).contains(extraction.name());
+
+        InstallJoinKeyResponse installed = httpClient.execute(
+                preparePost()
+                        .setUri(uriBuilderFrom(join.build()).appendPath("install-key").build())
+                        .setHeader(CONTENT_TYPE, TRINO_PAGES)
+                        .setBodyGenerator(createStaticBodyGenerator(new byte[] {1, 2, 3}))
+                        .build(),
+                createJsonResponseHandler(jsonCodec(InstallJoinKeyResponse.class)));
+        assertThat(installed.status()).isEqualTo(installation);
+    }
 
     private StatusResponse getTaskStatus(TaskId taskId, Optional<String> nodeInstanceId)
     {

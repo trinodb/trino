@@ -16,8 +16,11 @@ package io.trino.execution.v2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
+import io.trino.execution.v2.HashJoinSalting.ExtractionRequest;
 import io.trino.execution.v2.HashJoinTables.SortedSearch;
 import io.trino.execution.v2.HashJoinTables.UnmatchedScan;
+import io.trino.execution.v2.SaltedKeyOverlay.MatchScratch;
 import io.trino.execution.v2.join.UnchainedJoinTable;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.memory.SpillableOwner;
@@ -45,6 +48,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -56,9 +60,11 @@ import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
+import static io.trino.execution.JoinKeySalting.ExtractionStatus.UNAVAILABLE;
 import static io.trino.execution.SplitRunner.BlockedReason.MEMORY;
 import static io.trino.execution.SplitRunner.BlockedReason.OPERATOR;
 import static io.trino.execution.v2.HashJoin.SPILL_BUFFER_BYTES;
+import static io.trino.execution.v2.join.UnchainedJoinTable.NO_ROW;
 import static io.trino.operator.join.JoinType.FULL_OUTER;
 import static io.trino.operator.join.JoinType.INNER;
 import static io.trino.operator.join.JoinType.LOOKUP_OUTER;
@@ -90,6 +96,9 @@ final class HashJoinOperator
     private final boolean shortCircuit;
     @Nullable
     private final Spill spill;
+    // Present when other tasks can take this join's probe rows
+    @Nullable
+    private final Salting salting;
     private HashJoinTables lookup;
     private boolean finished;
     private boolean closed;
@@ -123,6 +132,12 @@ final class HashJoinOperator
             checkState(pool == null, "A probe spill pool requires a spilling join");
             spill = null;
         }
+        if (join.salting() == null) {
+            salting = null;
+        }
+        else {
+            salting = new Salting(join.salting(), probeJoinChannels);
+        }
         if (shortCircuit) {
             join.pruneInputWhenEmpty(context);
         }
@@ -145,6 +160,14 @@ final class HashJoinOperator
         if (!prepareProbe()) {
             return false;
         }
+        if (salting != null) {
+            return salting.process(input, output);
+        }
+        return processUnsalted(input, output);
+    }
+
+    private boolean processUnsalted(Batch input, OperatorOutput output)
+    {
         if (spill != null && (join.canEvictMidProbe() || spill.isSpilling())) {
             return spill.process(input, output);
         }
@@ -160,7 +183,7 @@ final class HashJoinOperator
                 spill.start(join.spilledPartitions());
             }
             // A spilled or evicted partition lends an empty lookup or drops its table, but still has rows
-            if (shortCircuit && lookup.isEmpty() && (spill == null || !join.hasSpilledOrEvicted())) {
+            if (shortCircuit && lookup.isEmpty() && (spill == null || !join.hasSpilledOrEvicted()) && join.tryPruneInput()) {
                 return false;
             }
         }
@@ -174,6 +197,9 @@ final class HashJoinOperator
             return;
         }
         finished = true;
+        if (salting != null) {
+            salting.release();
+        }
         prober.release();
         memory.verifyReleased();
     }
@@ -387,6 +413,9 @@ final class HashJoinOperator
         final OperatorMemory.Allocation readBuffer;
         @Nullable
         HashJoinCursor cursor;
+        // Other rows of the input are read after this probe, so no emit may end the borrow of the
+        // input or narrow its reader
+        private boolean inputStillNeeded;
 
         Prober(ExecutionContext context,
                 OperatorMemory memory,
@@ -434,6 +463,7 @@ final class HashJoinOperator
 
         boolean probeEmpty(Batch input, OperatorOutput output, int[] outputChannels)
         {
+            checkState(!inputStillNeeded, "Probe rows without a build are the last read of their input");
             int count = input.positionCount();
             statistics.recordCreateProbe();
             for (int i = 0; i < count; i++) {
@@ -594,12 +624,13 @@ final class HashJoinOperator
         private boolean emitCurrent(Batch input, OperatorOutput output, int[] outputChannels)
         {
             boolean last = cursor.isFinished();
+            boolean lastRead = last && !inputStillNeeded;
             boolean repeatBuild = cursor.isRepeatBuildRow();
             int outputCount = cursor.outputPositionCount();
             boolean sequential = cursor.isSequentialProbeIndices();
             int firstPosition = cursor.firstPosition();
             int distinctCount = cursor.distinctProbePositions();
-            boolean narrowRepeated = last && !repeatBuild && distinctCount < outputCount;
+            boolean narrowRepeated = lastRead && !repeatBuild && distinctCount < outputCount;
 
             long probeArrayBytes;
             if (repeatBuild || sequential) {
@@ -645,12 +676,13 @@ final class HashJoinOperator
 
                 Batch projected = input.project(outputChannels);
                 if (repeatBuild) {
-                    return output.emitFinal(appendBuild(projected, buildColumns));
+                    Batch joined = appendBuild(projected, buildColumns);
+                    return lastRead ? output.emitFinal(joined) : output.emit(joined);
                 }
                 if (sequential) {
                     Batch selected = projected.select(positionsRange(firstPosition, outputCount));
                     Batch joined = appendBuild(selected, buildColumns);
-                    return last ? output.emitFinal(joined) : output.emit(joined);
+                    return lastRead ? output.emitFinal(joined) : output.emit(joined);
                 }
                 if (narrowRepeated) {
                     // Reader selections must be strictly increasing, so narrow once per matched
@@ -665,7 +697,7 @@ final class HashJoinOperator
                     }
                 }
                 Batch joined = appendBuild(projected.select(positionsList(positions, 0, outputCount)), buildColumns);
-                return last ? output.emitFinal(joined) : output.emit(joined);
+                return lastRead ? output.emitFinal(joined) : output.emit(joined);
             }
             finally {
                 outputMemory.set(0);
@@ -816,6 +848,181 @@ final class HashJoinOperator
         {
             cursor = null;
         }
+    }
+
+    /// Joins the probe rows of the keys other tasks gave to this one, and gives keys to other tasks
+    private final class Salting
+    {
+        private final HashJoinSalting shared;
+        private final int[] keyChannels;
+        private final OperatorMemory.Allocation splitMemory;
+        @Nullable
+        private MatchScratch matchScratch;
+
+        private Salting(HashJoinSalting shared, int[] keyChannels)
+        {
+            this.shared = requireNonNull(shared, "shared is null");
+            this.keyChannels = requireNonNull(keyChannels, "keyChannels is null");
+            splitMemory = memory.allocate("salted keys");
+        }
+
+        public boolean process(Batch input, OperatorOutput output)
+        {
+            ExtractionRequest request = shared.pollExtraction();
+            if (request != null) {
+                extract(request);
+            }
+            SaltedKeyOverlay overlay = shared.overlay();
+            if (overlay == null) {
+                return processUnsalted(input, output);
+            }
+            return process(overlay, input, output);
+        }
+
+        private void extract(ExtractionRequest request)
+        {
+            ExtractedKey result = ExtractedKey.withoutRows(UNAVAILABLE);
+            try {
+                result = shared.extract(request, this::runPinned, context::checkpoint);
+            }
+            finally {
+                request.result().set(result);
+            }
+        }
+
+        private boolean runPinned(int partition, Consumer<UnchainedJoinTable> step)
+        {
+            if (spill != null) {
+                return spill.runPinned(partition, step);
+            }
+            // Without spill, a partition stays in memory while a probe is open
+            UnchainedJoinTable table = join.tryPinPartition(partition);
+            checkState(table != null, "Partition %s is not in memory", partition);
+            try {
+                step.accept(table);
+            }
+            finally {
+                join.unpinPartition(partition);
+            }
+            return true;
+        }
+
+        // Every row joins either the overlay or the join's own build, never both. The overlay goes
+        // first, while the input is only lent, and each part is joined to its end before the next.
+        private boolean process(SaltedKeyOverlay overlay, Batch input, OperatorOutput output)
+        {
+            int count = input.positionCount();
+            Block[] keys = input.blocks(keyChannels);
+            // A run of one key keeps its encoding, which joins faster than single rows
+            boolean singleKey = isRunLengthEncoded(keys);
+            int matchCount = count;
+            if (singleKey) {
+                keys = Arrays.stream(keys).map(key -> ((RunLengthEncodedBlock) key).getValue()).toArray(Block[]::new);
+                matchCount = 1;
+            }
+            long scratchBytes = MatchScratch.retainedSizeInBytes();
+            if (matchScratch == null) {
+                splitMemory.reserve(scratchBytes);
+                matchScratch = new MatchScratch();
+            }
+            splitMemory.reserve(addExact(scratchBytes, sizeOfLongArray(matchCount) + sizeOfIntArray(overlay.keyCount()) + sizeOfIntArray(matchCount)));
+            try {
+                long[] matches = new long[matchCount];
+                overlay.match(keys, matchCount, matches, matchScratch);
+                if (singleKey) {
+                    if (matches[0] == NO_ROW) {
+                        return processUnsalted(input, output);
+                    }
+                    return probe(input, output, overlay, SaltedKeyOverlay.key(matches[0]), false);
+                }
+
+                int[] keyRows = new int[overlay.keyCount()];
+                int unsalted = count;
+                for (long match : matches) {
+                    if (match != NO_ROW) {
+                        keyRows[SaltedKeyOverlay.key(match)]++;
+                        unsalted--;
+                    }
+                }
+                if (unsalted == count) {
+                    return processUnsalted(input, output);
+                }
+                int unread = count;
+                for (int key = 0; key < keyRows.length; key++) {
+                    if (keyRows[key] == 0) {
+                        continue;
+                    }
+                    Batch salted = keyRows[key] == count ? input : input.select(positionsList(saltedPositions(matches, key, keyRows[key]), 0, keyRows[key]));
+                    unread -= keyRows[key];
+                    if (!probe(salted, output, overlay, key, unread > 0)) {
+                        return false;
+                    }
+                }
+                if (unsalted == 0) {
+                    return true;
+                }
+                return processUnsalted(input.select(positionsList(unsaltedPositions(matches, unsalted), 0, unsalted)), output);
+            }
+            finally {
+                splitMemory.set(scratchBytes);
+            }
+        }
+
+        private static int[] unsaltedPositions(long[] matches, int count)
+        {
+            int[] positions = new int[count];
+            int index = 0;
+            for (int position = 0; position < matches.length; position++) {
+                if (matches[position] == NO_ROW) {
+                    positions[index] = position;
+                    index++;
+                }
+            }
+            return positions;
+        }
+
+        private static int[] saltedPositions(long[] matches, int key, int count)
+        {
+            int[] positions = new int[count];
+            int index = 0;
+            for (int position = 0; position < matches.length; position++) {
+                if (matches[position] != NO_ROW && SaltedKeyOverlay.key(matches[position]) == key) {
+                    positions[index] = position;
+                    index++;
+                }
+            }
+            return positions;
+        }
+
+        // With inputStillNeeded, the caller reads other rows of the input afterward
+        private boolean probe(Batch rows, OperatorOutput output, SaltedKeyOverlay overlay, int key, boolean inputStillNeeded)
+        {
+            HashJoinTables tables = join.tables(new UnchainedJoinTable[] {overlay.table(key)}, false, 0);
+            Predicate<BooleanSupplier> guard = spill == null ? null : spill.guardedEmit;
+            prober.inputStillNeeded = inputStillNeeded;
+            try {
+                return prober.probe(rows, output, tables, probeLoadChannels, probeOutputChannels, null, guard, null);
+            }
+            finally {
+                prober.inputStillNeeded = false;
+            }
+        }
+
+        public void release()
+        {
+            matchScratch = null;
+            splitMemory.release();
+        }
+    }
+
+    private static boolean isRunLengthEncoded(Block[] blocks)
+    {
+        for (Block block : blocks) {
+            if (!(block instanceof RunLengthEncodedBlock)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // The probe rows of spilled build partitions, written to this probe's runs and joined
@@ -1254,6 +1461,27 @@ final class HashJoinOperator
             }
             prober.cursorMemory.set(prober.cursor.retainedBytes());
             return step;
+        }
+
+        // Runs a step on one partition's table. False if the partition is not in memory.
+        boolean runPinned(int partition, Consumer<UnchainedJoinTable> step)
+        {
+            boolean[] touched = new boolean[stepTables.length];
+            touched[partition] = true;
+            int[] pinnedPartitions = new int[1];
+            int pinnedCount = tryPinTouched(touched, pinnedPartitions);
+            if (pinnedCount < 0) {
+                return false;
+            }
+            boolean unwinding = true;
+            try {
+                step.accept(stepTables[partition]);
+                unwinding = false;
+            }
+            finally {
+                unpinStep(pinnedPartitions, pinnedCount, unwinding);
+            }
+            return true;
         }
 
         private int tryPinTouched(boolean[] touched, int[] pinnedPartitions)

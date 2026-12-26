@@ -14,10 +14,16 @@
 package io.trino.execution.v2;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import io.airlift.slice.Slice;
+import io.airlift.slice.SliceInput;
+import io.airlift.slice.SliceOutput;
 import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
+import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
 import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.scheduler.DriverScheduler;
@@ -25,10 +31,15 @@ import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedExcepti
 import io.trino.operator.DriverContext;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.TaskContext;
+import io.trino.operator.output.PartitioningKeySerde;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -52,14 +63,21 @@ import java.util.stream.IntStream;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.execution.JoinKeySalting.ExtractionStatus.EXTRACTED;
+import static io.trino.execution.JoinKeySalting.ExtractionStatus.TOO_LARGE;
+import static io.trino.execution.JoinKeySalting.ExtractionStatus.UNAVAILABLE;
+import static io.trino.execution.JoinKeySalting.InstallationStatus.ACCEPTED;
+import static io.trino.execution.JoinKeySalting.InstallationStatus.REFUSED;
 import static io.trino.execution.SplitRunner.BlockedReason.MEMORY;
 import static io.trino.execution.SplitRunner.BlockedReason.OPERATOR;
 import static io.trino.execution.SplitRunner.BlockedReason.OUTPUT;
 import static io.trino.execution.v2.TestingBatches.withAcquired;
+import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static java.util.Objects.requireNonNull;
@@ -74,6 +92,7 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 final class TestSemiJoin
 {
     private static final PlanNodeId JOIN = new PlanNodeId("join");
+    private static final List<Integer> KEY_ORDER = ImmutableList.of(0);
     private static final Page BUILD = new Page(createLongSequenceBlock(0, 1024), createLongSequenceBlock(0, 1024));
     private static final Page INPUT = new Page(createLongsBlock(7, 7, 7), createLongsBlock(3L, 4L, null));
 
@@ -176,6 +195,131 @@ final class TestSemiJoin
             assertThat(driver.getMemoryUsage()).isZero();
         }
         assertThat(task.getMemoryReservation().toBytes()).isZero();
+    }
+
+    @Test
+    void testSaltedKeys()
+            throws Exception
+    {
+        // The home set of keys that do not reach this task, and this task's own set. Every task gets the nulls.
+        var exchange = new SaltedKeyExchange(DataSize.of(64, MEGABYTE).toBytes(), task.aggregateUserMemoryContext(), TESTING_BLOCK_ENCODING_SERDE, task.getSession());
+        var home = new SemiJoin(BIGINT, new TypeOperators());
+        SemiJoinSalting homeSalting = home.enableSalting(exchange);
+        SemiJoinSalting salting = join.enableSalting(exchange);
+        ListenableFuture<ExtractedKey> withdrawn = homeSalting.extractKey(encodedKey(3L), KEY_ORDER, 1000);
+        ListenableFuture<ExtractedKey> present = homeSalting.extractKey(encodedKey(3L), KEY_ORDER, 1000);
+        assertThat(present.isDone()).isFalse();
+        withdrawn.cancel(true);
+        publish(home.buildFactory(1, JOIN, 0), new Page(createLongsBlock(3L, 4L, null)));
+        publish(build, new Page(createLongsBlock(0L, 0L, 0L), createLongsBlock(7L, 8L, null)));
+
+        assertThat(present.get().status()).isEqualTo(EXTRACTED);
+        assertThat(present.get().rows().length()).isPositive();
+        assertThat(homeSalting.extractKey(encodedKey(9L), KEY_ORDER, 1000).get()).isEqualTo(ExtractedKey.extracted(EMPTY_SLICE));
+        assertThat(homeSalting.extractKey(encodedKey(null), KEY_ORDER, 1000).get()).isEqualTo(ExtractedKey.extracted(EMPTY_SLICE));
+        assertThat(homeSalting.extractKey(encodedKey(3L), KEY_ORDER, 1).get().status()).isEqualTo(TOO_LARGE);
+        home.noMoreProbes();
+        assertThat(homeSalting.extractKey(encodedKey(3L), KEY_ORDER, 1000).get().status()).isEqualTo(UNAVAILABLE);
+
+        var driver = readers.addDriverContext();
+        try (Operator reader = newProbe(driver, new TestingControl())) {
+            join.noMoreProbes();
+            Page input = new Page(createLongsBlock(0, 0, 0, 0), createLongsBlock(3L, 7L, 9L, null));
+            Page run = new Page(createLongsBlock(0, 0), RunLengthEncodedBlock.create(createLongsBlock(3L), 2));
+            assertThat(matches(reader, input)).containsExactly(null, true, null, null);
+            assertThat(salting.installKey(present.get().rows())).isEqualTo(ACCEPTED);
+            assertThat(salting.installKey(present.get().rows())).isEqualTo(ACCEPTED);
+            assertThat(matches(reader, input)).containsExactly(true, true, null, null);
+            assertThat(matches(reader, run)).containsExactly(true, true);
+        }
+        assertThat(salting.installKey(present.get().rows())).isEqualTo(REFUSED);
+        assertThat(task.getMemoryReservation().toBytes()).isZero();
+    }
+
+    @Test
+    void testSaltedKeyThatCannotBeCopied()
+            throws Exception
+    {
+        SemiJoinSalting salting = join.enableSalting(new SaltedKeyExchange(DataSize.of(64, MEGABYTE).toBytes(), task.aggregateUserMemoryContext(), new FailingWriteSerde(), task.getSession()));
+        ListenableFuture<ExtractedKey> extracted = salting.extractKey(encodedKey(3L), KEY_ORDER, 1000);
+        publish(build, BUILD);
+        // Without an answer, the caller would ask again until the task ends
+        assertThat(extracted).isDone();
+        assertThat(extracted.get().status()).isEqualTo(UNAVAILABLE);
+        join.noMoreProbes();
+    }
+
+    // The build of a finished join runs on for its filter, but no longer adds rows to its set
+    @Test
+    void testSaltedKeyOfBuildThatOutlivesItsProbes()
+            throws Exception
+    {
+        var collector = JoinDomainCollector.forSource(task, new DynamicFilterConfig(), new TypeOperators(), ImmutableMap.of(new DynamicFilterId("filter"), 0), ImmutableList.of(BIGINT));
+        var home = new SemiJoin(BIGINT, new TypeOperators(), Optional.of(collector));
+        SemiJoinSalting salting = home.enableSalting(new SaltedKeyExchange(DataSize.of(64, MEGABYTE).toBytes(), task.aggregateUserMemoryContext(), TESTING_BLOCK_ENCODING_SERDE, task.getSession()));
+        ListenableFuture<ExtractedKey> extracted = salting.extractKey(encodedKey(3L), KEY_ORDER, 1000);
+        home.noMoreProbes();
+        publish(home.buildFactory(1, JOIN, 0), new Page(createLongsBlock(3L)));
+
+        assertThat(extracted).isDone();
+        assertThat(extracted.get().status()).isEqualTo(UNAVAILABLE);
+    }
+
+    private static Slice encodedKey(Long key)
+    {
+        return new PartitioningKeySerde(ImmutableList.of(BIGINT), TESTING_BLOCK_ENCODING_SERDE).encode(new Page(createLongsBlock(key)), 0);
+    }
+
+    private void publish(EndpointFactory<Sink> factory, Page page)
+    {
+        var context = V2DriverHarness.executionContext(task.addPipelineContext(2, true, false, false).addDriverContext(), 1, JOIN, "build", new TestingControl());
+        try (Sink sink = factory.create(context)) {
+            factory.close();
+            sink.start();
+            emitPage(sink, page);
+            sink.finish();
+        }
+        V2DriverHarness.closeLeaseAfterRelease(context);
+    }
+
+    private static List<Boolean> matches(Operator reader, Page input)
+    {
+        List<Boolean> matches = new ArrayList<>();
+        assertThat(probePage(reader, input, page -> {
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                matches.add((Boolean) BOOLEAN.getObjectValue(page.getBlock(2), position));
+            }
+            return true;
+        })).isTrue();
+        return matches;
+    }
+
+    private static final class FailingWriteSerde
+            implements BlockEncodingSerde
+    {
+        @Override
+        public Block readBlock(SliceInput input)
+        {
+            return TESTING_BLOCK_ENCODING_SERDE.readBlock(input);
+        }
+
+        @Override
+        public void writeBlock(SliceOutput output, Block block)
+        {
+            throw new IllegalStateException("Block cannot be written");
+        }
+
+        @Override
+        public Type readType(SliceInput input)
+        {
+            return TESTING_BLOCK_ENCODING_SERDE.readType(input);
+        }
+
+        @Override
+        public void writeType(SliceOutput output, Type type)
+        {
+            TESTING_BLOCK_ENCODING_SERDE.writeType(output, type);
+        }
     }
 
     // A reader batch whose payload must not load

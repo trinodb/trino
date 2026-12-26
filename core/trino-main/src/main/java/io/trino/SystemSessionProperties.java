@@ -43,10 +43,12 @@ import java.util.OptionalInt;
 
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.FeaturesConfig.JOIN_HOT_KEY_SALTING_BUILD_SIZE_LIMIT;
 import static io.trino.execution.QueryManagerConfig.FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT_LIMIT;
 import static io.trino.execution.QueryManagerConfig.MAX_TASK_RETRY_ATTEMPTS;
 import static io.trino.plugin.base.session.PropertyMetadataUtil.dataSizeProperty;
 import static io.trino.plugin.base.session.PropertyMetadataUtil.durationProperty;
+import static io.trino.plugin.base.session.PropertyMetadataUtil.validateMaxDataSize;
 import static io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
 import static io.trino.spi.session.PropertyMetadata.booleanProperty;
 import static io.trino.spi.session.PropertyMetadata.doubleProperty;
@@ -235,6 +237,8 @@ public final class SystemSessionProperties
     public static final String EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT = "evaluate_unnest_over_values_max_row_count";
     public static final String FORCE_SPILLING_JOIN = "force_spilling_join";
     public static final String JOIN_SHORT_CIRCUIT_ENABLED = "join_short_circuit_enabled";
+    public static final String JOIN_HOT_KEY_SALTING_ENABLED = "join_hot_key_salting_enabled";
+    public static final String JOIN_HOT_KEY_SALTING_MAX_BUILD_SIZE = "join_hot_key_salting_max_build_size";
     public static final String PAGE_PARTITIONING_BUFFER_POOL_SIZE = "page_partitioning_buffer_pool_size";
     public static final String IDLE_WRITER_MIN_DATA_SIZE_THRESHOLD = "idle_writer_min_data_size_threshold";
     public static final String CLOSE_IDLE_WRITERS_TRIGGER_DURATION = "close_idle_writers_trigger_duration";
@@ -1183,6 +1187,17 @@ public final class SystemSessionProperties
                         JOIN_SHORT_CIRCUIT_ENABLED,
                         "Stop reading one side of a join once the other side turns out to be empty",
                         featuresConfig.isJoinShortCircuitEnabled(),
+                        true),
+                booleanProperty(
+                        JOIN_HOT_KEY_SALTING_ENABLED,
+                        "Experimental: Spread the probe rows of a very frequent key over several tasks of a partitioned join",
+                        featuresConfig.isJoinHotKeySaltingEnabled(),
+                        true),
+                dataSizeProperty(
+                        JOIN_HOT_KEY_SALTING_MAX_BUILD_SIZE,
+                        "Experimental: Maximum size of the build rows of a key that are copied to other tasks to spread the key's probe rows, at most " + JOIN_HOT_KEY_SALTING_BUILD_SIZE_LIMIT,
+                        featuresConfig.getJoinHotKeySaltingMaxBuildSize(),
+                        value -> validateMaxDataSize(JOIN_HOT_KEY_SALTING_MAX_BUILD_SIZE, value, DataSize.valueOf(JOIN_HOT_KEY_SALTING_BUILD_SIZE_LIMIT)),
                         true),
                 booleanProperty(
                         COLUMNAR_FILTER_EVALUATION_ENABLED,
@@ -2193,6 +2208,16 @@ public final class SystemSessionProperties
     public static boolean isJoinShortCircuitEnabled(Session session)
     {
         return session.getSystemProperty(JOIN_SHORT_CIRCUIT_ENABLED, Boolean.class);
+    }
+
+    public static boolean isJoinHotKeySaltingEnabled(Session session)
+    {
+        return session.getSystemProperty(JOIN_HOT_KEY_SALTING_ENABLED, Boolean.class);
+    }
+
+    public static DataSize getJoinHotKeySaltingMaxBuildSize(Session session)
+    {
+        return session.getSystemProperty(JOIN_HOT_KEY_SALTING_MAX_BUILD_SIZE, DataSize.class);
     }
 
     public static int getPagePartitioningBufferPoolSize(Session session)

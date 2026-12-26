@@ -204,6 +204,7 @@ import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_UNIQ
 import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLED;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_ROW_FILTERING;
 import static io.trino.SystemSessionProperties.FLAT_SORT_BUFFER_ENABLED;
+import static io.trino.SystemSessionProperties.JOIN_HOT_KEY_SALTING_ENABLED;
 import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
 import static io.trino.SystemSessionProperties.MAX_MEMORY_PER_PARTITION_WRITER;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
@@ -690,6 +691,25 @@ final class TestV2LocalExecutionPlanner
                 case STOP -> assertThat(rows).hasSize(1).isSubsetOf(matches);
             }
             assertClosed(task, buffer, pipelines);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testJoinRegistersForSaltingWhenEnabled(boolean enabled)
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(JOIN_HOT_KEY_SALTING_ENABLED, Boolean.toString(enabled)).build();
+        var join = batchPartitionedJoin(BIGINT, BIGINT);
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            try {
+                createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+                assertThat(task.getJoinKeySalting(join.getId()).isPresent()).isEqualTo(enabled);
+            }
+            finally {
+                buffer.destroy();
+            }
         }
     }
 

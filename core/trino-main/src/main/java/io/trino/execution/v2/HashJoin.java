@@ -258,6 +258,13 @@ public final class HashJoin
     @GuardedBy("this")
     private int replayParticipants;
 
+    // Present when other tasks may join some of this join's probe rows. Set before any driver binds.
+    @Nullable
+    private HashJoinSalting salting;
+    // A probe driver asked to stop reading its input when the build is empty
+    @GuardedBy("this")
+    private boolean pruningRequested;
+
     // A staged build's shared partition builders, set once at binding instead of build drivers
     @Nullable
     volatile StagingPartition[] staging;
@@ -413,6 +420,7 @@ public final class HashJoin
             slots[partition] = new PartitionSlot(partition);
         }
         lookupReaders.getFreeFuture().addListener(() -> {
+            endSalting();
             destroyTables();
             residentTablesReleased.set(null);
             // An interrupted probe cannot authorize publishing an empty domain
@@ -422,6 +430,35 @@ public final class HashJoin
             // Last, so a failed delete skips nothing else
             deleteRuns();
         }, directExecutor());
+    }
+
+    /// Lets other tasks take probe rows of this INNER or LEFT join, and this task take theirs.
+    /// Call before any driver binds.
+    HashJoinSalting enableSalting(SaltedKeyExchange exchange)
+    {
+        checkState(salting == null, "Salting is already enabled");
+        checkState(!outer && !isZeroKey(), "Join cannot be salted");
+        salting = new HashJoinSalting(this, exchange);
+        return salting;
+    }
+
+    @Nullable
+    HashJoinSalting salting()
+    {
+        return salting;
+    }
+
+    private void endSalting()
+    {
+        if (salting != null) {
+            salting.end();
+        }
+    }
+
+    // Once this returns true, no probe driver has to read its input for an empty build
+    boolean tryPruneInput()
+    {
+        return salting == null || salting.tryPruneInput();
     }
 
     public EndpointFactory<Sink> buildFactory(int operatorId, PlanNodeId id)
@@ -1002,9 +1039,14 @@ public final class HashJoin
 
     synchronized void pruneInputWhenEmpty(ExecutionContext context)
     {
-        if (emptyLookup != null) {
-            context.pruneInputWhen(emptyLookup);
+        if (emptyLookup == null) {
+            return;
         }
+        pruningRequested = true;
+        if (buildFinished && !tryPruneInput()) {
+            return;
+        }
+        context.pruneInputWhen(emptyLookup);
     }
 
     synchronized boolean isLookupEmpty()
@@ -1357,6 +1399,9 @@ public final class HashJoin
             }
             buildFinished = true;
             filterOnly = lookupReaders.getFreeFuture().isDone();
+            if (emptyLookup != null && pruningRequested && !tryPruneInput()) {
+                emptyLookup = null;
+            }
             proof = emptyLookup;
         }
 
@@ -1555,6 +1600,8 @@ public final class HashJoin
             }
         }
         if (published) {
+            // Replay joins only rows that were not salted
+            endSalting();
             if (releaseResident) {
                 completeResidentTablesRelease(failure);
             }
@@ -1835,8 +1882,22 @@ public final class HashJoin
     // A zero-key join appends one run-length-encoded constant key block after the real build columns.
     Page storedColumns(Batch input)
     {
-        int count = input.positionCount();
-        Block[] loaded = storedChannels.length == 0 ? EMPTY_BLOCKS : input.blocks(storedChannels);
+        return tableInput(input.positionCount(), storedChannels.length == 0 ? EMPTY_BLOCKS : input.blocks(storedChannels));
+    }
+
+    /// The table input for a page of the stored channels only, such as one from {@link #keyRows}
+    Page tableInput(Page stored)
+    {
+        checkArgument(stored.getChannelCount() == storedChannels.length, "Expected %s stored channels, got %s", storedChannels.length, stored.getChannelCount());
+        Block[] blocks = new Block[storedChannels.length];
+        for (int i = 0; i < blocks.length; i++) {
+            blocks[i] = stored.getBlock(i);
+        }
+        return tableInput(stored.getPositionCount(), blocks);
+    }
+
+    private Page tableInput(int count, Block[] loaded)
+    {
         Block[] blocks = new Block[tableBuildTypes.size()];
         Block filler = isZeroKey() ? zeroKeyBlock(count) : loaded[0];
         Arrays.fill(blocks, filler);
@@ -1847,6 +1908,67 @@ public final class HashJoin
             blocks[buildTypes.size()] = filler;
         }
         return new Page(count, blocks);
+    }
+
+    Block[] keyBlocks(Page tableInput)
+    {
+        return tableBuildJoinChannels.stream().map(tableInput::getBlock).toArray(Block[]::new);
+    }
+
+    List<Type> keyTypes()
+    {
+        return keyTypes;
+    }
+
+    JoinKeyHasher keyHasher()
+    {
+        return keyHasher;
+    }
+
+    // The partition of a one-row key without nulls
+    int partition(Block[] key)
+    {
+        int[] partition = new int[1];
+        routeKeys(key, 1, isHashRouted() ? new long[1] : null, partition, -1);
+        return partition[0];
+    }
+
+    List<Type> filterTypes()
+    {
+        return buildFilterChannels.stream().map(buildTypes::get).collect(toImmutableList());
+    }
+
+    /// Build rows of one key as a page of the stored channels. No one reads a stored channel that
+    /// is only a key, so its value in the requested key stands for the equal values of the rows.
+    Page keyRows(int count, Block[] output, Block[] filter, Block[] key)
+    {
+        Block[] blocks = new Block[storedChannels.length];
+        for (int i = 0; i < blocks.length; i++) {
+            int channel = storedChannels[i];
+            if (buildOutputChannels.contains(channel)) {
+                blocks[i] = output[buildOutputChannels.indexOf(channel)];
+            }
+            else if (buildFilterChannels.contains(channel)) {
+                blocks[i] = filter[buildFilterChannels.indexOf(channel)];
+            }
+            else {
+                blocks[i] = RunLengthEncodedBlock.create(key[buildJoinChannels.indexOf(channel)], count);
+            }
+        }
+        return new Page(count, blocks);
+    }
+
+    // The size in each row of the key columns that keyRows takes from the key
+    long unreadKeyBytes(Block[] key)
+    {
+        long bytes = 0;
+        for (int i = 0; i < key.length; i++) {
+            int channel = buildJoinChannels.get(i);
+            if (!buildOutputChannels.contains(channel) && !buildFilterChannels.contains(channel)) {
+                bytes += key[i].getSizeInBytes();
+            }
+        }
+        return bytes;
     }
 
     // Lock-free per-partition residency and pin state, keyed by partition index.
