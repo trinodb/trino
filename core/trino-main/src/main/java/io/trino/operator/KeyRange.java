@@ -74,6 +74,11 @@ record KeyRange(long first, long last)
         return isEmpty() ? 0 : (int) (last - first + 1);
     }
 
+    public boolean contains(KeyRange other)
+    {
+        return first <= other.first && other.last <= last;
+    }
+
     public KeyRange union(KeyRange other)
     {
         return new KeyRange(min(first, other.first), max(last, other.last));
