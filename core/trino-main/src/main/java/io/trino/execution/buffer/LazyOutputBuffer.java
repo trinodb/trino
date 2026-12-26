@@ -38,6 +38,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -222,6 +223,21 @@ public class LazyOutputBuffer
     @Override
     public ListenableFuture<BufferResult> get(OutputBufferId bufferId, long token, DataSize maxSize)
     {
+        requireNonNull(bufferId, "bufferId is null");
+        requireNonNull(maxSize, "maxSize is null");
+        return read(outputBuffer -> outputBuffer.get(bufferId, token, maxSize));
+    }
+
+    @Override
+    public ListenableFuture<BufferResult> readAhead(OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        requireNonNull(bufferId, "bufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+        return read(outputBuffer -> outputBuffer.readAhead(bufferId, readerId, sequenceId, maxBytes));
+    }
+
+    private ListenableFuture<BufferResult> read(Function<OutputBuffer, ListenableFuture<BufferResult>> read)
+    {
         OutputBuffer outputBuffer = delegate;
         if (outputBuffer == null) {
             synchronized (this) {
@@ -232,14 +248,14 @@ public class LazyOutputBuffer
                         return immediateFuture(emptyResults(taskInstanceId, 0, complete));
                     }
 
-                    PendingRead pendingRead = new PendingRead(bufferId, token, maxSize);
+                    PendingRead pendingRead = new PendingRead(read);
                     pendingReads.add(pendingRead);
                     return pendingRead.getFutureResult();
                 }
                 outputBuffer = delegate;
             }
         }
-        return outputBuffer.get(bufferId, token, maxSize);
+        return read.apply(outputBuffer);
     }
 
     @Override
@@ -395,17 +411,13 @@ public class LazyOutputBuffer
 
     private static class PendingRead
     {
-        private final OutputBufferId bufferId;
-        private final long startingSequenceId;
-        private final DataSize maxSize;
+        private final Function<OutputBuffer, ListenableFuture<BufferResult>> read;
 
         private final SettableFuture<BufferResult> futureResult = SettableFuture.create();
 
-        public PendingRead(OutputBufferId bufferId, long startingSequenceId, DataSize maxSize)
+        public PendingRead(Function<OutputBuffer, ListenableFuture<BufferResult>> read)
         {
-            this.bufferId = requireNonNull(bufferId, "bufferId is null");
-            this.startingSequenceId = startingSequenceId;
-            this.maxSize = requireNonNull(maxSize, "maxSize is null");
+            this.read = requireNonNull(read, "read is null");
         }
 
         public SettableFuture<BufferResult> getFutureResult()
@@ -420,7 +432,7 @@ public class LazyOutputBuffer
             }
 
             try {
-                ListenableFuture<BufferResult> result = delegate.get(bufferId, startingSequenceId, maxSize);
+                ListenableFuture<BufferResult> result = read.apply(delegate);
                 futureResult.setFuture(result);
             }
             catch (Exception e) {

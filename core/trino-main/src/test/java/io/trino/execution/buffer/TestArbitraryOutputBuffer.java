@@ -83,6 +83,7 @@ public class TestArbitraryOutputBuffer
     private static final List<Type> TYPES = ImmutableList.of(BIGINT);
     private static final OutputBufferId FIRST = new OutputBufferId(0);
     private static final OutputBufferId SECOND = new OutputBufferId(1);
+    private static final long READER = 0;
 
     private ScheduledExecutorService stateNotificationExecutor;
 
@@ -485,6 +486,90 @@ public class TestArbitraryOutputBuffer
                     .describedAs("Invalid second read completion order at index: " + i)
                     .isTrue();
         }
+    }
+
+    @Test
+    public void testConsumerWithoutCreditClaimsOnePage()
+    {
+        OutputBufferId slow = new OutputBufferId(0);
+        List<OutputBufferId> fast = ImmutableList.of(new OutputBufferId(1), new OutputBufferId(2), new OutputBufferId(3));
+        PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(ARBITRARY).withBuffer(slow, 0);
+        for (int i = 0; i < fast.size(); i++) {
+            outputBuffers = outputBuffers.withBuffer(fast.get(i), i + 1);
+        }
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(outputBuffers.withNoMoreBufferIds(), sizeOfPages(10));
+
+        // a consumer without credit reads one byte, which claims a single page; the others read as much as their credit allows
+        long credit = sizeOfPages(3).toBytes();
+        ListenableFuture<BufferResult> slowRead = buffer.readAhead(slow, READER, 0, 1);
+        Map<OutputBufferId, ListenableFuture<BufferResult>> fastReads = new HashMap<>();
+        for (OutputBufferId id : fast) {
+            fastReads.put(id, buffer.readAhead(id, READER, 0, credit));
+        }
+
+        // the consumers with credit receive every other page, acknowledging each and reading on
+        int fastPages = 0;
+        for (int i = 0; i < 30; i++) {
+            addPage(buffer, createPage(i));
+            boolean progress = true;
+            while (progress) {
+                progress = false;
+                for (OutputBufferId id : fast) {
+                    if (fastReads.get(id).isDone()) {
+                        BufferResult result = getFuture(fastReads.get(id), NO_WAIT);
+                        fastPages += result.serializedPages().size();
+                        buffer.acknowledge(id, result.nextToken());
+                        fastReads.put(id, buffer.readAhead(id, READER, result.nextToken(), credit));
+                        progress = true;
+                    }
+                }
+            }
+        }
+
+        assertThat(getFuture(slowRead, NO_WAIT).serializedPages()).hasSize(1);
+        assertThat(fastPages).isEqualTo(29);
+        assertQueueState(buffer, 0, slow, 1, 0);
+    }
+
+    @Test
+    public void testReadAheadLoadsPagesPastUnacknowledgedPages()
+    {
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(
+                PipelinedOutputBuffers.createInitial(ARBITRARY).withBuffer(FIRST, 0).withNoMoreBufferIds(),
+                sizeOfPages(10));
+        long credit = sizeOfPages(10).toBytes();
+
+        addPage(buffer, createPage(0));
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(FIRST, READER, 0, credit), NO_WAIT), bufferResult(0, createPage(0)));
+
+        // a read past the page not acknowledged yet takes the next page from the shared queue
+        ListenableFuture<BufferResult> read = buffer.readAhead(FIRST, READER, 1, credit);
+        assertThat(read.isDone()).isFalse();
+        addPage(buffer, createPage(1));
+        assertBufferResultEquals(TYPES, getFuture(read, NO_WAIT), bufferResult(1, createPage(1)));
+        assertQueueState(buffer, 0, FIRST, 2, 0);
+    }
+
+    @Test
+    public void testAnsweredReadAheadClaimsNoMorePages()
+    {
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(
+                PipelinedOutputBuffers.createInitial(ARBITRARY).withBuffer(FIRST, 0).withBuffer(SECOND, 1).withNoMoreBufferIds(),
+                sizeOfPages(10));
+        long credit = sizeOfPages(10).toBytes();
+
+        // the first consumer's read takes the next page, which the consumer acknowledges before it reads again
+        ListenableFuture<BufferResult> read = buffer.readAhead(FIRST, READER, 0, credit);
+        addPage(buffer, createPage(0));
+        assertBufferResultEquals(TYPES, getFuture(read, NO_WAIT), bufferResult(0, createPage(0)));
+        buffer.acknowledge(FIRST, 1);
+
+        // the answered read claims none of the pages that arrive next, so the other consumer gets them
+        for (int i = 1; i < 4; i++) {
+            addPage(buffer, createPage(i));
+        }
+        assertQueueState(buffer, 3, FIRST, 0, 1);
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(SECOND, READER, 0, credit), NO_WAIT), bufferResult(0, createPage(1), createPage(2), createPage(3)));
     }
 
     @Test

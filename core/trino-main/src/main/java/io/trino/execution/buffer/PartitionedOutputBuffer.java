@@ -223,6 +223,15 @@ public class PartitionedOutputBuffer
     }
 
     @Override
+    public ListenableFuture<BufferResult> readAhead(OutputBufferId outputBufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        requireNonNull(outputBufferId, "outputBufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+
+        return partitions.get(outputBufferId.id()).readAhead(readerId, sequenceId, maxBytes);
+    }
+
+    @Override
     public void acknowledge(OutputBufferId outputBufferId, long sequenceId)
     {
         requireNonNull(outputBufferId, "outputBufferId is null");

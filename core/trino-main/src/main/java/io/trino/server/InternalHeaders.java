@@ -44,5 +44,20 @@ public final class InternalHeaders
     public static final String TRINO_TASK_FAILED = "X-Trino-Task-Failed";
     public static final HeaderName TRINO_TASK_FAILED_HEADER = HeaderName.of(TRINO_TASK_FAILED);
 
+    public static final String TRINO_EXCHANGE_STREAM_VERSION = "X-Trino-Exchange-Stream-Version";
+    public static final HeaderName TRINO_EXCHANGE_STREAM_VERSION_HEADER = HeaderName.of(TRINO_EXCHANGE_STREAM_VERSION);
+
+    public static final String TRINO_EXCHANGE_STREAM_IDLE_TIMEOUT_MILLIS = "X-Trino-Exchange-Stream-Idle-Timeout-Millis";
+    public static final HeaderName TRINO_EXCHANGE_STREAM_IDLE_TIMEOUT_MILLIS_HEADER = HeaderName.of(TRINO_EXCHANGE_STREAM_IDLE_TIMEOUT_MILLIS);
+
+    public static final String TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES = "X-Trino-Exchange-Stream-Max-Page-Bytes";
+    public static final HeaderName TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES_HEADER = HeaderName.of(TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES);
+
+    public static final String TRINO_EXCHANGE_STREAM_KEEPALIVE_INTERVAL_MILLIS = "X-Trino-Exchange-Stream-Keepalive-Interval-Millis";
+    public static final HeaderName TRINO_EXCHANGE_STREAM_KEEPALIVE_INTERVAL_MILLIS_HEADER = HeaderName.of(TRINO_EXCHANGE_STREAM_KEEPALIVE_INTERVAL_MILLIS);
+
+    public static final String TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES = "X-Trino-Exchange-Stream-Max-Batch-Bytes";
+    public static final HeaderName TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES_HEADER = HeaderName.of(TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES);
+
     private InternalHeaders() {}
 }

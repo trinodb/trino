@@ -162,6 +162,12 @@ public class TestExchangeEncryptionKey
         }
 
         @Override
+        public ListenableFuture<BufferResult> readAhead(OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public void acknowledge(OutputBufferId bufferId, long token) {}
 
         @Override

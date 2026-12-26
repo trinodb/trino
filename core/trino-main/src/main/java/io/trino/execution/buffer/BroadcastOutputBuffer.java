@@ -294,6 +294,16 @@ public class BroadcastOutputBuffer
     }
 
     @Override
+    public ListenableFuture<BufferResult> readAhead(OutputBufferId outputBufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        checkState(!Thread.holdsLock(this), "Cannot get pages while holding a lock on this");
+        requireNonNull(outputBufferId, "outputBufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+
+        return getBuffer(outputBufferId).readAhead(readerId, sequenceId, maxBytes);
+    }
+
+    @Override
     public void acknowledge(OutputBufferId bufferId, long sequenceId)
     {
         checkState(!Thread.holdsLock(this), "Cannot acknowledge pages while holding a lock on this");

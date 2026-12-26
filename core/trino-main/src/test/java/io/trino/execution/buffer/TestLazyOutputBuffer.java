@@ -13,6 +13,7 @@
  */
 package io.trino.execution.buffer;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
@@ -33,9 +34,12 @@ import java.util.List;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.execution.buffer.BufferTestUtils.NO_WAIT;
 import static io.trino.execution.buffer.BufferTestUtils.addPage;
 import static io.trino.execution.buffer.BufferTestUtils.createPage;
 import static io.trino.execution.buffer.BufferTestUtils.enqueuePage;
+import static io.trino.execution.buffer.BufferTestUtils.getFuture;
+import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -71,6 +75,23 @@ public class TestLazyOutputBuffer
         List<PipelinedBufferInfo> bufferInfos = buffer.getInfo().pipelinedBufferStates().orElseThrow();
         assertThat(bufferInfos.get(0).finished()).isTrue();
         assertThat(bufferInfos.get(1).finished()).isFalse();
+    }
+
+    @Test
+    public void testReadAheadBeforeInitialization()
+    {
+        LazyOutputBuffer buffer = createUninitializedBuffer();
+        OutputBufferId bufferId = new OutputBufferId(0);
+        long twoPagesBytes = serializePage(createPage(0)).length() + serializePage(createPage(1)).length();
+        ListenableFuture<BufferResult> read = buffer.readAhead(bufferId, 0, 0, twoPagesBytes);
+
+        // the read waits for the buffer, and then is served like any read ahead
+        buffer.setOutputBuffers(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(bufferId, 0).withNoMoreBufferIds());
+        assertThat(read.isDone()).isFalse();
+        buffer.enqueue(0, ImmutableList.of(serializePage(createPage(0)), serializePage(createPage(1)), serializePage(createPage(2))));
+        BufferResult result = getFuture(read, NO_WAIT);
+        assertThat(result.serializedPages()).hasSize(2);
+        assertThat(result.nextToken()).isEqualTo(2);
     }
 
     private static LazyOutputBuffer createUninitializedBuffer()

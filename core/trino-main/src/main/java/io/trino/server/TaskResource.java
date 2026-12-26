@@ -18,6 +18,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
+import io.airlift.http.server.HttpServerConfig;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.airlift.slice.Slice;
@@ -29,14 +30,17 @@ import io.trino.connector.CatalogHandle;
 import io.trino.execution.FailureInjector;
 import io.trino.execution.FailureInjector.InjectedFailure;
 import io.trino.execution.SqlTaskManager;
+import io.trino.execution.SqlTaskManager.SqlTaskOutput;
 import io.trino.execution.SqlTaskManager.SqlTaskWithResults;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskStatus;
 import io.trino.execution.buffer.BufferResult;
+import io.trino.execution.buffer.ExchangeStreamProducer;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.metadata.SessionPropertyManager;
 import io.trino.server.security.ResourceSecurity;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
 import jakarta.ws.rs.DefaultValue;
@@ -59,25 +63,39 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.Status;
 import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.core.UriInfo;
+import org.eclipse.jetty.ee11.servlet.ServletChannel;
+import org.eclipse.jetty.ee11.servlet.ServletContextRequest;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeoutException;
 
 import static com.google.common.collect.Iterables.transform;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addTimeout;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
+import static io.trino.TrinoMediaTypes.TRINO_EXCHANGE_STREAM;
 import static io.trino.TrinoMediaTypes.TRINO_PAGES;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
+import static io.trino.execution.buffer.ExchangeStreamFrames.PROTOCOL_VERSION;
 import static io.trino.server.AsyncResponseUtils.withFallbackAfterTimeout;
 import static io.trino.server.InternalHeaders.TRINO_BUFFER_COMPLETE;
 import static io.trino.server.InternalHeaders.TRINO_CURRENT_VERSION;
+import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_IDLE_TIMEOUT_MILLIS;
+import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_KEEPALIVE_INTERVAL_MILLIS;
+import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES;
+import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES;
+import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_VERSION;
 import static io.trino.server.InternalHeaders.TRINO_MAX_SIZE;
 import static io.trino.server.InternalHeaders.TRINO_MAX_WAIT;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID;
@@ -111,6 +129,8 @@ public class TaskResource
     private final Executor responseExecutor;
     private final ScheduledExecutorService timeoutExecutor;
     private final FailureInjector failureInjector;
+    private final Duration http2StreamIdleTimeout;
+    private final Duration idleTimeout;
     private final TimeStat readFromOutputBufferTime = new TimeStat();
     private final TimeStat resultsRequestTime = new TimeStat();
 
@@ -123,7 +143,8 @@ public class TaskResource
             PagesInputStreamFactory pagesInputStreamFactory,
             @ForAsyncHttp BoundedExecutor responseExecutor,
             @ForAsyncHttp ScheduledExecutorService timeoutExecutor,
-            FailureInjector failureInjector)
+            FailureInjector failureInjector,
+            HttpServerConfig httpServerConfig)
     {
         this.nodeInstanceId = nodeInfo.getInstanceId();
         this.startupStatus = requireNonNull(startupStatus, "startupStatus is null");
@@ -133,6 +154,8 @@ public class TaskResource
         this.responseExecutor = requireNonNull(responseExecutor, "responseExecutor is null");
         this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.failureInjector = requireNonNull(failureInjector, "failureInjector is null");
+        this.http2StreamIdleTimeout = httpServerConfig.getHttp2StreamIdleTimeout();
+        this.idleTimeout = httpServerConfig.getNetworkMaxIdleTime();
     }
 
     @GET
@@ -392,6 +415,81 @@ public class TaskResource
         responseFuture.addListener(() -> readFromOutputBufferTime.add(Duration.nanosSince(start)), directExecutor());
     }
 
+    @POST
+    @Path("{taskId}/results/{bufferId}/stream")
+    @Consumes(TRINO_EXCHANGE_STREAM)
+    @Produces(TRINO_EXCHANGE_STREAM)
+    public void streamResults(
+            @PathParam("taskId") TaskId taskId,
+            @PathParam("bufferId") PipelinedOutputBuffers.OutputBufferId bufferId,
+            @HeaderParam(TRINO_PAGE_TOKEN) @DefaultValue("0") long resumeSequenceId,
+            @HeaderParam(TRINO_EXCHANGE_STREAM_VERSION) Integer version,
+            @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId,
+            @HeaderParam(TRINO_EXCHANGE_STREAM_IDLE_TIMEOUT_MILLIS) Long clientIdleTimeoutMillis,
+            @HeaderParam(TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES) Long maxPageBytes,
+            @Context HttpServletRequest servletRequest,
+            InputStream input,
+            @Suspended AsyncResponse asyncResponse)
+    {
+        requireNonNull(taskId, "taskId is null");
+        requireNonNull(bufferId, "bufferId is null");
+        failRequestIfNodeInstanceMismatch(expectedNodeInstanceId);
+        if (version == null) {
+            throw badStreamRequest("Missing %s header".formatted(TRINO_EXCHANGE_STREAM_VERSION));
+        }
+        if (version != PROTOCOL_VERSION) {
+            throw badStreamRequest("Exchange stream version %s in %s header is not supported, this node supports version %s".formatted(version, TRINO_EXCHANGE_STREAM_VERSION, PROTOCOL_VERSION));
+        }
+        // the client sends frames while the response streams, which an HTTP/1.1 connection or proxy may not carry
+        if (!"HTTP/2.0".equals(servletRequest.getProtocol())) {
+            throw streamRequestError(Status.HTTP_VERSION_NOT_SUPPORTED, "Exchange stream requires HTTP/2, which internal-communication.http2.enabled turns on, but the request uses %s".formatted(servletRequest.getProtocol()));
+        }
+        if (resumeSequenceId < 0) {
+            throw badStreamRequest("Invalid exchange stream resume sequence id in %s header: %s".formatted(TRINO_PAGE_TOKEN, resumeSequenceId));
+        }
+        // a client without an idle timeout sends none
+        if (clientIdleTimeoutMillis != null && clientIdleTimeoutMillis <= 0) {
+            throw badStreamRequest("Invalid exchange stream idle timeout in %s header: %s ms".formatted(TRINO_EXCHANGE_STREAM_IDLE_TIMEOUT_MILLIS, clientIdleTimeoutMillis));
+        }
+        if (maxPageBytes == null) {
+            throw badStreamRequest("Missing %s header".formatted(TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES));
+        }
+        if (maxPageBytes <= 0) {
+            throw badStreamRequest("Invalid exchange stream max page size in %s header: %s bytes".formatted(TRINO_EXCHANGE_STREAM_MAX_PAGE_BYTES, maxPageBytes));
+        }
+        // a stuck reader must abort the response, which only the server's channel can do once the response is committed
+        ServletChannel servletChannel = servletChannel(servletRequest);
+
+        if (injectFailure(taskManager.getTraceToken(taskId), taskId, RequestType.GET_RESULTS, asyncResponse)) {
+            return;
+        }
+
+        SqlTaskOutput taskOutput = taskManager.getTaskOutputForStream(taskId, bufferId);
+        long keepAliveIntervalMillis = ExchangeStreamProducer.keepAliveIntervalMillis(
+                clientIdleTimeoutMillis == null ? OptionalLong.empty() : OptionalLong.of(clientIdleTimeoutMillis),
+                http2StreamIdleTimeout,
+                idleTimeout);
+        ExchangeStreamProducer producer = new ExchangeStreamProducer(
+                taskOutput,
+                resumeSequenceId,
+                pagesInputStreamFactory.isDataIntegrityVerificationEnabled(),
+                clientDone -> injectStreamFailure(taskId, clientDone),
+                keepAliveIntervalMillis,
+                maxPageBytes,
+                failure -> {
+                    // the channel resets the stream when the response completes, and serves no later request
+                    servletChannel.abort(failure);
+                    return servletChannel.isAborted();
+                });
+        asyncResponse.resume(Response.ok()
+                .header(TRINO_TASK_INSTANCE_ID, taskOutput.getTaskInstanceId())
+                .header(TRINO_EXCHANGE_STREAM_KEEPALIVE_INTERVAL_MILLIS, keepAliveIntervalMillis)
+                .header(TRINO_EXCHANGE_STREAM_MAX_BATCH_BYTES, producer.getMaxBatchBytes())
+                .type(TRINO_EXCHANGE_STREAM)
+                .entity((StreamingOutput) output -> producer.serve(input, output))
+                .build());
+    }
+
     @GET
     @Path("{taskId}/results/{bufferId}/{token}/acknowledge")
     public Response acknowledgeResults(
@@ -470,16 +568,7 @@ public class TaskResource
             RequestType requestType,
             AsyncResponse asyncResponse)
     {
-        if (traceToken.isEmpty()) {
-            return false;
-        }
-
-        Optional<InjectedFailure> injectedFailure = failureInjector.getInjectedFailure(
-                traceToken.get(),
-                taskId.stageId().id(),
-                taskId.partitionId(),
-                taskId.attemptId());
-
+        Optional<InjectedFailure> injectedFailure = getInjectedFailure(traceToken, taskId);
         if (injectedFailure.isEmpty()) {
             return false;
         }
@@ -523,6 +612,76 @@ public class TaskResource
         }
 
         return false;
+    }
+
+    private Optional<InjectedFailure> getInjectedFailure(Optional<String> traceToken, TaskId taskId)
+    {
+        return traceToken.flatMap(token -> failureInjector.getInjectedFailure(
+                token,
+                taskId.stageId().id(),
+                taskId.partitionId(),
+                taskId.attemptId()));
+    }
+
+    /**
+     * The server's channel of a request, found through its async context, since the request a resource
+     * gets may be a proxy of it.
+     */
+    private static ServletChannel servletChannel(HttpServletRequest servletRequest)
+    {
+        return ServletContextRequest.getServletContextRequest(servletRequest.getAsyncContext().getRequest()).getServletChannel();
+    }
+
+    private static WebApplicationException badStreamRequest(String message)
+    {
+        return streamRequestError(Status.BAD_REQUEST, message);
+    }
+
+    private static WebApplicationException streamRequestError(Status status, String message)
+    {
+        return new WebApplicationException(status(status)
+                .type(MediaType.TEXT_PLAIN)
+                .entity(message)
+                .build());
+    }
+
+    /**
+     * Applies an injected results failure to an open exchange stream, before each page batch and before the completion.
+     */
+    private void injectStreamFailure(TaskId taskId, ListenableFuture<?> clientDone)
+            throws IOException
+    {
+        Optional<InjectedFailure> injectedFailure = getInjectedFailure(taskManager.getTraceToken(taskId), taskId);
+        if (injectedFailure.isEmpty()) {
+            return;
+        }
+
+        InjectedFailure failure = injectedFailure.get();
+        switch (failure.getInjectedFailureType()) {
+            case TASK_MANAGEMENT_REQUEST_FAILURE, TASK_MANAGEMENT_REQUEST_TIMEOUT -> {}
+            case TASK_GET_RESULTS_REQUEST_FAILURE -> {
+                log.info("Failing %s stream for task %s", RequestType.GET_RESULTS, taskId);
+                throw new IOException("Task %s failed".formatted(taskId));
+            }
+            case TASK_GET_RESULTS_REQUEST_TIMEOUT -> {
+                log.info("Timing out %s stream for task %s", RequestType.GET_RESULTS, taskId);
+                try {
+                    // stop writing, like a results request that is never answered, and then break the
+                    // stream; a client that gave up already ends the wait, so the stream holds nothing longer
+                    clientDone.get(failureInjector.getRequestTimeout().toMillis(), MILLISECONDS);
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                catch (ExecutionException | TimeoutException _) {
+                }
+                throw new IOException("Task %s timed out".formatted(taskId));
+            }
+            case TASK_FAILURE -> {
+                log.info("Injecting failure for task %s at %s stream", taskId, RequestType.GET_RESULTS);
+                taskManager.failTask(taskId, failure.getTaskFailureException());
+            }
+        }
     }
 
     private enum RequestType

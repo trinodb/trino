@@ -26,9 +26,10 @@ import io.trino.execution.buffer.SerializedPageReference.PagesReleasedListener;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -36,10 +37,12 @@ import java.util.concurrent.atomic.LongAdder;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.util.concurrent.Futures.immediateCancelledFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
 import static io.trino.execution.buffer.SerializedPageReference.dereferencePages;
 import static java.lang.Math.toIntExact;
+import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
@@ -58,7 +61,7 @@ class ClientBuffer
     private final AtomicLong currentSequenceId = new AtomicLong();
 
     @GuardedBy("this")
-    private final LinkedList<SerializedPageReference> pages = new LinkedList<>();
+    private final PageQueue pages = new PageQueue();
 
     @GuardedBy("this")
     private boolean noMorePages;
@@ -70,6 +73,10 @@ class ClientBuffer
 
     @GuardedBy("this")
     private PendingRead pendingRead;
+
+    // the newest reader that read ahead, whose reads earlier readers must not disturb
+    @GuardedBy("this")
+    private long newestReaderId = -1;
 
     public ClientBuffer(long taskInstanceId, OutputBufferId bufferId, PagesReleasedListener onPagesReleased)
     {
@@ -111,8 +118,7 @@ class ClientBuffer
         List<SerializedPageReference> removedPages;
         PendingRead pendingRead;
         synchronized (this) {
-            removedPages = ImmutableList.copyOf(pages);
-            pages.clear();
+            removedPages = pages.removeAll();
 
             bufferedBytes.set(0);
 
@@ -126,7 +132,13 @@ class ClientBuffer
         dereferencePages(removedPages, onPagesReleased);
 
         if (pendingRead != null) {
-            pendingRead.completeResultFutureWithEmpty();
+            if (pendingRead.isReadAhead()) {
+                // a destroyed buffer will have no more pages, which completes a read ahead at once
+                processRead(pendingRead);
+            }
+            else {
+                pendingRead.completeResultFutureWithEmpty();
+            }
         }
     }
 
@@ -180,7 +192,7 @@ class ClientBuffer
         acknowledgePages(sequenceId);
 
         // attempt to load some data before processing the read
-        pagesSupplier.ifPresent(supplier -> loadPagesIfNecessary(supplier, maxSize));
+        pagesSupplier.ifPresent(supplier -> loadPagesIfNecessary(supplier, sequenceId, maxSize));
 
         PendingRead oldPendingRead = null;
         ListenableFuture<BufferResult> resultFuture;
@@ -197,7 +209,7 @@ class ClientBuffer
                 }
 
                 // otherwise, wait for more data to arrive
-                pendingRead = new PendingRead(taskInstanceId, sequenceId, maxSize);
+                pendingRead = new PendingRead(taskInstanceId, sequenceId, maxSize, OptionalLong.empty());
                 resultFuture = pendingRead.getResultFuture();
             }
         }
@@ -212,6 +224,79 @@ class ClientBuffer
         // load pages added to the supplier before the pending read was registered
         pagesSupplier.ifPresent(this::loadPagesIfNecessary);
         return resultFuture;
+    }
+
+    public ListenableFuture<BufferResult> readAhead(long readerId, long sequenceId, long maxBytes)
+    {
+        return readAhead(readerId, sequenceId, maxBytes, Optional.empty());
+    }
+
+    /**
+     * Reads pages starting at the sequence id without acknowledging any, so a client can read past
+     * pages it has not acknowledged yet, and read them again after it reconnects. The result holds
+     * at least one page when one is ready, and more while their total serialized size stays within
+     * {@code maxBytes}. Pages are acknowledged with {@link #acknowledgePages}.
+     * <p>
+     * Readers take increasing ids, and once a reader read ahead, a read of an earlier reader is
+     * cancelled without disturbing the newer reader's read, so a stream the client replaced never
+     * takes the pages its successor waits for. The read an earlier reader waits with is cancelled
+     * too, so its stream ends. A read of pages already acknowledged is cancelled the same way.
+     */
+    public ListenableFuture<BufferResult> readAhead(long readerId, long sequenceId, long maxBytes, Optional<PagesSupplier> pagesSupplier)
+    {
+        checkArgument(readerId >= 0, "Invalid reader id: %s", readerId);
+        checkArgument(sequenceId >= 0, "Invalid sequence id: %s", sequenceId);
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+        requireNonNull(pagesSupplier, "pagesSupplier is null");
+
+        // every check happens before the pending read or the newest reader changes, so a read that fails or is refused leaves them in place
+        PendingRead oldPendingRead;
+        List<SerializedPageReference> loadedPages = ImmutableList.of();
+        ListenableFuture<BufferResult> result;
+        synchronized (this) {
+            if (readerId < newestReaderId) {
+                return immediateCancelledFuture();
+            }
+            // a destroyed buffer has no pages, so a read past the pages it had is complete rather than invalid
+            checkArgument(destroyed.get() || sequenceId <= currentSequenceId.get() + pages.size(), "Invalid sequence id %s, the next page is %s", sequenceId, currentSequenceId.get() + pages.size());
+            // a read of pages already acknowledged comes from a stream that opened before the client acknowledged
+            // them, even if it arrived later, so it does not replace the current stream, and ends as a replaced one does
+            if (sequenceId < currentSequenceId.get()) {
+                return immediateCancelledFuture();
+            }
+            newestReaderId = readerId;
+
+            if (pagesSupplier.isPresent()) {
+                loadedPages = loadPages(pagesSupplier.get(), sequenceId, DataSize.ofBytes(maxBytes));
+            }
+
+            // the client has only one outstanding read, so an existing one was abandoned, and is aborted outside of the lock
+            oldPendingRead = this.pendingRead;
+            this.pendingRead = null;
+
+            // Return results immediately if we have data past the sequence id, or there will be no more data
+            if (currentSequenceId.get() + pages.size() > sequenceId || noMorePages) {
+                result = immediateFuture(processReadAhead(sequenceId, maxBytes));
+            }
+            else {
+                // otherwise, wait for more data to arrive
+                pendingRead = new PendingRead(taskInstanceId, sequenceId, DataSize.ofBytes(maxBytes), OptionalLong.of(readerId));
+                result = pendingRead.getResultFuture();
+            }
+        }
+
+        // sent pages will have an initial reference count, so drop it
+        dereferencePages(loadedPages, onPagesReleased);
+        if (oldPendingRead != null) {
+            OptionalLong oldReaderId = oldPendingRead.getReaderId();
+            if (oldReaderId.isPresent() && oldReaderId.orElseThrow() < readerId) {
+                oldPendingRead.getResultFuture().cancel(false);
+            }
+            else {
+                oldPendingRead.completeResultFutureWithEmpty();
+            }
+        }
+        return result;
     }
 
     public void setNoMorePages()
@@ -239,67 +324,77 @@ class ClientBuffer
     {
         requireNonNull(pagesSupplier, "pagesSupplier is null");
 
-        // Get the max size from the current pending read, which may not be the
-        // same pending read instance by the time pages are loaded but this is
-        // safe since the size is rechecked before returning pages.
-        DataSize maxSize;
+        // The pages are loaded for the pending read and handed to it under one lock, so they never
+        // go to a read that replaced it in the meantime.
+        PendingRead pendingRead;
+        List<SerializedPageReference> loadedPages;
         synchronized (this) {
+            pendingRead = this.pendingRead;
             if (pendingRead == null) {
                 return;
             }
-            maxSize = pendingRead.getMaxSize();
-        }
-
-        boolean dataAddedOrNoMorePages = loadPagesIfNecessary(pagesSupplier, maxSize);
-
-        if (dataAddedOrNoMorePages) {
-            PendingRead pendingRead;
-            synchronized (this) {
-                pendingRead = this.pendingRead;
+            if (pendingRead.isReadAhead() && pendingRead.getResultFuture().isDone()) {
+                // the stream that read ahead ended, and takes no more pages
+                this.pendingRead = null;
+                return;
             }
-            if (pendingRead != null) {
-                processRead(pendingRead);
+            loadedPages = loadPages(pagesSupplier, pendingRead.getSequenceId(), pendingRead.getMaxSize());
+            if (loadedPages.isEmpty() && !noMorePages) {
+                return;
             }
-        }
-    }
-
-    /**
-     * If there no data, attempt to load some from the pages supplier.
-     */
-    private boolean loadPagesIfNecessary(PagesSupplier pagesSupplier, DataSize maxSize)
-    {
-        assertNotHoldsLock("Cannot load pages while holding a lock on this");
-
-        boolean dataAddedOrNoMorePages;
-        List<SerializedPageReference> pageReferences;
-        synchronized (this) {
-            if (noMorePages) {
-                return false;
+            // a completed read ahead must not load more pages, since its credit may be spent by then
+            if (pendingRead.isReadAhead()) {
+                this.pendingRead = null;
             }
-
-            if (!pages.isEmpty()) {
-                return false;
-            }
-
-            // The page supplier has incremented the page reference count, and addPages below also increments
-            // the reference count, so we need to drop the page supplier reference. The call dereferencePage
-            // is performed outside of synchronized to avoid making a callback while holding a lock.
-            pageReferences = pagesSupplier.getPages(maxSize);
-
-            // add the pages to this buffer, which will increase the reference count
-            addPages(pageReferences);
-
-            // check for no more pages
-            if (!pagesSupplier.mayHaveMorePages()) {
-                noMorePages = true;
-            }
-            dataAddedOrNoMorePages = !pageReferences.isEmpty() || noMorePages;
         }
 
         // sent pages will have an initial reference count, so drop it
-        dereferencePages(pageReferences, onPagesReleased);
+        dereferencePages(loadedPages, onPagesReleased);
+        processRead(pendingRead);
+    }
 
-        return dataAddedOrNoMorePages;
+    /**
+     * If there is no data for a read at the sequence id, attempt to load some from the pages supplier.
+     */
+    private void loadPagesIfNecessary(PagesSupplier pagesSupplier, long sequenceId, DataSize maxSize)
+    {
+        assertNotHoldsLock("Cannot load pages while holding a lock on this");
+
+        List<SerializedPageReference> loadedPages;
+        synchronized (this) {
+            loadedPages = loadPages(pagesSupplier, sequenceId, maxSize);
+        }
+        // sent pages will have an initial reference count, so drop it
+        dereferencePages(loadedPages, onPagesReleased);
+    }
+
+    /**
+     * Loads pages from the pages supplier for a read that has no data. The caller must drop the
+     * initial reference of the returned pages after releasing the lock.
+     */
+    @GuardedBy("this")
+    private List<SerializedPageReference> loadPages(PagesSupplier pagesSupplier, long sequenceId, DataSize maxSize)
+    {
+        // Only a read of the next page past the queued pages has no data: a read of acknowledged pages gets
+        // nothing, a read ahead of a queued page has it already, and a read past the next page is invalid.
+        // A read ahead may already have the queued pages, which are not acknowledged yet.
+        if (noMorePages || sequenceId != currentSequenceId.get() + pages.size()) {
+            return ImmutableList.of();
+        }
+
+        // The page supplier has incremented the page reference count, and addPages below also increments
+        // the reference count, so the caller drops the page supplier reference. Dereferencing is performed
+        // outside of synchronized to avoid making a callback while holding a lock.
+        List<SerializedPageReference> pageReferences = pagesSupplier.getPages(maxSize);
+
+        // add the pages to this buffer, which will increase the reference count
+        addPages(pageReferences);
+
+        // check for no more pages
+        if (!pagesSupplier.mayHaveMorePages()) {
+            noMorePages = true;
+        }
+        return pageReferences;
     }
 
     private void processRead(PendingRead pendingRead)
@@ -310,7 +405,13 @@ class ClientBuffer
             return;
         }
 
-        BufferResult bufferResult = processRead(pendingRead.getSequenceId(), pendingRead.getMaxSize());
+        BufferResult bufferResult;
+        if (pendingRead.isReadAhead()) {
+            bufferResult = processReadAhead(pendingRead.getSequenceId(), pendingRead.getMaxSize().toBytes());
+        }
+        else {
+            bufferResult = processRead(pendingRead.getSequenceId(), pendingRead.getMaxSize());
+        }
         pendingRead.getResultFuture().set(bufferResult);
     }
 
@@ -372,6 +473,38 @@ class ClientBuffer
                 break;
             }
             result.add(page.getSerializedPage());
+        }
+        return new BufferResult(taskInstanceId, sequenceId, sequenceId + result.size(), false, result);
+    }
+
+    /**
+     * @return a result with at least one page if we have pages in buffer past the sequence id, empty result otherwise
+     */
+    private synchronized BufferResult processReadAhead(long sequenceId, long maxBytes)
+    {
+        // pages before the current position were acknowledged, so the client already has them
+        long firstPageSequenceId = currentSequenceId.get();
+        if (sequenceId < firstPageSequenceId) {
+            return emptyResults(taskInstanceId, sequenceId, false);
+        }
+
+        // if every page was read, and there will be no more, notify the client of this, so the client
+        // will destroy this buffer; a destroyed buffer has no pages, so a read past the pages it had is complete too
+        if (sequenceId - firstPageSequenceId >= pages.size()) {
+            return emptyResults(taskInstanceId, sequenceId, noMorePages);
+        }
+
+        // read the new pages, limited by the serialized size the client can take
+        List<Slice> result = new ArrayList<>();
+        long bytes = 0;
+        for (int index = toIntExact(sequenceId - firstPageSequenceId); index < pages.size(); index++) {
+            Slice page = pages.get(index).getSerializedPage();
+            bytes += page.length();
+            // break (and don't add) if this page would exceed the limit
+            if (!result.isEmpty() && bytes > maxBytes) {
+                break;
+            }
+            result.add(page);
         }
         return new BufferResult(taskInstanceId, sequenceId, sequenceId + result.size(), false, result);
     }
@@ -442,19 +575,80 @@ class ClientBuffer
                 .toString();
     }
 
+    /**
+     * The queued pages in sequence order, with constant time access by position, so a read ahead of
+     * many unacknowledged pages does not walk them while holding the lock.
+     */
+    private static final class PageQueue
+            implements Iterable<SerializedPageReference>
+    {
+        private final List<SerializedPageReference> pages = new ArrayList<>();
+        // the pages before this position were removed
+        private int first;
+
+        public int size()
+        {
+            return pages.size() - first;
+        }
+
+        public boolean isEmpty()
+        {
+            return size() == 0;
+        }
+
+        public SerializedPageReference get(int index)
+        {
+            return pages.get(first + checkIndex(index, size()));
+        }
+
+        public void addAll(Collection<SerializedPageReference> newPages)
+        {
+            pages.addAll(newPages);
+        }
+
+        public SerializedPageReference removeFirst()
+        {
+            SerializedPageReference page = pages.set(first, null);
+            first++;
+            // the removed positions are dropped once they outnumber the queued pages, which keeps removal constant time on average
+            if (first >= pages.size() - first) {
+                pages.subList(0, first).clear();
+                first = 0;
+            }
+            return page;
+        }
+
+        public List<SerializedPageReference> removeAll()
+        {
+            List<SerializedPageReference> removed = ImmutableList.copyOf(pages.subList(first, pages.size()));
+            pages.clear();
+            first = 0;
+            return removed;
+        }
+
+        @Override
+        public Iterator<SerializedPageReference> iterator()
+        {
+            return pages.subList(first, pages.size()).iterator();
+        }
+    }
+
     @Immutable
     private static class PendingRead
     {
         private final long taskInstanceId;
         private final long sequenceId;
         private final DataSize maxSize;
+        // the reader of a read ahead; a read that acknowledges the pages before it has none
+        private final OptionalLong readerId;
         private final SettableFuture<BufferResult> resultFuture = SettableFuture.create();
 
-        private PendingRead(long taskInstanceId, long sequenceId, DataSize maxSize)
+        private PendingRead(long taskInstanceId, long sequenceId, DataSize maxSize, OptionalLong readerId)
         {
             this.taskInstanceId = taskInstanceId;
             this.sequenceId = sequenceId;
             this.maxSize = maxSize;
+            this.readerId = requireNonNull(readerId, "readerId is null");
         }
 
         public long getSequenceId()
@@ -465,6 +659,16 @@ class ClientBuffer
         public DataSize getMaxSize()
         {
             return maxSize;
+        }
+
+        public boolean isReadAhead()
+        {
+            return readerId.isPresent();
+        }
+
+        public OptionalLong getReaderId()
+        {
+            return readerId;
         }
 
         public SettableFuture<BufferResult> getResultFuture()

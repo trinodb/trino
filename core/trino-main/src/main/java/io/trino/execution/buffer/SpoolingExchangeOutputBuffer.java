@@ -159,6 +159,12 @@ public class SpoolingExchangeOutputBuffer
     }
 
     @Override
+    public ListenableFuture<BufferResult> readAhead(PipelinedOutputBuffers.OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void acknowledge(PipelinedOutputBuffers.OutputBufferId bufferId, long token)
     {
         throw new UnsupportedOperationException();

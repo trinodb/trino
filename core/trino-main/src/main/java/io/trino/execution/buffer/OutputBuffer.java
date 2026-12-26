@@ -67,6 +67,20 @@ public interface OutputBuffer
     ListenableFuture<BufferResult> get(PipelinedOutputBuffers.OutputBufferId bufferId, long token, DataSize maxSize);
 
     /**
+     * Gets pages from the output buffer starting at the sequence id, without acknowledging any,
+     * so a client can read past pages it has not acknowledged yet, and read them again after it
+     * reconnects. The result holds at least one page when one is ready, and more while their
+     * total serialized size stays within {@code maxBytes}. Pages are acknowledged with
+     * {@link #acknowledge}. If the buffer result is marked as complete, the client must call
+     * {@link #destroy(PipelinedOutputBuffers.OutputBufferId)} to acknowledge receipt of the final state.
+     * <p>
+     * The readers of a buffer, such as the streams a client opens one after another, take
+     * increasing ids. Once a reader read ahead, a read of an earlier reader is cancelled, and
+     * leaves the newer reader's read in place. A read of pages already acknowledged is cancelled too.
+     */
+    ListenableFuture<BufferResult> readAhead(PipelinedOutputBuffers.OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes);
+
+    /**
      * Acknowledges the previously received pages from the output buffer.
      */
     void acknowledge(PipelinedOutputBuffers.OutputBufferId bufferId, long token);
