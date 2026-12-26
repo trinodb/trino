@@ -60,8 +60,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Maps.filterValues;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.intersection;
@@ -85,14 +87,27 @@ import static java.util.Objects.requireNonNull;
  * Two fragment subtrees are equivalent when they are structurally identical modulo symbol names,
  * plan node ids and dynamic filter ids, are deterministic, and produce the same output partitioning. A subtree with a
  * scan that replaced a table function is equivalent to no other.
- * Dynamic filters that are consumed in a shared subtree but produced outside of it are removed from
- * the kept copy, as they depend on one particular consumer.
+ * <p>
+ * A dynamic filter that a shared subtree consumes but a join outside of it produces belongs to one consumer. The
+ * kept copy has only the filters that all copies consume in the same place, and each copy loses its others. That
+ * does not change the result, because the join that produces a filter drops the extra rows, but it costs time and
+ * memory. So each fragment is compared with the copies kept so far, by the filters that both still have after
+ * earlier fragments were shared. The two are not shared when
+ * <ul>
+ * <li>both lose a filter that prunes a large scan. If only one does, the other reads the same rows anyway.
+ * <li>one loses a filter on a large scan, and it or a copy that it has replaced is read on the build side of a join
+ * below the one that produces the filter. The extra rows would get into the hash table of that join and weaken its
+ * dynamic filters.
+ * </ul>
+ * A scan of unknown size counts as large. A filter on a small scan counts only in the first rule, and only below the
+ * build side of a join with dynamic filters, because these then prune a larger scan less. An aggregation above a copy
+ * that lost a filter can hold more groups.
  */
 public final class CommonFragmentDeduplicator
 {
     // the default limit for output that is buffered in memory until its slowest consumer reads it
     private static final DataSize DEFAULT_MAX_IN_MEMORY_OUTPUT_SIZE = DataSize.of(256, MEGABYTE);
-    // dynamic filters are removed only from scans this many times smaller than the largest scan of a shared subtree
+    // a scan is small if it is this many times smaller than the largest scan of a shared subtree
     private static final double SMALL_SCAN_RATIO = 10;
 
     private final Map<PlanFragmentId, SubPlan> subPlans = new HashMap<>();
@@ -104,10 +119,10 @@ public final class CommonFragmentDeduplicator
 
     // duplicate fragment -> kept fragment
     private final Map<PlanFragmentId, PlanFragmentId> replacements = new HashMap<>();
-    // kept fragment -> fragments consuming it
-    private final Map<PlanFragmentId, List<PlanFragmentId>> consumers = new HashMap<>();
     // kept fragment -> dynamic filters produced outside of it that every copy consumes in the same place
     private final Map<PlanFragmentId, Set<DynamicFilterId>> commonDynamicFilters = new HashMap<>();
+    // fragment that is shared, or below a shared one -> dynamic filters that it may still consume
+    private final Map<PlanFragmentId, Set<DynamicFilterId>> allowedDynamicFilters = new HashMap<>();
 
     // A shared output may be buffered until its slowest consumer reads it, e.g. when the consumers are the build and probe side of one join.
     // Without a limit, an output of unknown size is shared too.
@@ -149,10 +164,7 @@ public final class CommonFragmentDeduplicator
                         continue;
                     }
                     Matcher matcher = new Matcher(candidate, current);
-                    if (!matcher.matches()) {
-                        continue;
-                    }
-                    if (isConsistentWithOtherCopies(candidate, current, matcher)) {
+                    if (matcher.matches()) {
                         equivalent = Optional.of(candidate);
                         commonDynamicFilters.merge(
                                 candidate.getFragment().getId(),
@@ -165,12 +177,11 @@ public final class CommonFragmentDeduplicator
             if (equivalent.isPresent()) {
                 PlanFragmentId keptId = equivalent.get().getFragment().getId();
                 replacements.put(currentId, keptId);
-                consumers.get(keptId).add(parents.get(currentId));
+                restrictDynamicFilters(keptId);
                 continue;
             }
             if (eligible) {
                 candidates.computeIfAbsent(fingerprint(currentId), _ -> new ArrayList<>()).add(current);
-                consumers.computeIfAbsent(currentId, _ -> new ArrayList<>()).add(parents.get(currentId));
             }
             queue.addAll(current.getChildren());
         }
@@ -179,45 +190,13 @@ public final class CommonFragmentDeduplicator
             return root;
         }
 
-        // dynamic filters allowed in each fragment of a shared subtree
-        Map<PlanFragmentId, Set<DynamicFilterId>> allowedDynamicFilters = new HashMap<>();
-        for (Map.Entry<PlanFragmentId, List<PlanFragmentId>> entry : consumers.entrySet()) {
-            if (entry.getValue().size() > 1) {
-                restrictDynamicFilters(entry.getKey(), allowedDynamicFilters);
-            }
+        // Each match has already restricted the fragment that it shared, and those below it. A filter that only some
+        // consumers want gives wrong results, so restrict them again now that all replacements are known.
+        for (PlanFragmentId sharedId : commonDynamicFilters.keySet()) {
+            restrictDynamicFilters(sharedId);
         }
 
-        return rebuild(root, allowedDynamicFilters, new HashMap<>());
-    }
-
-    /**
-     * The matcher checks the dynamic filters of two copies, assuming that the shared copy keeps the filters
-     * common to both. With more than two copies, the shared copy keeps only the filters common to all of them.
-     * A copy that loses a filter on a scan that is not small, which the matcher did not check, must be read on
-     * the probe side, and one copy must still keep all of its filters.
-     */
-    private boolean isConsistentWithOtherCopies(SubPlan candidate, SubPlan current, Matcher matcher)
-    {
-        PlanFragmentId candidateId = candidate.getFragment().getId();
-        Set<DynamicFilterId> existing = commonDynamicFilters.get(candidateId);
-        Set<DynamicFilterId> common = matcher.getCommonExternalDynamicFilters();
-        if (existing == null || existing.equals(common)) {
-            return true;
-        }
-        if (common.containsAll(existing)) {
-            // the current copy loses the filters that the other copies do not have in common
-            return disjoint(difference(common, existing), matcher.getLargeScanExternalDynamicFilters()) || isReadOnProbeSide(current);
-        }
-        if (existing.containsAll(common)) {
-            // the other copies lose the filters that the current copy does not have, so the current copy must keep all of its own
-            return disjoint(difference(existing, common), matcher.getLargeScanExternalDynamicFilters()) ||
-                    (!matcher.isRightLosingFilters() &&
-                            isReadOnProbeSide(candidate) &&
-                            replacements.entrySet().stream()
-                                    .filter(entry -> entry.getValue().equals(candidateId))
-                                    .allMatch(entry -> isReadOnProbeSide(subPlans.get(entry.getKey()))));
-        }
-        return false;
+        return rebuild(root, new HashMap<>());
     }
 
     private void index(SubPlan subPlan, Optional<PlanFragmentId> parent)
@@ -385,39 +364,51 @@ public final class CommonFragmentDeduplicator
             // the same remote source would read the shared fragment twice
             return false;
         }
-        for (PlanFragmentId consumerId : consumers.get(candidateId)) {
-            PlanFragment consumer = subPlans.get(consumerId).getFragment();
-            // consumers must agree on how the shared output is partitioned
-            if (!consumer.getPartitioning().equals(parent.getPartitioning()) || !consumer.getPartitionCount().equals(parent.getPartitionCount())) {
-                return false;
-            }
+        // the consumers of copies that the candidate has already replaced agree with this one
+        PlanFragment consumer = subPlans.get(parents.get(candidateId)).getFragment();
+        // consumers must agree on how the shared output is partitioned
+        if (!consumer.getPartitioning().equals(parent.getPartitioning()) || !consumer.getPartitionCount().equals(parent.getPartitionCount())) {
+            return false;
         }
         return true;
     }
 
-    private boolean isReadOnProbeSide(SubPlan subPlan)
+    /**
+     * Whether all consumers read the fragment on the probe side of joins, up to the joins that produce the dynamic filters it loses.
+     */
+    private boolean isReadOnProbeSide(PlanFragmentId id, Set<DynamicFilterId> lost)
     {
-        PlanFragmentId id = subPlan.getFragment().getId();
-        PlanFragment parent = subPlans.get(parents.get(id)).getFragment();
-        return isOnProbeSide(parent.getRoot(), consumingRemoteSource(parent, id).getId());
+        // joins in this subtree that produce a lost filter have already dropped its extra rows
+        Set<DynamicFilterId> remaining = ImmutableSet.copyOf(difference(lost, producedDynamicFilters.get(id)));
+        if (remaining.isEmpty()) {
+            return true;
+        }
+        // the consumers of the copies that this fragment has already replaced get the extra rows too
+        return Stream.concat(Stream.of(id), filterValues(replacements, id::equals).keySet().stream())
+                .allMatch(copy -> {
+                    PlanFragmentId parentId = parents.get(copy);
+                    PlanFragment parent = subPlans.get(parentId).getFragment();
+                    return isOnProbeSide(parent.getRoot(), consumingRemoteSource(parent, copy).getId(), remaining) && isReadOnProbeSide(parentId, remaining);
+                });
     }
 
-    private static boolean isOnProbeSide(PlanNode node, PlanNodeId target)
+    private static boolean isOnProbeSide(PlanNode node, PlanNodeId target, Set<DynamicFilterId> lost)
     {
         if (node.getId().equals(target)) {
             return true;
         }
         List<PlanNode> sources = node.getSources();
-        for (int i = 0; i < sources.size(); i++) {
-            if (!PlanNodeSearcher.searchFrom(sources.get(i)).where(child -> child.getId().equals(target)).matches()) {
+        for (PlanNode source : sources) {
+            if (!PlanNodeSearcher.searchFrom(source).where(child -> child.getId().equals(target)).matches()) {
                 continue;
             }
             boolean probe = switch (node) {
-                case JoinNode join -> sources.get(i) == join.getLeft();
-                case SemiJoinNode semiJoin -> sources.get(i) == semiJoin.getSource();
+                case JoinNode join -> source == join.getLeft();
+                case SemiJoinNode semiJoin -> source == semiJoin.getSource();
                 default -> sources.size() == 1 || node instanceof ExchangeNode;
             };
-            return probe && isOnProbeSide(sources.get(i), target);
+            // on a build side, the extra rows are gone if the joins below it produce all of the lost filters
+            return (probe || collectProducedDynamicFilters(source).containsAll(lost)) && isOnProbeSide(source, target, lost);
         }
         return false;
     }
@@ -432,14 +423,14 @@ public final class CommonFragmentDeduplicator
     /**
      * Allows a shared fragment, and all fragments below it, only the dynamic filters that hold for all of its consumers.
      */
-    private void restrictDynamicFilters(PlanFragmentId sharedId, Map<PlanFragmentId, Set<DynamicFilterId>> allowed)
+    private void restrictDynamicFilters(PlanFragmentId sharedId)
     {
         Set<PlanFragmentId> subtree = withFragmentsBelow(sharedId);
         ImmutableSet.Builder<DynamicFilterId> builder = ImmutableSet.builder();
-        builder.addAll(commonDynamicFilters.getOrDefault(sharedId, ImmutableSet.of()));
+        builder.addAll(commonDynamicFilters.get(sharedId));
         subtree.forEach(id -> builder.addAll(producedDynamicFilters.get(id)));
         Set<DynamicFilterId> allowedInSubtree = builder.build();
-        subtree.forEach(id -> allowed.merge(id, allowedInSubtree, (existing, added) -> ImmutableSet.copyOf(intersection(existing, added))));
+        subtree.forEach(id -> allowedDynamicFilters.merge(id, allowedInSubtree, (existing, added) -> ImmutableSet.copyOf(intersection(existing, added))));
     }
 
     /**
@@ -463,7 +454,7 @@ public final class CommonFragmentDeduplicator
         return result;
     }
 
-    private SubPlan rebuild(SubPlan subPlan, Map<PlanFragmentId, Set<DynamicFilterId>> allowedDynamicFilters, Map<PlanFragmentId, SubPlan> rebuilt)
+    private SubPlan rebuild(SubPlan subPlan, Map<PlanFragmentId, SubPlan> rebuilt)
     {
         PlanFragmentId id = subPlan.getFragment().getId();
         SubPlan existing = rebuilt.get(id);
@@ -474,7 +465,7 @@ public final class CommonFragmentDeduplicator
         Map<PlanFragmentId, SubPlan> children = new LinkedHashMap<>();
         for (SubPlan child : subPlan.getChildren()) {
             PlanFragmentId childId = replacements.getOrDefault(child.getFragment().getId(), child.getFragment().getId());
-            children.computeIfAbsent(childId, _ -> rebuild(subPlans.get(childId), allowedDynamicFilters, rebuilt));
+            children.computeIfAbsent(childId, _ -> rebuild(subPlans.get(childId), rebuilt));
         }
 
         PlanFragment fragment = subPlan.getFragment();
@@ -565,12 +556,16 @@ public final class CommonFragmentDeduplicator
         private final Map<PlanNodeId, PlanNodeId> nodePairs = new HashMap<>();
         private final Set<DynamicFilterId> commonExternal = new HashSet<>();
         private final Set<DynamicFilterId> unmatchedLeftExternal = new HashSet<>();
-        // dynamic filters produced outside of the left subtree that it consumes on scans that are not small
-        private final Set<DynamicFilterId> largeScanExternal = new HashSet<>();
+        // dynamic filters that each copy loses on scans that are not small
+        private final Set<DynamicFilterId> leftLost = new HashSet<>();
+        private final Set<DynamicFilterId> rightLost = new HashSet<>();
+        // whether each copy loses a filter that prunes a scan that is not small, directly or through a join with a small one
+        private boolean leftLosesPruning;
+        private boolean rightLosesPruning;
         private PlanFragment currentLeftFragment;
-        // whether the left or right copy loses a dynamic filter on a scan that is not small
-        private boolean leftLosesFilter;
-        private boolean rightLosesFilter;
+        private PlanFragment currentRightFragment;
+        // whether the current nodes are on the build side of a join that produces dynamic filters
+        private boolean belowFilterBuild;
 
         private Matcher(SubPlan left, SubPlan right)
         {
@@ -585,16 +580,6 @@ public final class CommonFragmentDeduplicator
             return ImmutableSet.copyOf(commonExternal);
         }
 
-        Set<DynamicFilterId> getLargeScanExternalDynamicFilters()
-        {
-            return ImmutableSet.copyOf(largeScanExternal);
-        }
-
-        boolean isRightLosingFilters()
-        {
-            return rightLosesFilter;
-        }
-
         boolean matches()
         {
             if (!matchSubPlans(left, right)) {
@@ -605,14 +590,10 @@ public final class CommonFragmentDeduplicator
             if (!disjoint(commonExternal, unmatchedLeftExternal)) {
                 return false;
             }
-            // A copy may lose dynamic filters only if the other copy keeps all of its own, so that
-            // the shared copy computes what the other copy computes anyway, and only if the copy is
-            // read on the probe side of the joins of its consumer fragment, where the additional rows
-            // do not grow the hash tables or weaken the dynamic filters produced by these joins.
-            if (leftLosesFilter && (rightLosesFilter || !isReadOnProbeSide(left))) {
+            if (leftLosesPruning && rightLosesPruning) {
                 return false;
             }
-            if (rightLosesFilter && !isReadOnProbeSide(right)) {
+            if (!isReadOnProbeSide(left.getFragment().getId(), leftLost) || !isReadOnProbeSide(right.getFragment().getId(), rightLost)) {
                 return false;
             }
             for (Map.Entry<DynamicFilterId, DynamicFilterId> entry : consumerPairs.entrySet()) {
@@ -635,10 +616,13 @@ public final class CommonFragmentDeduplicator
             }
 
             SymbolMapping mapping = new SymbolMapping();
-            PlanFragment parentFragment = currentLeftFragment;
+            PlanFragment leftParentFragment = currentLeftFragment;
+            PlanFragment rightParentFragment = currentRightFragment;
             currentLeftFragment = leftFragment;
+            currentRightFragment = rightFragment;
             boolean matches = matchNodes(leftFragment.getRoot(), rightFragment.getRoot(), mapping);
-            currentLeftFragment = parentFragment;
+            currentLeftFragment = leftParentFragment;
+            currentRightFragment = rightParentFragment;
             if (!matches) {
                 return false;
             }
@@ -691,11 +675,14 @@ public final class CommonFragmentDeduplicator
             if (left.getClass() != right.getClass() || left.getSources().size() != right.getSources().size()) {
                 return false;
             }
+            boolean parentBelowFilterBuild = belowFilterBuild;
             for (int i = 0; i < left.getSources().size(); i++) {
+                belowFilterBuild = parentBelowFilterBuild || (i == 1 && producesDynamicFilters(left));
                 if (!matchNodes(left.getSources().get(i), right.getSources().get(i), mapping)) {
                     return false;
                 }
             }
+            belowFilterBuild = parentBelowFilterBuild;
             nodePairs.put(left.getId(), right.getId());
 
             return switch (left) {
@@ -738,19 +725,24 @@ public final class CommonFragmentDeduplicator
             return node;
         }
 
+        private static boolean producesDynamicFilters(PlanNode node)
+        {
+            return switch (node) {
+                case JoinNode join -> !join.getDynamicFilters().isEmpty();
+                case SemiJoinNode semiJoin -> semiJoin.getDynamicFilterId().isPresent();
+                default -> false;
+            };
+        }
+
         /**
-         * Dynamic filters produced outside of the shared subtree are kept only if all copies consume them
-         * in the same place. Others are removed. Removing them from scans that are not small compared to
-         * the largest scan of the subtree is allowed only for one of the two copies, so that the shared
-         * copy computes what one of the copies computes anyway.
+         * Records which dynamic filters both copies consume in this place, and which ones each copy loses because the other does not consume them.
          */
         private void collectExternalDynamicFilters(List<FilterNode> leftFilters, List<FilterNode> rightFilters, PlanNode leftNode, SymbolMapping mapping)
         {
-            List<DynamicFilters.Descriptor> leftExternal = externalDescriptors(leftFilters, leftProduced);
-            List<DynamicFilters.Descriptor> rightExternal = new ArrayList<>(externalDescriptors(rightFilters, rightProduced));
-            boolean leftRemoved = false;
-            for (DynamicFilters.Descriptor descriptor : leftExternal) {
-                Optional<DynamicFilters.Descriptor> same = rightExternal.stream()
+            List<DynamicFilters.Descriptor> leftUnmatched = new ArrayList<>();
+            List<DynamicFilters.Descriptor> rightUnmatched = new ArrayList<>(externalDescriptors(rightFilters, rightProduced, currentRightFragment.getId()));
+            for (DynamicFilters.Descriptor descriptor : externalDescriptors(leftFilters, leftProduced, currentLeftFragment.getId())) {
+                Optional<DynamicFilters.Descriptor> same = rightUnmatched.stream()
                         .filter(rightDescriptor -> rightDescriptor.getId().equals(descriptor.getId()) &&
                                 rightDescriptor.getOperator() == descriptor.getOperator() &&
                                 rightDescriptor.isNullAllowed() == descriptor.isNullAllowed() &&
@@ -758,28 +750,38 @@ public final class CommonFragmentDeduplicator
                         .findFirst();
                 if (same.isPresent()) {
                     commonExternal.add(descriptor.getId());
-                    rightExternal.remove(same.get());
+                    rightUnmatched.remove(same.get());
                 }
                 else {
                     unmatchedLeftExternal.add(descriptor.getId());
-                    leftRemoved = true;
+                    leftUnmatched.add(descriptor);
                 }
             }
-            boolean rightRemoved = !rightExternal.isEmpty();
-            if (!leftExternal.isEmpty() || rightRemoved) {
-                if (!isSmallScan(leftNode)) {
-                    leftExternal.forEach(descriptor -> largeScanExternal.add(descriptor.getId()));
-                    leftLosesFilter |= leftRemoved;
-                    rightLosesFilter |= rightRemoved;
-                }
+            if (leftUnmatched.isEmpty() && rightUnmatched.isEmpty()) {
+                return;
+            }
+            boolean small = isSmallScan(leftNode);
+            if (!small || belowFilterBuild) {
+                leftLosesPruning |= !leftUnmatched.isEmpty();
+                rightLosesPruning |= !rightUnmatched.isEmpty();
+            }
+            // Nobody checks where a copy that loses a filter on a small scan is read. Otherwise a weak filter on a dimension
+            // table would stop sharing, e.g. for the middle one of three copies that are joined.
+            if (!small) {
+                leftUnmatched.forEach(descriptor -> leftLost.add(descriptor.getId()));
+                rightUnmatched.forEach(descriptor -> rightLost.add(descriptor.getId()));
             }
         }
 
-        private static List<DynamicFilters.Descriptor> externalDescriptors(List<FilterNode> filters, Set<DynamicFilterId> produced)
+        /**
+         * Returns the dynamic filters from outside of the subtree that the fragment, or the copy that runs in its place, still consumes.
+         */
+        private List<DynamicFilters.Descriptor> externalDescriptors(List<FilterNode> filters, Set<DynamicFilterId> produced, PlanFragmentId fragmentId)
         {
+            Set<DynamicFilterId> allowed = allowedDynamicFilters.get(replacements.getOrDefault(fragmentId, fragmentId));
             return filters.stream()
                     .flatMap(filter -> extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().stream())
-                    .filter(descriptor -> !produced.contains(descriptor.getId()))
+                    .filter(descriptor -> !produced.contains(descriptor.getId()) && (allowed == null || allowed.contains(descriptor.getId())))
                     .collect(toImmutableList());
         }
 

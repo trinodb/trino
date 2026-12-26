@@ -225,6 +225,192 @@ public class TestCommonFragmentDeduplicator
                 ImmutableList.of(0));
     }
 
+    @Test
+    public void testCopyWithoutFilterJoinsSharedPair()
+    {
+        // The first two copies share a scan with their filter on partkey, and the last copy has no filter.
+        // Only the shared scan loses a filter, on the probe side of the join with part, so all three copies share it.
+        assertLineitemScanFilterCounts(
+                """
+                WITH t AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey)
+                SELECT sum(u.quantity)
+                FROM (SELECT partkey, quantity FROM t UNION ALL SELECT partkey, quantity + 1 FROM t) u
+                JOIN part ON u.partkey = part.partkey
+                WHERE part.size = 1
+                UNION ALL
+                SELECT sum(t.quantity) FROM partsupp JOIN t ON partsupp.suppkey = t.suppkey
+                """,
+                ImmutableList.of(0, 1, 1),
+                ImmutableList.of(0));
+    }
+
+    @Test
+    public void testSharedPairKeepsFilterOfBuildSide()
+    {
+        // a and b share a scan that keeps the filter from the join with c. Without that filter, b would put more rows
+        // into the hash table of the join with a, so c does not share the scan.
+        assertLineitemScanFilterCounts(
+                """
+                WITH t AS (SELECT partkey, sum(quantity) quantity FROM lineitem GROUP BY partkey)
+                SELECT sum(a.quantity), sum(b.quantity), sum(c.quantity)
+                FROM t a JOIN t b ON a.partkey = b.partkey JOIN t c ON b.partkey = c.partkey
+                """,
+                ImmutableList.of(0, 1, 2),
+                ImmutableList.of(0, 1));
+    }
+
+    @Test
+    public void testNestedCopiesDoNotLoseAllFilters()
+    {
+        // The two references of s are shared first, which leaves their scan only the filter on suppkey.
+        // The scan of p has only the filter on partkey, so one scan for all of them would have no filter.
+        assertLineitemScanFilterCounts(
+                """
+                WITH
+                    s AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey),
+                    p AS (SELECT partkey, suppkey + 1 suppkey, quantity FROM s WHERE quantity > 10)
+                SELECT sum(v.quantity)
+                FROM (
+                    SELECT u.suppkey, u.quantity
+                    FROM (SELECT partkey, suppkey, quantity FROM s UNION ALL SELECT partkey, suppkey, quantity FROM p) u
+                    JOIN part ON u.partkey = part.partkey
+                    WHERE part.size = 1
+                    UNION ALL
+                    SELECT s.suppkey, s.quantity FROM s LEFT JOIN customer ON s.partkey = customer.custkey
+                ) v
+                JOIN supplier ON v.suppkey = supplier.suppkey
+                WHERE supplier.nationkey = 1
+                """,
+                ImmutableList.of(1, 1, 2),
+                ImmutableList.of(1, 1));
+    }
+
+    @Test
+    public void testAggregationOnBuildSideKeepsFilter()
+    {
+        // An aggregation reads the filtered scan, and its result is the build side of the join with partsupp.
+        // Without the filter, more rows would get into that hash table, so the scans are not shared.
+        assertLineitemScanFilterCounts(
+                """
+                WITH s AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey)
+                SELECT sum(s.quantity)
+                FROM partsupp JOIN s ON partsupp.partkey = s.partkey JOIN part ON s.partkey = part.partkey
+                WHERE part.size = 1
+                UNION ALL
+                SELECT sum(quantity) FROM s
+                """,
+                ImmutableList.of(0, 1),
+                ImmutableList.of(0, 1));
+    }
+
+    @Test
+    public void testSelfJoinOnBuildSideIsShared()
+    {
+        // a loses its filter, but the join with b drops the additional rows.
+        // So it does not matter that the result of this join is the build side of the join with partsupp.
+        assertLineitemScanFilterCounts(
+                """
+                WITH t AS (SELECT partkey, sum(quantity) quantity FROM lineitem GROUP BY partkey)
+                SELECT count(*), sum(v.quantity)
+                FROM partsupp JOIN (
+                    SELECT a.partkey, a.quantity + b.quantity quantity FROM t a JOIN t b ON a.partkey = b.partkey
+                ) v ON partsupp.partkey = v.partkey
+                """,
+                ImmutableList.of(0, 1),
+                ImmutableList.of(0));
+    }
+
+    @Test
+    public void testBuildSideDoesNotShareScanThatLostFilter()
+    {
+        // The two references of p are shared first, so their scan has no filter anymore.
+        // The reference of s is on a build side and keeps its own scan with the filter.
+        assertLineitemScanFilterCounts(
+                """
+                WITH
+                    s AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey),
+                    p AS (SELECT partkey, quantity FROM s WHERE quantity > 10)
+                SELECT sum(u.quantity)
+                FROM (
+                    SELECT s.partkey, s.quantity FROM partsupp JOIN s ON partsupp.partkey = s.partkey
+                    UNION ALL
+                    SELECT partkey, quantity FROM p
+                ) u
+                JOIN part ON u.partkey = part.partkey
+                WHERE part.size = 1
+                UNION ALL
+                SELECT sum(p.quantity) FROM partsupp JOIN p ON partsupp.partkey = p.partkey
+                """,
+                ImmutableList.of(0, 1, 1),
+                ImmutableList.of(0, 1));
+    }
+
+    @Test
+    public void testBuildSideDoesNotShareAggregationOfReplacedScan()
+    {
+        // The first reference of p reads the scan of s, which has no filter, instead of its own.
+        // The second reference of p is on a build side, so it keeps its filter and does not share the aggregation of the first one.
+        assertLineitemScanFilterCounts(
+                """
+                WITH
+                    s AS (SELECT partkey, suppkey, sum(quantity) quantity FROM lineitem GROUP BY partkey, suppkey),
+                    p AS (SELECT partkey, quantity FROM s WHERE quantity > 10)
+                SELECT sum(s.quantity) FROM partsupp JOIN s ON partsupp.partkey = s.partkey
+                UNION ALL
+                SELECT sum(u.quantity)
+                FROM (
+                    SELECT partkey, quantity FROM p
+                    UNION ALL
+                    SELECT p.partkey, p.quantity
+                    FROM partsupp JOIN p ON partsupp.partkey = p.partkey JOIN supplier ON partsupp.suppkey = supplier.suppkey
+                ) u
+                JOIN part ON u.partkey = part.partkey
+                WHERE part.size = 1
+                """,
+                ImmutableList.of(0, 1, 1),
+                ImmutableList.of(0, 1));
+    }
+
+    @Test
+    public void testCopiesKeepFiltersOfSmallBuildSide()
+    {
+        // Each copy has a different filter on supplier, which is small, but is the build side of a join that filters lineitem.
+        // A shared copy would lose both, and read more of lineitem than any of the two copies.
+        assertLineitemScanFilterCounts(
+                """
+                WITH t AS (
+                    SELECT s.nationkey, sum(l.quantity) quantity
+                    FROM lineitem l JOIN supplier s ON l.suppkey = s.suppkey
+                    GROUP BY s.nationkey)
+                SELECT count(*), sum(t.quantity) FROM t JOIN nation n ON t.nationkey = n.nationkey WHERE n.name = 'FRANCE'
+                UNION ALL
+                SELECT count(*), sum(t.quantity) FROM t JOIN nation n ON t.nationkey = n.nationkey WHERE n.regionkey = 2
+                """,
+                ImmutableList.of(1, 1),
+                ImmutableList.of(1, 1));
+    }
+
+    @Test
+    public void testFilterOnSmallScanOfBuildSideIsNotKept()
+    {
+        // The first copy is a build side and loses the filter on supplier from the join with nation.
+        // That does not count, because supplier is small and the other copy has no filter.
+        assertLineitemScanFilterCounts(
+                """
+                WITH t AS (
+                    SELECT supplier.nationkey, sum(lineitem.quantity) quantity
+                    FROM lineitem JOIN supplier ON lineitem.suppkey = supplier.suppkey
+                    GROUP BY supplier.nationkey)
+                SELECT sum(t.quantity)
+                FROM customer JOIN t ON customer.nationkey = t.nationkey JOIN nation ON t.nationkey = nation.nationkey
+                WHERE nation.regionkey = 1
+                UNION ALL
+                SELECT sum(quantity) FROM t
+                """,
+                ImmutableList.of(1, 1),
+                ImmutableList.of(1));
+    }
+
     /**
      * Checks how many dynamic filters each scan of lineitem has, without and with sharing.
      */

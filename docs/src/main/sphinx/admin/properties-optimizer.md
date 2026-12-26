@@ -309,8 +309,9 @@ copy also returns the same rows to every reference when the result of the
 expression is not fully determined, for example with `LIMIT` and no `ORDER BY`.
 
 Dynamic filters that only some of the copies use are not applied to the shared
-copy. Copies are therefore not shared when each of them would lose dynamic filters
-on a large table. Copies are also not shared when their readers need the result
+copy. Copies are therefore not shared when each of them alone would read less of a
+large table, or when a large table without its filter would feed the build side of
+a join. Copies are also not shared when their readers need the result
 partitioned in different ways, or when they contain lambda expressions. Sharing is
 not applied when [fault-tolerant execution](/admin/fault-tolerant-execution) is
 enabled.
