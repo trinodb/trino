@@ -23,9 +23,11 @@ import io.trino.sql.planner.plan.RemoteSourceNode;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -85,5 +87,16 @@ final class ExchangeConsumers
         Integer consumer = fragmentConsumers.get(remoteSourceId);
         checkArgument(consumer != null, "%s is not a consumer of fragment %s", remoteSourceId, fragmentId);
         return new OutputBufferId(partition * fragmentConsumers.size() + consumer);
+    }
+
+    /**
+     * Returns those of the given output buffers of the fragment that the remote source reads.
+     */
+    Set<OutputBufferId> filterOutputBufferIds(PlanFragmentId fragmentId, PlanNodeId remoteSourceId, Set<OutputBufferId> bufferIds)
+    {
+        int consumerCount = getConsumerCount(fragmentId);
+        return bufferIds.stream()
+                .filter(bufferId -> getOutputBufferId(fragmentId, remoteSourceId, bufferId.id() / consumerCount).equals(bufferId))
+                .collect(toImmutableSet());
     }
 }

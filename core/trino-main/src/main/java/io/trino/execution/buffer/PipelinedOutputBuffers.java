@@ -29,6 +29,7 @@ import java.util.Set;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.Sets.difference;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
@@ -45,7 +46,7 @@ public class PipelinedOutputBuffers
     private final BufferType type;
     private final Map<OutputBufferId, Integer> buffers;
     private final boolean noMoreBufferIds;
-    // buffers whose consumer stopped reading before it learned about all producer tasks; they can only be added
+    // buffers whose consumer will not read them anymore; they can only be added
     private final Set<OutputBufferId> abandonedBufferIds;
     // set when consumers of the buffer may wait for each other, so the producer must not wait for them
     private final boolean noBlockOnFull;
@@ -232,13 +233,13 @@ public class PipelinedOutputBuffers
     }
 
     /**
-     * Marks the buffer of a consumer that will never read it again, so that producers destroy it.
+     * Marks buffers whose consumers will never read them again, so that producers destroy them.
      */
-    public PipelinedOutputBuffers withAbandonedBuffer(OutputBufferId bufferId)
+    public PipelinedOutputBuffers withAbandonedBuffers(Set<OutputBufferId> bufferIds)
     {
-        requireNonNull(bufferId, "bufferId is null");
-        checkArgument(buffers.containsKey(bufferId), "Unknown buffer %s", bufferId);
-        if (abandonedBufferIds.contains(bufferId)) {
+        requireNonNull(bufferIds, "bufferIds is null");
+        checkArgument(buffers.keySet().containsAll(bufferIds), "Unknown buffers %s", difference(bufferIds, buffers.keySet()));
+        if (abandonedBufferIds.containsAll(bufferIds)) {
             return this;
         }
         return new PipelinedOutputBuffers(
@@ -248,7 +249,7 @@ public class PipelinedOutputBuffers
                 noMoreBufferIds,
                 ImmutableSet.<OutputBufferId>builder()
                         .addAll(abandonedBufferIds)
-                        .add(bufferId)
+                        .addAll(bufferIds)
                         .build(),
                 noBlockOnFull);
     }

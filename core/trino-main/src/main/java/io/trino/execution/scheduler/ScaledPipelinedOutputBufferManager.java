@@ -17,6 +17,8 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 
+import java.util.Set;
+
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 
 public class ScaledPipelinedOutputBufferManager
@@ -52,9 +54,9 @@ public class ScaledPipelinedOutputBufferManager
     }
 
     @Override
-    public synchronized void abandonBuffer(OutputBufferId bufferId)
+    public synchronized void abandonBuffers(Set<OutputBufferId> bufferIds)
     {
-        outputBuffers = outputBuffers.withAbandonedBuffer(bufferId);
+        outputBuffers = outputBuffers.withAbandonedBuffers(bufferIds);
     }
 
     @Override

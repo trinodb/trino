@@ -15,6 +15,7 @@ package io.trino.execution.buffer;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.tracing.Tracing;
@@ -77,7 +78,7 @@ public class TestLazyOutputBuffer
         addPage(buffer, createPage(1), 0);
         ListenableFuture<Void> full = enqueuePage(buffer, createPage(2), 0);
 
-        buffer.setOutputBuffers(outputBuffers.withAbandonedBuffer(new OutputBufferId(0)));
+        buffer.setOutputBuffers(outputBuffers.withAbandonedBuffers(ImmutableSet.of(new OutputBufferId(0))));
         assertThat(full.isDone()).isTrue();
         List<PipelinedBufferInfo> bufferInfos = buffer.getInfo().pipelinedBufferStates().orElseThrow();
         assertThat(bufferInfos.get(0).finished()).isTrue();

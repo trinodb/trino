@@ -18,6 +18,8 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 
+import java.util.Set;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BROADCAST_PARTITION_ID;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
@@ -81,9 +83,9 @@ class BroadcastPipelinedOutputBufferManager
     }
 
     @Override
-    public synchronized void abandonBuffer(OutputBufferId bufferId)
+    public synchronized void abandonBuffers(Set<OutputBufferId> bufferIds)
     {
-        outputBuffers = outputBuffers.withAbandonedBuffer(bufferId);
+        outputBuffers = outputBuffers.withAbandonedBuffers(bufferIds);
     }
 
     @Override

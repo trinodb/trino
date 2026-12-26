@@ -874,9 +874,7 @@ public final class V2QueryScheduler
             if (!abandonedBuffers.addAll(buffers)) {
                 return;
             }
-            for (OutputBufferId buffer : buffers) {
-                outputBuffers = outputBuffers.withAbandonedBuffer(buffer);
-            }
+            outputBuffers = outputBuffers.withAbandonedBuffers(buffers);
             for (Task task : tasks) {
                 if (!task.isDone() && !task.ended) {
                     task.outputBuffersChanged = true;

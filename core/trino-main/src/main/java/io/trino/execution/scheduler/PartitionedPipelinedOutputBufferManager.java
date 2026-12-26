@@ -20,6 +20,8 @@ import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.sql.planner.PartitioningHandle;
 
+import java.util.Set;
+
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static java.util.Objects.requireNonNull;
@@ -78,9 +80,9 @@ public class PartitionedPipelinedOutputBufferManager
     public void noMoreBuffers() {}
 
     @Override
-    public synchronized void abandonBuffer(OutputBufferId bufferId)
+    public synchronized void abandonBuffers(Set<OutputBufferId> bufferIds)
     {
-        outputBuffers = outputBuffers.withAbandonedBuffer(bufferId);
+        outputBuffers = outputBuffers.withAbandonedBuffers(bufferIds);
     }
 
     @Override

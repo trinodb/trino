@@ -34,7 +34,7 @@ public class TestBroadcastPipelinedOutputBufferManager
         outputBufferManager.noMoreBuffers();
         PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
 
-        outputBufferManager.abandonBuffer(new OutputBufferId(1));
+        outputBufferManager.abandonBuffers(ImmutableSet.of(new OutputBufferId(1)));
         PipelinedOutputBuffers newOutputBuffers = outputBufferManager.getOutputBuffers();
         assertThat(newOutputBuffers.isNoMoreBufferIds()).isTrue();
         assertThat(newOutputBuffers.getBuffers()).isEqualTo(outputBuffers.getBuffers());
@@ -111,7 +111,7 @@ public class TestBroadcastPipelinedOutputBufferManager
         PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
 
         // a task of the first consumer stops reading before the second consumer is done adding buffers
-        outputBufferManager.abandonBuffer(new OutputBufferId(1));
+        outputBufferManager.abandonBuffers(ImmutableSet.of(new OutputBufferId(1)));
         PipelinedOutputBuffers newOutputBuffers = outputBufferManager.getOutputBuffers();
         assertThat(newOutputBuffers.getAbandonedBufferIds()).containsExactly(new OutputBufferId(1));
         assertThat(newOutputBuffers.isNoBlockOnFull()).isTrue();
