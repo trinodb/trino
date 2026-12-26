@@ -714,6 +714,7 @@ public class TestTaskInfoFetcher
 
         return new ContinuousTaskStatusFetcher(
                 onFail,
+                _ -> {},
                 initialStatus,
                 new RemoteTaskNodeInstance(TASK_ID, "node-instance"),
                 new Duration(10, SECONDS),

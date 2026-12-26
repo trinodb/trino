@@ -950,6 +950,15 @@ public class PipelinedQueryScheduler
                 });
             }
 
+            Optional<JoinSkewCoordinator> joinSkewCoordinator = JoinSkewCoordinator.create(
+                    queryStateMachine.getSession(),
+                    stageManager.getDistributedStagesInTopologicalOrder().stream()
+                            .map(SqlStage::getFragment)
+                            .collect(toImmutableList()),
+                    fragmentId -> getRequiredBucketToPartition(bucketToPartitionMap, fragmentId).bucketToPartition(),
+                    queryStateMachine.getStateMachineExecutor(),
+                    executor);
+
             // Preserve topological ordering in stageExecutionsMap
             Map<StageId, StageExecution> stageExecutions = new LinkedHashMap<>();
             for (SqlStage stage : stageManager.getDistributedStagesInTopologicalOrder()) {
@@ -975,6 +984,9 @@ public class PipelinedQueryScheduler
                 }
 
                 PlanFragment fragment = stage.getFragment();
+                if (joinSkewCoordinator.isPresent()) {
+                    taskLifecycleListener = new JoinSkewTaskListener(joinSkewCoordinator.get(), taskLifecycleListener);
+                }
                 // TODO partitioning should be locked down during the planning phase
                 // This is a compromise to compute output partitioning and skew handling in the
                 // coordinator without having to change the planner code.
@@ -990,8 +1002,13 @@ public class PipelinedQueryScheduler
                         getInputPartitionCount(fragment, queryStateMachine.getSession(), partitioningCache),
                         bucketToPartition.bucketToPartition(),
                         skewedBucketCount,
-                        false,
+                        joinSkewCoordinator.map(coordinator -> coordinator.isProbeSource(fragment.getId())).orElse(false),
                         attempt);
+                joinSkewCoordinator.ifPresent(coordinator -> stageExecution.addStateChangeListener(state -> {
+                    if (state == FLUSHING || state.isDone()) {
+                        coordinator.stageFinished(fragment.getId());
+                    }
+                }));
                 stageExecutions.put(stage.getStageId(), stageExecution);
             }
 
@@ -1634,6 +1651,29 @@ public class PipelinedQueryScheduler
         public void addStateChangeListener(StateChangeListener<DistributedStagesSchedulerState> stateChangeListener)
         {
             state.addStateChangeListener(stateChangeListener);
+        }
+    }
+
+    private record JoinSkewTaskListener(JoinSkewCoordinator joinSkewCoordinator, TaskLifecycleListener listener)
+            implements TaskLifecycleListener
+    {
+        private JoinSkewTaskListener
+        {
+            requireNonNull(joinSkewCoordinator, "joinSkewCoordinator is null");
+            requireNonNull(listener, "listener is null");
+        }
+
+        @Override
+        public void taskCreated(PlanFragmentId fragmentId, RemoteTask task)
+        {
+            listener.taskCreated(fragmentId, task);
+            joinSkewCoordinator.taskCreated(fragmentId, task);
+        }
+
+        @Override
+        public void noMoreTasks(PlanFragmentId fragmentId)
+        {
+            listener.noMoreTasks(fragmentId);
         }
     }
 

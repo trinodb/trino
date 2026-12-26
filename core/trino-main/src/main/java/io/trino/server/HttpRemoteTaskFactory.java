@@ -73,6 +73,8 @@ public class HttpRemoteTaskFactory
     private final JsonCodec<TaskInfo> taskInfoCodec;
     private final JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec;
     private final JsonCodec<FailTaskRequest> failTaskRequestCoded;
+    private final JsonCodec<ExtractJoinKeyRequest> extractJoinKeyRequestCodec;
+    private final JsonCodec<InstallJoinKeyResponse> installJoinKeyResponseCodec;
     private final Duration maxErrorDuration;
     private final Duration taskStatusRefreshMaxWait;
     private final Duration taskInfoUpdateInterval;
@@ -100,6 +102,8 @@ public class HttpRemoteTaskFactory
             JsonCodec<TaskInfo> taskInfoCodec,
             JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec,
             JsonCodec<FailTaskRequest> failTaskRequestCoded,
+            JsonCodec<ExtractJoinKeyRequest> extractJoinKeyRequestCodec,
+            JsonCodec<InstallJoinKeyResponse> installJoinKeyResponseCodec,
             Tracer tracer,
             RemoteTaskStats stats,
             DynamicFilterService dynamicFilterService,
@@ -114,6 +118,8 @@ public class HttpRemoteTaskFactory
         this.taskInfoCodec = taskInfoCodec;
         this.taskUpdateRequestCodec = taskUpdateRequestCodec;
         this.failTaskRequestCoded = failTaskRequestCoded;
+        this.extractJoinKeyRequestCodec = extractJoinKeyRequestCodec;
+        this.installJoinKeyResponseCodec = installJoinKeyResponseCodec;
         this.maxErrorDuration = config.getRemoteTaskMaxErrorDuration();
         this.taskStatusRefreshMaxWait = taskConfig.getStatusRefreshMaxWait();
         this.taskInfoUpdateInterval = taskConfig.getInfoUpdateInterval();
@@ -188,6 +194,8 @@ public class HttpRemoteTaskFactory
                 taskInfoCodec,
                 taskUpdateRequestCodec,
                 failTaskRequestCoded,
+                extractJoinKeyRequestCodec,
+                installJoinKeyResponseCodec,
                 partitionedSplitCountTracker,
                 tracer,
                 stats,

@@ -20,12 +20,14 @@ import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
 import com.google.common.util.concurrent.MoreExecutors;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.inject.Binder;
 import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.Provides;
 import io.airlift.bootstrap.Bootstrap;
 import io.airlift.http.client.HttpStatus;
+import io.airlift.http.client.UnexpectedResponseException;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.jaxrs.JaxRsJsonMapper;
 import io.airlift.jaxrs.testing.JaxrsTestingHttpProcessor;
@@ -44,7 +46,10 @@ import io.trino.execution.BaseTestSqlTaskManager;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.ExecutionFailureInfo;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
 import io.trino.execution.NodeTaskMap;
+import io.trino.execution.OutputSkewReport;
+import io.trino.execution.OutputSkewReport.HotKey;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.RemoteTask;
 import io.trino.execution.SaltedKeys;
@@ -67,8 +72,10 @@ import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.server.DynamicFilterService;
+import io.trino.server.ExtractJoinKeyRequest;
 import io.trino.server.FailTaskRequest;
 import io.trino.server.HttpRemoteTaskFactory;
+import io.trino.server.InstallJoinKeyResponse;
 import io.trino.server.RuntimeConstraintService;
 import io.trino.server.SliceSerialization.SliceDeserializer;
 import io.trino.server.SliceSerialization.SliceSerializer;
@@ -148,6 +155,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -165,7 +173,9 @@ import static io.airlift.http.client.HttpStatus.INTERNAL_SERVER_ERROR;
 import static io.airlift.http.client.testing.TestingResponse.mockResponse;
 import static io.airlift.json.JsonBinder.jsonBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
@@ -175,7 +185,12 @@ import static io.trino.SystemSessionProperties.REMOTE_TASK_GUARANTEED_SPLITS_PER
 import static io.trino.SystemSessionProperties.REMOTE_TASK_MAX_REQUEST_SIZE;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_REQUEST_SIZE_HEADROOM;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
+import static io.trino.TrinoMediaTypes.TRINO_PAGES;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
+import static io.trino.execution.JoinKeySalting.ExtractionStatus.EXTRACTED;
+import static io.trino.execution.JoinKeySalting.ExtractionStatus.TOO_LARGE;
+import static io.trino.execution.JoinKeySalting.InstallationStatus.ACCEPTED;
+import static io.trino.execution.JoinKeySalting.InstallationStatus.REFUSED;
 import static io.trino.execution.TaskState.ABORTED;
 import static io.trino.execution.TaskState.ABORTING;
 import static io.trino.execution.TaskState.CANCELED;
@@ -187,6 +202,7 @@ import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADC
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.server.InternalHeaders.TRINO_CURRENT_VERSION;
+import static io.trino.server.InternalHeaders.TRINO_JOIN_KEY_STATUS;
 import static io.trino.server.InternalHeaders.TRINO_MAX_WAIT;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID;
 import static io.trino.server.InternalHeaders.TRINO_RUNTIME_CONSTRAINT_SEQUENCE;
@@ -211,6 +227,7 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestHttpRemoteTask
 {
@@ -1310,6 +1327,77 @@ public class TestHttpRemoteTask
         httpRemoteTaskFactory.stop();
     }
 
+    @Test
+    @Timeout(30)
+    public void testOutputSkewReportIsNotKept()
+            throws Exception
+    {
+        OutputSkewReport report = new OutputSkewReport(100_000, ImmutableList.of(new HotKey(utf8Slice("key"), 1, 90_000)));
+        TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        testingTaskResource.setOutputSkew(report);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+        List<OutputSkewReport> reports = new CopyOnWriteArrayList<>();
+        List<TaskStatus> statuses = new CopyOnWriteArrayList<>();
+        remoteTask.setOutputSkewListener(reports::add);
+        remoteTask.addStateChangeListener(statuses::add);
+
+        // the response to the first update, statuses, a fetched task info, and the final task info all have the report
+        remoteTask.start();
+        poll(() -> testingTaskResource.getTaskInfoFetchCounter() > 0 && statuses.size() > 5);
+        // the resource counts a fetch before the task has the response
+        poll(() -> remoteTask.getTaskInfo().taskStatus().version() > TaskStatus.STARTING_VERSION);
+        assertThat(remoteTask.getTaskInfo().taskStatus().outputSkew()).isEmpty();
+        SettableFuture<TaskInfo> finalTaskInfo = SettableFuture.create();
+        remoteTask.addFinalTaskInfoListener(finalTaskInfo::set);
+        remoteTask.cancel();
+        assertThat(finalTaskInfo.get().taskStatus().outputSkew()).isEmpty();
+        assertThat(remoteTask.getTaskStatus().outputSkew()).isEmpty();
+
+        assertThat(statuses).allSatisfy(status -> assertThat(status.outputSkew()).isEmpty());
+        assertThat(reports).isNotEmpty().allMatch(report::equals);
+
+        httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testJoinKeyRequests()
+            throws Exception
+    {
+        PlanNodeId joinId = new PlanNodeId("join");
+        Slice key = utf8Slice("key");
+        Slice rows = utf8Slice("rows");
+        TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+        remoteTask.start();
+
+        testingTaskResource.setJoinKeyRows(rows);
+        assertThat(remoteTask.extractJoinKey(joinId, key, ImmutableList.of(1, 0), 1000).get()).isEqualTo(ExtractedKey.extracted(rows));
+        assertThat(testingTaskResource.getExtractJoinKeyRequests()).containsExactly(new ExtractJoinKeyRequest(key, ImmutableList.of(1, 0), 1000));
+        testingTaskResource.setJoinKeyRows(EMPTY_SLICE);
+        assertThat(remoteTask.extractJoinKey(joinId, key, ImmutableList.of(0), 1000).get()).isEqualTo(ExtractedKey.withoutRows(TOO_LARGE));
+
+        // a slice of a larger array
+        assertThat(remoteTask.installJoinKey(joinId, utf8Slice("some rows more").slice(5, 4)).get()).isEqualTo(ACCEPTED);
+        assertThat(remoteTask.installJoinKey(joinId, utf8Slice("others")).get()).isEqualTo(REFUSED);
+
+        // a rejected request does not fail the task
+        testingTaskResource.setJoinKeyFailure();
+        assertThatThrownBy(() -> remoteTask.extractJoinKey(joinId, key, ImmutableList.of(0), 1000).get())
+                .hasCauseInstanceOf(UnexpectedResponseException.class);
+        assertThatThrownBy(() -> remoteTask.installJoinKey(joinId, rows).get())
+                .hasCauseInstanceOf(UnexpectedResponseException.class);
+        assertThat(remoteTask.getTaskStatus().state().isTerminatingOrDone()).isFalse();
+
+        remoteTask.cancel();
+        httpRemoteTaskFactory.stop();
+    }
+
     @ParameterizedTest
     @CsvSource({
             // A status is fetched, and the response to a task update holds a task info
@@ -1770,6 +1858,8 @@ public class TestHttpRemoteTask
                         jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
                         jsonCodecBinder(binder).bindJsonCodec(TaskUpdateRequest.class);
                         jsonCodecBinder(binder).bindJsonCodec(FailTaskRequest.class);
+                        jsonCodecBinder(binder).bindJsonCodec(ExtractJoinKeyRequest.class);
+                        jsonCodecBinder(binder).bindJsonCodec(InstallJoinKeyResponse.class);
 
                         binder.bind(BlockEncodingSimdSupport.class).toInstance(new BlockEncodingSimdSupport(true));
                         binder.bind(TypeManager.class).toInstance(TESTING_TYPE_MANAGER);
@@ -1789,7 +1879,9 @@ public class TestHttpRemoteTask
                             JsonCodec<RuntimeConstraintContributionBatch> runtimeConstraintContributionsCodec,
                             JsonCodec<TaskInfo> taskInfoCodec,
                             JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec,
-                            JsonCodec<FailTaskRequest> failTaskRequestCodec)
+                            JsonCodec<FailTaskRequest> failTaskRequestCodec,
+                            JsonCodec<ExtractJoinKeyRequest> extractJoinKeyRequestCodec,
+                            JsonCodec<InstallJoinKeyResponse> installJoinKeyResponseCodec)
                     {
                         JaxrsTestingHttpProcessor jaxrsTestingHttpProcessor = new JaxrsTestingHttpProcessor(URI.create("http://fake.invalid/"), testingTaskResource, jsonMapper)
                                 .setTrace(TRACE_HTTP);
@@ -1849,6 +1941,8 @@ public class TestHttpRemoteTask
                                 taskInfoCodec,
                                 taskUpdateRequestCodec,
                                 failTaskRequestCodec,
+                                extractJoinKeyRequestCodec,
+                                installJoinKeyResponseCodec,
                                 noopTracer(),
                                 remoteTaskStats,
                                 dynamicFilterService,
@@ -1934,6 +2028,10 @@ public class TestHttpRemoteTask
         private long runtimeConstraintContributionAcknowledgement;
         private RuntimeConstraintWiringReport runtimeConstraintWiringReport = RuntimeConstraintWiringReport.EMPTY;
         private final List<SaltedKeys> saltedKeysFromCoordinator = new ArrayList<>();
+        private Optional<OutputSkewReport> outputSkew = Optional.empty();
+        private final List<ExtractJoinKeyRequest> extractJoinKeyRequests = new ArrayList<>();
+        private Slice joinKeyRows = EMPTY_SLICE;
+        private boolean joinKeyFailure;
 
         private boolean nodeRestarted;
         private boolean taskUpdateResponseLost;
@@ -2254,6 +2352,67 @@ public class TestHttpRemoteTask
             return buildTaskInfo();
         }
 
+        @POST
+        @Path("{taskId}/join/{planNodeId}/extract-key")
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(TRINO_PAGES)
+        public synchronized Response extractJoinKey(
+                @PathParam("planNodeId") PlanNodeId planNodeId,
+                ExtractJoinKeyRequest request,
+                @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId)
+        {
+            checkJoinKeyRequest(planNodeId, expectedNodeInstanceId);
+            extractJoinKeyRequests.add(request);
+            if (joinKeyRows.length() == 0) {
+                return Response.ok().header(TRINO_JOIN_KEY_STATUS, TOO_LARGE).build();
+            }
+            return Response.ok(joinKeyRows.getBytes()).header(TRINO_JOIN_KEY_STATUS, EXTRACTED).build();
+        }
+
+        /**
+         * Accepts only one set of rows.
+         */
+        @POST
+        @Path("{taskId}/join/{planNodeId}/install-key")
+        @Consumes(TRINO_PAGES)
+        @Produces(MediaType.APPLICATION_JSON)
+        public synchronized InstallJoinKeyResponse installJoinKey(
+                @PathParam("planNodeId") PlanNodeId planNodeId,
+                byte[] rows,
+                @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId)
+        {
+            checkJoinKeyRequest(planNodeId, expectedNodeInstanceId);
+            return new InstallJoinKeyResponse(wrappedBuffer(rows).equals(utf8Slice("rows")) ? ACCEPTED : REFUSED);
+        }
+
+        private void checkJoinKeyRequest(PlanNodeId planNodeId, String expectedNodeInstanceId)
+        {
+            checkNodeInstance(expectedNodeInstanceId);
+            if (joinKeyFailure || !planNodeId.toString().equals("join")) {
+                throw new WebApplicationException(Response.status(Response.Status.SERVICE_UNAVAILABLE).build());
+            }
+        }
+
+        public synchronized void setJoinKeyRows(Slice joinKeyRows)
+        {
+            this.joinKeyRows = joinKeyRows;
+        }
+
+        public synchronized void setJoinKeyFailure()
+        {
+            this.joinKeyFailure = true;
+        }
+
+        public synchronized List<ExtractJoinKeyRequest> getExtractJoinKeyRequests()
+        {
+            return ImmutableList.copyOf(extractJoinKeyRequests);
+        }
+
+        public synchronized void setOutputSkew(OutputSkewReport outputSkew)
+        {
+            this.outputSkew = Optional.of(outputSkew);
+        }
+
         private void checkNodeInstance(String expectedNodeInstanceId)
         {
             String nodeInstanceId = NODE_INSTANCE_ID;
@@ -2446,7 +2605,7 @@ public class TestHttpRemoteTask
                     runtimeConstraintContributions.map(RuntimeConstraintContributionBatch::sequence).orElse(0L),
                     runtimeConstraintUpdates.isEmpty() ? 0 : runtimeConstraintUpdates.getLast().sequence(),
                     ImmutableSet.of(),
-                    Optional.empty());
+                    outputSkew);
         }
 
         private record DynamicFiltersFetchRequest(

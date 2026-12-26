@@ -20,12 +20,16 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.airlift.slice.Slice;
 import io.airlift.stats.TDigest;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
 import io.trino.Session;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
+import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.BufferState;
@@ -52,9 +56,11 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -181,6 +187,14 @@ public class TestingRemoteTaskFactory
         private final Multimap<PlanNodeId, Split> splits = ArrayListMultimap.create();
         @GuardedBy("this")
         private OutputBuffers outputBuffers;
+        private final List<SaltedKeys> saltedKeys = new CopyOnWriteArrayList<>();
+        private final List<ExtractJoinKey> extractRequests = new CopyOnWriteArrayList<>();
+        private final List<InstallJoinKey> installRequests = new CopyOnWriteArrayList<>();
+        private volatile Consumer<OutputSkewReport> outputSkewListener = _ -> {};
+
+        public record ExtractJoinKey(PlanNodeId joinId, Slice key, List<Integer> keyOrder, long maxBytes, SettableFuture<ExtractedKey> response) {}
+
+        public record InstallJoinKey(PlanNodeId joinId, Slice rows, SettableFuture<InstallationStatus> response) {}
 
         public TestingRemoteTask(TaskId taskId, String nodeId, PlanFragment fragment)
         {
@@ -330,7 +344,58 @@ public class TestingRemoteTaskFactory
         @Override
         public void setSaltedKeys(SaltedKeys saltedKeys)
         {
-            // ignore
+            this.saltedKeys.add(saltedKeys);
+        }
+
+        /**
+         * All keys sent to the task so far, in order.
+         */
+        public List<SaltedKeys> getSaltedKeys()
+        {
+            return ImmutableList.copyOf(saltedKeys);
+        }
+
+        @Override
+        public void setOutputSkewListener(Consumer<OutputSkewReport> listener)
+        {
+            outputSkewListener = requireNonNull(listener, "listener is null");
+        }
+
+        public void reportOutputSkew(OutputSkewReport report)
+        {
+            outputSkewListener.accept(report);
+        }
+
+        @Override
+        public ListenableFuture<ExtractedKey> extractJoinKey(PlanNodeId joinId, Slice key, List<Integer> keyOrder, long maxBytes)
+        {
+            ExtractJoinKey request = new ExtractJoinKey(joinId, key, keyOrder, maxBytes, SettableFuture.create());
+            extractRequests.add(request);
+            return request.response();
+        }
+
+        /**
+         * All extract requests so far, in order. The caller completes the response.
+         */
+        public List<ExtractJoinKey> getExtractRequests()
+        {
+            return ImmutableList.copyOf(extractRequests);
+        }
+
+        @Override
+        public ListenableFuture<InstallationStatus> installJoinKey(PlanNodeId joinId, Slice rows)
+        {
+            InstallJoinKey request = new InstallJoinKey(joinId, rows, SettableFuture.create());
+            installRequests.add(request);
+            return request.response();
+        }
+
+        /**
+         * All install requests so far, in order. The caller completes the response.
+         */
+        public List<InstallJoinKey> getInstallRequests()
+        {
+            return ImmutableList.copyOf(installRequests);
         }
 
         @Override
