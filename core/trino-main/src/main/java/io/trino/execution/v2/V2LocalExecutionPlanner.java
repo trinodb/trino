@@ -4082,10 +4082,12 @@ public final class V2LocalExecutionPlanner
                 Optional<PartialAggregationController> partialAggregationController = Optional.empty();
                 List<Optional<SingleRowState>> singleRowStates = ImmutableList.of();
                 if (node.getStep().isOutputPartial() && isAdaptivePartialAggregationEnabled(session)) {
+                    boolean fastBypass = isV2FastPartialAggregationBypassEnabled(session);
                     partialAggregationController = Optional.of(new PartialAggregationController(
                             maxPartialMemory,
-                            getAdaptivePartialAggregationUniqueRowsRatioThreshold(session)));
-                    if (isV2FastPartialAggregationBypassEnabled(session)) {
+                            getAdaptivePartialAggregationUniqueRowsRatioThreshold(session),
+                            fastBypass));
+                    if (fastBypass) {
                         singleRowStates = Streams.zip(
                                         node.getAggregations().values().stream(),
                                         factories.stream(),

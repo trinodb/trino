@@ -57,6 +57,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -73,6 +74,7 @@ import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
@@ -1388,6 +1390,60 @@ final class TestV2HashAggregationOperator
         assertEqualsIgnoreOrder(
                 toMaterializedResult(OUTPUT_TYPES, finalized).getMaterializedRows(),
                 toMaterializedResult(OUTPUT_TYPES, expected).getMaterializedRows());
+    }
+
+    @Test
+    void testSingleOperatorSamplesDuringBypass()
+    {
+        DataSize partialLimit = DataSize.of(128, KILOBYTE);
+        PartialAggregationController controller = new PartialAggregationController(partialLimit, 0.8, true);
+        OperatorFactory factory = HashAggregationOperator.createOperatorFactory(
+                0,
+                new PlanNodeId("sampling_partial"),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableSet.of(),
+                OptionalInt.empty(),
+                PARTIAL,
+                ImmutableList.of(COUNT.createAggregatorFactory(PARTIAL, ImmutableList.of(), OptionalInt.empty())),
+                1,
+                partialLimit,
+                HASH_STRATEGY_COMPILER,
+                null,
+                Optional.of(controller),
+                true,
+                ImmutableList.of());
+        Page twoGroups = new Page(createLongsBlock(1, 1, 2, 2));
+        Page fewGroups = new Page(DictionaryBlock.create(10_000, createLongSequenceBlock(0, 20), range(0, 10_000).map(i -> i % 20).toArray()));
+        long limit = partialLimit.toBytes();
+
+        List<Page> output = new ArrayList<>();
+        PageOperator first = bind(factory);
+        try (first; PageOperator second = bind(factory)) {
+            assertThat(first.process(twoGroups, NO_OUTPUT)).isTrue();
+
+            // Other drivers find that nothing is reduced. An open table is flushed before the bypass.
+            controller.onFlush(2 * limit, 100, OptionalLong.of(100));
+            assertThat(first.process(twoGroups, output::add)).isTrue();
+            assertThat(output).extracting(Page::getPositionCount).containsExactly(2, 4);
+            assertThat(first.builderBytes()).isZero();
+
+            // One operator takes the turn to sample while the other bypasses
+            controller.onFlush(300 * limit, 100, OptionalLong.empty());
+            assertThat(first.process(twoGroups, NO_OUTPUT)).isTrue();
+            assertThat(second.process(twoGroups, output::add)).isTrue();
+            assertThat(output).extracting(Page::getPositionCount).containsExactly(2, 4, 4);
+
+            // An operator that closes gives back the turn. The table of the next sample never
+            // fills up, but its input shows that partial aggregation is useful again.
+            first.close();
+            for (int batch = 0; batch < 10; batch++) {
+                assertThat(second.process(fewGroups, NO_OUTPUT)).isTrue();
+            }
+            assertThat(controller.isPartialAggregationDisabled()).isFalse();
+            second.finish(output::add);
+            assertThat(output).extracting(Page::getPositionCount).containsExactly(2, 4, 4, 20);
+        }
     }
 
     @Test

@@ -49,7 +49,7 @@ public final class V2SessionProperties
                     true),
             booleanProperty(
                     V2_FAST_PARTIAL_AGGREGATION_BYPASS,
-                    "Bypass partial aggregations that do not reduce rows without running their accumulators",
+                    "Bypass ineffective partial aggregation by building states by column and sampling with a single driver",
                     true,
                     false));
 
