@@ -158,6 +158,20 @@ public class TestJoin
     }
 
     @Test
+    public void testDistinctOverJoinOnDistinguishableEqualValues()
+    {
+        // The 2020 timestamps are one instant in three zones, so a cast tells the matching rows of b apart
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(t) AS (VALUES TIMESTAMP '2020-01-01 00:00:00 UTC', TIMESTAMP '2021-01-01 00:00:00 UTC', TIMESTAMP '2022-01-01 00:00:00 UTC', TIMESTAMP '2023-01-01 00:00:00 UTC'),
+                    b(t) AS (VALUES TIMESTAMP '2020-01-01 01:00:00 +01:00', TIMESTAMP '2020-01-01 02:00:00 +02:00', TIMESTAMP '2021-01-01 00:00:00 UTC')
+                SELECT DISTINCT CAST(b.t AS varchar) FROM a LEFT JOIN b ON a.t = b.t
+                """))
+                .matches("VALUES VARCHAR '2020-01-01 01:00:00 +01:00', VARCHAR '2020-01-01 02:00:00 +02:00', VARCHAR '2021-01-01 00:00:00 UTC', NULL");
+    }
+
+    @Test
     public void testJoinWithComplexCriteria()
     {
         // Test for https://github.com/trinodb/trino/issues/13145

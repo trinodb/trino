@@ -408,6 +408,7 @@ import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
 import static io.trino.sql.planner.plan.SkipToPosition.LAST;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.MoreLists.mappedCopy;
 import static io.trino.util.MoreMath.previousPowerOfTwo;
@@ -3030,11 +3031,14 @@ public class LocalExecutionPlanner
             // 1. Join is of INNER or LEFT type. For right or full joins all matching build rows must be tagged as visited.
             // 2. Right (build) output symbols are subset of equi-clauses right symbols. If additional build symbols
             //    are produced, then skipping build rows could skip some distinct rows.
+            // 3. Equal values of the right output symbols are indistinguishable. Otherwise, an expression above
+            //    the join, such as a cast, could tell skipped build rows apart.
             boolean outputSingleMatch = node.isMaySkipOutputDuplicates() &&
                     node.getCriteria().stream()
                             .map(JoinNode.EquiJoinClause::getRight)
                             .collect(toImmutableSet())
-                            .containsAll(node.getRightOutputSymbols());
+                            .containsAll(node.getRightOutputSymbols()) &&
+                    node.getRightOutputSymbols().stream().allMatch(symbol -> equalValuesAreIndistinguishable(symbol.type()));
 
             LocalExecutionPlanContext buildContext = context.createSubContext();
             PhysicalOperation buildSource = buildNode.accept(this, buildContext);
