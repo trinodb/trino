@@ -35,6 +35,8 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.operator.BucketPartitionFunction;
 import io.trino.operator.DriverContext;
+import io.trino.operator.InterpretedHashGenerator;
+import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.OutputFactory;
@@ -51,6 +53,8 @@ import io.trino.spi.type.Decimals;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
+import io.trino.sql.planner.HashBucketFunction;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingTaskContext;
 import io.trino.testing.services.junit.SequentialMethods;
@@ -91,6 +95,7 @@ import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
 import static io.trino.operator.output.TestPagePartitioner.PagePartitionerBuilder.POSITIONS_APPENDER_FACTORY;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -292,6 +297,59 @@ public class TestPagePartitioner
         for (int partition = 0; partition < manyPartitionCount; partition++) {
             assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(partition), 0))
                     .containsExactlyElementsOf(LongStream.iterate(partition, value -> value < rowCount, value -> value + manyPartitionCount).boxed().toList());
+        }
+    }
+
+    @Test
+    public void testOutputForPrecomputedPartitions()
+    {
+        int positionCount = 40;
+        InterpretedHashGenerator generator = createPagePrefixHashGenerator(ImmutableList.of(BIGINT), new NullSafeHashCompiler(new TypeOperators()));
+        Page page = new Page(createLongSequenceBlock(0, positionCount));
+        // a single partition takes the positions as they are, without sorting them by partition
+        for (int partitionCount : ImmutableList.of(1, 3)) {
+            BucketPartitionFunction partitionFunction = new BucketPartitionFunction(new HashBucketFunction(generator, partitionCount), IntStream.range(0, partitionCount).toArray());
+
+            // the system hash partitioning returns the raw hash of each row with the partition it derives
+            assertThat(partitionFunction.hasRawHashes()).isTrue();
+            int[] partitions = new int[positionCount];
+            long[] rawHashes = new long[positionCount];
+            partitionFunction.getPartitions(page, 0, positionCount, partitions, rawHashes);
+            long[] expectedRawHashes = new long[positionCount];
+            generator.hash(page, 0, positionCount, expectedRawHashes);
+            assertThat(rawHashes).containsExactly(expectedRawHashes);
+            int[] expectedPartitions = new int[positionCount];
+            partitionFunction.getPartitions(page, 0, positionCount, expectedPartitions);
+            assertThat(partitions).containsExactly(expectedPartitions);
+
+            // every position with its precomputed partition goes where partitioning the page sends it
+            TestOutputBuffer expectedBuffer = new TestOutputBuffer();
+            PagePartitioner stockPartitioner = pagePartitioner(expectedBuffer, BIGINT).withPartitionFunction(partitionFunction).build();
+            stockPartitioner.partitionPage(page, operatorContext());
+            stockPartitioner.close();
+            TestOutputBuffer outputBuffer = new TestOutputBuffer();
+            PagePartitioner precomputedPartitioner = pagePartitioner(outputBuffer, BIGINT).withPartitionFunction(partitionFunction).build();
+            precomputedPartitioner.partitionPositions(page, IntStream.range(0, positionCount).toArray(), partitions, positionCount, operatorContext());
+            precomputedPartitioner.close();
+            for (int partition = 0; partition < partitionCount; partition++) {
+                assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(partition), 0))
+                        .containsExactlyElementsOf(readLongs(expectedBuffer.getEnqueuedDeserialized(partition), 0));
+            }
+
+            // a caller that drops rows passes only the positions it keeps: none, few, appended row by row, and many
+            for (int keptCount : ImmutableList.of(0, 3, 20)) {
+                int[] keptPositions = IntStream.range(0, positionCount).filter(position -> position % 2 == 0).limit(keptCount).toArray();
+                int[] keptPartitions = IntStream.of(keptPositions).map(position -> partitions[position]).toArray();
+                TestOutputBuffer keptBuffer = new TestOutputBuffer();
+                PagePartitioner keptPartitioner = pagePartitioner(keptBuffer, BIGINT).withPartitionFunction(partitionFunction).build();
+                keptPartitioner.partitionPositions(page, keptPositions, keptPartitions, keptCount, operatorContext());
+                keptPartitioner.close();
+                for (int partition = 0; partition < partitionCount; partition++) {
+                    int target = partition;
+                    assertThat(readLongs(keptBuffer.getEnqueuedDeserialized(partition), 0))
+                            .containsExactlyElementsOf(IntStream.of(keptPositions).filter(position -> partitions[position] == target).mapToLong(position -> position).boxed().toList());
+                }
+            }
         }
     }
 
