@@ -80,6 +80,7 @@ public class TestTrinoGlueCatalog
 {
     private static final Logger LOG = Logger.get(TestTrinoGlueCatalog.class);
     private FlociS3AndGlue floci;
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
 
     @BeforeAll
     public void startFloci()
@@ -97,12 +98,6 @@ public class TestTrinoGlueCatalog
     protected TrinoCatalog createTrinoCatalog(boolean useUniqueTableLocations)
     {
         return createGlueTrinoCatalog(useUniqueTableLocations, false);
-    }
-
-    @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return false;
     }
 
     @Override
@@ -131,7 +126,8 @@ public class TestTrinoGlueCatalog
                         catalogConfig,
                         new GlueMetastoreStats(),
                         glueClient,
-                        ENCRYPTION_MANAGER_FACTORY),
+                        ENCRYPTION_MANAGER_FACTORY,
+                        tableMetadataReader),
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 useSystemSecurity,
@@ -139,7 +135,8 @@ public class TestTrinoGlueCatalog
                 useUniqueTableLocations,
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                tableMetadataReader);
     }
 
     /**
@@ -282,7 +279,8 @@ public class TestTrinoGlueCatalog
                         catalogConfig,
                         new GlueMetastoreStats(),
                         glueClient,
-                        ENCRYPTION_MANAGER_FACTORY),
+                        ENCRYPTION_MANAGER_FACTORY,
+                        TableMetadataReader.uncached()),
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 false,
@@ -290,7 +288,8 @@ public class TestTrinoGlueCatalog
                 false,
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                TableMetadataReader.uncached());
 
         String namespace = "test_default_location_" + randomNameSuffix();
         String table = "tableName";
