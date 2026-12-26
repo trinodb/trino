@@ -80,6 +80,7 @@ public class OptimizerConfig
     private boolean enableIntermediateAggregations;
     private boolean pushPartialAggregationThroughJoin = true;
     private boolean preAggregateCaseAggregationsEnabled = true;
+    private boolean fuseGlobalAggregationsEnabled;
     private boolean enableForcedExchangeBelowGroupId = true;
     private boolean optimizeTopNRanking = true;
     private boolean skipRedundantSort = true;
@@ -467,6 +468,19 @@ public class OptimizerConfig
     public OptimizerConfig setPreAggregateCaseAggregationsEnabled(boolean preAggregateCaseAggregationsEnabled)
     {
         this.preAggregateCaseAggregationsEnabled = preAggregateCaseAggregationsEnabled;
+        return this;
+    }
+
+    public boolean isFuseGlobalAggregationsEnabled()
+    {
+        return fuseGlobalAggregationsEnabled;
+    }
+
+    @Config("optimizer.fuse-global-aggregations.enabled")
+    @ConfigDescription("Compute global aggregations over the same table with a single table scan")
+    public OptimizerConfig setFuseGlobalAggregationsEnabled(boolean fuseGlobalAggregationsEnabled)
+    {
+        this.fuseGlobalAggregationsEnabled = fuseGlobalAggregationsEnabled;
         return this;
     }
 

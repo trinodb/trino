@@ -56,6 +56,17 @@ Single-step strategy is preferred. However, for cases with limited concurrency d
 a small number of distinct grouping keys, it will choose an alternative strategy
 based on input data statistics.
 
+## `optimizer.fuse-global-aggregations.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+- **Session property:** `fuse_global_aggregations_enabled`
+
+Compute several global aggregations over the same table with a single scan of the
+table. This speeds up queries such as reports made of scalar subqueries, which
+otherwise read the table once for each aggregation. The scans stay separate when a
+single scan would read more data.
+
 ## `optimizer.push-aggregation-through-outer-join`
 
 - **Type:** {ref}`prop-type-boolean`
