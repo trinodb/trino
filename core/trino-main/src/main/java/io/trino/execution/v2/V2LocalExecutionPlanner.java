@@ -932,17 +932,21 @@ public final class V2LocalExecutionPlanner
                 case JoinNode join when !join.getCriteria().isEmpty() -> hashJoin(join, required);
                 case JoinNode join when supportsCrossJoin(join) -> {
                     // The build collects the join's own filters for other stages and for a
-                    // probe scan below the join, which waits for the build as stock's does.
+                    // probe scan below the join, which waits for the build as stock's does
+                    // if it consumes any of them.
                     Optional<JoinDynamicFilters> filters = Optional.empty();
                     if (!join.getDynamicFilters().isEmpty()) {
-                        Optional<PlanNodeId> localProbe = crossJoinLocalProbe(join.getLeft());
-                        Set<PlanNodeId> expected = localProbe.stream().collect(toImmutableSet());
+                        Optional<ImmutableSetMultimap<DynamicFilterId, PlanNodeId>> matched = crossJoinFilterConsumers(join);
+                        if (matched.isEmpty()) {
+                            yield new Declined("Unsupported cross join dynamic filter at " + join.getId());
+                        }
+                        ImmutableSetMultimap<DynamicFilterId, PlanNodeId> filterConsumers = matched.get();
                         for (DynamicFilterId id : join.getDynamicFilters().keySet()) {
-                            if (expectedConsumers.putIfAbsent(id, expected) != null) {
+                            if (expectedConsumers.putIfAbsent(id, filterConsumers.get(id)) != null) {
                                 yield new Declined("Duplicate dynamic filter " + id);
                             }
                         }
-                        filters = Optional.of(new JoinDynamicFilters(join.getDynamicFilters(), expected, true));
+                        filters = Optional.of(new JoinDynamicFilters(join.getDynamicFilters(), filterConsumers.keySet(), ImmutableSet.copyOf(filterConsumers.values()), true));
                     }
                     Preparation build = withJoinSpill(true, true, () -> prepare(join.getRight(), StreamRequirement.SINGLE));
                     if (!(build instanceof Prepared prepared)) {
@@ -1354,11 +1358,14 @@ public final class V2LocalExecutionPlanner
             }
             // A source or connector-partitioned chain probes in the scan's split drivers, which
             // wait for nothing but the builds. Each preceding join checks its own
-            // build when we prepare the left input.
+            // build when we prepare the left input. The join's filters that nothing in this
+            // stage consumes are only for other stages, and leave the chain as it is.
             if (fragment.getPartitioning().equals(SOURCE_DISTRIBUTION) || hasFixedConnectorDistribution()) {
-                Set<DynamicFilterId> filters = join.getDynamicFilters().keySet();
                 return isGatheredBroadcast(join.getRight()) &&
-                        isCrossJoinScanProbe(join.getLeft(), filters, union(remoteFilters, difference(crossJoinFilters, filters)), hasFixedConnectorDistribution());
+                        crossJoinFilterConsumers(join)
+                                .map(ImmutableSetMultimap::keySet)
+                                .filter(filters -> isCrossJoinScanProbe(join.getLeft(), filters, union(remoteFilters, difference(crossJoinFilters, filters)), hasFixedConnectorDistribution()))
+                                .isPresent();
             }
             // A single-node fragment has one task, and NestedLoopJoin prunes a pending probe when
             // its build finishes empty, so any single-stream build without dynamic filters is safe.
@@ -1380,13 +1387,14 @@ public final class V2LocalExecutionPlanner
                     remote.getSourceFragmentIds().size() == 1;
         }
 
-        // The chain ends in a scan whose filter consumes all of the join's own dynamic filters and
-        // otherwise only those of joins in the chain. A join with its own filters may reach its
-        // scan through static filters and broadcast links, so the scan waits for no build that
-        // scans in this stage. The scan may also consume the filters of other cross joins, which
-        // the consumer check in prepare leaves to joins above this one that wait for the same
-        // scan, and filters from other stages, such as the build stage that collects this join's
-        // filters with task retries. As in stock, the connector bounds its wait for those.
+        // The chain ends in a scan whose filter consumes the given filters, all of the join's own
+        // that this stage consumes, and otherwise only those of joins in the chain. A join with
+        // such filters may reach its scan through static filters and broadcast links, so the scan
+        // waits for no build that scans in this stage. The scan may also consume the filters of
+        // other cross joins, which the consumer check in prepare leaves to joins above this one
+        // that wait for the same scan, and filters from other stages, such as the build stage that
+        // collects this join's filters with task retries. As in stock, the connector bounds its
+        // wait for those.
         private static boolean isCrossJoinScanProbe(PlanNode probe, Set<DynamicFilterId> filters, Set<DynamicFilterId> otherFilters, boolean connectorPartitioned)
         {
             PlanNode source = probe;
@@ -1514,6 +1522,14 @@ public final class V2LocalExecutionPlanner
             return isBuildSideReplicated(join) || hasReplicatedRemoteSource(join.getRight());
         }
 
+        // Maps each filter of a cross join to the scan at the end of its probe chain that consumes
+        // it. A filter without one is only for other stages. Returns empty if anything else below the
+        // join's probe consumes a filter.
+        private Optional<ImmutableSetMultimap<DynamicFilterId, PlanNodeId>> crossJoinFilterConsumers(JoinNode join)
+        {
+            return localFilterConsumers(join.getLeft(), join.getDynamicFilters().keySet(), crossJoinLocalProbe(join.getLeft()).stream().collect(toImmutableSet()));
+        }
+
         // Maps each filter ID produced by a replicated join to the validated probe scans below it
         // that consume it. Returns empty if consumed by a non-scan filter or a scan outside allowedProbes.
         private Optional<ImmutableSetMultimap<DynamicFilterId, PlanNodeId>> localFilterConsumers(PlanNode probe, Set<DynamicFilterId> ids, Set<PlanNodeId> allowedProbes)
@@ -1534,8 +1550,9 @@ public final class V2LocalExecutionPlanner
             return Optional.of(matched.build());
         }
 
-        // The scan of a validated source probe that consumes the join's own filters, below any
-        // static filters and broadcast links
+        // The scan at the end of a cross join's probe chain, below any static filters and join
+        // links, if a dynamic filter sits on it. The filter may be another join's, and the chain
+        // may not be one V2 supports.
         private static Optional<PlanNodeId> crossJoinLocalProbe(PlanNode probe)
         {
             return switch (probe) {
