@@ -65,6 +65,13 @@ public final class RuntimeConstraintWiringContext
     private final Set<RuntimeConstraintId> subscribedConstraints = new HashSet<>();
     @GuardedBy("this")
     private final List<StoppedRequest> stoppedRequests = new ArrayList<>();
+    // the constraints whose requests leave the task through a remote exchange
+    @GuardedBy("this")
+    private final Set<RuntimeConstraintId> remoteConstraints = new HashSet<>();
+    @GuardedBy("this")
+    private final List<Runnable> wiredListeners = new ArrayList<>();
+    @GuardedBy("this")
+    private boolean wired;
 
     public RuntimeConstraintWiringContext(TaskRuntimeConstraintManager manager, Session session)
     {
@@ -108,6 +115,29 @@ public final class RuntimeConstraintWiringContext
     public void bindRemoteSource(List<PlanFragmentId> sourceFragmentIds, RuntimeConstraintRequest request)
     {
         manager.addRemoteRequest(new RuntimeConstraintWiringReport.RemoteRequest(sourceFragmentIds, request));
+        synchronized (this) {
+            remoteConstraints.add(request.constraintId());
+        }
+    }
+
+    /// Runs `listener` once every pipeline of the task is wired, when the requests that leave the task are known.
+    public void whenWired(Runnable listener)
+    {
+        requireNonNull(listener, "listener is null");
+        synchronized (this) {
+            if (!wired) {
+                wiredListeners.add(listener);
+                return;
+            }
+        }
+        listener.run();
+    }
+
+    /// Whether a request for the constraint leaves the task for the tasks producing the rows it constrains. Only then can
+    /// a contribution to the constraint filter any row, and the task knows it once it is wired.
+    public synchronized boolean isRequestedRemotely(RuntimeConstraintId constraintId)
+    {
+        return remoteConstraints.contains(requireNonNull(constraintId, "constraintId is null"));
     }
 
     /// Hands a request on the rows a local exchange delivers to every pipeline feeding the exchange, whether it registers
@@ -159,17 +189,24 @@ public final class RuntimeConstraintWiringContext
     /// The output applies a request once one of them subscribes to the request's constraint, and rejects it otherwise; a
     /// request goes no further than the output. The task registers its output once every pipeline is wired, before it
     /// receives any request, so no later request reaches a local exchange, and the routes through the task's local
-    /// exchanges are dropped. The coordinator may send a request again, so routing a request twice must leave the output
-    /// as routing it once does.
+    /// exchanges are dropped. This completes the task's wiring. The coordinator may send a request again, so routing a
+    /// request twice must leave the output as routing it once does.
     public void registerOutput(List<DriverFactory> outputDrivers)
     {
         // the output drivers release their other operator factories once they create no more drivers
         List<OperatorFactory> outputs = requireNonNull(outputDrivers, "outputDrivers is null").stream()
                 .map(driver -> requireNonNull(driver.getOperatorFactories(), "output is not planned").getLast())
                 .collect(toImmutableList());
+        List<Runnable> listeners;
         synchronized (this) {
             localRequests.clear();
             localConsumers.clear();
+            wired = true;
+            listeners = ImmutableList.copyOf(wiredListeners);
+            wiredListeners.clear();
+        }
+        for (Runnable listener : listeners) {
+            listener.run();
         }
         manager.registerOutputWiring(request -> {
             synchronized (outputLock) {

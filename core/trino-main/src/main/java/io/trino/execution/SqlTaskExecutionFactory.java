@@ -122,6 +122,7 @@ public class SqlTaskExecutionFactory
                     LocalExecutionPlan plan = planner.plan(
                             taskContext,
                             fragment.getRoot(),
+                            fragment.getPartitionCount(),
                             fragment.getOutputPartitioningScheme(),
                             fragment.getOutputSkewedBucketCount(),
                             fragment.getPartitionedSources(),

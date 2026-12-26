@@ -36,6 +36,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION;
 import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.MIN_BITS_PER_KEY;
@@ -115,6 +116,15 @@ public final class PartitionedBloomPayload
     public static PartitionedBloomPayload ofPartition(int partitionCount, List<Type> keyTypes, int partition, Optional<SplitBlockBloomFilter> filter)
     {
         return new PartitionedBloomPayload(partitionCount, keyTypes, ImmutableList.of(new Partition(partition, filter)));
+    }
+
+    /// The bytes that `partitionCount` contributions of one partition each retain beyond their filters, which is more than
+    /// their union retains beyond its filters. A budget of the filters plus this overhead holds every partition's filter,
+    /// whether the coordinator holds the contributions apart, as it does before their source registers, or merged.
+    public static long overheadBytes(int partitionCount)
+    {
+        checkArgument(partitionCount > 0, "partitionCount must be positive");
+        return partitionCount * (INSTANCE_SIZE + sizeOfObjectArray(partitionCount) + Partition.INSTANCE_SIZE + SplitBlockBloomFilter.retainedSizeOf(0));
     }
 
     /// Decodes the binary form [#encode] wrote. Malformed input, including a key type the type manager does not know, is

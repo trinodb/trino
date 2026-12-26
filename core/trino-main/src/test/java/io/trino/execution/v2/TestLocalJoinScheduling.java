@@ -1534,7 +1534,7 @@ final class TestLocalJoinScheduling
 
             // The same physical tree must still use the stock implementation by default.
             TaskContext stock = createTaskContext(executor, executor, session);
-            LocalExecutionPlan stockPlan = createTestingPlanner().plan(stock, limit, fragment(limit).getOutputPartitioningScheme(), OptionalInt.empty(), ImmutableList.of(), buffer);
+            LocalExecutionPlan stockPlan = createTestingPlanner().plan(stock, limit, OptionalInt.empty(), fragment(limit).getOutputPartitioningScheme(), OptionalInt.empty(), ImmutableList.of(), buffer);
             assertThat(stockPlan.getDriverFactories()).extracting(factory -> factory.getDriverInstances().orElseThrow()).containsExactly(1, 4, 1);
             assertThat(stockPlan.getDriverFactories().get(1).getOperatorFactories().get(1)).isInstanceOf(LimitOperatorFactory.class);
             stockPlan.getDriverFactories().forEach(factory -> factory.noMoreDrivers());

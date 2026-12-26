@@ -52,6 +52,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableHandle;
 import io.trino.operator.AggregationOperator.AggregationOperatorFactory;
 import io.trino.operator.AssignUniqueIdOperator;
+import io.trino.operator.BloomFilterBuildSource;
 import io.trino.operator.DevNullOperator.DevNullOperatorFactory;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.DistinctLimitOperator.DistinctLimitOperatorFactory;
@@ -359,6 +360,8 @@ import static io.trino.operator.TableWriterOperator.ROW_COUNT_CHANNEL;
 import static io.trino.operator.TableWriterOperator.STATS_START_CHANNEL;
 import static io.trino.operator.WindowFunctionDefinition.window;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
+import static io.trino.operator.join.JoinUtils.findBloomFilterSemiJoins;
+import static io.trino.operator.join.JoinUtils.isBloomFilterJoin;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
 import static io.trino.operator.output.SkewedPartitionRebalancer.getMaxWritersBasedOnMemory;
 import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
@@ -399,6 +402,8 @@ import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
 import static io.trino.sql.planner.plan.SkipToPosition.LAST;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload.MAX_PARTITION_COUNT;
+import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.MoreLists.mappedCopy;
 import static io.trino.util.MoreMath.previousPowerOfTwo;
@@ -451,6 +456,7 @@ public class LocalExecutionPlanner
     private final FlatSortCodecCompiler flatSortCodecCompiler;
     private final DynamicFilterLimits dynamicFilterLimits;
     private final DynamicFilterLimits partitionedDynamicFilterLimits;
+    private final DataSize maxBloomFilterSize;
     private final BlockTypeOperators blockTypeOperators;
     private final TypeOperators typeOperators;
     private final NullSafeHashCompiler hashCompiler;
@@ -530,6 +536,7 @@ public class LocalExecutionPlanner
         this.flatSortCodecCompiler = requireNonNull(flatSortCodecCompiler, "flatSortCodecCompiler is null");
         this.dynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, false);
         this.partitionedDynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, true);
+        this.maxBloomFilterSize = dynamicFilterConfig.getBloomFilterMaxSize();
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
@@ -540,9 +547,11 @@ public class LocalExecutionPlanner
         this.specializeAggregationLoops = compilerConfig.isSpecializeAggregationLoops();
     }
 
+    /// @param partitionCount the partition count of the fragment's stage, when the coordinator tells its tasks
     public LocalExecutionPlan plan(
             TaskContext taskContext,
             PlanNode plan,
+            OptionalInt partitionCount,
             PartitioningScheme partitioningScheme,
             OptionalInt outputSkewedBucketCount,
             List<PlanNodeId> partitionedSourceOrder,
@@ -555,7 +564,7 @@ public class LocalExecutionPlanner
                 partitioningScheme.getPartitioning().getHandle().equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION) ||
                 partitioningScheme.getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION) ||
                 partitioningScheme.getPartitioning().getHandle().equals(COORDINATOR_DISTRIBUTION)) {
-            return plan(taskContext, plan, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
+            return plan(taskContext, plan, partitionCount, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
         }
 
         PartitionArguments partitionArguments = PartitionArguments.create(partitioningScheme);
@@ -570,6 +579,7 @@ public class LocalExecutionPlanner
         return plan(
                 taskContext,
                 plan,
+                partitionCount,
                 outputLayout,
                 partitionedSourceOrder,
                 new PartitionedOutputFactory(
@@ -594,10 +604,24 @@ public class LocalExecutionPlanner
             List<PlanNodeId> partitionedSourceOrder,
             OutputFactory outputOperatorFactory)
     {
+        return plan(taskContext, plan, OptionalInt.empty(), outputLayout, partitionedSourceOrder, outputOperatorFactory);
+    }
+
+    private LocalExecutionPlan plan(
+            TaskContext taskContext,
+            PlanNode plan,
+            OptionalInt partitionCount,
+            List<Symbol> outputLayout,
+            List<PlanNodeId> partitionedSourceOrder,
+            OutputFactory outputOperatorFactory)
+    {
         Session session = taskContext.getSession();
         LocalExecutionPlanContext context = new LocalExecutionPlanContext(taskContext);
 
-        Visitor visitor = new Visitor(session);
+        Visitor visitor = new Visitor(
+                session,
+                partitionCount,
+                isRuntimeConstraintWiringEnabled(session) ? findBloomFilterSemiJoins(plan) : ImmutableSet.of());
         try {
             PhysicalOperation physicalOperation = plan.accept(visitor, context);
 
@@ -879,12 +903,18 @@ public class LocalExecutionPlanner
             extends PlanVisitor<PhysicalOperation, LocalExecutionPlanContext>
     {
         private final Session session;
+        // the partition count of the stage, which the producers of its repartitioned inputs shuffle rows into
+        private final OptionalInt stagePartitionCount;
+        // the semi joins under a filter that requires their output to be true, which may filter their source with Bloom filters
+        private final Set<PlanNodeId> bloomFilterSemiJoins;
         private final IrExpressionEvaluator evaluator;
         private final List<SourceOperatorFactory> scanOperatorFactories = new ArrayList<>();
 
-        private Visitor(Session session)
+        private Visitor(Session session, OptionalInt stagePartitionCount, Set<PlanNodeId> bloomFilterSemiJoins)
         {
             this.session = session;
+            this.stagePartitionCount = requireNonNull(stagePartitionCount, "stagePartitionCount is null");
+            this.bloomFilterSemiJoins = ImmutableSet.copyOf(requireNonNull(bloomFilterSemiJoins, "bloomFilterSemiJoins is null"));
             evaluator = plannerContext.getExpressionEvaluator();
         }
 
@@ -2525,21 +2555,27 @@ public class LocalExecutionPlanner
                         hashCompiler);
             }
             else {
+                List<Type> buildKeyTypes = buildChannels.stream()
+                        .map(buildTypes::get)
+                        .collect(toImmutableList());
                 JoinBridgeManager<io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
                         isJoinShortCircuitEnabled(session),
                         new io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory(
                                 buildTypes,
                                 buildOutputTypes,
-                                buildChannels.stream()
-                                        .map(buildTypes::get)
-                                        .collect(toImmutableList()),
+                                buildKeyTypes,
                                 partitionCount,
                                 buildOuter,
                                 hashCompiler),
                         buildOutputTypes);
 
                 localDynamicFilter.ifPresent(filter -> abandonDynamicFilterWhenBuildNotNeeded(filter, partitioned, lookupSourceFactory));
+
+                // a spilling join builds no Bloom filter, as a spilled build would have to give up its filter
+                Optional<BloomFilterBuildSource> bloomFilterSource = isBloomFilterJoin(node)
+                        ? createBloomFilterSource(node.getId(), buildChannels, buildKeyTypes, partitionCount)
+                        : Optional.empty();
 
                 OperatorFactory hashBuilderOperatorFactory = new HashBuilderOperator.HashBuilderOperatorFactory(
                         buildContext.getNextOperatorId(),
@@ -2556,7 +2592,8 @@ public class LocalExecutionPlanner
                                 session,
                                 // scale load factor in case partition count (and number of hash build operators)
                                 // is reduced (e.g. by plan rule) with respect to default task concurrency
-                                taskConcurrency / partitionCount));
+                                taskConcurrency / partitionCount),
+                        bloomFilterSource);
 
                 context.addDriverFactory(
                         false,
@@ -2574,7 +2611,8 @@ public class LocalExecutionPlanner
                         probeTypes,
                         probeJoinChannels,
                         Optional.of(probeOutputChannels),
-                        hashCompiler);
+                        hashCompiler,
+                        bloomFilterSource.isPresent());
             }
 
             return new PhysicalOperation(operator, makeLayout(node), probeSource);
@@ -2787,6 +2825,9 @@ public class LocalExecutionPlanner
                     false,
                     new SetSupplier(buildType),
                     ImmutableList.of(buildType));
+            Optional<BloomFilterBuildSource> bloomFilterSource = bloomFilterSemiJoins.contains(node.getId())
+                    ? createBloomFilterSource(node.getId(), ImmutableList.of(buildChannel), ImmutableList.of(buildType), partitionCount)
+                    : Optional.empty();
             SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
                     buildContext.getNextOperatorId(),
                     node.getId(),
@@ -2794,7 +2835,8 @@ public class LocalExecutionPlanner
                     buildChannel,
                     10_000,
                     joinCompiler,
-                    typeOperators);
+                    typeOperators,
+                    bloomFilterSource);
             context.addDriverFactory(
                     false,
                     new PhysicalOperation(setBuilderOperatorFactory, ImmutableMap.of(), buildSource),
@@ -2806,8 +2848,32 @@ public class LocalExecutionPlanner
                     .put(node.getSemiJoinOutput(), probeSource.getLayout().size())
                     .buildOrThrow();
 
-            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setSupplierManager, probeSource.getTypes(), probeChannel);
+            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setSupplierManager, probeSource.getTypes(), probeChannel, bloomFilterSource.isPresent());
             return new PhysicalOperation(operator, outputMappings, probeSource);
+        }
+
+        /// The Bloom filter of the build keys of a join that drops its unmatched probe rows, which the partitioner of the
+        /// join's probe side applies before it shuffles rows to the join's tasks. Only a task whose operators exchange runtime
+        /// constraints builds one, and each task's filter covers one partition of the stage, so the task must know the
+        /// stage's partition count.
+        private Optional<BloomFilterBuildSource> createBloomFilterSource(PlanNodeId nodeId, List<Integer> buildKeyChannels, List<Type> buildKeyTypes, int buildDriverCount)
+        {
+            if (!isRuntimeConstraintWiringEnabled(session) || stagePartitionCount.isEmpty()) {
+                return Optional.empty();
+            }
+            int partitionCount = stagePartitionCount.orElseThrow();
+            // a budget that cannot hold one block per partition, or more partitions than a payload holds, builds no filter
+            if (maxBloomFilterSize.toBytes() < (long) BLOCK_BYTES * partitionCount || partitionCount > MAX_PARTITION_COUNT) {
+                return Optional.empty();
+            }
+            return Optional.of(new BloomFilterBuildSource(
+                    nodeId,
+                    buildKeyTypes,
+                    buildKeyChannels,
+                    partitionCount,
+                    maxBloomFilterSize.toBytes(),
+                    buildDriverCount,
+                    hashCompiler));
         }
 
         private static Set<DynamicFilterId> getCoordinatorDynamicFilters(Set<DynamicFilterId> dynamicFilters, PlanNode node, TaskId taskId)
