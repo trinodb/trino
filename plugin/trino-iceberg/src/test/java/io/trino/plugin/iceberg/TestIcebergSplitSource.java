@@ -108,6 +108,7 @@ import static com.google.common.collect.Maps.transformValues;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.trino.metastore.cache.CachingHiveMetastore.createPerTransactionCache;
+import static io.trino.plugin.iceberg.IcebergColumnHandle.lastUpdatedSequenceNumberColumnHandle;
 import static io.trino.plugin.iceberg.IcebergSplitSource.createFileStatisticsDomain;
 import static io.trino.plugin.iceberg.IcebergSplitSource.deleteFileDecryptionData;
 import static io.trino.plugin.iceberg.IcebergSplitSource.parquetFileDecryptionData;
@@ -329,6 +330,51 @@ public class TestIcebergSplitSource
                     .columnType(BIGINT)
                     .build();
             assertBucketFiles(table, generateSplits(table.table(), table.tableHandle(), other, range), allBuckets);
+        }
+        finally {
+            assertUpdate("DROP TABLE " + tableName);
+        }
+    }
+
+    @Test
+    public void testLastUpdatedSequenceNumberDynamicFilterPruning()
+            throws Exception
+    {
+        String tableName = "test_lusn_df_pruning_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (id INTEGER) WITH (format_version = 3)");
+        try {
+            assertUpdate("INSERT INTO " + tableName + " VALUES 1", 1);
+            long seq1 = (Long) computeScalar("SELECT max(\"$last_updated_sequence_number\") FROM " + tableName);
+            assertUpdate("INSERT INTO " + tableName + " VALUES 2", 1);
+            long seq2 = (Long) computeScalar("SELECT max(\"$last_updated_sequence_number\") FROM " + tableName);
+            assertUpdate("INSERT INTO " + tableName + " VALUES 3", 1);
+            long seq3 = (Long) computeScalar("SELECT max(\"$last_updated_sequence_number\") FROM " + tableName);
+
+            SchemaTableName schemaTableName = new SchemaTableName("tpch", tableName);
+            Table table = catalog.loadTable(SESSION, schemaTableName);
+            IcebergColumnHandle lusnColumn = lastUpdatedSequenceNumberColumnHandle();
+
+            // Dynamic filter only (no static constraint): > seq2 keeps only seq3's file
+            IcebergTableHandle unconstrainedHandle = createTableHandle(schemaTableName, table, TupleDomain.all());
+            Domain greaterThanSeq2 = Domain.create(ValueSet.ofRanges(Range.greaterThan(BIGINT, seq2)), false);
+            List<IcebergSplit> dfOnlySplits = generateSplits(table, unconstrainedHandle, lusnColumn, greaterThanSeq2);
+            assertThat(dfOnlySplits).hasSize(1);
+            assertThat(dfOnlySplits.getFirst().getDataSequenceNumber()).hasValue(seq3);
+
+            // Overlapping static (>= seq2) and dynamic (= seq3): intersection keeps only seq3's file
+            TupleDomain<IcebergColumnHandle> staticGeSeq2 = TupleDomain.withColumnDomains(
+                    ImmutableMap.of(lusnColumn, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, seq2)), false)));
+            IcebergTableHandle staticGeSeq2Handle = createTableHandle(schemaTableName, table, staticGeSeq2);
+            List<IcebergSplit> overlappingSplits = generateSplits(table, staticGeSeq2Handle, lusnColumn, Domain.singleValue(BIGINT, seq3));
+            assertThat(overlappingSplits).hasSize(1);
+            assertThat(overlappingSplits.getFirst().getDataSequenceNumber()).hasValue(seq3);
+
+            // Disjoint static (>= seq3) and dynamic (= seq1): intersection is NONE, 0 splits
+            TupleDomain<IcebergColumnHandle> staticGeSeq3 = TupleDomain.withColumnDomains(
+                    ImmutableMap.of(lusnColumn, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, seq3)), false)));
+            IcebergTableHandle staticGeSeq3Handle = createTableHandle(schemaTableName, table, staticGeSeq3);
+            List<IcebergSplit> disjointSplits = generateSplits(table, staticGeSeq3Handle, lusnColumn, Domain.singleValue(BIGINT, seq1));
+            assertThat(disjointSplits).isEmpty();
         }
         finally {
             assertUpdate("DROP TABLE " + tableName);

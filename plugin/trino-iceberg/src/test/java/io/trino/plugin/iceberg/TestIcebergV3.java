@@ -1333,6 +1333,98 @@ public class TestIcebergV3
     }
 
     @Test
+    void testLastUpdatedSequenceNumberFilePruning()
+    {
+        try (TestTable table = newTrinoTable("test_v3_lusn_pruning_", "(id INTEGER) WITH (format_version = 3)")) {
+            String tableName = table.getName();
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES 1, 2", 2);
+            long seq1 = (Long) computeScalar("SELECT max(\"$last_updated_sequence_number\") FROM " + tableName);
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES 3, 4", 2);
+            long seq2 = (Long) computeScalar("SELECT max(\"$last_updated_sequence_number\") FROM " + tableName);
+            assertThat(seq2).isGreaterThan(seq1);
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES 5, 6", 2);
+            long seq3 = (Long) computeScalar("SELECT max(\"$last_updated_sequence_number\") FROM " + tableName);
+            assertThat(seq3).isGreaterThan(seq2);
+
+            // Strict > seq2 should prune the first two data files and read only the 2 rows from seq3
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" > " + seq2,
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(2),
+                    results -> assertThat(results.getOnlyColumnAsSet()).containsExactlyInAnyOrder(5, 6));
+
+            // >= seq2 should prune seq1's file and read only the 4 rows from seq2 and seq3
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" >= " + seq2,
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(4),
+                    results -> assertThat(results.getOnlyColumnAsSet()).containsExactlyInAnyOrder(3, 4, 5, 6));
+
+            // BETWEEN seq2 AND seq3 should prune seq1's file
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" BETWEEN " + seq2 + " AND " + seq3,
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(4),
+                    results -> assertThat(results.getOnlyColumnAsSet()).containsExactlyInAnyOrder(3, 4, 5, 6));
+
+            // IN (seq2, seq3) should prune seq1's file
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" IN (" + seq2 + ", " + seq3 + ")",
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(4),
+                    results -> assertThat(results.getOnlyColumnAsSet()).containsExactlyInAnyOrder(3, 4, 5, 6));
+
+            // > seq3 should prune all 3 data files (0 physical input rows)
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" > " + seq3,
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(0),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+
+            // IS NULL should prune all files with non-null dataSequenceNumber; IS NOT NULL reads all 6 rows
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" IS NULL",
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(0),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" IS NOT NULL",
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(6),
+                    results -> assertThat(results.getOnlyColumnAsSet()).containsExactlyInAnyOrder(1, 2, 3, 4, 5, 6));
+
+            // After OPTIMIZE merges all 3 files into one compacted file, rows preserve their original
+            // $last_updated_sequence_number (seq1, seq2, seq3). Verify compaction occurred, then verify
+            // = seq1 and < seq2 are NOT falsely pruned while > upperBoundSeq IS pruned.
+            long snapshotBeforeOptimize = getLatestSnapshotId(tableName);
+            assertUpdate("ALTER TABLE " + tableName + " EXECUTE optimize");
+            assertThat(getLatestSnapshotId(tableName)).isNotEqualTo(snapshotBeforeOptimize);
+            assertThat(computeScalar("SELECT count(*) FROM \"" + tableName + "$files\" WHERE content = 0")).isEqualTo(1L);
+            assertThat(computeScalar("SELECT count(DISTINCT \"$last_updated_sequence_number\") FROM " + tableName)).isEqualTo(3L);
+
+            long compactedUpperBoundSeq = (Long) computeScalar(
+                    "SELECT max(greatest(data_sequence_number, file_sequence_number)) FROM \"" + tableName + "$files\" WHERE content = 0");
+
+            assertThat(query("SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" = " + seq1))
+                    .matches("VALUES 1, 2");
+            assertThat(query("SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" < " + seq2))
+                    .matches("VALUES 1, 2");
+            assertThat(query("SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" > " + seq2))
+                    .matches("VALUES 5, 6");
+            assertThat(computeActual("SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" = " + seq1 + " LIMIT 1").getRowCount())
+                    .isEqualTo(1);
+            assertQueryStats(
+                    getSession(),
+                    "SELECT id FROM " + tableName + " WHERE \"$last_updated_sequence_number\" > " + compactedUpperBoundSeq,
+                    stats -> assertThat(stats.getPhysicalInputPositions()).isEqualTo(0),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+        }
+    }
+
+    @Test
     void testIcebergWritesAndTrinoReadsDeletionVector()
             throws Exception
     {
