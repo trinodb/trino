@@ -55,6 +55,7 @@ suites:
   SuiteCassandra: [cassandra]
   SuiteClickhouse: [clickhouse]
   SuiteIgnite: [ignite]
+  SuiteYdb: [ydb]
   SuiteKafka: [kafka]
   SuiteLdap: [password-authenticators]
   SuiteOauth2: []
