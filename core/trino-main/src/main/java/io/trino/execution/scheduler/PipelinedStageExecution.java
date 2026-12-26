@@ -294,6 +294,7 @@ public class PipelinedStageExecution
         // Only send tasks a cancel command if the stage is successfully cancelled and not already failed
         if (stateMachine.transitionToCanceled()) {
             tasks.values().forEach(RemoteTask::cancel);
+            abandonSharedSources();
         }
     }
 
@@ -565,17 +566,42 @@ public class PipelinedStageExecution
             if (sourceStagesCancelled && exchangeConsumers.getConsumerCount(sourceFragment) == 1) {
                 return;
             }
-            PipelinedOutputBufferManager outputBufferManager = outputBufferManagers.get(sourceFragment);
-            PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
-            outputBufferManager.abandonBuffer(getOutputBufferId(sourceFragment, remoteSource, taskId));
-            PipelinedOutputBuffers newOutputBuffers = outputBufferManager.getOutputBuffers();
-            if (newOutputBuffers.equals(outputBuffers)) {
-                return;
-            }
-            for (RemoteTask sourceTask : sourceTasks.get(sourceFragment)) {
-                sourceTask.setOutputBuffers(newOutputBuffers);
-            }
+            abandonOutputBuffers(sourceFragment, ImmutableSet.of(getOutputBufferId(sourceFragment, remoteSource, taskId)));
         });
+    }
+
+    /**
+     * A source stage with several consumers keeps running after this stage was cancelled. It must not keep output for the tasks
+     * of this stage, including those that were never created.
+     * <p>
+     * Call this only for a cancelled stage, whose results nobody reads. A task takes the end of an abandoned buffer for the end
+     * of the output, so a task of a stage that failed or was aborted could finish as if it had read everything.
+     */
+    private synchronized void abandonSharedSources()
+    {
+        for (PlanFragmentId sourceFragment : exchangeSources.keySet()) {
+            if (exchangeConsumers.getConsumerCount(sourceFragment) == 1) {
+                continue;
+            }
+            Set<OutputBufferId> bufferIds = outputBufferManagers.get(sourceFragment).getOutputBuffers().getBuffers().keySet();
+            abandonOutputBuffers(sourceFragment, exchangeSources.get(sourceFragment).stream()
+                    .flatMap(remoteSource -> exchangeConsumers.filterOutputBufferIds(sourceFragment, remoteSource.getId(), bufferIds).stream())
+                    .collect(toImmutableSet()));
+        }
+    }
+
+    private synchronized void abandonOutputBuffers(PlanFragmentId sourceFragment, Set<OutputBufferId> bufferIds)
+    {
+        PipelinedOutputBufferManager outputBufferManager = outputBufferManagers.get(sourceFragment);
+        PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
+        outputBufferManager.abandonBuffers(bufferIds);
+        PipelinedOutputBuffers newOutputBuffers = outputBufferManager.getOutputBuffers();
+        if (newOutputBuffers.equals(outputBuffers)) {
+            return;
+        }
+        for (RemoteTask sourceTask : sourceTasks.get(sourceFragment)) {
+            sourceTask.setOutputBuffers(newOutputBuffers);
+        }
     }
 
     private OutputBufferId getOutputBufferId(PlanFragmentId sourceFragmentId, RemoteSourceNode remoteSource, TaskId destinationTaskId)

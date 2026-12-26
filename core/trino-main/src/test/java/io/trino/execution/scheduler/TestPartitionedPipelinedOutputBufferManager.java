@@ -14,6 +14,7 @@
 package io.trino.execution.scheduler;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import org.junit.jupiter.api.Test;
@@ -59,14 +60,14 @@ public class TestPartitionedPipelinedOutputBufferManager
         PartitionedPipelinedOutputBufferManager hashOutputBufferManager = new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 4);
         PipelinedOutputBuffers initialOutputBuffers = hashOutputBufferManager.getOutputBuffers();
 
-        hashOutputBufferManager.abandonBuffer(new OutputBufferId(2));
+        hashOutputBufferManager.abandonBuffers(ImmutableSet.of(new OutputBufferId(2)));
         PipelinedOutputBuffers outputBuffers = hashOutputBufferManager.getOutputBuffers();
         assertOutputBuffers(outputBuffers);
         assertThat(outputBuffers.getVersion()).isEqualTo(initialOutputBuffers.getVersion() + 1);
         assertThat(outputBuffers.getAbandonedBufferIds()).containsExactly(new OutputBufferId(2));
         initialOutputBuffers.checkValidTransition(outputBuffers);
 
-        hashOutputBufferManager.abandonBuffer(new OutputBufferId(2));
+        hashOutputBufferManager.abandonBuffers(ImmutableSet.of(new OutputBufferId(2)));
         assertThat(hashOutputBufferManager.getOutputBuffers()).isSameAs(outputBuffers);
 
         assertThatThrownBy(() -> outputBuffers.checkValidTransition(initialOutputBuffers))
@@ -119,7 +120,7 @@ public class TestPartitionedPipelinedOutputBufferManager
         PipelinedOutputBuffers initialOutputBuffers = outputBufferManager.getOutputBuffers();
 
         // consumer 1 stops reading partition 2
-        outputBufferManager.abandonBuffer(new OutputBufferId(5));
+        outputBufferManager.abandonBuffers(ImmutableSet.of(new OutputBufferId(5)));
         PipelinedOutputBuffers outputBuffers = outputBufferManager.getOutputBuffers();
         assertThat(outputBuffers.getAbandonedBufferIds()).containsExactly(new OutputBufferId(5));
         assertThat(outputBuffers.getBuffers()).isEqualTo(initialOutputBuffers.getBuffers());
@@ -127,9 +128,9 @@ public class TestPartitionedPipelinedOutputBufferManager
         assertThat(outputBuffers.isNoBlockOnFull()).isTrue();
         initialOutputBuffers.checkValidTransition(outputBuffers);
 
-        assertThatThrownBy(() -> outputBufferManager.abandonBuffer(new OutputBufferId(6)))
+        assertThatThrownBy(() -> outputBufferManager.abandonBuffers(ImmutableSet.of(new OutputBufferId(6))))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("Unknown buffer 6");
+                .hasMessage("Unknown buffers [6]");
     }
 
     private static void assertOutputBuffers(PipelinedOutputBuffers outputBuffers)

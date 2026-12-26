@@ -47,11 +47,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Consumer;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
@@ -119,10 +122,7 @@ final class TestPipelinedStageExecution
         assertThat(sharedOutputBufferManager.getOutputBuffers().getAbandonedBufferIds()).containsExactly(new OutputBufferId(5));
         assertThat(buildOutputBufferManager.getOutputBuffers().getAbandonedBufferIds()).containsExactly(new OutputBufferId(1));
         // the source task destroys only the abandoned buffer, other consumers of partition 1 still read theirs
-        assertThat(sharedTask.getTaskInfo().outputBuffers().pipelinedBufferStates().orElseThrow())
-                .filteredOn(PipelinedBufferInfo::finished)
-                .extracting(PipelinedBufferInfo::bufferId)
-                .containsExactly(new OutputBufferId(5));
+        assertThat(finishedBuffers(sharedTask)).containsExactly(new OutputBufferId(5));
     }
 
     @Test
@@ -148,6 +148,61 @@ final class TestPipelinedStageExecution
         // the shared source keeps running for its other consumers, the build source is cancelled
         assertThat(sharedOutputBufferManager.getOutputBuffers().getAbandonedBufferIds()).containsExactly(new OutputBufferId(2));
         assertThat(buildOutputBufferManager.getOutputBuffers().getAbandonedBufferIds()).isEmpty();
+    }
+
+    @Test
+    void testCancelAbandonsBuffersOfSharedSource()
+    {
+        // the other join is the third consumer of each partition
+        PartitionedPipelinedOutputBufferManager partitioned = new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 2, 3);
+        assertAbandonedBuffers(PipelinedStageExecution::cancel, partitioned, new OutputBufferId(2), new OutputBufferId(5));
+
+        // only the buffer of the task that was created is known
+        BroadcastPipelinedOutputBufferManager broadcast = new BroadcastPipelinedOutputBufferManager(3);
+        broadcast.addOutputBuffer(new OutputBufferId(0));
+        broadcast.addOutputBuffer(new OutputBufferId(1));
+        assertAbandonedBuffers(PipelinedStageExecution::cancel, broadcast, new OutputBufferId(2));
+    }
+
+    @Test
+    void testFailedStageKeepsBuffersOfSharedSource()
+    {
+        // a task takes the end of an abandoned buffer for the end of the output, and could finish as if it had read everything
+        assertAbandonedBuffers(stage -> stage.fail(new RuntimeException("failed")), new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 2, 3));
+        assertAbandonedBuffers(PipelinedStageExecution::abort, new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 2, 3));
+    }
+
+    private void assertAbandonedBuffers(Consumer<PipelinedStageExecution> endStage, PipelinedOutputBufferManager sharedOutputBufferManager, OutputBufferId... expected)
+    {
+        PlanFragment selfJoin = createJoinFragment("self_join", SHARED, SHARED);
+        PlanFragment otherJoin = createJoinFragment("other_join", SHARED, BUILD);
+        ExchangeConsumers exchangeConsumers = ExchangeConsumers.create(ImmutableList.of(selfJoin, otherJoin));
+        PartitionedPipelinedOutputBufferManager buildOutputBufferManager = new PartitionedPipelinedOutputBufferManager(FIXED_HASH_DISTRIBUTION, 2);
+        PipelinedStageExecution stageExecution = createStageExecution(otherJoin, exchangeConsumers, sharedOutputBufferManager, buildOutputBufferManager);
+
+        // the stage ends before it has a task for the second partition
+        stageExecution.beginScheduling();
+        var _ = stageExecution.scheduleTask(NODE, 0, ImmutableMultimap.of()).orElseThrow();
+        MockRemoteTask sourceTask = createSourceTask(1);
+        stageExecution.getTaskLifecycleListener().taskCreated(SHARED, sourceTask);
+        endStage.accept(stageExecution);
+
+        assertThat(sharedOutputBufferManager.getOutputBuffers().getAbandonedBufferIds()).containsExactly(expected);
+        assertThat(finishedBuffers(sourceTask)).containsExactly(expected);
+        // the build source has no other consumer, so it ends too
+        assertThat(buildOutputBufferManager.getOutputBuffers().getAbandonedBufferIds()).isEmpty();
+
+        MockRemoteTask laterSourceTask = createSourceTask(1);
+        stageExecution.getTaskLifecycleListener().taskCreated(SHARED, laterSourceTask);
+        assertThat(finishedBuffers(laterSourceTask)).containsExactly(expected);
+    }
+
+    private static List<OutputBufferId> finishedBuffers(MockRemoteTask task)
+    {
+        return task.getTaskInfo().outputBuffers().pipelinedBufferStates().orElseThrow().stream()
+                .filter(PipelinedBufferInfo::finished)
+                .map(PipelinedBufferInfo::bufferId)
+                .collect(toImmutableList());
     }
 
     private PipelinedStageExecution createStageExecution(

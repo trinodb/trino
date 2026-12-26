@@ -16,6 +16,8 @@ package io.trino.execution.scheduler;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 
+import java.util.Set;
+
 interface PipelinedOutputBufferManager
 {
     void addOutputBuffer(OutputBufferId newBuffer);
@@ -23,9 +25,9 @@ interface PipelinedOutputBufferManager
     void noMoreBuffers();
 
     /**
-     * Marks the buffer of a consumer task that stopped reading before it learned about all producer tasks
+     * Marks the buffers of consumer tasks that will not read them anymore, so that producer tasks destroy them.
      */
-    void abandonBuffer(OutputBufferId bufferId);
+    void abandonBuffers(Set<OutputBufferId> bufferIds);
 
     PipelinedOutputBuffers getOutputBuffers();
 }
