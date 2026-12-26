@@ -37,6 +37,7 @@ import io.trino.orc.OrcReaderOptions;
 import io.trino.orc.OrcRecordReader;
 import io.trino.orc.TupleDomainOrcPredicate;
 import io.trino.orc.TupleDomainOrcPredicate.TupleDomainOrcPredicateBuilder;
+import io.trino.orc.metadata.OrcType.OrcTypeKind;
 import io.trino.parquet.Column;
 import io.trino.parquet.Field;
 import io.trino.parquet.ParquetCorruptionException;
@@ -166,7 +167,6 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static com.google.common.collect.Maps.uniqueIndex;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -188,6 +188,7 @@ import static io.trino.plugin.iceberg.IcebergColumnHandle.mergeBaseColumns;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CANNOT_OPEN_SPLIT;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_CURSOR_ERROR;
+import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
@@ -991,6 +992,11 @@ public class IcebergPageSourceProvider
                 }
             }
 
+            for (int i = 0; i < baseColumns.size(); i++) {
+                IcebergColumnHandle baseColumn = baseColumns.get(i);
+                verifyMapKeyFieldIds(baseColumn.getColumnIdentity(), fileReadColumns.get(i), false, baseColumn.getName(), inputFile.location());
+            }
+
             OrcDataSourceId orcDataSourceId = orcDataSource.getId();
             OrcRecordReader recordReader = reader.createRecordReader(
                     fileReadColumns,
@@ -1065,6 +1071,47 @@ public class IcebergPageSourceProvider
         return dereferenceChain.build();
     }
 
+    // Walks the fields the read reaches, matching struct fields by ID as IdBasedFieldMapper does.
+    // A struct field without a match reads as missing, which a map key cannot be.
+    private static void verifyMapKeyFieldIds(ColumnIdentity columnIdentity, OrcColumn column, boolean inMapKey, String columnName, Location location)
+    {
+        OrcTypeKind kind = column.getColumnType().getOrcTypeKind();
+        switch (columnIdentity.getTypeCategory()) {
+            case PRIMITIVE -> {}
+            case STRUCT -> {
+                if (kind != OrcTypeKind.STRUCT) {
+                    return;
+                }
+                Map<Integer, OrcColumn> fileFields = ImmutableMap.of();
+                if (column.getAttributes().containsKey(ORC_ICEBERG_ID_KEY)) {
+                    fileFields = column.getNestedColumns().stream()
+                            .filter(nestedColumn -> nestedColumn.getAttributes().containsKey(ORC_ICEBERG_ID_KEY))
+                            .collect(toImmutableMap(IcebergPageSourceProvider::getIcebergFieldId, identity()));
+                }
+                for (ColumnIdentity field : columnIdentity.getChildren()) {
+                    OrcColumn fileField = fileFields.get(field.getId());
+                    if (fileField != null) {
+                        verifyMapKeyFieldIds(field, fileField, inMapKey, columnName, location);
+                    }
+                    else if (inMapKey) {
+                        throw new TrinoException(ICEBERG_INVALID_METADATA, "Map key of column %s in file %s has fields without an Iceberg field ID, such as fields the name mapping does not list".formatted(columnName, location));
+                    }
+                }
+            }
+            case ARRAY -> {
+                if (kind == OrcTypeKind.LIST) {
+                    verifyMapKeyFieldIds(columnIdentity.getChildren().getFirst(), column.getNestedColumns().getFirst(), inMapKey, columnName, location);
+                }
+            }
+            case MAP -> {
+                if (kind == OrcTypeKind.MAP) {
+                    verifyMapKeyFieldIds(columnIdentity.getChildren().get(0), column.getNestedColumns().get(0), true, columnName, location);
+                    verifyMapKeyFieldIds(columnIdentity.getChildren().get(1), column.getNestedColumns().get(1), inMapKey, columnName, location);
+                }
+            }
+        }
+    }
+
     private static Integer getIcebergFieldId(OrcColumn column)
     {
         String icebergId = column.getAttributes().get(ORC_ICEBERG_ID_KEY);
@@ -1122,9 +1169,15 @@ public class IcebergPageSourceProvider
         @Override
         public OrcReader.FieldMapper create(OrcColumn column)
         {
-            Map<Integer, OrcColumn> nestedColumns = uniqueIndex(
-                    column.getNestedColumns(),
-                    IcebergPageSourceProvider::getIcebergFieldId);
+            // A struct without an ID, such as a map value the name mapping does not list, has no fields to match
+            if (!column.getAttributes().containsKey(ORC_ICEBERG_ID_KEY)) {
+                return _ -> null;
+            }
+
+            // A nested column without an ID, such as one the name mapping does not list, cannot match
+            Map<Integer, OrcColumn> nestedColumns = column.getNestedColumns().stream()
+                    .filter(nestedColumn -> nestedColumn.getAttributes().containsKey(ORC_ICEBERG_ID_KEY))
+                    .collect(toImmutableMap(IcebergPageSourceProvider::getIcebergFieldId, identity()));
 
             int icebergId = getIcebergFieldId(column);
             return new IdBasedFieldMapper(nestedColumns, fieldNameToIdMappingForTableColumns.get(icebergId));

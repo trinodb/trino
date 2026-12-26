@@ -83,6 +83,9 @@ public final class IcebergParquetColumnIOConverter
             ColumnIdentity valueIdentity = subColumns.get(1);
             // TODO validate column ID
             Optional<Field> keyField = constructField(new FieldContext(mapType.getKeyType(), keyIdentity), keyValueColumnIO.getChild(0));
+            if (keyField.isEmpty()) {
+                return Optional.empty();
+            }
             // TODO validate column ID
             Optional<Field> valueField = constructField(new FieldContext(mapType.getValueType(), valueIdentity), keyValueColumnIO.getChild(1));
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(keyField, valueField)));
