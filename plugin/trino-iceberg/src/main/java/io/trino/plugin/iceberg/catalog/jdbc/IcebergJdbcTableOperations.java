@@ -40,9 +40,10 @@ public class IcebergJdbcTableOperations
             String table,
             Optional<String> owner,
             Optional<String> location,
-            EncryptionManagerFactory encryptionManagerFactory)
+            EncryptionManagerFactory encryptionManagerFactory,
+            TableMetadataReader tableMetadataReader)
     {
-        super(fileIo, session, database, table, owner, location, encryptionManagerFactory, TableMetadataReader.uncached());
+        super(fileIo, session, database, table, owner, location, encryptionManagerFactory, tableMetadataReader);
         this.jdbcClient = requireNonNull(jdbcClient, "jdbcClient is null");
     }
 

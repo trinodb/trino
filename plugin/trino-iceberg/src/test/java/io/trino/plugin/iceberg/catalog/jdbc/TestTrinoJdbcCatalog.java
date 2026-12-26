@@ -84,13 +84,7 @@ final class TestTrinoJdbcCatalog
         return createTrinoJdbcCatalog(useUniqueTableLocations, warehouseLocation, server.getJdbcUrl(), jdbcCatalog);
     }
 
-    @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return false;
-    }
-
-    private static TrinoJdbcCatalog createTrinoJdbcCatalog(boolean useUniqueTableLocations, Path warehouseLocation, String jdbcUrl, JdbcCatalog jdbcCatalog)
+    private TrinoJdbcCatalog createTrinoJdbcCatalog(boolean useUniqueTableLocations, Path warehouseLocation, String jdbcUrl, JdbcCatalog jdbcCatalog)
     {
         IcebergJdbcClient jdbcClient = new IcebergJdbcClient(
                 new IcebergJdbcConnectionFactory(new Driver(), jdbcUrl, Optional.of(USER), Optional.of(PASSWORD)),
@@ -99,7 +93,7 @@ final class TestTrinoJdbcCatalog
         return new TrinoJdbcCatalog(
                 new CatalogName(CATALOG_NAME),
                 TESTING_TYPE_MANAGER,
-                new IcebergJdbcTableOperationsProvider(HDFS_FILE_SYSTEM_FACTORY, FILE_IO_FACTORY, jdbcClient, ENCRYPTION_MANAGER_FACTORY),
+                new IcebergJdbcTableOperationsProvider(HDFS_FILE_SYSTEM_FACTORY, FILE_IO_FACTORY, jdbcClient, ENCRYPTION_MANAGER_FACTORY, tableMetadataReader),
                 jdbcCatalog,
                 jdbcClient,
                 HDFS_FILE_SYSTEM_FACTORY,
