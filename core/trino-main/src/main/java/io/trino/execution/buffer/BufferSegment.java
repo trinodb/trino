@@ -25,6 +25,7 @@ import java.util.TreeMap;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 
 /// Pages of all partitions that arrived at about the same time, and that are
@@ -34,12 +35,18 @@ import static java.lang.Math.toIntExact;
 /// The lock of the buffer guards this and its [PageRange]s.
 final class BufferSegment
 {
+    // the range, its keys and its entries in the maps of the segment and of the partition
+    private static final int RANGE_BYTES = 200;
+    // the size that a page had in memory, and where it starts in the store
+    private static final int PAGE_BYTES = Integer.BYTES + Long.BYTES;
+
     // By partition, which is also the order the pages are written in.
     private final SortedMap<Integer, PageRange> ranges = new TreeMap<>();
     private long neededBytes;
     private boolean writing;
     @Nullable
     private SpilledSegment spilled;
+    private long indexBytes;
 
     /// Bytes of the pages that a consumer still needs.
     long neededBytes()
@@ -90,12 +97,21 @@ final class BufferSegment
         return pages;
     }
 
+    /// The memory to charge for what the buffer still knows about spilled pages. Zero while the pages are in memory.
+    long indexBytes()
+    {
+        return indexBytes;
+    }
+
     /// From now on the pages are read from the store.
-    void finishWrite(SpilledSegment spilled)
+    ///
+    /// @param maxIndexBytes the limit for [#indexBytes()]
+    void finishWrite(SpilledSegment spilled, long maxIndexBytes)
     {
         checkState(writing, "Segment is not being written");
         writing = false;
         this.spilled = spilled;
+        indexBytes = min(maxIndexBytes, (long) ranges.size() * RANGE_BYTES + (long) spilled.pageOffsets().length() * PAGE_BYTES);
         for (PageRange range : ranges.values()) {
             range.pageBytes = range.pages.stream()
                     .mapToInt(page -> toIntExact(page.getRetainedSize()))

@@ -112,6 +112,7 @@ import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.execution.TaskTestUtils.updateTask;
 import static io.trino.execution.TestingV2Tasks.v2SessionPropertyManager;
+import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_SEGMENTS_METRIC_NAME;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.v2.TestingV2LocalExecutionPlanner.createTestingV2Planner;
@@ -1047,8 +1048,9 @@ public class TestSqlTask
             assertThat(store.writes()).isEqualTo(1);
             TaskInfo taskInfo = sqlTask.getTaskInfo();
             assertThat(taskInfo.taskStatus().state()).isEqualTo(noMoreSplits ? TaskState.FLUSHING : TaskState.RUNNING);
-            // The output is in memory until its write has ended.
-            assertThat(taskInfo.outputBuffers().totalBufferedBytes() > 0).isEqualTo(failWrite);
+            // The output is read from memory until its write has ended.
+            assertThat(taskInfo.outputBuffers().metrics().orElseThrow().getMetrics())
+                    .containsEntry(SPILLED_SEGMENTS_METRIC_NAME, new LongCount(failWrite ? 0 : 1));
         });
 
         RuntimeException failure = new RuntimeException("disk is broken");
