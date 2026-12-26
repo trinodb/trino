@@ -18,6 +18,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
+import io.airlift.jaxrs.netty.NonBlocking;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.airlift.slice.Slice;
@@ -54,10 +55,10 @@ import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.CompletionCallback;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.Status;
-import jakarta.ws.rs.core.StreamingOutput;
 import jakarta.ws.rs.core.UriInfo;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
@@ -190,6 +191,7 @@ public class TaskResource
     @GET
     @Path("{taskId}")
     @Produces(MediaType.APPLICATION_JSON)
+    @NonBlocking
     public void getTaskInfo(
             @PathParam("taskId") TaskId taskId,
             @HeaderParam(TRINO_CURRENT_VERSION) Long currentVersion,
@@ -240,6 +242,7 @@ public class TaskResource
     @GET
     @Path("{taskId}/status")
     @Produces(MediaType.APPLICATION_JSON)
+    @NonBlocking
     public void getTaskStatus(
             @PathParam("taskId") TaskId taskId,
             @HeaderParam(TRINO_CURRENT_VERSION) Long currentVersion,
@@ -286,6 +289,7 @@ public class TaskResource
     @GET
     @Path("{taskId}/dynamicfilters")
     @Produces(MediaType.APPLICATION_JSON)
+    @NonBlocking
     public void acknowledgeAndGetNewDynamicFilterDomains(
             @PathParam("taskId") TaskId taskId,
             @HeaderParam(TRINO_CURRENT_VERSION) Long currentDynamicFiltersVersion,
@@ -350,6 +354,7 @@ public class TaskResource
     @GET
     @Path("{taskId}/results/{bufferId}/{token}")
     @Produces(TRINO_PAGES)
+    @NonBlocking
     public void getResults(
             @PathParam("taskId") TaskId taskId,
             @PathParam("bufferId") PipelinedOutputBuffers.OutputBufferId bufferId,
@@ -394,6 +399,7 @@ public class TaskResource
 
     @GET
     @Path("{taskId}/results/{bufferId}/{token}/acknowledge")
+    @NonBlocking
     public Response acknowledgeResults(
             @PathParam("taskId") TaskId taskId,
             @PathParam("bufferId") PipelinedOutputBuffers.OutputBufferId bufferId,
@@ -410,6 +416,7 @@ public class TaskResource
 
     @DELETE
     @Path("{taskId}/results/{bufferId}")
+    @NonBlocking
     public void destroyTaskResults(
             @PathParam("taskId") TaskId taskId,
             @PathParam("bufferId") PipelinedOutputBuffers.OutputBufferId bufferId,
@@ -594,8 +601,8 @@ public class TaskResource
 
         return response
                 .type(TRINO_PAGES)
-                .entity((StreamingOutput) output ->
-                        pagesInputStreamFactory.write(output, serializedPages))
+                .header(HttpHeaders.CACHE_CONTROL, "no-transform")
+                .entity(pagesInputStreamFactory.toByteBufferListEntity(serializedPages))
                 .build();
     }
 
