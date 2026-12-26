@@ -97,7 +97,7 @@ public class TestTrinoNessieCatalog
                 TESTING_TYPE_MANAGER,
                 fileSystemFactory,
                 FILE_IO_FACTORY,
-                new IcebergNessieTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, nessieClient, ENCRYPTION_MANAGER_FACTORY),
+                new IcebergNessieTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, nessieClient, ENCRYPTION_MANAGER_FACTORY, tableMetadataReader),
                 nessieClient,
                 defaultWarehouseDir,
                 useUniqueTableLocations);
@@ -110,12 +110,6 @@ public class TestTrinoNessieCatalog
                 .withUri(nessieContainer.getRestApiUri())
                 .build(NessieApiV2.class);
         return new NessieIcebergClient(nessieApi, icebergNessieCatalogConfig.getDefaultReferenceName(), null, ImmutableMap.of());
-    }
-
-    @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return false;
     }
 
     @Test
