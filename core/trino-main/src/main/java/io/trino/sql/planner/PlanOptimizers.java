@@ -192,6 +192,7 @@ import io.trino.sql.planner.iterative.rule.PushdownFilterIntoRowNumber;
 import io.trino.sql.planner.iterative.rule.PushdownFilterIntoWindow;
 import io.trino.sql.planner.iterative.rule.PushdownLimitIntoRowNumber;
 import io.trino.sql.planner.iterative.rule.PushdownLimitIntoWindow;
+import io.trino.sql.planner.iterative.rule.RecognizeNullSafeEquality;
 import io.trino.sql.planner.iterative.rule.RemoveAggregationInSemiJoin;
 import io.trino.sql.planner.iterative.rule.RemoveDuplicateConditions;
 import io.trino.sql.planner.iterative.rule.RemoveEmptyExceptBranches;
@@ -378,6 +379,7 @@ public class PlanOptimizers
                         new RemoveRedundantIdentityProjections()));
 
         Set<Rule<?>> simplifyOptimizerRules = ImmutableSet.<Rule<?>>builder()
+                .addAll(new RecognizeNullSafeEquality(plannerContext).rules())
                 .addAll(new SimplifyExpressions(plannerContext).rules())
                 .addAll(new UnwrapRowSubscript(plannerContext).rules())
                 .addAll(new PushCastIntoRow(plannerContext).rules())

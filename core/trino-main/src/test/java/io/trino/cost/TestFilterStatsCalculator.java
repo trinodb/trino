@@ -62,6 +62,7 @@ import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.Logical.Operator.AND;
@@ -934,6 +935,51 @@ public class TestFilterStatsCalculator
         assertExpression(not(new In(ref, ImmutableList.of(a, b))), input).outputRowsCountUnknown();
     }
 
+    @Test
+    public void testIdentical()
+    {
+        Reference x = new Reference(DOUBLE, "x");
+        Reference y = new Reference(DOUBLE, "y");
+
+        // x ≡ y matches x = y OR (x IS NULL AND y IS NULL)
+        PlanNodeStatsEstimate expectedOrStats = calculate(
+                Logical.or(comparison(EQUAL, x, y), Logical.and(new IsNull(x), new IsNull(y))));
+        assertExpression(comparison(IDENTICAL, x, y))
+                .equalTo(expectedOrStats);
+
+        // x ≡ x matches all rows including nulls
+        assertExpression(comparison(IDENTICAL, x, x))
+                .equalTo(standardInputStatistics);
+
+        // x ≡ NULL matches x IS NULL
+        assertExpression(comparison(IDENTICAL, x, new Constant(DOUBLE, null)))
+                .equalTo(calculate(new IsNull(x)));
+
+        // x ≡ non-null constant matches x = constant
+        assertExpression(comparison(IDENTICAL, x, new Constant(DOUBLE, 5.0)))
+                .equalTo(calculate(comparison(EQUAL, x, new Constant(DOUBLE, 5.0))));
+
+        // x ≡ NaN returns unknown rather than 0 rows
+        assertExpression(comparison(IDENTICAL, x, new Constant(DOUBLE, NaN)))
+                .outputRowsCountUnknown();
+    }
+
+    private PlanNodeStatsEstimate calculate(Expression expression)
+    {
+        return calculate(expression, session, standardInputStatistics);
+    }
+
+    private PlanNodeStatsEstimate calculate(Expression expression, Session session, PlanNodeStatsEstimate inputStatistics)
+    {
+        TransactionManager transactionManager = new TestingTransactionManager();
+        Metadata metadata = TestingMetadataManager.builder().withTransactionManager(transactionManager).build();
+        return transaction(transactionManager, metadata, new AllowAllAccessControl())
+                .singleStatement()
+                .execute(session, transactionSession -> {
+                    return statsCalculator.filterStats(inputStatistics, expression, transactionSession);
+                });
+    }
+
     private PlanNodeStatsAssertion assertExpression(Expression expression)
     {
         return assertExpression(expression, session);
@@ -951,16 +997,7 @@ public class TestFilterStatsCalculator
 
     private PlanNodeStatsAssertion assertExpression(Expression expression, Session session, PlanNodeStatsEstimate inputStatistics)
     {
-        TransactionManager transactionManager = new TestingTransactionManager();
-        Metadata metadata = TestingMetadataManager.builder().withTransactionManager(transactionManager).build();
-        return transaction(transactionManager, metadata, new AllowAllAccessControl())
-                .singleStatement()
-                .execute(session, transactionSession -> {
-                    return PlanNodeStatsAssertion.assertThat(statsCalculator.filterStats(
-                            inputStatistics,
-                            expression,
-                            transactionSession));
-                });
+        return PlanNodeStatsAssertion.assertThat(calculate(expression, session, inputStatistics));
     }
 
     private Expression not(Expression value)

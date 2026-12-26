@@ -63,6 +63,7 @@ import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.isConstantNull;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
@@ -356,6 +357,10 @@ public class FilterStatsCalculator
                 return estimateComparison(operator.flip(), right, left);
             }
 
+            if (operator == IDENTICAL) {
+                return estimateIdentical(left, right);
+            }
+
             if (left instanceof Reference && left.equals(right)) {
                 return process(not(plannerContext.getMetadata(), getCharVarcharCoercion(session), new IsNull(left)));
             }
@@ -381,6 +386,20 @@ public class FilterStatsCalculator
 
             Optional<Symbol> rightSymbol = right instanceof Reference ? Optional.of(Symbol.from(right)) : Optional.empty();
             return estimateExpressionToExpressionComparison(input, leftStats, leftSymbol, rightStats, rightSymbol, operator);
+        }
+
+        private PlanNodeStatsEstimate estimateIdentical(Expression left, Expression right)
+        {
+            if (right instanceof Constant constant && constant.value() != null) {
+                OptionalDouble literal = toStatsRepresentation(constant.type(), constant.value());
+                if (literal.isPresent() && isNaN(literal.orElseThrow())) {
+                    return PlanNodeStatsEstimate.unknown();
+                }
+                return estimateComparison(EQUAL, left, right);
+            }
+            return estimateLogicalOr(ImmutableList.of(
+                    comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), EQUAL, left, right),
+                    Logical.and(new IsNull(left), new IsNull(right))));
         }
 
         @Override

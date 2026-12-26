@@ -346,6 +346,10 @@ public class SqlServerClient
                 .withTypeClass("integer_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint"))
                 .withTypeClass("numeric_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint", "decimal", "real", "double"))
                 .map("$equal(left: numeric_type, right: numeric_type)").to("left = right")
+                // Use a strictly 2-valued expression rather than `left = right OR (left IS NULL AND right IS NULL)`
+                // so `NOT ($identical(left, right))` (`IS DISTINCT FROM`) evaluates to TRUE when one side is NULL,
+                // and stay compatible with SQL Server versions prior to 2022 that lack `IS NOT DISTINCT FROM`.
+                .map("$identical(left: numeric_type, right: numeric_type)").to("((left IS NOT NULL AND right IS NOT NULL AND left = right) OR (left IS NULL AND right IS NULL))")
                 .map("$not_equal(left: numeric_type, right: numeric_type)").to("left <> right")
                 .map("$less_than(left: numeric_type, right: numeric_type)").to("left < right")
                 .map("$less_than_or_equal(left: numeric_type, right: numeric_type)").to("left <= right")
