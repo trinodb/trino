@@ -144,8 +144,7 @@ public class AdaptiveReorderPartitionedJoin
             return Result.empty();
         }
 
-        boolean flipJoin = flipJoinBasedOnStats(joinNode, context);
-        if (flipJoin) {
+        if (flipJoinBasedOnStats(joinNode, context) && !hasOutputStreamGuarantees(joinNode, metadata, context)) {
             return Result.ofPlanNode(flipJoinAndFixLocalExchanges(joinNode, localExchangeNode.getId(), metadata, context));
         }
         return Result.empty();
@@ -155,6 +154,13 @@ public class AdaptiveReorderPartitionedJoin
     {
         return exchangeNode.getScope() == LOCAL
                 && exchangeNode.getPartitioningScheme().getPartitioning().getColumns().equals(rightSymbols);
+    }
+
+    // Operators above the join in the same fragment can rely on its output stream properties
+    private static boolean hasOutputStreamGuarantees(JoinNode joinNode, Metadata metadata, Context context)
+    {
+        StreamProperties outputProperties = deriveStreamPropertiesRecursively(joinNode, metadata, context.getLookup(), context.getSession());
+        return outputProperties.isSingleStream() || outputProperties.isOrdered() || outputProperties.getPartitioningColumns().isPresent();
     }
 
     private static JoinNode flipJoinAndFixLocalExchanges(
