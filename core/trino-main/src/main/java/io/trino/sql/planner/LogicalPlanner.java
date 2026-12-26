@@ -64,6 +64,7 @@ import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis;
+import io.trino.sql.analyzer.DeterminismEvaluator;
 import io.trino.sql.analyzer.Field;
 import io.trino.sql.analyzer.RelationId;
 import io.trino.sql.analyzer.RelationType;
@@ -695,13 +696,16 @@ public class LogicalPlanner
         // TODO: For time-based functions (current_date, current_timestamp) smarter freshness tracking
         // could avoid treating the MV as stale when the time hasn't meaningfully changed. See https://github.com/trinodb/trino/issues/28731
         boolean hasNonDeterministicFunctions = analysis.getResolvedFunctions().stream().anyMatch(function -> !function.deterministic())
-                || containsCurrentTimeFunctions(query);
+                || containsCurrentTimeFunctions(query)
+                // view queries are analyzed separately and are not reachable from the materialized view query
+                || analysis.getNamedQueries().stream().anyMatch(DeterminismEvaluator::containsCurrentTimeFunctions);
         RefreshMaterializedViewReference writerTarget = new RefreshMaterializedViewReference(
                 viewAnalysis.getTable().toString(),
                 tableHandle,
                 ImmutableList.copyOf(analysis.getTables()),
                 tableFunctions,
                 hasNonDeterministicFunctions,
+                viewAnalysis.getSourceViews(),
                 // this is a placeholder value - refresh type will be determined by getInsertPlan based on the plan tree
                 RefreshType.FULL);
         return getInsertPlan(analysis, viewAnalysis.getTable(), query, tableHandle, viewAnalysis.getColumns(), newTableLayout, Optional.of(writerTarget));

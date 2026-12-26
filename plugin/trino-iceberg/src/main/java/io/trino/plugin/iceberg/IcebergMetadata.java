@@ -112,6 +112,7 @@ import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.DiscretePredicates;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.MaterializedViewFreshness;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RelationCommentMetadata;
@@ -318,6 +319,8 @@ import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_TABLE_FUNCTIONS;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.TRINO_QUERY_START_TIME;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.carryForwardMaterializedViewDependencies;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.storeSourceViews;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.supportsIncrementalRefresh;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.FILE_MODIFIED_TIME;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.FILE_PATH;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.LAST_UPDATED_SEQUENCE_NUMBER;
@@ -576,6 +579,7 @@ public class IcebergMetadata
     // its own transaction on it, so a retry after a failed finish repeats the whole write.
     private BaseTable writeTable;
     private OptionalLong fromSnapshotForRefresh = OptionalLong.empty();
+    private List<SourceView> sourceViewsForRefresh = ImmutableList.of();
 
     public IcebergMetadata(
             CatalogName catalogName,
@@ -4310,6 +4314,19 @@ public class IcebergMetadata
             RetryMode retryMode,
             RefreshType refreshType)
     {
+        return beginRefreshMaterializedView(session, tableHandle, sourceTableHandles, hasForeignSourceTables, ImmutableList.of(), retryMode, refreshType);
+    }
+
+    @Override
+    public ConnectorInsertTableHandle beginRefreshMaterializedView(
+            ConnectorSession session,
+            ConnectorTableHandle tableHandle,
+            List<ConnectorTableHandle> sourceTableHandles,
+            boolean hasForeignSourceTables,
+            List<SourceView> sourceViews,
+            RetryMode retryMode,
+            RefreshType refreshType)
+    {
         checkState(fromSnapshotForRefresh.isEmpty(), "From Snapshot must be empty at the start of MV refresh operation.");
         IcebergTableHandle table = (IcebergTableHandle) tableHandle;
         BaseTable icebergTable = catalog.loadTable(session, table.getSchemaTableName());
@@ -4317,8 +4334,9 @@ public class IcebergMetadata
         validateNoUnknownTypeForWrite(icebergTable);
         setWriteTable(icebergTable);
 
-        Optional<String> dependencies = Optional.ofNullable(icebergTable.currentSnapshot())
-                .map(Snapshot::summary)
+        sourceViewsForRefresh = ImmutableList.copyOf(sourceViews);
+        Optional<Snapshot> currentSnapshot = Optional.ofNullable(icebergTable.currentSnapshot());
+        Optional<String> dependencies = currentSnapshot.map(Snapshot::summary)
                 .map(summary -> summary.get(DEPENDS_ON_TABLES));
 
         boolean shouldUseIncremental = isIncrementalRefreshEnabled(session)
@@ -4328,7 +4346,11 @@ public class IcebergMetadata
                 // and there are no other foreign sources
                 && !hasForeignSourceTables
                 // and the source table's fromSnapshot is available in the MV snapshot summary
-                && dependencies.isPresent() && !dependencies.get().equals(UNKNOWN_SNAPSHOT_TOKEN);
+                && dependencies.isPresent() && !dependencies.get().equals(UNKNOWN_SNAPSHOT_TOKEN)
+                // and the source views can only have changed in ways the incremental scan handles
+                && IcebergMaterializedViewSummary.sourceViews(currentSnapshot.orElseThrow())
+                .map(previousSourceViews -> supportsIncrementalRefresh(previousSourceViews, sourceViews))
+                .orElse(false);
 
         if (shouldUseIncremental) {
             Map<String, String> sourceTableToSnapshot = MAP_SPLITTER.split(dependencies.get());
@@ -4427,6 +4449,7 @@ public class IcebergMetadata
 
         // Update the 'dependsOnTables' property that tracks tables on which the materialized view depends and the corresponding snapshot ids of the tables
         appendFiles.set(DEPENDS_ON_TABLES, String.join(",", tableDependencies));
+        storeSourceViews(appendFiles, sourceViewsForRefresh);
         appendFiles.set(DEPENDS_ON_TABLE_FUNCTIONS, String.valueOf(hasSourceTableFunctions));
         appendFiles.set(DEPENDS_ON_NON_DETERMINISTIC_FUNCTIONS, String.valueOf(hasNonDeterministicFunctions));
         appendFiles.set(TRINO_QUERY_START_TIME, session.getStart().toString());
@@ -4434,6 +4457,7 @@ public class IcebergMetadata
         commitUpdate(appendFiles, session, "refresh materialized view");
         commitWriteTransaction(transaction, "refresh materialized view");
         fromSnapshotForRefresh = OptionalLong.empty();
+        sourceViewsForRefresh = ImmutableList.of();
         Optional<ConnectorOutputMetadata> icebergCommitMetadata = outputMetadata(icebergTable);
 
         if (materializedViewRefreshMaxSnapshotsToExpire == 0) {
@@ -4632,7 +4656,12 @@ public class IcebergMetadata
         if (hasUnknownTables) {
             return new MaterializedViewFreshness(UNKNOWN, lastKnownFreshTime);
         }
-        return new MaterializedViewFreshness(FRESH, Optional.empty());
+        Optional<List<SourceView>> sourceViews = IcebergMaterializedViewSummary.sourceViews(currentSnapshot.orElseThrow());
+        if (sourceViews.isEmpty()) {
+            // Information missing. Changes to the source views cannot be ruled out, so we return "stale".
+            return new MaterializedViewFreshness(STALE, Optional.empty());
+        }
+        return new MaterializedViewFreshness(FRESH, Optional.empty(), sourceViews);
     }
 
     private boolean withinGracePeriod(Instant sessionStart, Optional<Instant> refreshStartTime, Optional<java.time.Duration> gracePeriod)

@@ -2338,6 +2338,13 @@ all Iceberg tables that are part of the materialized view's query in the
 materialized view metadata. When the materialized view is queried, the
 snapshot-ids are used to check if the data in the storage table is up to date.
 
+For queries that reference views, a refresh also records fingerprints of the
+source view definitions, including nested views. Replacing a source view can
+therefore make the materialized view stale even if no table data changes.
+Changing only a numeric `FOR VERSION AS OF` snapshot can still allow an
+incremental refresh. The first explicit refresh of an existing materialized
+view with untracked source views performs a full refresh to record them.
+
 Materialized views that use non-Iceberg tables in the query show the [default
 behavior around grace periods](mv-grace-period). If all tables are Iceberg
 tables, the connector can determine if the data has not changed and continue to
