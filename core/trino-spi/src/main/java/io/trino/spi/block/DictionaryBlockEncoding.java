@@ -18,6 +18,9 @@ import io.airlift.slice.SliceOutput;
 
 import java.util.Optional;
 
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+import static java.lang.Math.max;
+
 public class DictionaryBlockEncoding
         implements BlockEncoding
 {
@@ -69,6 +72,12 @@ public class DictionaryBlockEncoding
         // ids
         int[] ids = new int[positionCount];
         sliceInput.readInts(ids);
+
+        // keep a dictionary that would flatten into a block larger than a page
+        long flattenedSizeInBytes = dictionaryBlock.getSizeInBytes() * positionCount / max(dictionaryBlock.getPositionCount(), 1);
+        if (flattenedSizeInBytes > DEFAULT_MAX_PAGE_SIZE_IN_BYTES) {
+            return DictionaryBlock.create(positionCount, dictionaryBlock, ids);
+        }
 
         // flatten the dictionary
         return dictionaryBlock.copyPositions(ids, 0, ids.length);
