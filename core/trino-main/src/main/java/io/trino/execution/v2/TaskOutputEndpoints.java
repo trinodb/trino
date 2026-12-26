@@ -33,9 +33,11 @@ import io.trino.operator.output.PartitionArguments;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputInfo;
 import io.trino.operator.output.PartitionedOutputOperator.PeakTrackingMemoryContext;
 import io.trino.operator.output.PositionsAppenderFactory;
+import io.trino.operator.output.SaltingPartitionFunction;
 import io.trino.operator.output.SkewedPartitionFunction;
 import io.trino.operator.output.SkewedPartitionRebalancer;
 import io.trino.spi.Page;
+import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.MergePartitioningHandle;
@@ -45,6 +47,7 @@ import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.type.BlockTypeOperators;
 import io.trino.util.Ciphers;
 
 import java.util.List;
@@ -83,12 +86,16 @@ public final class TaskOutputEndpoints
             SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION);
 
     private final PartitionFunctionProvider partitionFunctionProvider;
+    private final BlockTypeOperators blockTypeOperators;
+    private final BlockEncodingSerde blockEncodingSerde;
     private final PositionsAppenderFactory positionsAppenderFactory;
     private final DataSize maxPartitioningBufferSize;
 
-    public TaskOutputEndpoints(PartitionFunctionProvider partitionFunctionProvider, TaskManagerConfig taskManagerConfig)
+    public TaskOutputEndpoints(PartitionFunctionProvider partitionFunctionProvider, BlockTypeOperators blockTypeOperators, BlockEncodingSerde blockEncodingSerde, TaskManagerConfig taskManagerConfig)
     {
         this.partitionFunctionProvider = requireNonNull(partitionFunctionProvider, "partitionFunctionProvider is null");
+        this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
+        this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
         this.positionsAppenderFactory = new PositionsAppenderFactory();
         this.maxPartitioningBufferSize = taskManagerConfig.getMaxPagePartitioningBufferSize();
     }
@@ -189,6 +196,17 @@ public final class TaskOutputEndpoints
         OutputPartitionFunction output = OutputPartitionFunction.create(session, partitionFunctionProvider, scheme, fragment.getOutputSkewedBucketCount(), arguments.types());
         PartitionFunction partitionFunction = output.partitionFunction();
         Optional<SkewedPartitionRebalancer> rebalancer = output.rebalancer();
+        Supplier<PartitionFunction> partitionerFunctions;
+        if (rebalancer.isPresent()) {
+            partitionerFunctions = () -> new SkewedPartitionFunction(partitionFunction, rebalancer.get());
+        }
+        else if (fragment.isSampleOutputKeys()) {
+            var salting = new SaltingPartitionFunction.Factory(arguments.types(), blockTypeOperators, blockEncodingSerde, taskContext.getHotKeyTracker());
+            partitionerFunctions = () -> salting.create(partitionFunction);
+        }
+        else {
+            partitionerFunctions = () -> partitionFunction;
+        }
 
         // Partitioners outlive drivers in the pool, so the task holds their memory.
         // PagePartitioner discards the future returned by setBytes, so track the pool's
@@ -200,7 +218,7 @@ public final class TaskOutputEndpoints
         PagePartitionerPool partitioners = new PagePartitionerPool(
                 getPagePartitioningBufferPoolSize(session),
                 () -> new PagePartitioner(
-                        rebalancer.<PartitionFunction>map(skewed -> new SkewedPartitionFunction(partitionFunction, skewed)).orElse(partitionFunction),
+                        partitionerFunctions.get(),
                         arguments.channels(),
                         arguments.constants(),
                         scheme.isReplicateNullsAndAny(),

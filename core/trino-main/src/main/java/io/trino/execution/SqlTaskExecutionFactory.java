@@ -125,6 +125,7 @@ public class SqlTaskExecutionFactory
                             fragment.getPartitionCount(),
                             fragment.getOutputPartitioningScheme(),
                             fragment.getOutputSkewedBucketCount(),
+                            fragment.isSampleOutputKeys(),
                             fragment.getPartitionedSources(),
                             outputBuffer);
                     pipelines = plan.getDriverFactories();

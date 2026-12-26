@@ -35,6 +35,7 @@ import io.trino.memory.QueryContext;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryTrackingContext;
+import io.trino.operator.output.HotKeyTracker;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.LocalDynamicFiltersCollector;
@@ -121,6 +122,7 @@ public class TaskContext
     private volatile V2TaskMemory v2TaskMemory;
     private final DynamicFiltersCollector dynamicFiltersCollector;
     private final Runnable notifyStatusChanged;
+    private final HotKeyTracker hotKeyTracker;
     private final Set<PlanNodeId> abandonedRemoteSources = ConcurrentHashMap.newKeySet();
     private volatile boolean noMorePartitionedSplits;
     private final AtomicBoolean outputBufferFull = new AtomicBoolean();
@@ -189,6 +191,7 @@ public class TaskContext
         this.taskMemoryContext = requireNonNull(taskMemoryContext, "taskMemoryContext is null");
         this.dynamicFiltersCollector = new DynamicFiltersCollector(notifyStatusChanged);
         this.notifyStatusChanged = requireNonNull(notifyStatusChanged, "notifyStatusChanged is null");
+        this.hotKeyTracker = new HotKeyTracker(notifyStatusChanged);
         this.localDynamicFiltersCollector = new LocalDynamicFiltersCollector(session);
         this.perOperatorCpuTimerEnabled = perOperatorCpuTimerEnabled;
         this.cpuTimerEnabled = cpuTimerEnabled;
@@ -532,6 +535,14 @@ public class TaskContext
     public Set<PlanNodeId> getAbandonedRemoteSources()
     {
         return ImmutableSet.copyOf(abandonedRemoteSources);
+    }
+
+    /**
+     * The hot keys of the task's output, shared by its partition functions.
+     */
+    public HotKeyTracker getHotKeyTracker()
+    {
+        return hotKeyTracker;
     }
 
     public long getDynamicFiltersVersion()

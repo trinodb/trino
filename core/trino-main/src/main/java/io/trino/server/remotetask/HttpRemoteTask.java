@@ -48,6 +48,7 @@ import io.trino.execution.FutureStateChange;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
 import io.trino.execution.PartitionedSplitsInfo;
 import io.trino.execution.RemoteTask;
+import io.trino.execution.SaltedKeys;
 import io.trino.execution.ScheduledSplit;
 import io.trino.execution.SplitAssignment;
 import io.trino.execution.StateMachine.StateChangeListener;
@@ -119,7 +120,6 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
-import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpStatus.OK;
 import static io.airlift.http.client.HttpStatus.PRECONDITION_FAILED;
@@ -142,6 +142,7 @@ import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.TaskStatus.failWith;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
 import static io.trino.server.remotetask.RequestErrorTracker.logError;
+import static io.trino.server.remotetask.TaskResponseHandler.createTaskResponseHandler;
 import static io.trino.spi.HostAddress.fromUri;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_ERROR;
@@ -198,6 +199,9 @@ public final class HttpRemoteTask
     private final DynamicFiltersCollector outboundDynamicFiltersCollector;
     // The version of dynamic filters that has been successfully sent to the worker
     private final AtomicLong sentDynamicFiltersVersion = new AtomicLong(INITIAL_DYNAMIC_FILTERS_VERSION);
+    private final AtomicReference<SaltedKeys> saltedKeys = new AtomicReference<>();
+    // The version of salted keys that has been successfully sent to the worker
+    private final AtomicLong sentSaltedKeysVersion = new AtomicLong();
     private final AtomicLong terminationStartedNanos = new AtomicLong();
     private final AtomicReference<ScheduledFuture<?>> terminationTimerFuture = new AtomicReference<>();
 
@@ -620,6 +624,23 @@ public final class HttpRemoteTask
     }
 
     @Override
+    public void setSaltedKeys(SaltedKeys newSaltedKeys)
+    {
+        requireNonNull(newSaltedKeys, "newSaltedKeys is null");
+        if (getTaskStatus().state().isTerminatingOrDone() || terminating.get()) {
+            return;
+        }
+
+        SaltedKeys previousSaltedKeys = saltedKeys.getAndAccumulate(
+                newSaltedKeys,
+                (current, update) -> current == null || update.version() > current.version() ? update : current);
+
+        if (previousSaltedKeys == null || newSaltedKeys.version() > previousSaltedKeys.version()) {
+            triggerUpdate();
+        }
+    }
+
+    @Override
     public void setSpeculative(boolean speculative)
     {
         checkArgument(!speculative, "we can only move task from speculative to non-speculative");
@@ -988,6 +1009,8 @@ public final class HttpRemoteTask
         synchronized (pendingRuntimeConstraintWiringRequests) {
             runtimeConstraintWiringRequests = ImmutableList.copyOf(pendingRuntimeConstraintWiringRequests);
         }
+        Optional<SaltedKeys> newSaltedKeys = Optional.ofNullable(saltedKeys.get())
+                .filter(keys -> keys.version() > sentSaltedKeysVersion.get());
 
         Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
         TaskUpdateRequest updateRequest = new TaskUpdateRequest(
@@ -999,6 +1022,7 @@ public final class HttpRemoteTask
                 splitAssignments,
                 outputBuffers.get(),
                 dynamicFilterDomains.getDynamicFilterDomains(),
+                newSaltedKeys,
                 session.getExchangeEncryptionKey(),
                 speculative.get(),
                 runtimeConstraintWiringRequests,
@@ -1035,7 +1059,7 @@ public final class HttpRemoteTask
                 return;
             }
             updateErrorTracker.startRequest();
-            future = httpClient.executeAsync(request, createFullJsonResponseHandler(taskInfoCodec));
+            future = httpClient.executeAsync(request, createTaskResponseHandler(taskInfoCodec));
             checkState(currentRequest.getAndSet(future) == null, "There should be no previous request running");
         }
 
@@ -1045,6 +1069,7 @@ public final class HttpRemoteTask
                         new UpdateResponseHandler(
                                 splitAssignments,
                                 dynamicFilterDomains.getVersion(),
+                                newSaltedKeys.map(SaltedKeys::version),
                                 runtimeConstraintBatch.map(Batch::hasMore).orElse(false),
                                 System.nanoTime(),
                                 currentPendingRequestsCounter),
@@ -1354,7 +1379,7 @@ public final class HttpRemoteTask
         if (shouldStopCleanupRetry(action)) {
             return;
         }
-        Futures.addCallback(httpClient.executeAsync(request, createFullJsonResponseHandler(taskInfoCodec)), new FutureCallback<>()
+        Futures.addCallback(httpClient.executeAsync(request, createTaskResponseHandler(taskInfoCodec)), new FutureCallback<>()
         {
             @Override
             public void onSuccess(JsonResponse<TaskInfo> result)
@@ -1384,7 +1409,7 @@ public final class HttpRemoteTask
 
                 try {
                     if (!result.hasValue()) {
-                        throw new IllegalArgumentException(format("TaskInfo result did not contain JSON payload; payload=%s", result.getResponseBody()));
+                        throw new IllegalArgumentException("TaskInfo result did not contain JSON payload", result.getException());
                     }
                     TaskInfo remoteTaskInfo = result.getValue();
                     synchronized (HttpRemoteTask.this) {
@@ -1621,6 +1646,7 @@ public final class HttpRemoteTask
     {
         private final List<SplitAssignment> splitAssignments;
         private final long currentRequestDynamicFiltersVersion;
+        private final Optional<Long> currentRequestSaltedKeysVersion;
         private final boolean runtimeConstraintsRemaining;
         private final long currentRequestStartNanos;
         private final int currentPendingRequestsCounter;
@@ -1628,12 +1654,14 @@ public final class HttpRemoteTask
         private UpdateResponseHandler(
                 List<SplitAssignment> splitAssignments,
                 long currentRequestDynamicFiltersVersion,
+                Optional<Long> currentRequestSaltedKeysVersion,
                 boolean runtimeConstraintsRemaining,
                 long currentRequestStartNanos,
                 int currentPendingRequestsCounter)
         {
             this.splitAssignments = ImmutableList.copyOf(requireNonNull(splitAssignments, "splitAssignments is null"));
             this.currentRequestDynamicFiltersVersion = currentRequestDynamicFiltersVersion;
+            this.currentRequestSaltedKeysVersion = requireNonNull(currentRequestSaltedKeysVersion, "currentRequestSaltedKeysVersion is null");
             this.runtimeConstraintsRemaining = runtimeConstraintsRemaining;
             this.currentRequestStartNanos = currentRequestStartNanos;
             this.currentPendingRequestsCounter = currentPendingRequestsCounter;
@@ -1646,6 +1674,7 @@ public final class HttpRemoteTask
                 sentDynamicFiltersVersion.set(currentRequestDynamicFiltersVersion);
                 // Remove dynamic filters which were successfully sent to free up memory
                 outboundDynamicFiltersCollector.acknowledge(currentRequestDynamicFiltersVersion);
+                currentRequestSaltedKeysVersion.ifPresent(sentSaltedKeysVersion::set);
                 outboundRuntimeConstraints.ifPresent(outbound -> outbound.acknowledge(value.taskStatus().runtimeConstraintUpdateAcknowledgement()));
                 sendPlan.set(value.needsPlan());
                 currentRequest.set(null);

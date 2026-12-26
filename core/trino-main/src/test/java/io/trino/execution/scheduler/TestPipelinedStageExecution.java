@@ -241,6 +241,7 @@ final class TestPipelinedStageExecution
                 OptionalInt.empty(),
                 new int[] {0},
                 OptionalInt.empty(),
+                false,
                 0);
     }
 

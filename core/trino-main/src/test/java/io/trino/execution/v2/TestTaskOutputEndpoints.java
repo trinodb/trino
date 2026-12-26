@@ -25,6 +25,9 @@ import io.trino.Session;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.cost.StatsAndCosts;
+import io.trino.execution.OutputSkewReport.HotKey;
+import io.trino.execution.SaltedKeys;
+import io.trino.execution.SaltedKeys.SaltedKey;
 import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBufferStateMachine;
@@ -80,6 +83,7 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.testing.TestingConnectorContext;
+import io.trino.type.BlockTypeOperators;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -111,6 +115,7 @@ import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -128,6 +133,7 @@ import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTIT
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.execution.v2.V2DriverHarness.v2TaskContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.project.SelectedPositions.positionsList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.server.protocol.spooling.SpooledMetadataBlockSerde.serialize;
@@ -374,6 +380,34 @@ public class TestTaskOutputEndpoints
         assertThat(rows.getFirst()).containsOnly(0L, 100L);
         assertThat(rows.getLast()).doesNotContain(0L);
         assertThat(skewedTask.getMemoryReservation().toBytes()).isZero();
+    }
+
+    // The sink reports the key that has every row, and spreads its rows once the coordinator salts it
+    @Test
+    public void testSaltedKey()
+    {
+        int partitions = 3;
+        int rows = 9000;
+        PartitioningScheme scheme = scheme(FIXED_HASH_DISTRIBUTION, false, partitions);
+        PlanFragment fragment = fragment(scheme, OptionalInt.empty()).withOutputPartitioning(scheme.getBucketToPartition(), OptionalInt.empty(), true);
+        PartitionedOutputBuffer buffer = outputBuffer(partitions, LARGE);
+        EndpointFactory<Sink> factory = endpoints(LARGE).sink(0, task, fragment, OUTPUT_CHANNELS, ImmutableList.of(1, 0, 1), SERDE_FACTORY, buffer);
+        ExecutionContext context = V2DriverHarness.executionContext(driver, 0, new PlanNodeId("output"), factory.name(), new UnblockedControl());
+        Page page = new Page(createLongsBlock(LongStream.range(0, rows).boxed().toList()), createLongsBlock(nCopies(rows, 7L)));
+        HotKey hotKey;
+        try (Sink sink = factory.create(context)) {
+            sink.start();
+            sink.emit(Batch.stable(page));
+            hotKey = getOnlyElement(task.getHotKeyTracker().getReport().orElseThrow().hotKeys());
+            task.getHotKeyTracker().setSaltedKeys(new SaltedKeys(1, ImmutableList.of(new SaltedKey(hotKey.key(), hotKey.homePartition(), ImmutableList.of(0, 1, 2)))));
+            sink.emit(Batch.stable(page));
+            sink.finish();
+        }
+        factory.close();
+        for (int partition = 0; partition < partitions; partition++) {
+            long expectedRows = rows / partitions + (partition == hotKey.homePartition() ? rows : 0);
+            assertThat(read(buffer, partition, 0).stream().mapToLong(Page::getPositionCount).sum()).isEqualTo(expectedRows);
+        }
     }
 
     public static Stream<Arguments> testCredit()
@@ -1202,6 +1236,8 @@ public class TestTaskOutputEndpoints
     {
         return new TaskOutputEndpoints(
                 new PartitionFunctionProvider(new NullSafeHashCompiler(new TypeOperators()), partitioningProviders),
+                new BlockTypeOperators(new TypeOperators()),
+                TESTING_BLOCK_ENCODING_SERDE,
                 new TaskManagerConfig().setMaxPagePartitioningBufferSize(maxPartitioningBufferSize));
     }
 

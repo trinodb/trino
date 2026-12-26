@@ -62,6 +62,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ValuesNode;
+import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -93,6 +94,7 @@ import static io.trino.execution.SplitRunner.BlockedReason.OUTPUT;
 import static io.trino.execution.SplitRunner.BlockedReason.SOURCE;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
@@ -611,6 +613,8 @@ final class TestV2DriverSplitRunner
         var types = new TypeOperators();
         var outputs = new TaskOutputEndpoints(
                 new PartitionFunctionProvider(new NullSafeHashCompiler(types), CatalogServiceProvider.fail()),
+                new BlockTypeOperators(types),
+                TESTING_BLOCK_ENCODING_SERDE,
                 new TaskManagerConfig());
         var output = outputs.sink(1, task, OUTPUT_FRAGMENT, page -> page.getColumns(1, 0, 1), ImmutableList.of(1, 0, 1), createTestingPagesSerdeFactory(), buffer);
         var sink = new EndpointFactory<Sink>(1, NODE, output.name(), context -> {

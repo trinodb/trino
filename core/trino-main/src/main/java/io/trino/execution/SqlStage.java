@@ -315,7 +315,7 @@ public final class SqlStage
             Optional<DataSize> estimatedMemory,
             boolean speculative)
     {
-        return createTask(node, partition, attempt, OptionalInt.empty(), bucketToPartition, skewedBucketCount, outputBuffers, splits, noMoreSplits, estimatedMemory, speculative);
+        return createTask(node, partition, attempt, OptionalInt.empty(), bucketToPartition, skewedBucketCount, false, outputBuffers, splits, noMoreSplits, estimatedMemory, speculative);
     }
 
     /// Creates a task whose fragment carries `partitionCount`, the number of partitions of the stage's input exchanges,
@@ -327,6 +327,7 @@ public final class SqlStage
             OptionalInt partitionCount,
             Optional<int[]> bucketToPartition,
             OptionalInt skewedBucketCount,
+            boolean sampleOutputKeys,
             OutputBuffers outputBuffers,
             Multimap<PlanNodeId, Split> splits,
             Set<PlanNodeId> noMoreSplits,
@@ -347,7 +348,7 @@ public final class SqlStage
 
         // set partitioning information on coordinator side
         PlanFragment fragment = stateMachine.getFragment();
-        fragment = fragment.withOutputPartitioning(bucketToPartition, skewedBucketCount);
+        fragment = fragment.withOutputPartitioning(bucketToPartition, skewedBucketCount, sampleOutputKeys);
         if (partitionCount.isPresent()) {
             fragment = fragment.withPartitionCount(partitionCount);
         }

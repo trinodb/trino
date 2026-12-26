@@ -280,7 +280,7 @@ public final class V2Admission
             PlanFragment fragment = subPlan.getFragment();
             BucketToPartition bucketToPartition = outputPartitioning.get(fragment.getId());
             OptionalInt skewedBucketCount = getSkewedBucketCount(session, fragment.getOutputPartitioningScheme(), bucketToPartition, nodePartitioningManager);
-            PlanFragment taskFragment = fragment.withOutputPartitioning(Optional.of(bucketToPartition.bucketToPartition()), skewedBucketCount);
+            PlanFragment taskFragment = fragment.withOutputPartitioning(Optional.of(bucketToPartition.bucketToPartition()), skewedBucketCount, false);
             taskFragment = taskFragment.withRoot(SimplePlanRewriter.rewriteWith(
                     new LocalExchangePartitionRewriter(handle -> nodePartitioningManager.getBucketCount(session, handle)),
                     taskFragment.getRoot()));

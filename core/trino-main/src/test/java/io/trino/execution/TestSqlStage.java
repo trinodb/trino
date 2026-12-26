@@ -541,6 +541,7 @@ public class TestSqlStage
                 OptionalInt.of(7),
                 Optional.empty(),
                 OptionalInt.empty(),
+                false,
                 PipelinedOutputBuffers.createInitial(ARBITRARY),
                 ImmutableListMultimap.of(TABLE_SCAN_NODE_ID, SPLIT.split()),
                 ImmutableSet.of(),
@@ -719,6 +720,6 @@ public class TestSqlStage
 
     private static PlanFragment createScanPlanFragment()
     {
-        return PLAN_FRAGMENT.withOutputPartitioning(Optional.empty(), OptionalInt.empty());
+        return PLAN_FRAGMENT.withOutputPartitioning(Optional.empty(), OptionalInt.empty(), false);
     }
 }

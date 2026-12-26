@@ -22,6 +22,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.net.URI;
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 
@@ -61,7 +62,9 @@ public record TaskStatus(
         long runtimeConstraintContributionsSequence,
         long runtimeConstraintUpdateAcknowledgement,
         // remote sources the task stopped reading before it received all their locations
-        Set<PlanNodeId> abandonedRemoteSources)
+        Set<PlanNodeId> abandonedRemoteSources,
+        // present once a task that samples its output keys has partitioned rows
+        Optional<OutputSkewReport> outputSkew)
 {
     /**
      * Version of task status that can be used to create an initial local task
@@ -106,6 +109,45 @@ public record TaskStatus(
         checkArgument(runtimeConstraintContributionsSequence >= 0, "runtimeConstraintContributionsSequence is negative");
         checkArgument(runtimeConstraintUpdateAcknowledgement >= 0, "runtimeConstraintUpdateAcknowledgement is negative");
         abandonedRemoteSources = ImmutableSet.copyOf(requireNonNull(abandonedRemoteSources, "abandonedRemoteSources is null"));
+        requireNonNull(outputSkew, "outputSkew is null");
+    }
+
+    /**
+     * The report holds values of the user's data, so the coordinator must not keep it in what becomes part of the query info.
+     */
+    public TaskStatus withoutOutputSkew()
+    {
+        if (outputSkew.isEmpty()) {
+            return this;
+        }
+        return new TaskStatus(
+                taskId,
+                taskInstanceId,
+                version,
+                state,
+                self,
+                nodeId,
+                speculative,
+                failures,
+                queuedPartitionedDrivers,
+                runningPartitionedDrivers,
+                outputBufferStatus,
+                outputDataSize,
+                writerInputDataSize,
+                physicalWrittenDataSize,
+                maxWriterCount,
+                memoryReservation,
+                peakMemoryReservation,
+                revocableMemoryReservation,
+                fullGcCount,
+                fullGcTime,
+                dynamicFiltersVersion,
+                queuedPartitionedSplitsWeight,
+                runningPartitionedSplitsWeight,
+                runtimeConstraintContributionsSequence,
+                runtimeConstraintUpdateAcknowledgement,
+                abandonedRemoteSources,
+                Optional.empty());
     }
 
     @Override
@@ -145,7 +187,8 @@ public record TaskStatus(
                 0L,
                 0,
                 0,
-                ImmutableSet.of());
+                ImmutableSet.of(),
+                Optional.empty());
     }
 
     public static TaskStatus failWith(TaskStatus taskStatus, TaskState state, List<ExecutionFailureInfo> exceptions)
@@ -176,6 +219,7 @@ public record TaskStatus(
                 taskStatus.runningPartitionedSplitsWeight(),
                 taskStatus.runtimeConstraintContributionsSequence(),
                 taskStatus.runtimeConstraintUpdateAcknowledgement(),
-                taskStatus.abandonedRemoteSources());
+                taskStatus.abandonedRemoteSources(),
+                taskStatus.outputSkew());
     }
 }

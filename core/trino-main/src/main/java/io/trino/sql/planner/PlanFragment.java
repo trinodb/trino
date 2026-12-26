@@ -18,6 +18,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.errorprone.annotations.DoNotCall;
 import com.google.errorprone.annotations.Immutable;
 import io.trino.cost.StatsAndCosts;
 import io.trino.metadata.LanguageFunctionProvider.LanguageFunctionData;
@@ -54,13 +55,15 @@ public class PlanFragment
     private final List<RemoteSourceNode> remoteSourceNodes;
     private final PartitioningScheme outputPartitioningScheme;
     private final OptionalInt outputSkewedBucketCount;
+    private final boolean sampleOutputKeys;
     private final StatsAndCosts statsAndCosts;
     private final List<CatalogProperties> activeCatalogs;
     private final Map<FunctionId, LanguageFunctionData> languageFunctions;
     private final boolean containsTableScanNode;
 
+    @DoNotCall // For JSON serialization only
     @JsonCreator
-    public PlanFragment(
+    public static PlanFragment fromJson(
             @JsonProperty("id") PlanFragmentId id,
             @JsonProperty("root") PlanNode root,
             @JsonProperty("symbols") Set<Symbol> symbols,
@@ -69,9 +72,66 @@ public class PlanFragment
             @JsonProperty("partitionedSources") List<PlanNodeId> partitionedSources,
             @JsonProperty("outputPartitioningScheme") PartitioningScheme outputPartitioningScheme,
             @JsonProperty("outputSkewedBucketCount") OptionalInt outputSkewedBucketCount,
+            @JsonProperty("sampleOutputKeys") boolean sampleOutputKeys,
             @JsonProperty("statsAndCosts") StatsAndCosts statsAndCosts,
             @JsonProperty("activeCatalogs") List<CatalogProperties> activeCatalogs,
             @JsonProperty("languageFunctions") Map<FunctionId, LanguageFunctionData> languageFunctions)
+    {
+        return new PlanFragment(
+                id,
+                root,
+                symbols,
+                partitioning,
+                partitionCount,
+                partitionedSources,
+                outputPartitioningScheme,
+                outputSkewedBucketCount,
+                sampleOutputKeys,
+                statsAndCosts,
+                activeCatalogs,
+                languageFunctions);
+    }
+
+    public PlanFragment(
+            PlanFragmentId id,
+            PlanNode root,
+            Set<Symbol> symbols,
+            PartitioningHandle partitioning,
+            OptionalInt partitionCount,
+            List<PlanNodeId> partitionedSources,
+            PartitioningScheme outputPartitioningScheme,
+            OptionalInt outputSkewedBucketCount,
+            StatsAndCosts statsAndCosts,
+            List<CatalogProperties> activeCatalogs,
+            Map<FunctionId, LanguageFunctionData> languageFunctions)
+    {
+        this(id,
+                root,
+                symbols,
+                partitioning,
+                partitionCount,
+                partitionedSources,
+                outputPartitioningScheme,
+                outputSkewedBucketCount,
+                false,
+                statsAndCosts,
+                activeCatalogs,
+                languageFunctions);
+    }
+
+    private PlanFragment(
+            PlanFragmentId id,
+            PlanNode root,
+            Set<Symbol> symbols,
+            PartitioningHandle partitioning,
+            OptionalInt partitionCount,
+            List<PlanNodeId> partitionedSources,
+            PartitioningScheme outputPartitioningScheme,
+            OptionalInt outputSkewedBucketCount,
+            boolean sampleOutputKeys,
+            StatsAndCosts statsAndCosts,
+            List<CatalogProperties> activeCatalogs,
+            Map<FunctionId, LanguageFunctionData> languageFunctions)
     {
         this(id,
                 root,
@@ -84,11 +144,12 @@ public class PlanFragment
                 findRemoteSourceNodes(root),
                 outputPartitioningScheme,
                 outputSkewedBucketCount,
+                sampleOutputKeys,
                 statsAndCosts,
                 activeCatalogs,
                 languageFunctions);
 
-        // Potentially more expensive check, applied only in public constructor
+        // Potentially more expensive check, not applied when deriving from an existing fragment
         checkArgument(ImmutableSet.copyOf(root.getOutputSymbols()).containsAll(outputPartitioningScheme.getOutputLayout()),
                 "Root node outputs (%s) does not include all fragment outputs (%s)",
                 root.getOutputSymbols(),
@@ -107,6 +168,7 @@ public class PlanFragment
             List<RemoteSourceNode> remoteSourceNodes,
             PartitioningScheme outputPartitioningScheme,
             OptionalInt outputSkewedBucketCount,
+            boolean sampleOutputKeys,
             StatsAndCosts statsAndCosts,
             List<CatalogProperties> activeCatalogs,
             Map<FunctionId, LanguageFunctionData> languageFunctions)
@@ -122,6 +184,7 @@ public class PlanFragment
         this.remoteSourceNodes = ImmutableList.copyOf(requireNonNull(remoteSourceNodes, "remoteSourceNodes is null"));
         this.outputPartitioningScheme = requireNonNull(outputPartitioningScheme, "outputPartitioningScheme is null");
         this.outputSkewedBucketCount = requireNonNull(outputSkewedBucketCount, "outputSkewedPartitionCount is null");
+        this.sampleOutputKeys = sampleOutputKeys;
         this.statsAndCosts = requireNonNull(statsAndCosts, "statsAndCosts is null");
         this.activeCatalogs = ImmutableList.copyOf(requireNonNull(activeCatalogs, "activeCatalogs is null"));
         this.languageFunctions = ImmutableMap.copyOf(requireNonNull(languageFunctions, "languageFunctions is null"));
@@ -130,6 +193,7 @@ public class PlanFragment
         checkArgument(
                 partitionCount.isEmpty() || partitioning.getConnectorHandle() instanceof SystemPartitioningHandle,
                 "Connector partitioning handle should be of type system partitioning when partitionCount is present");
+        checkArgument(!sampleOutputKeys || outputSkewedBucketCount.isEmpty(), "Output keys cannot be sampled when skewed partitions are rebalanced");
         checkArgument(partitionedSourcesSet.size() == partitionedSources.size(), "partitionedSources contains duplicates");
     }
 
@@ -184,6 +248,15 @@ public class PlanFragment
     public OptionalInt getOutputSkewedBucketCount()
     {
         return outputSkewedBucketCount;
+    }
+
+    /**
+     * Whether the tasks report the hot keys of their output partitioning, so that the coordinator can salt them.
+     */
+    @JsonProperty
+    public boolean isSampleOutputKeys()
+    {
+        return sampleOutputKeys;
     }
 
     @JsonProperty
@@ -279,12 +352,13 @@ public class PlanFragment
                 remoteSourceNodes,
                 outputPartitioningScheme,
                 outputSkewedBucketCount,
+                sampleOutputKeys,
                 statsAndCosts,
                 activeCatalogs,
                 languageFunctions);
     }
 
-    public PlanFragment withOutputPartitioning(Optional<int[]> bucketToPartition, OptionalInt skewedBucketCount)
+    public PlanFragment withOutputPartitioning(Optional<int[]> bucketToPartition, OptionalInt skewedBucketCount, boolean sampleOutputKeys)
     {
         return new PlanFragment(
                 id,
@@ -298,6 +372,7 @@ public class PlanFragment
                 remoteSourceNodes,
                 outputPartitioningScheme.withBucketToPartition(bucketToPartition),
                 skewedBucketCount,
+                sampleOutputKeys,
                 statsAndCosts,
                 activeCatalogs,
                 languageFunctions);
@@ -317,6 +392,7 @@ public class PlanFragment
                 remoteSourceNodes,
                 outputPartitioningScheme,
                 outputSkewedBucketCount,
+                sampleOutputKeys,
                 statsAndCosts,
                 activeCatalogs,
                 languageFunctions);
@@ -336,6 +412,7 @@ public class PlanFragment
                 remoteSourceNodes,
                 outputPartitioningScheme,
                 outputSkewedBucketCount,
+                sampleOutputKeys,
                 StatsAndCosts.empty(),
                 activeCatalogs,
                 languageFunctions);

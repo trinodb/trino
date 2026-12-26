@@ -312,6 +312,7 @@ public class TestLocalExecutionPlanner
                     OptionalInt.of(4),
                     new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), join.getOutputSymbols()),
                     OptionalInt.empty(),
+                    false,
                     scheduleOrder(join),
                     new TestOutputBuffer());
 

@@ -21,6 +21,9 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.Session;
+import io.trino.execution.OutputSkewReport;
+import io.trino.execution.SaltedKeys;
+import io.trino.execution.SaltedKeys.SaltedKey;
 import io.trino.execution.StageId;
 import io.trino.execution.StateMachine;
 import io.trino.execution.TaskId;
@@ -78,6 +81,7 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import io.trino.testing.TestingTaskContext;
 import io.trino.testing.services.junit.SequentialMethods;
+import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -119,6 +123,7 @@ import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
 import static io.trino.operator.output.AppliedBloomFilter.PUBLISH_ROWS;
 import static io.trino.operator.output.BloomFilterStats.BYTES_DROPPED;
@@ -667,6 +672,69 @@ public class TestPagePartitioner
         singlePartitionPartitioner.close();
         List<Object> singlePartitionedOutput = readChannel(outputBuffer.getEnqueuedDeserialized(0), 0, BIGINT);
         assertThat(singlePartitionedOutput).containsExactlyElementsOf(readChannel(Stream.of(page), 0, BIGINT));
+    }
+
+    @Test
+    public void testSaltedKeyInDictionary()
+    {
+        testSaltedKeyInDictionary(PartitioningMode.ROW_WISE);
+        testSaltedKeyInDictionary(PartitioningMode.COLUMNAR);
+    }
+
+    private void testSaltedKeyInDictionary(PartitioningMode partitioningMode)
+    {
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        PagePartitioner pagePartitioner = pagePartitioner(outputBuffer, BIGINT)
+                .withPartitionFunction(saltingPartitionFunction(new HotKeyTracker(() -> {}), 0, 0, 1))
+                .build();
+        // Two shares the home partition of the salted zero, but is another key
+        processPages(pagePartitioner, partitioningMode, new Page(DictionaryBlock.create(9, createLongsBlock(0, 1, 2), new int[] {0, 1, 2, 0, 1, 2, 0, 0, 2})));
+
+        List<Object> partition0 = readLongs(outputBuffer.getEnqueuedDeserialized(0), 0);
+        List<Object> partition1 = readLongs(outputBuffer.getEnqueuedDeserialized(1), 0);
+        assertEqualsIgnoreOrder(partition0, ImmutableList.of(0L, 0L, 2L, 2L, 2L));
+        assertEqualsIgnoreOrder(partition1, ImmutableList.of(0L, 0L, 1L, 1L));
+    }
+
+    @Test
+    public void testSaltedKeyInRunLengthPages()
+    {
+        int rows = 4096;
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        HotKeyTracker tracker = new HotKeyTracker(() -> {});
+        PagePartitioner pagePartitioner = pagePartitioner(outputBuffer, BIGINT)
+                .withPartitionFunction(saltingPartitionFunction(tracker, 0, 0, 1))
+                .build();
+        Page page = new Page(createRepeatedValuesBlock(0L, rows));
+        for (int i = 0; i < 6; i++) {
+            pagePartitioner.partitionPage(page, operatorContext());
+        }
+        pagePartitioner.prepareForRelease(operatorContext());
+
+        // Every row of a run counts, and releasing the partitioner publishes the last of them. Only keys that are not salted are reported.
+        assertThat(tracker.getReport().orElseThrow().hotKeys()).isEmpty();
+        tracker.setSaltedKeys(new SaltedKeys(2, ImmutableList.of()));
+        OutputSkewReport report = tracker.getReport().orElseThrow();
+        assertThat(report.rowCount()).isEqualTo(6L * rows);
+        assertThat(getOnlyElement(report.hotKeys()).rowCount()).isBetween(4L * rows, 8L * rows);
+
+        // Whole runs take turns
+        pagePartitioner.close();
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(0), 0)).hasSize(3 * rows);
+        assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(1), 0)).hasSize(3 * rows);
+        assertThat(outputBuffer.getEnqueuedDeserialized()).allSatisfy(output -> assertThat(output.getBlock(0)).isInstanceOf(RunLengthEncodedBlock.class));
+    }
+
+    private static PartitionFunction saltingPartitionFunction(HotKeyTracker tracker, long saltedKey, Integer... targetPartitions)
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        PartitionFunction partitionFunction = new SumModuloPartitionFunction(PARTITION_COUNT, 0);
+        Page key = new Page(createLongsBlock(saltedKey));
+        tracker.setSaltedKeys(new SaltedKeys(1, ImmutableList.of(new SaltedKey(
+                new PartitioningKeySerde(types, TESTING_BLOCK_ENCODING_SERDE).encode(key, 0),
+                partitionFunction.getPartition(key, 0),
+                ImmutableList.copyOf(targetPartitions)))));
+        return new SaltingPartitionFunction.Factory(types, new BlockTypeOperators(), TESTING_BLOCK_ENCODING_SERDE, tracker).create(partitionFunction);
     }
 
     @Test
@@ -1527,13 +1595,16 @@ public class TestPagePartitioner
     }
 
     @Test
-    public void testBloomFilterNeverBindsReplicatedRows()
+    public void testBloomFilterNeverBindsReplicatedOrSaltedRows()
     {
-        List<PagePartitionerBuilder> replicatingOutputs = ImmutableList.of(
+        List<PagePartitionerBuilder> unfilteredOutputs = ImmutableList.of(
                 pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitionFunction()).replicate(),
-                pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitionFunction()).withNullChannel(0));
-        for (PagePartitionerBuilder replicatingOutput : replicatingOutputs) {
-            BloomOutput output = bloomOutput(replicatingOutput);
+                pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitionFunction()).withNullChannel(0),
+                // a salted row goes to a join task whose filter does not have its key
+                pagePartitioner(new TestOutputBuffer(), BIGINT).withPartitionFunction(hashPartitionFunction())
+                        .withSalting(new SaltingPartitionFunction.Factory(ImmutableList.of(BIGINT), new BlockTypeOperators(), TESTING_BLOCK_ENCODING_SERDE, new HotKeyTracker(() -> {}))));
+        for (PagePartitionerBuilder unfilteredOutput : unfilteredOutputs) {
+            BloomOutput output = bloomOutput(unfilteredOutput);
 
             assertThat(output.stoppedRequests()).containsExactly(BLOOM_REQUEST);
             output.operator().addInput(new Page(createLongsBlock(0L, 1L, null)));
@@ -2041,6 +2112,7 @@ public class TestPagePartitioner
         private DataSize maxMemory = PARTITION_MAX_MEMORY;
         private AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
         private int pagePartitionerPoolSize = 1;
+        private Optional<SaltingPartitionFunction.Factory> saltingPartitionFunctionFactory = Optional.empty();
 
         PagePartitionerBuilder(ExecutorService executor, ScheduledExecutorService scheduledExecutor, OutputBuffer outputBuffer)
         {
@@ -2127,6 +2199,12 @@ public class TestPagePartitioner
             return this;
         }
 
+        public PagePartitionerBuilder withSalting(SaltingPartitionFunction.Factory saltingPartitionFunctionFactory)
+        {
+            this.saltingPartitionFunctionFactory = Optional.of(saltingPartitionFunctionFactory);
+            return this;
+        }
+
         public PartitionedOutputOperator buildPartitionedOutputOperator()
         {
             return getOnlyElement(buildPartitionedOutputOperators(1));
@@ -2167,6 +2245,7 @@ public class TestPagePartitioner
                     memoryContext,
                     pagePartitionerPoolSize,
                     Optional.empty(),
+                    saltingPartitionFunctionFactory,
                     HASH_COMPILER);
             return operatorFactory.createOutputOperator(0, new PlanNodeId("plan-node-0"), types, Function.identity(), PAGES_SERDE_FACTORY);
         }

@@ -50,9 +50,9 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// A join requests the filter of its build keys for the producers of its probe side (see
 /// [RuntimeConstraintRequest#bloomFilter]). The request reaches the output at wiring, which can be after rows started
 /// flowing. The output binds it only when every row goes to exactly one partition by the hash of its columns: it never
-/// binds a partitioning that replicates rows, has constant arguments, or rebalances skewed partitions. Each partition's
-/// filter holds the build keys of the join task that reads the partition, so a row is tested only against the filter of
-/// the partition it goes to.
+/// binds a partitioning that replicates rows, has constant arguments, rebalances skewed partitions, or salts hot keys.
+/// Each partition's filter holds the build keys of the join task that reads the partition, so a row is tested only
+/// against the filter of the partition it goes to.
 ///
 /// The filter tests the raw row hash the system hash partitioning computes. When the partitioning hashes exactly the
 /// filter's key columns, the output reuses the hash it computes to pick each row's partition; otherwise it hashes the key
@@ -115,15 +115,18 @@ final class PartitionedOutputBloomFilter
             boolean replicatesAnyRow,
             OptionalInt nullChannel,
             boolean rebalancesSkewedPartitions,
+            boolean saltsHotKeys,
             NullSafeHashCompiler hashCompiler)
     {
         this.sourceTypes = ImmutableList.copyOf(requireNonNull(sourceTypes, "sourceTypes is null"));
         this.partitionFunction = requireNonNull(partitionFunction, "partitionFunction is null");
         this.partitionChannels = ImmutableList.copyOf(requireNonNull(partitionChannels, "partitionChannels is null"));
-        // a replicated row must reach every partition, and a constant or rebalanced partition does not follow the join's
+        // A replicated row must reach every partition, and a constant or rebalanced partition does not follow the join's.
+        // A salted row goes to a join task whose build does not have its key, so that task's filter would drop it.
         this.partitionsByHash = !replicatesAnyRow &&
                 nullChannel.isEmpty() &&
                 !rebalancesSkewedPartitions &&
+                !saltsHotKeys &&
                 partitionConstants.stream().noneMatch(Optional::isPresent) &&
                 partitionChannels.stream().allMatch(channel -> channel >= 0);
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");

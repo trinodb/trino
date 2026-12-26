@@ -885,6 +885,7 @@ public class TestPagePartitionerPool
                 memoryContext,
                 poolSize,
                 Optional.empty(),
+                Optional.empty(),
                 new NullSafeHashCompiler(new TypeOperators()));
     }
 

@@ -584,7 +584,9 @@ public final class V2WorkerTask
                 // a task of the control plane exchanges no runtime constraints
                 0,
                 0,
-                abandonedRemoteSources);
+                abandonedRemoteSources,
+                // the control plane salts no output keys, so its fragments ask for no report
+                Optional.empty());
     }
 
     private TaskInfo createTaskInfo(@Nullable V2TaskExecution running, boolean freezing, boolean summarize)

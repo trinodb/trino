@@ -1080,6 +1080,7 @@ public class TestLocalDirectExchangeClient
                         .withBuffer(BUFFER_0, 0)
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                Optional.empty(),
                 false,
                 ImmutableList.of(),
                 Optional.empty(),
