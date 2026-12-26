@@ -19,7 +19,6 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
-import io.trino.sql.planner.Symbol;
 import jakarta.annotation.Nullable;
 
 import java.util.HashMap;
@@ -27,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 
 import static io.trino.spi.type.TypeUtils.isDirectLongComparisonValidType;
+import static io.trino.sql.gen.variant.VariantPaths.isVariantPathCast;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static java.util.Objects.requireNonNull;
@@ -55,25 +55,30 @@ final class SameColumnRange
     }
 
     /**
-     * Replaces each lower bound and upper bound over the same eligible reference by a two-term AND of the two
+     * Replaces each lower bound and upper bound over the same eligible column by a two-term AND of the two
      * comparisons, placed where the earlier of the two stood. Other terms are left in place.
+     * <p>
+     * A cast of a variant field is a column when the variant is shredded, so its bounds are paired to be evaluated
+     * together, see {@link ShreddedVariantFilterEvaluator}. With only two terms they already are, and pairing them
+     * would not change the terms.
      */
     static List<Expression> fuseTerms(List<Expression> terms)
     {
         Expression[] rewritten = terms.toArray(new Expression[0]);
         boolean[] consumed = new boolean[rewritten.length];
-        Map<Symbol, Integer> pendingLower = new HashMap<>();
-        Map<Symbol, Integer> pendingUpper = new HashMap<>();
+        Map<Expression, Integer> pendingLower = new HashMap<>();
+        Map<Expression, Integer> pendingUpper = new HashMap<>();
+        boolean fuseVariantCasts = terms.size() > 2;
         for (int i = 0; i < rewritten.length; i++) {
-            Bound bound = matchBound(rewritten[i]);
+            Bound bound = matchBound(rewritten[i], fuseVariantCasts);
             if (bound == null) {
                 continue;
             }
-            Symbol symbol = Symbol.from(bound.reference());
+            Expression column = bound.column();
             if (bound.lower()) {
-                Integer partner = pendingUpper.remove(symbol);
+                Integer partner = pendingUpper.remove(column);
                 if (partner == null) {
-                    pendingLower.putIfAbsent(symbol, i);
+                    pendingLower.putIfAbsent(column, i);
                 }
                 else {
                     rewritten[partner] = Logical.and(rewritten[i], rewritten[partner]);
@@ -81,9 +86,9 @@ final class SameColumnRange
                 }
             }
             else {
-                Integer partner = pendingLower.remove(symbol);
+                Integer partner = pendingLower.remove(column);
                 if (partner == null) {
-                    pendingUpper.putIfAbsent(symbol, i);
+                    pendingUpper.putIfAbsent(column, i);
                 }
                 else {
                     rewritten[partner] = Logical.and(rewritten[partner], rewritten[i]);
@@ -118,20 +123,20 @@ final class SameColumnRange
         if (!(expression instanceof Logical logical) || logical.operator() != AND || logical.terms().size() != 2) {
             return null;
         }
-        Bound first = matchBound(logical.terms().get(0));
-        Bound second = matchBound(logical.terms().get(1));
-        if (first == null || second == null || !first.lower() || second.lower() || !first.reference().equals(second.reference())) {
+        Bound first = matchBound(logical.terms().get(0), false);
+        Bound second = matchBound(logical.terms().get(1), false);
+        if (first == null || second == null || !first.lower() || second.lower() || !first.column().equals(second.column())) {
             return null;
         }
-        return new Range(first.reference(), first.constant(), first.inclusive(), second.constant(), second.inclusive());
+        return new Range((Reference) first.column(), first.constant(), first.inclusive(), second.constant(), second.inclusive());
     }
 
-    private record Bound(Reference reference, Constant constant, boolean lower, boolean inclusive) {}
+    private record Bound(Expression column, Constant constant, boolean lower, boolean inclusive) {}
 
     // comparisons are canonical: greater-than forms arrive as less-than with flipped operands, so a constant
-    // on the left is a lower bound of the reference and a constant on the right is an upper bound
+    // on the left is a lower bound of the column and a constant on the right is an upper bound
     @Nullable
-    private static Bound matchBound(Expression expression)
+    private static Bound matchBound(Expression expression, boolean allowVariantCast)
     {
         Comparison comparison = matchComparison(expression);
         boolean inclusive;
@@ -142,16 +147,16 @@ final class SameColumnRange
                 return null;
             }
         }
-        Reference reference;
+        Expression column;
         Constant constant;
         boolean lower;
-        if (comparison.left() instanceof Constant left && comparison.right() instanceof Reference right) {
+        if (comparison.left() instanceof Constant left && isColumn(comparison.right(), allowVariantCast)) {
             constant = left;
-            reference = right;
+            column = comparison.right();
             lower = true;
         }
-        else if (comparison.left() instanceof Reference left && comparison.right() instanceof Constant right) {
-            reference = left;
+        else if (isColumn(comparison.left(), allowVariantCast) && comparison.right() instanceof Constant right) {
+            column = comparison.left();
             constant = right;
             lower = false;
         }
@@ -159,10 +164,15 @@ final class SameColumnRange
             return null;
         }
         if (constant.value() == null
-                || !reference.type().equals(constant.type())
-                || !isDirectLongComparisonValidType(reference.type())) {
+                || !column.type().equals(constant.type())
+                || !isDirectLongComparisonValidType(column.type())) {
             return null;
         }
-        return new Bound(reference, constant, lower, inclusive);
+        return new Bound(column, constant, lower, inclusive);
+    }
+
+    private static boolean isColumn(Expression expression, boolean allowVariantCast)
+    {
+        return expression instanceof Reference || (allowVariantCast && isVariantPathCast(expression));
     }
 }

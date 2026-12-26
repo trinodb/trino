@@ -29,6 +29,7 @@ import io.trino.spi.block.VariantShreddingSchema;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.Type;
 import io.trino.spi.variant.Variant;
+import io.trino.sql.gen.variant.VariantPaths.FieldUse;
 import io.trino.sql.gen.variant.VariantPaths.ShreddedField;
 import io.trino.sql.gen.variant.VariantPaths.VariantPath;
 import jakarta.annotation.Nullable;
@@ -102,7 +103,7 @@ public final class ShreddedVariantReader<T>
             for (int index = 0; index < fieldBlocks.length; index++) {
                 Optional<ShreddedField> field = fields.get(index);
                 if (paths.get(index).channel() == channel && field.isPresent()) {
-                    fieldBlocks[index] = wrapLike(block, readField(variantBlock, field.orElseThrow(), variantPositions, unshredded));
+                    fieldBlocks[index] = wrapLike(block, readField(variantBlock, field.orElseThrow(), paths.get(index).use(), variantPositions, unshredded));
                 }
             }
         }
@@ -186,7 +187,7 @@ public final class ShreddedVariantReader<T>
     }
 
     /// Returns the column of the field, and marks the selected positions that it does not cover.
-    private static Block readField(VariantBlock block, ShreddedField field, SelectedPositions positions, long[] unshredded)
+    private static Block readField(VariantBlock block, ShreddedField field, FieldUse use, SelectedPositions positions, long[] unshredded)
     {
         ShreddedVariantNode node = block.getShreddedRoot();
         List<Integer> fieldIndexes = field.fieldIndexes();
@@ -203,7 +204,7 @@ public final class ShreddedVariantReader<T>
             return block;
         }
         PrimitiveNode primitiveNode = (PrimitiveNode) node;
-        markUntypedValues(primitiveNode, positions, unshredded);
+        markUntypedValues(primitiveNode, use.variantNullIsNull(), positions, unshredded);
         return primitiveNode.getTypedValues();
     }
 
@@ -237,9 +238,9 @@ public final class ShreddedVariantReader<T>
         }
     }
 
-    /// Marks the positions with a value that did not fit the typed column. A Variant null is not marked, because casting it
-    /// returns null, which is what the typed column holds.
-    private static void markUntypedValues(PrimitiveNode node, SelectedPositions positions, long[] unshredded)
+    /// Marks the positions with a value that did not fit the typed column. A Variant null is only marked if it must be
+    /// distinguished from the null that the typed column holds.
+    private static void markUntypedValues(PrimitiveNode node, boolean variantNullIsNull, SelectedPositions positions, long[] unshredded)
     {
         Block untypedValues = node.getUntypedValues();
         if (untypedValues == null) {
@@ -247,7 +248,7 @@ public final class ShreddedVariantReader<T>
         }
         for (int index = 0; index < positions.size(); index++) {
             int position = positions.position(index);
-            if (!untypedValues.isNull(position) && !VARBINARY.getSlice(untypedValues, position).equals(Variant.NULL_VALUE.data())) {
+            if (!untypedValues.isNull(position) && !(variantNullIsNull && VARBINARY.getSlice(untypedValues, position).equals(Variant.NULL_VALUE.data()))) {
                 Bitmap.set(unshredded, 0, index);
             }
         }
