@@ -53,6 +53,7 @@ import io.trino.plugin.iceberg.aggregation.DataSketchStateSerializer;
 import io.trino.plugin.iceberg.aggregation.HllSketchStateSerializer;
 import io.trino.plugin.iceberg.aggregation.IcebergHllSketchForStats;
 import io.trino.plugin.iceberg.aggregation.IcebergThetaSketchForStats;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.delete.DeletionVectorWriter;
 import io.trino.plugin.iceberg.delete.DeletionVectorWriter.DeletionVectorInfo;
@@ -597,6 +598,7 @@ public class IcebergMetadata
     private final DeletionVectorWriter deletionVectorWriter;
     private final ConnectorExpressionEvaluator evaluator;
     private final NdvSketchAlgorithm ndvSketchAlgorithm;
+    private final TableMetadataReader tableMetadataReader;
 
     // Staged creation of a new table. The catalog may stage it remotely, so it is kept from beginCreateTable until
     // finishCreateTable commits it.
@@ -627,7 +629,8 @@ public class IcebergMetadata
             int materializedViewRefreshMaxSnapshotsToExpire,
             Duration materializedViewRefreshSnapshotRetentionPeriod,
             ConnectorExpressionEvaluator evaluator,
-            NdvSketchAlgorithm ndvSketchAlgorithm)
+            NdvSketchAlgorithm ndvSketchAlgorithm,
+            TableMetadataReader tableMetadataReader)
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
@@ -651,6 +654,7 @@ public class IcebergMetadata
         this.tableCredentialsProvider = new IcebergTableCredentialsProvider(catalog);
         this.evaluator = requireNonNull(evaluator, "evaluator is null");
         this.ndvSketchAlgorithm = requireNonNull(ndvSketchAlgorithm, "ndvSketchAlgorithm is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     @Override
@@ -3013,9 +3017,12 @@ public class IcebergMetadata
     {
         if (tableHandle instanceof CorruptedIcebergTableHandle corruptedTableHandle) {
             catalog.dropCorruptedTable(session, corruptedTableHandle.schemaTableName());
+            tableMetadataReader.invalidate(corruptedTableHandle.schemaTableName());
         }
         else {
-            catalog.dropTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
+            SchemaTableName schemaTableName = ((IcebergTableHandle) tableHandle).getSchemaTableName();
+            catalog.dropTable(session, schemaTableName);
+            tableMetadataReader.invalidate(schemaTableName);
         }
     }
 

@@ -21,6 +21,7 @@ import io.trino.metastore.Database;
 import io.trino.metastore.HiveMetastore;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.catalog.CatalogName;
@@ -126,7 +127,8 @@ final class TestIcebergMetadata
                 0,
                 ZERO,
                 ConnectorExpressionEvaluator.NO_OP,
-                NdvSketchAlgorithm.THETA);
+                NdvSketchAlgorithm.THETA,
+                TableMetadataReader.uncached());
     }
 
     private record TestContext(

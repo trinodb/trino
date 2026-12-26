@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg.procedure;
 import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import com.google.inject.Provider;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.TrinoCatalogFactory;
 import io.trino.spi.classloader.ThreadContextClassLoader;
@@ -54,11 +55,13 @@ public class UnregisterTableProcedure
     }
 
     private final TrinoCatalogFactory catalogFactory;
+    private final TableMetadataReader tableMetadataReader;
 
     @Inject
-    public UnregisterTableProcedure(TrinoCatalogFactory catalogFactory)
+    public UnregisterTableProcedure(TrinoCatalogFactory catalogFactory, TableMetadataReader tableMetadataReader)
     {
         this.catalogFactory = requireNonNull(catalogFactory, "catalogFactory is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     @Override
@@ -94,5 +97,6 @@ public class UnregisterTableProcedure
         }
 
         catalog.unregisterTable(session, schemaTableName);
+        tableMetadataReader.invalidate(schemaTableName);
     }
 }

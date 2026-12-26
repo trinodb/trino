@@ -185,6 +185,12 @@ public class TestTrinoSnowflakeCatalog
                 SNOWFLAKE_TEST_DATABASE);
     }
 
+    @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
+    }
+
     @Test
     @Override
     public void testSupportsConcurrentMetadata()
