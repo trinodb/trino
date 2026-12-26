@@ -210,6 +210,67 @@ public class TestJoin
     }
 
     @Test
+    public void testSelectDistinguishableEqualJoinKeys()
+    {
+        // The keys match, but each side must keep its own value
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(t, x) AS (VALUES (TIMESTAMP '2020-01-01 00:00:00 UTC', 1), (TIMESTAMP '2021-01-01 00:00:00 UTC', 2)),
+                    b(t, y) AS (VALUES (TIMESTAMP '2020-01-01 01:00:00 +01:00', 10), (TIMESTAMP '2021-01-01 00:00:00 UTC', 20))
+                SELECT CAST(a.t AS varchar), CAST(b.t AS varchar) FROM a JOIN b ON a.t = b.t WHERE a.x = 1
+                """))
+                .matches("VALUES (VARCHAR '2020-01-01 00:00:00 UTC', VARCHAR '2020-01-01 01:00:00 +01:00')");
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(t, x) AS (VALUES (TIMESTAMP '2020-01-01 00:00:00 UTC', 1), (TIMESTAMP '2021-01-01 00:00:00 UTC', 2)),
+                    b(t, y) AS (VALUES (TIMESTAMP '2020-01-01 01:00:00 +01:00', 10), (TIMESTAMP '2021-01-01 00:00:00 UTC', 20))
+                SELECT CAST(t AS varchar) FROM a JOIN b USING (t) WHERE x = 1
+                """))
+                .matches("VALUES VARCHAR '2020-01-01 00:00:00 UTC'");
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(k, x) AS (VALUES (DOUBLE '0.0', 1), (DOUBLE '5.0', 2)),
+                    b(k, y) AS (VALUES (DOUBLE '-0.0', 10), (DOUBLE '5.0', 20))
+                SELECT a.x FROM a JOIN b ON a.k = b.k WHERE 1 / b.k < 0
+                """))
+                .matches("VALUES 1");
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(j, x) AS (VALUES (JSON '{"a":1,"b":2}', 1), (JSON '0', 2)),
+                    b(j, y) AS (VALUES (JSON '{"b":2,"a":1}', 10), (JSON '0', 20))
+                SELECT json_format(a.j), json_format(b.j) FROM a JOIN b ON a.j = b.j WHERE a.x = 1
+                """))
+                .matches("VALUES (VARCHAR '{\"a\":1,\"b\":2}', VARCHAR '{\"b\":2,\"a\":1}')");
+    }
+
+    @Test
+    public void testSelectDistinguishableEqualJoinKeysOfEachType()
+    {
+        assertEachSideKeepsItsKey("REAL '0.0'", "REAL '-0.0'", "CAST(%s AS varchar)");
+        assertEachSideKeepsItsKey("TIME '00:00:00 +00:00'", "TIME '01:00:00 +01:00'", "CAST(%s AS varchar)");
+        assertEachSideKeepsItsKey("CAST(JSON '1.0' AS variant)", "CAST(JSON '1' AS variant)", "json_format(CAST(%s AS json))");
+        assertEachSideKeepsItsKey("MAP(ARRAY[1, 2], ARRAY[3, 4])", "MAP(ARRAY[2, 1], ARRAY[4, 3])", "map_keys(%s)");
+        assertEachSideKeepsItsKey("ARRAY[DOUBLE '0.0']", "ARRAY[DOUBLE '-0.0']", "CAST(%s AS array(varchar))");
+        assertEachSideKeepsItsKey("ROW(DOUBLE '0.0')", "ROW(DOUBLE '-0.0')", "CAST(%s[1] AS varchar)");
+    }
+
+    private void assertEachSideKeepsItsKey(String leftKey, String rightKey, String projection)
+    {
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(k, x) AS (VALUES (%s, 1), (NULL, 2)),
+                    b(k, y) AS (VALUES (%s, 10), (NULL, 20))
+                SELECT %s, %s FROM a JOIN b ON a.k = b.k
+                """.formatted(leftKey, rightKey, projection.formatted("a.k"), projection.formatted("b.k"))))
+                .matches("SELECT %s, %s".formatted(projection.formatted(leftKey), projection.formatted(rightKey)));
+    }
+
+    @Test
     public void testJoinWithComplexCriteria()
     {
         // Test for https://github.com/trinodb/trino/issues/13145
