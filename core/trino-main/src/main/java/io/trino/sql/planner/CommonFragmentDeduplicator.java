@@ -64,6 +64,7 @@ import java.util.Set;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Maps.filterValues;
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.collect.Sets.difference;
@@ -162,8 +163,10 @@ public final class CommonFragmentDeduplicator
             boolean eligible = isEligible(current);
             Optional<SubPlan> equivalent = Optional.empty();
             if (eligible) {
+                Set<PlanFragmentId> siblings = fragmentsInSameRemoteSource(currentId);
                 for (SubPlan candidate : candidates.getOrDefault(fingerprint(currentId), ImmutableList.of())) {
-                    if (!isCompatible(current, candidate)) {
+                    // a remote source cannot read the same fragment twice
+                    if (siblings.contains(candidate.getFragment().getId()) || !isCompatible(current, candidate)) {
                         continue;
                     }
                     Matcher matcher = new Matcher(candidate, current);
@@ -359,19 +362,22 @@ public final class CommonFragmentDeduplicator
         return !isNaN(outputSize) && outputSize <= maxSize.toBytes();
     }
 
+    /**
+     * Returns the fragments that the consumer of this fragment reads with the same remote source, after the duplicates were replaced.
+     */
+    private Set<PlanFragmentId> fragmentsInSameRemoteSource(PlanFragmentId id)
+    {
+        PlanFragment parent = subPlans.get(parents.get(id)).getFragment();
+        return consumingRemoteSource(parent, id).getSourceFragmentIds().stream()
+                .map(fragmentId -> replacements.getOrDefault(fragmentId, fragmentId))
+                .collect(toImmutableSet());
+    }
+
     private boolean isCompatible(SubPlan subPlan, SubPlan candidate)
     {
-        PlanFragmentId id = subPlan.getFragment().getId();
-        PlanFragmentId candidateId = candidate.getFragment().getId();
-        PlanFragment parent = subPlans.get(parents.get(id)).getFragment();
-        if (consumingRemoteSource(parent, id).getSourceFragmentIds().stream()
-                .map(fragmentId -> replacements.getOrDefault(fragmentId, fragmentId))
-                .anyMatch(candidateId::equals)) {
-            // the same remote source would read the shared fragment twice
-            return false;
-        }
+        PlanFragment parent = subPlans.get(parents.get(subPlan.getFragment().getId())).getFragment();
         // the consumers of copies that the candidate has already replaced agree with this one
-        PlanFragment consumer = subPlans.get(parents.get(candidateId)).getFragment();
+        PlanFragment consumer = subPlans.get(parents.get(candidate.getFragment().getId())).getFragment();
         // consumers must agree on how the shared output is partitioned
         if (!consumer.getPartitioning().equals(parent.getPartitioning()) || !consumer.getPartitionCount().equals(parent.getPartitionCount())) {
             return false;
