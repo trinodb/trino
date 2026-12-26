@@ -116,7 +116,8 @@ public final class DoubleSumAggregation
                     count--;
                 }
             }
-            return true;
+            // Removing one value at a time can overflow, even if the sum of the remaining values is finite
+            return Double.isFinite(sum);
         }
 
         @Override

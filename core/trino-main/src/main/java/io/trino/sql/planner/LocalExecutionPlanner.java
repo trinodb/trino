@@ -110,6 +110,7 @@ import io.trino.operator.aggregation.DistinctAccumulatorFactory;
 import io.trino.operator.aggregation.DistinctWindowAccumulator;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.OrderedWindowAccumulator;
+import io.trino.operator.aggregation.RemovableDistinctWindowAccumulator;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.exchange.LocalExchange;
 import io.trino.operator.exchange.LocalExchangeSinkOperator.LocalExchangeSinkOperatorFactory;
@@ -1231,6 +1232,8 @@ public class LocalExecutionPlanner
                     AggregationWindowFunctionSupplier targetFunction = getAggregationWindowFunctionSupplier(resolvedFunction);
                     List<Class<?>> lambdaInterfaces = targetFunction.getLambdaInterfaces();
                     Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier = targetFunction::createWindowAccumulator;
+                    // an ordered aggregate is computed from all rows of the frame, so it cannot remove rows
+                    boolean hasRemoveInput = targetFunction.hasRemoveInput() && function.getOrderingScheme().isEmpty();
 
                     if (function.getOrderingScheme().isPresent()) {
                         OrderingScheme orderingScheme = function.getOrderingScheme().orElseThrow();
@@ -1265,17 +1268,33 @@ public class LocalExecutionPlanner
                                 .collect(toImmutableList());
 
                         Function<List<Supplier<Object>>, WindowAccumulator> finalAccumulatorSupplier = accumulatorSupplier;
-                        List<Integer> argumentChannelsFinal = ImmutableList.copyOf(argumentChannels);
-                        accumulatorSupplier = lambdaProviders -> new DistinctWindowAccumulator(
-                                finalAccumulatorSupplier.apply(lambdaProviders),
-                                argumentTypes,
-                                argumentChannelsFinal,
-                                hashStrategyCompiler,
-                                session,
-                                pagesIndexFactory);
+                        // The aggregate is not told that a duplicate leaves the frame, so it would keep the value at the
+                        // place of a row that is gone. That is wrong for an aggregate that depends on the order of its input.
+                        // Workers can only look this up for global functions, not for functions that belong to a catalog,
+                        // so those do not remove rows either.
+                        hasRemoveInput = hasRemoveInput
+                                && resolvedFunction.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE)
+                                && !metadata.getAggregationFunctionMetadata(session, resolvedFunction).orderSensitive();
+                        if (hasRemoveInput) {
+                            accumulatorSupplier = lambdaProviders -> new RemovableDistinctWindowAccumulator(
+                                    finalAccumulatorSupplier.apply(lambdaProviders),
+                                    argumentTypes,
+                                    hashStrategyCompiler,
+                                    session);
+                        }
+                        else {
+                            List<Integer> argumentChannelsFinal = ImmutableList.copyOf(argumentChannels);
+                            accumulatorSupplier = lambdaProviders -> new DistinctWindowAccumulator(
+                                    finalAccumulatorSupplier.apply(lambdaProviders),
+                                    argumentTypes,
+                                    argumentChannelsFinal,
+                                    hashStrategyCompiler,
+                                    session,
+                                    pagesIndexFactory);
+                        }
                     }
 
-                    windowFunctionSupplier = windowAggregationFunctionSupplier(resolvedFunction, lambdaInterfaces, accumulatorSupplier);
+                    windowFunctionSupplier = windowAggregationFunctionSupplier(lambdaInterfaces, accumulatorSupplier, hasRemoveInput);
                 }
                 else {
                     windowFunctionSupplier = plannerContext.getFunctionManager().getWindowFunctionSupplier(resolvedFunction);
@@ -1345,15 +1364,13 @@ public class LocalExecutionPlanner
             };
         }
 
-        private WindowFunctionSupplier windowAggregationFunctionSupplier(ResolvedFunction resolvedFunction, List<Class<?>> lambdaInterfaces, Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier)
+        private WindowFunctionSupplier windowAggregationFunctionSupplier(List<Class<?>> lambdaInterfaces, Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier, boolean hasRemoveInput)
         {
             return new WindowFunctionSupplier()
             {
                 @Override
                 public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
                 {
-                    AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction);
-                    boolean hasRemoveInput = aggregationImplementation.getWindowAccumulator().isPresent();
                     return new AggregateWindowFunction(
                             () -> accumulatorSupplier.apply(lambdaProviders),
                             hasRemoveInput);

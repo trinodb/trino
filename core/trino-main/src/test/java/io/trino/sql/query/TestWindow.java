@@ -364,6 +364,27 @@ public class TestWindow
                             (2, ARRAY[3, 2, 1]),
                             (2, ARRAY[3, 2, 1])
                         """);
+
+        // sliding frame, for aggregates that can always, sometimes, and never remove rows
+        assertThat(assertions.query(
+                """
+                SELECT b, COUNT(DISTINCT c) OVER w, SUM(DISTINCT c) OVER w, SUM(DISTINCT IF(b = 2, infinity(), c)) OVER w, ARRAY_AGG(DISTINCT c) OVER w
+                FROM (VALUES (1, 1), (2, 2), (3, 1), (4, NULL), (5, 2), (6, NULL), (7, NULL), (8, NULL), (9, 1)) AS t(b, c)
+                WINDOW w AS (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, BIGINT '1', BIGINT '1', DOUBLE '1', ARRAY[1]),
+                            (2, BIGINT '2', BIGINT '3', infinity(), ARRAY[1, 2]),
+                            (3, BIGINT '2', BIGINT '3', infinity(), ARRAY[1, 2]),
+                            (4, BIGINT '2', BIGINT '3', infinity(), ARRAY[2, 1, NULL]),
+                            (5, BIGINT '2', BIGINT '3', DOUBLE '3', ARRAY[1, NULL, 2]),
+                            (6, BIGINT '1', BIGINT '2', DOUBLE '2', ARRAY[NULL, 2]),
+                            (7, BIGINT '1', BIGINT '2', DOUBLE '2', ARRAY[2, NULL]),
+                            (8, BIGINT '0', NULL, NULL, ARRAY[NULL]),
+                            (9, BIGINT '1', BIGINT '1', DOUBLE '1', ARRAY[NULL, 1])
+                        """);
     }
 
     @Test
@@ -386,6 +407,29 @@ public class TestWindow
                     BIGINT '-9223372036854775807') t(a)
                 """))
                 .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint addition overflow: 9223372036854775807 + 9223372036854775807");
+    }
+
+    @Test
+    public void testDoubleSumAndAverageInSlidingFrame()
+    {
+        // Two rows leave the frame of the last row. Without the first of them the sum is out of range,
+        // although it is in range for every frame.
+        assertThat(assertions.query(
+                """
+                SELECT a, sum(b) OVER w, avg(b) OVER w
+                FROM (VALUES (0, -1e308), (1, 1e308), (2, 1e308), (3, 0e0), (4, 0e0), (6, 0e0)) AS t(a, b)
+                WINDOW w AS (ORDER BY a RANGE BETWEEN 4 PRECEDING AND CURRENT ROW)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (0, -1e308, -1e308),
+                            (1, 0e0, 0e0),
+                            (2, 1e308, 1e308 / 3),
+                            (3, 1e308, 1e308 / 4),
+                            (4, 1e308, 1e308 / 5),
+                            (6, 1e308, 1e308 / 4)
+                        """);
     }
 
     @Test
