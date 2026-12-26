@@ -99,6 +99,14 @@ public final class FlatStateFactory<T extends AccumulatorState>
     }
 
     /**
+     * Returns the number of fields in the row, which leaves out any field kept outside it.
+     */
+    public int rowFieldCount()
+    {
+        return fields.size();
+    }
+
+    /**
      * Returns the number of bytes of the wide part, a multiple of 8.
      */
     int wideWidth()

@@ -89,7 +89,8 @@ public class InMemoryHashAggregationBuilder
     private final List<GroupedAggregator> flatStateAggregators;
     // the index of each flat state aggregator in the aggregators
     private final List<Integer> flatStateAggregatorIndexes;
-    // adds the input of several flat state aggregations together, for pages added while the flat state rows fit in cache
+    // Adds the input of flat state aggregations in generated loops, for pages that can fuse. Several aggregations use it
+    // while the flat state rows fit in cache, and a single one always.
     private final Optional<FusedAggregationUpdate> fusedUpdate;
     private final List<GroupedAggregator> perFieldStateAggregators;
     private final boolean partial;
@@ -161,7 +162,9 @@ public class InMemoryHashAggregationBuilder
 
         // wrapper each function with an aggregator
         requireNonNull(aggregatorFactories, "aggregatorFactories is null");
-        FlatStates flatStates = createFlatStates(aggregatorFactories, isFlatAggregationStateEnabled(operatorContext.getSession()));
+        // raw input only: unspilled and intermediate input is combined, which the update does not fuse
+        boolean fuseUpdates = step.isInputRaw() && unspillIntermediateChannelOffset.isEmpty() && isFusedAggregationUpdateEnabled(operatorContext.getSession());
+        FlatStates flatStates = createFlatStates(aggregatorFactories, isFlatAggregationStateEnabled(operatorContext.getSession()), fuseUpdates);
         this.stateRows = flatStates.rows();
         ImmutableList.Builder<GroupedAggregator> builder = ImmutableList.builderWithExpectedSize(aggregatorFactories.size());
         ImmutableList.Builder<GroupedAggregator> flatStateAggregators = ImmutableList.builder();
@@ -191,8 +194,7 @@ public class InMemoryHashAggregationBuilder
         this.flatStateAggregatorIndexes = flatStateAggregatorIndexes.build();
         this.perFieldStateAggregators = perFieldStateAggregators.build();
 
-        // raw input only: unspilled and intermediate input is combined, which the update does not fuse
-        if (step.isInputRaw() && unspillIntermediateChannelOffset.isEmpty() && isFusedAggregationUpdateEnabled(operatorContext.getSession())) {
+        if (fuseUpdates) {
             this.fusedUpdate = createFusedUpdate(fusedAggregationCompiler, aggregatorFactories, flatStates, this.flatStateAggregatorIndexes);
         }
         else {
@@ -203,11 +205,10 @@ public class InMemoryHashAggregationBuilder
     }
 
     /**
-     * Places the states of every aggregation whose states are all fixed-width in one shared flat
-     * row per group. Flat state pays off by sharing one row among several aggregations, and a single
-     * such aggregation showed no gain when measured, so it keeps its own per-field state.
+     * Places the states of every aggregation whose states are all fixed-width in one flat row per
+     * group, if they {@link #shouldUseFlatState should use flat state}.
      */
-    private static FlatStates createFlatStates(List<AggregatorFactory> aggregatorFactories, boolean flatAggregationStateEnabled)
+    private static FlatStates createFlatStates(List<AggregatorFactory> aggregatorFactories, boolean flatAggregationStateEnabled, boolean fuseUpdates)
     {
         FlatStates perField = new FlatStates(Optional.empty(), nCopies(aggregatorFactories.size(), Optional.empty()), nCopies(aggregatorFactories.size(), Optional.empty()));
         if (!flatAggregationStateEnabled) {
@@ -217,7 +218,7 @@ public class InMemoryHashAggregationBuilder
         List<Optional<List<FlatStateFactory<?>>>> flatStateFactories = aggregatorFactories.stream()
                 .map(AggregatorFactory::getFlatStateFactories)
                 .collect(toImmutableList());
-        if (flatStateFactories.stream().filter(Optional::isPresent).count() < 2) {
+        if (!shouldUseFlatState(aggregatorFactories, flatStateFactories, fuseUpdates)) {
             return perField;
         }
         Optional<FlatAggregationStateLayout> optionalLayout = FlatAggregationStateLayout.create(flatStateFactories.stream()
@@ -248,11 +249,58 @@ public class InMemoryHashAggregationBuilder
     }
 
     /**
-     * Returns the update that adds the raw input of the aggregations over flat states whose input
-     * function adds input without the accumulator and whose states have views, or empty if fewer
-     * than two qualify. Fusing pays off by updating several aggregations of a row together.
-     * {@code InOut} states, such as those of min and max, have no views, so their aggregations add
-     * their input on their own.
+     * Returns whether to keep the states of the aggregations that have flat state factories in flat rows. Several
+     * aggregations gain from sharing a row. A single one uses flat rows only for the generated loop of the fused update,
+     * if it {@link #gainsFromFusingAlone gains from it}. Otherwise it keeps its own state, as a count, a max, or a sum
+     * with a filter does, and any single aggregation when the update is not fused.
+     */
+    private static boolean shouldUseFlatState(List<AggregatorFactory> aggregatorFactories, List<Optional<List<FlatStateFactory<?>>>> flatStateFactories, boolean fuseUpdates)
+    {
+        long flatAggregationCount = flatStateFactories.stream().filter(Optional::isPresent).count();
+        if (flatAggregationCount > 1) {
+            return true;
+        }
+        if (flatAggregationCount == 0 || !fuseUpdates) {
+            return false;
+        }
+        int index = IntStream.range(0, flatStateFactories.size())
+                .filter(i -> flatStateFactories.get(i).isPresent())
+                .findFirst()
+                .orElseThrow();
+        List<FlatStateFactory<?>> stateFactories = flatStateFactories.get(index).orElseThrow();
+        return isFusable(aggregatorFactories.get(index), stateFactories)
+                && gainsFromFusingAlone(aggregatorFactories.get(index), stateFactories);
+    }
+
+    /**
+     * Returns whether the generated loop of the fused update pays off for a {@link #isFusable fusable} aggregation that
+     * shares it with no other one. The aggregation gains on its own only if its states have more than one field, which the
+     * loop reads and writes at constant offsets from the row, and if it has no filter, since the loop runs only on pages
+     * where the aggregation selects every position.
+     */
+    private static boolean gainsFromFusingAlone(AggregatorFactory aggregatorFactory, List<FlatStateFactory<?>> stateFactories)
+    {
+        return !aggregatorFactory.hasMaskChannel()
+                && stateFactories.stream().mapToInt(FlatStateFactory::rowFieldCount).sum() > 1;
+    }
+
+    /**
+     * Returns whether generated loops can add the raw input of an aggregation over flat states: its input function adds
+     * input without the accumulator, and its states have views. {@code InOut} states, such as those of min and max, have
+     * no views.
+     */
+    private static boolean isFusable(AggregatorFactory aggregatorFactory, List<FlatStateFactory<?>> stateFactories)
+    {
+        return aggregatorFactory.getRawInputFunction().isPresent()
+                && stateFactories.stream().allMatch(FlatStateFactory::hasViews);
+    }
+
+    /**
+     * Returns the update that adds the raw input of the {@link #isFusable fusable} aggregations over
+     * flat states, or empty if there are none or the only one does not
+     * {@link #gainsFromFusingAlone gain on its own}. Fusing pays off by updating several aggregations
+     * of a row together, and by updating the fields of a state at constant offsets. The other
+     * aggregations add their input on their own.
      */
     private static Optional<FusedAggregationUpdate> createFusedUpdate(
             FusedAggregationCompiler compiler,
@@ -266,18 +314,23 @@ public class InMemoryHashAggregationBuilder
         ImmutableList.Builder<Member> members = ImmutableList.builder();
         for (int input = 0; input < flatStateAggregatorIndexes.size(); input++) {
             int index = flatStateAggregatorIndexes.get(input);
-            List<StatePlacement> placements = flatStates.placements().get(index).orElseThrow();
-            Optional<RawInputFunction> rawInputFunction = aggregatorFactories.get(index).getRawInputFunction();
-            if (rawInputFunction.isPresent() && placements.stream().allMatch(placement -> placement.factory().hasViews())) {
-                RawInputFunction inputFunction = rawInputFunction.get();
+            AggregatorFactory aggregatorFactory = aggregatorFactories.get(index);
+            if (isFusable(aggregatorFactory, aggregatorFactory.getFlatStateFactories().orElseThrow())) {
+                RawInputFunction inputFunction = aggregatorFactory.getRawInputFunction().orElseThrow();
                 memberIndexes.add(input);
                 owners.add(flatStates.states().get(index).orElseThrow());
-                members.add(new Member(inputFunction.aggregation(), inputFunction.function(), placements));
+                members.add(new Member(inputFunction.aggregation(), inputFunction.function(), flatStates.placements().get(index).orElseThrow()));
             }
         }
         List<Integer> fusable = memberIndexes.build();
-        if (fusable.size() < 2) {
+        if (fusable.isEmpty()) {
             return Optional.empty();
+        }
+        if (fusable.size() == 1) {
+            AggregatorFactory aggregatorFactory = aggregatorFactories.get(flatStateAggregatorIndexes.get(fusable.getFirst()));
+            if (!gainsFromFusingAlone(aggregatorFactory, aggregatorFactory.getFlatStateFactories().orElseThrow())) {
+                return Optional.empty();
+            }
         }
         FlatStateRows rows = flatStates.rows().orElseThrow();
         return Optional.of(new FusedAggregationUpdate(compiler, rows, flatStateAggregatorIndexes.size(), fusable, members.build(), owners.build()));
@@ -321,7 +374,9 @@ public class InMemoryHashAggregationBuilder
      * the aggregations that select every position (see {@link FusedAggregationUpdate}). For ten mixed
      * aggregations over 4,000 groups, three of them over columns with nulls, fused updates took
      * 11 to 16% less time than separate updates while the rows fit in cache, and were slower than
-     * strips once the rows outgrew it.
+     * strips once the rows outgrew it. If only one aggregation has flat state, its page stays one strip
+     * for the fused update even then, because no other aggregation could reuse the cached rows of a
+     * strip.
      */
     private void processFlatStatePage(int groupCount, int[] groupIds, Page page)
     {
@@ -333,10 +388,10 @@ public class InMemoryHashAggregationBuilder
             inputs[i] = flatStateAggregators.get(i).prepareInput(groupCount, page);
         }
         int positionCount = page.getPositionCount();
-        // Strips pay off only once the rows no longer fit in cache, and fused updates only while
-        // they do. The rows already include this page's new groups, since preparing the inputs grew them.
+        // For several aggregations, strips pay off only once the rows no longer fit in cache, and fused updates only
+        // while they do. The rows already include this page's new groups, since preparing the inputs grew them.
         int stripPositions = positionCount;
-        if (stateRows.orElseThrow().retainedSizeInBytes() > MAX_CACHED_STATE_ROWS_BYTES) {
+        if (inputs.length > 1 && stateRows.orElseThrow().retainedSizeInBytes() > MAX_CACHED_STATE_ROWS_BYTES) {
             stripPositions = STATE_ROWS_STRIP_POSITIONS;
         }
         else if (fusedUpdate.isPresent() && fusedUpdate.get().canFuse(inputs)) {

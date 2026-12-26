@@ -435,7 +435,7 @@ final class FlatStateCompiler
             MethodDefinition ensureCapacity = definition.method("ensureCapacity", void.class, size).access(PUBLIC);
             CodeBlock.Builder ensureCapacityBody = ensureCapacity.body().append(ensureCapacity.thisVariable().getField(rowsField).invoke("ensureCapacity", void.class, size));
 
-            // the rows are shared by several states, so the hash aggregation that creates them
+            // several states can share the rows, so the hash aggregation that creates them
             // accounts for them; the arrays of fields kept outside the row belong to this state alone
             MethodDefinition getEstimatedSize = definition.method("getEstimatedSize", long.class).access(PUBLIC);
             CodeBlock.Builder getEstimatedSizeBody = getEstimatedSize.body();

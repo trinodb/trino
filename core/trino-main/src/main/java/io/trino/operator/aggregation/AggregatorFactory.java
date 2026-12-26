@@ -143,6 +143,11 @@ public class AggregatorFactory
         return accumulatorFactory.getRawInputFunction();
     }
 
+    public boolean hasMaskChannel()
+    {
+        return maskChannel.isPresent();
+    }
+
     public boolean isSpillable()
     {
         return spillable;

@@ -665,7 +665,7 @@ public class FeaturesConfig
     }
 
     @Config("experimental.flat-aggregation-state.enabled")
-    @ConfigDescription("Store the fixed-width state of hash aggregations with at least two fixed-width aggregations flat, in one row per group")
+    @ConfigDescription("Store eligible fixed-width hash aggregation states in one flat row per group")
     public FeaturesConfig setFlatAggregationStateEnabled(boolean flatAggregationStateEnabled)
     {
         this.flatAggregationStateEnabled = flatAggregationStateEnabled;
@@ -678,7 +678,7 @@ public class FeaturesConfig
     }
 
     @Config("experimental.fused-aggregation-update.enabled")
-    @ConfigDescription("Update the flat state of several grouped aggregations together in generated loops; has no effect unless flat aggregation state is enabled")
+    @ConfigDescription("Update the flat states of hash aggregations together in generated loops; requires flat aggregation state")
     public FeaturesConfig setFusedAggregationUpdateEnabled(boolean fusedAggregationUpdateEnabled)
     {
         this.fusedAggregationUpdateEnabled = fusedAggregationUpdateEnabled;

@@ -564,8 +564,8 @@ public class BenchmarkHashAndStreamingAggregationOperators
                 operator.addInput(context.getPages().getFirst());
                 InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) operator.getAggregationBuilder();
                 assertThat(aggregationBuilder.getStateRows().isPresent()).isEqualTo(flatAggregationState);
-                // and, with both flags on, every one but min and max is a member of the fused update,
-                // which needs at least two such aggregations
+                // and, with both flags on, every one but min and max is a member of the fused update, unless that leaves
+                // only one whose state has a single field, as the count of object_min_max
                 int fusedAggregations = 0;
                 if (flatAggregationState && fusedAggregationUpdate) {
                     fusedAggregations = switch (aggregations) {
