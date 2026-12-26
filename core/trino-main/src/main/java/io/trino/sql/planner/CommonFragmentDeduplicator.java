@@ -42,6 +42,7 @@ import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.TableWriterNode;
 import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.ValuesNode;
@@ -113,6 +114,8 @@ public final class CommonFragmentDeduplicator
     private final Map<PlanFragmentId, SubPlan> subPlans = new HashMap<>();
     private final Map<PlanFragmentId, PlanFragmentId> parents = new HashMap<>();
     private final Map<PlanFragmentId, Set<DynamicFilterId>> producedDynamicFilters = new HashMap<>();
+    // fragments that write a table
+    private final Set<PlanFragmentId> tableWriters = new HashSet<>();
     // fragment -> hash of everything equivalent subtrees have in common, see fingerprint
     private final Map<PlanFragmentId, Integer> fingerprints = new HashMap<>();
     private final Map<PlanFragmentId, Double> maxScanRowsByFragment = new HashMap<>();
@@ -204,6 +207,9 @@ public final class CommonFragmentDeduplicator
         PlanFragmentId id = subPlan.getFragment().getId();
         subPlans.put(id, subPlan);
         parent.ifPresent(parentId -> parents.put(id, parentId));
+        if (PlanNodeSearcher.searchFrom(subPlan.getFragment().getRoot()).whereIsInstanceOfAny(TableWriterNode.class).matches()) {
+            tableWriters.add(id);
+        }
         Set<DynamicFilterId> produced = new HashSet<>(collectProducedDynamicFilters(subPlan.getFragment().getRoot()));
         for (SubPlan child : subPlan.getChildren()) {
             index(child, Optional.of(id));
@@ -370,7 +376,8 @@ public final class CommonFragmentDeduplicator
         if (!consumer.getPartitioning().equals(parent.getPartitioning()) || !consumer.getPartitionCount().equals(parent.getPartitionCount())) {
             return false;
         }
-        return true;
+        // without a partition count, the scheduler limits a fragment that writes a table by another setting than other fragments
+        return parent.getPartitionCount().isPresent() || tableWriters.contains(consumer.getId()) == tableWriters.contains(parent.getId());
     }
 
     /**
