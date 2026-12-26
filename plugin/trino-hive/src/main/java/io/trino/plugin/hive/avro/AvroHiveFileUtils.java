@@ -19,7 +19,6 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInputFile;
-import io.trino.filesystem.TrinoInputStream;
 import io.trino.hive.formats.avro.AvroTypeBlockHandler;
 import io.trino.hive.formats.avro.AvroTypeException;
 import io.trino.hive.formats.avro.HiveAvroTypeBlockHandler;
@@ -44,6 +43,8 @@ import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -103,14 +104,26 @@ public final class AvroHiveFileUtils
             if (!schemaFile.exists()) {
                 throw new IOException("No avro schema file not found at " + schemaURL);
             }
-            try (TrinoInputStream inputStream = schemaFile.newStream()) {
+            try (InputStream inputStream = openSchemaFile(schemaFile)) {
                 return getSchemaParser().parse(inputStream);
             }
-            catch (IOException e) {
+            catch (IOException | IllegalArgumentException e) {
                 throw new IOException("Unable to read avro schema file from given path: " + schemaURL, e);
             }
         }
         return getSchemaFromProperties(properties);
+    }
+
+    private static InputStream openSchemaFile(TrinoInputFile schemaFile)
+            throws IOException
+    {
+        String url = schemaFile.location().toString();
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            // A web server cannot provide the exact length that TrinoInputFile requires, and the file system cache
+            // depends on it. The caller still resolves the file, so HTTP works only where the file system supports it.
+            return URI.create(url).toURL().openStream();
+        }
+        return schemaFile.newStream();
     }
 
     /**
