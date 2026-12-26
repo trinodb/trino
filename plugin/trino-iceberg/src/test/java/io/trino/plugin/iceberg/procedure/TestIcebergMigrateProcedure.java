@@ -14,10 +14,24 @@
 
 package io.trino.plugin.iceberg.procedure;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.filesystem.local.LocalOutputFile;
+import io.trino.orc.OrcWriter;
+import io.trino.orc.OrcWriterOptions;
+import io.trino.orc.OrcWriterStats;
+import io.trino.orc.OutputStreamOrcDataSink;
 import io.trino.plugin.hive.TestingHivePlugin;
 import io.trino.plugin.iceberg.IcebergFileFormat;
 import io.trino.plugin.iceberg.TestingIcebergPlugin;
+import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlock;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.RowBlock;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.Type;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
@@ -35,14 +49,21 @@ import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.trino.orc.OrcWriteValidation.OrcWriteValidationMode.BOTH;
+import static io.trino.orc.metadata.CompressionKind.NONE;
+import static io.trino.orc.metadata.OrcType.createRootOrcType;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RowType.field;
+import static io.trino.spi.type.RowType.rowType;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
@@ -325,6 +346,39 @@ public class TestIcebergMigrateProcedure
                         " ARRAY[timestamp '" + expectedValue + "'], " +
                         " CAST(map(ARRAY[1], ARRAY[timestamp '" + expectedValue + "']) AS map(int, timestamp(6) with time zone))," +
                         " timestamp '" + expectedValue + "')");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    public void testMigrateOrcTableWithMixedCaseNestedField()
+            throws Exception
+    {
+        String tableName = "test_migrate_mixed_case_" + randomNameSuffix();
+        Path directory = Files.createDirectory(dataDirectory.resolve("external_" + randomNameSuffix()));
+        List<String> names = ImmutableList.of("a");
+        List<Type> types = ImmutableList.of(new ArrayType(rowType(field("Foo", INTEGER), field("bar", INTEGER))));
+        try (OrcWriter writer = new OrcWriter(
+                OutputStreamOrcDataSink.create(new LocalOutputFile(directory.resolve("data.orc").toFile())),
+                names,
+                types,
+                createRootOrcType(names, types),
+                NONE,
+                new OrcWriterOptions(),
+                ImmutableMap.of(),
+                false,
+                BOTH,
+                new OrcWriterStats())) {
+            Block element = RowBlock.fromFieldBlocks(1, new Block[] {new IntArrayBlock(1, Optional.empty(), new int[] {11}), new IntArrayBlock(1, Optional.empty(), new int[] {21})});
+            writer.write(new Page(ArrayBlock.fromElementBlock(1, Optional.empty(), new int[] {0, 1}, element)));
+        }
+
+        assertUpdate("CREATE TABLE hive.tpch." + tableName + " (a array(row(foo integer, bar integer))) " +
+                "WITH (format = 'ORC', external_location = 'local:///iceberg_data/" + directory.getFileName() + "')");
+        assertThat(query("SELECT a[1].foo, a[1].bar FROM hive.tpch." + tableName)).matches("VALUES (11, 21)");
+
+        assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "')");
+        assertThat(query("SELECT a[1].foo, a[1].bar FROM " + tableName)).matches("VALUES (11, 21)");
 
         assertUpdate("DROP TABLE " + tableName);
     }
