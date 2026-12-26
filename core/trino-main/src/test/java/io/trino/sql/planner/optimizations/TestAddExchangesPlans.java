@@ -80,6 +80,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregationFunction;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.equiJoinClause;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.expression;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
@@ -725,6 +726,138 @@ public class TestAddExchangesPlans
                                                 exchange(REMOTE,
                                                         REPLICATE,
                                                         tableScan("region", ImmutableMap.of("regionkey", "regionkey"))))))));
+    }
+
+    @Test
+    public void testJoinBuildOverAggregationOnJoinKeysInAnotherOrder()
+    {
+        assertDistributedPlan(
+                """
+                SELECT o.orderkey, a.c
+                FROM orders o
+                JOIN (SELECT orderstatus, custkey, count(*) c FROM orders GROUP BY orderstatus, custkey) a
+                ON o.custkey = a.custkey AND o.orderstatus = a.orderstatus
+                """,
+                partitionedJoinWithPartitionedBuild(),
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria(ImmutableList.of(
+                                        equiJoinClause("probe_custkey", "build_custkey"),
+                                        equiJoinClause("probe_orderstatus", "build_orderstatus")))
+                                .left(anyTree(tableScan("orders", ImmutableMap.of("probe_custkey", "custkey", "probe_orderstatus", "orderstatus"))))
+                                .right(aggregation(
+                                        singleGroupingSet("build_orderstatus", "build_custkey"),
+                                        ImmutableMap.of(),
+                                        Optional.empty(),
+                                        Step.FINAL,
+                                        exchange(LOCAL, REPARTITION, ImmutableList.of(), ImmutableSet.of("build_custkey", "build_orderstatus"),
+                                                exchange(REMOTE, REPARTITION,
+                                                        aggregation(
+                                                                singleGroupingSet("build_orderstatus", "build_custkey"),
+                                                                ImmutableMap.of(),
+                                                                Optional.empty(),
+                                                                PARTIAL,
+                                                                tableScan("orders", ImmutableMap.of("build_custkey", "custkey", "build_orderstatus", "orderstatus"))))))))));
+    }
+
+    @Test
+    public void testJoinBuildOverAggregationOnMoreColumnsThanJoinKeys()
+    {
+        // sf1 has enough distinct custkey values for AddExchanges to partition the build on custkey alone
+        assertDistributedPlan(
+                """
+                SELECT o.orderkey, a.c
+                FROM tpch.sf1.orders o
+                JOIN (SELECT custkey, orderstatus, count(*) c FROM tpch.sf1.orders GROUP BY custkey, orderstatus) a
+                ON o.custkey = a.custkey
+                """,
+                partitionedJoinWithPartitionedBuild(),
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria("probe_custkey", "build_custkey")
+                                .left(anyTree(tableScan("orders", ImmutableMap.of("probe_custkey", "custkey"))))
+                                .right(project(aggregation(
+                                        singleGroupingSet("build_custkey", "build_orderstatus"),
+                                        ImmutableMap.of(),
+                                        Optional.empty(),
+                                        Step.FINAL,
+                                        exchange(LOCAL, REPARTITION, ImmutableList.of(), ImmutableSet.of("build_custkey"),
+                                                exchange(REMOTE, REPARTITION, ImmutableList.of(), ImmutableSet.of("build_custkey"),
+                                                        aggregation(
+                                                                singleGroupingSet("build_custkey", "build_orderstatus"),
+                                                                ImmutableMap.of(),
+                                                                Optional.empty(),
+                                                                PARTIAL,
+                                                                tableScan("orders", ImmutableMap.of("build_custkey", "custkey", "build_orderstatus", "orderstatus")))))))))));
+    }
+
+    @Test
+    public void testJoinBuildOverDistinctAggregationOnJoinKeysInAnotherOrder()
+    {
+        // sf1 has enough distinct values for AddExchanges to partition the build on the join keys alone
+        assertDistributedPlan(
+                """
+                SELECT o.orderkey, a.c
+                FROM tpch.sf1.orders o
+                JOIN (SELECT orderdate, custkey, count(DISTINCT clerk) c FROM tpch.sf1.orders GROUP BY orderdate, custkey) a
+                ON o.custkey = a.custkey AND o.orderdate = a.orderdate
+                """,
+                partitionedJoinWithPartitionedBuild(),
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria(ImmutableList.of(
+                                        equiJoinClause("probe_custkey", "build_custkey"),
+                                        equiJoinClause("probe_orderdate", "build_orderdate")))
+                                .left(anyTree(tableScan("orders", ImmutableMap.of("probe_custkey", "custkey", "probe_orderdate", "orderdate"))))
+                                .right(aggregation(
+                                        singleGroupingSet("build_orderdate", "build_custkey"),
+                                        ImmutableMap.of(),
+                                        aggregation(
+                                                singleGroupingSet("build_orderdate", "build_custkey", "build_clerk"),
+                                                ImmutableMap.of(),
+                                                Optional.empty(),
+                                                Step.FINAL,
+                                                exchange(LOCAL, REPARTITION, ImmutableList.of(), ImmutableSet.of("build_custkey", "build_orderdate"),
+                                                        exchange(REMOTE, REPARTITION, ImmutableList.of(), ImmutableSet.of("build_custkey", "build_orderdate"),
+                                                                aggregation(
+                                                                        singleGroupingSet("build_orderdate", "build_custkey", "build_clerk"),
+                                                                        ImmutableMap.of(),
+                                                                        Optional.empty(),
+                                                                        PARTIAL,
+                                                                        tableScan("orders", ImmutableMap.of("build_custkey", "custkey", "build_orderdate", "orderdate", "build_clerk", "clerk")))))))))));
+    }
+
+    @Test
+    public void testSmallJoinBuildOverAggregationOnMoreColumnsThanJoinKeys()
+    {
+        // A build below the join_partitioned_build_min_row_count threshold is gathered above the aggregation
+        assertPlan(
+                """
+                SELECT o.orderkey, a.c
+                FROM orders o
+                JOIN (SELECT custkey, orderstatus, count(*) c FROM orders GROUP BY custkey, orderstatus) a
+                ON o.custkey = a.custkey
+                """,
+                Session.builder(getPlanTester().getDefaultSession())
+                        .setSystemProperty(JOIN_REORDERING_STRATEGY, JoinReorderingStrategy.NONE.name())
+                        .setSystemProperty(TASK_CONCURRENCY, "16")
+                        .build(),
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria("probe_custkey", "build_custkey")
+                                .left(anyTree(tableScan("orders", ImmutableMap.of("probe_custkey", "custkey"))))
+                                .right(exchange(LOCAL, GATHER, project(aggregation(
+                                        singleGroupingSet("build_custkey", "build_orderstatus"),
+                                        ImmutableMap.of(),
+                                        Optional.empty(),
+                                        Step.FINAL,
+                                        exchange(LOCAL, REPARTITION, ImmutableList.of(), ImmutableSet.of("build_custkey"),
+                                                aggregation(
+                                                        singleGroupingSet("build_custkey", "build_orderstatus"),
+                                                        ImmutableMap.of(),
+                                                        Optional.empty(),
+                                                        PARTIAL,
+                                                        tableScan("orders", ImmutableMap.of("build_custkey", "custkey", "build_orderstatus", "orderstatus")))))))))));
     }
 
     @Test
@@ -1420,6 +1553,16 @@ public class TestAddExchangesPlans
                 .setSystemProperty(JOIN_REORDERING_STRATEGY, JoinReorderingStrategy.NONE.name())
                 .setSystemProperty(JOIN_DISTRIBUTION_TYPE, JoinDistributionType.BROADCAST.name())
                 .setSystemProperty(SPILL_ENABLED, "true")
+                .setSystemProperty(TASK_CONCURRENCY, "16")
+                .build();
+    }
+
+    private Session partitionedJoinWithPartitionedBuild()
+    {
+        return Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, JoinReorderingStrategy.NONE.name())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, PARTITIONED.name())
+                .setSystemProperty(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
                 .setSystemProperty(TASK_CONCURRENCY, "16")
                 .build();
     }

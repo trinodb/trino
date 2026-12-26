@@ -511,15 +511,13 @@ public class TestSubqueries
                                 anyTree(
                                         values("t2_b")),
                                 anyTree(
-                                        aggregation(ImmutableMap.of(), FINAL,
+                                        aggregation(ImmutableMap.of(), SINGLE,
                                                 anyTree(
-                                                        aggregation(ImmutableMap.of(), PARTIAL,
+                                                        aggregation(ImmutableMap.of(), FINAL,
                                                                 anyTree(
-                                                                        aggregation(ImmutableMap.of(), FINAL,
-                                                                                anyTree(
-                                                                                        aggregation(ImmutableMap.of(),
-                                                                                                PARTIAL,
-                                                                                                values("t_a", "t_b"))))))))))));
+                                                                        aggregation(ImmutableMap.of(),
+                                                                                PARTIAL,
+                                                                                values("t_a", "t_b"))))))))));
 
         assertions.assertQueryAndPlan(
                 "SELECT EXISTS(SELECT 1 FROM (VALUES (1, 2), (1, 2), (null, null), (3, 3)) t(a, b) WHERE t.a<t2.b GROUP BY t.a, t.b) FROM (VALUES 1, 2) t2(b)",
@@ -573,15 +571,13 @@ public class TestSubqueries
                                 anyTree(
                                         values("t2_b")),
                                 anyTree(
-                                        aggregation(ImmutableMap.of(), FINAL,
+                                        aggregation(ImmutableMap.of(), SINGLE,
                                                 anyTree(
-                                                        aggregation(ImmutableMap.of(), PARTIAL,
+                                                        aggregation(ImmutableMap.of(), FINAL,
                                                                 anyTree(
-                                                                        aggregation(ImmutableMap.of(), FINAL,
-                                                                                anyTree(
-                                                                                        aggregation(ImmutableMap.of(),
-                                                                                                PARTIAL,
-                                                                                                values("t_a", "t_b"))))))))))));
+                                                                        aggregation(ImmutableMap.of(),
+                                                                                PARTIAL,
+                                                                                values("t_a", "t_b"))))))))));
 
         assertions.assertQueryAndPlan(
                 "SELECT EXISTS(SELECT * FROM (VALUES 1, 1, 2, 3) t(a) WHERE t.a=t2.b GROUP BY t.a HAVING count(*) > 1) FROM (VALUES 1, 2) t2(b)",
