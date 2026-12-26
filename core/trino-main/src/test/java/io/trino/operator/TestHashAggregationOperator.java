@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -23,6 +24,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
 import io.trino.ExceededMemoryLimitException;
 import io.trino.RowPagesBuilder;
+import io.trino.Session;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.memory.MemoryPool;
@@ -32,11 +34,13 @@ import io.trino.operator.GroupByHashYieldAssertion.GroupByHashYieldResult;
 import io.trino.operator.HashAggregationOperator.HashAggregationOperatorFactory;
 import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
+import io.trino.operator.aggregation.GroupedAggregator;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.operator.aggregation.builder.HashAggregationBuilder;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
+import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
@@ -73,8 +77,10 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.stream.LongStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
@@ -88,6 +94,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
@@ -154,16 +161,18 @@ public class TestHashAggregationOperator
     @Test
     public void testHashAggregation()
     {
-        testHashAggregation(true, true, 8, Integer.MAX_VALUE);
-        testHashAggregation(true, false, 8, Integer.MAX_VALUE);
-        testHashAggregation(false, false, 0, 0);
-        testHashAggregation(true, true, 0, 0);
-        testHashAggregation(true, false, 0, 0);
-        testHashAggregation(true, true, 8, 0);
-        testHashAggregation(true, false, 8, 0);
+        for (boolean flatAggregationState : new boolean[] {false, true}) {
+            testHashAggregation(flatAggregationState, true, true, 8, Integer.MAX_VALUE);
+            testHashAggregation(flatAggregationState, true, false, 8, Integer.MAX_VALUE);
+            testHashAggregation(flatAggregationState, false, false, 0, 0);
+            testHashAggregation(flatAggregationState, true, true, 0, 0);
+            testHashAggregation(flatAggregationState, true, false, 0, 0);
+            testHashAggregation(flatAggregationState, true, true, 8, 0);
+            testHashAggregation(flatAggregationState, true, false, 8, 0);
+        }
     }
 
-    private void testHashAggregation(boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimitForMerge, long memoryLimitForMergeWithMemory)
+    private void testHashAggregation(boolean flatAggregationState, boolean spillEnabled, boolean revokeMemoryWhenAddingPages, long memoryLimitForMerge, long memoryLimitForMergeWithMemory)
     {
         DummySpillerFactory spillerFactory = new DummySpillerFactory();
 
@@ -205,7 +214,7 @@ public class TestHashAggregationOperator
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
-        DriverContext driverContext = createDriverContext(memoryLimitForMerge);
+        DriverContext driverContext = createDriverContext(memoryLimitForMerge, flatAggregationState);
 
         MaterializedResult.Builder expectedBuilder = resultBuilder(VARCHAR, BIGINT, BIGINT, DOUBLE, VARCHAR, BIGINT, BIGINT);
         for (int i = 0; i < numberOfRows; ++i) {
@@ -1249,6 +1258,87 @@ public class TestHashAggregationOperator
     }
 
     @Test
+    public void testFlatAggregationState()
+            throws Exception
+    {
+        TestingAggregationFunction maxVarcharColumn = FUNCTION_RESOLUTION.getAggregateFunction("max", fromTypes(VARCHAR));
+        AggregatorFactory longMin = LONG_MIN.createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty());
+        AggregatorFactory longSum = LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty());
+        AggregatorFactory varcharMax = maxVarcharColumn.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty());
+
+        // two fixed-width aggregations share flat rows, the varchar one keeps its own state
+        assertStateRows(ImmutableList.of(longMin, varcharMax, longSum), true, ImmutableSet.of(0, 2));
+        assertStateRows(ImmutableList.of(longMin, varcharMax, longSum), false, ImmutableSet.of());
+        // a single fixed-width aggregation keeps its own state
+        assertStateRows(ImmutableList.of(longMin, varcharMax), true, ImmutableSet.of());
+    }
+
+    private void assertStateRows(List<AggregatorFactory> aggregatorFactories, boolean flatAggregationState, Set<Integer> flatAggregations)
+            throws Exception
+    {
+        HashAggregationOperatorFactory operatorFactory = new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ImmutableList.of(),
+                SINGLE,
+                aggregatorFactories,
+                OptionalInt.empty(),
+                100_000,
+                Optional.of(DataSize.of(16, MEGABYTE)),
+                hashStrategyCompiler,
+                Optional.empty());
+
+        DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, flatAggregationState);
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            addSequencePages(operator, 0, 500);
+            InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder();
+            Optional<FlatStateRows> stateRows = aggregationBuilder.getStateRows();
+            assertThat(stateRows.isPresent()).as("state rows").isEqualTo(!flatAggregations.isEmpty());
+            long[] initialAggregatorSizes = aggregationBuilder.getGroupedAggregators().stream()
+                    .mapToLong(GroupedAggregator::getEstimatedSize)
+                    .toArray();
+            long initialRowsSize = stateRows.map(FlatStateRows::getRetainedSizeInBytes).orElse(0L);
+            // the hash is sized for the expected groups up front, so the builder's memory beyond
+            // its aggregators and the rows stay the same while groups are added
+            long otherSize = aggregationBuilder.getSizeInMemory() - LongStream.of(initialAggregatorSizes).sum() - initialRowsSize;
+
+            addSequencePages(operator, 500, 50_000);
+            for (int i = 0; i < aggregatorFactories.size(); i++) {
+                long aggregatorSize = aggregationBuilder.getGroupedAggregators().get(i).getEstimatedSize();
+                if (flatAggregations.contains(i)) {
+                    // a flat state lives in the shared rows, which the builder counts once
+                    assertThat(aggregatorSize).isEqualTo(initialAggregatorSizes[i]);
+                }
+                else {
+                    assertThat(aggregatorSize).isGreaterThan(initialAggregatorSizes[i]);
+                }
+            }
+            if (stateRows.isPresent()) {
+                assertThat(stateRows.get().rowCount()).isGreaterThanOrEqualTo(50_000);
+                assertThat(stateRows.get().getRetainedSizeInBytes()).isGreaterThan(initialRowsSize);
+            }
+            // the builder counts each aggregator and the rows exactly once
+            long finalAggregatorsSize = aggregationBuilder.getGroupedAggregators().stream()
+                    .mapToLong(GroupedAggregator::getEstimatedSize)
+                    .sum();
+            long finalRowsSize = stateRows.map(FlatStateRows::getRetainedSizeInBytes).orElse(0L);
+            assertThat(aggregationBuilder.getSizeInMemory() - finalAggregatorsSize - finalRowsSize).isEqualTo(otherSize);
+            toPages(operator, emptyIterator());
+        }
+        assertThat(driverContext.getMemoryUsage()).isEqualTo(0);
+    }
+
+    private static void addSequencePages(Operator operator, int fromGroup, int toGroup)
+    {
+        for (int group = fromGroup; group < toGroup; group += 500) {
+            assertThat(operator.needsInput()).isTrue();
+            operator.addInput(rowPagesBuilder(BIGINT, VARCHAR).addSequencePage(500, group, group + 100).buildPage());
+        }
+    }
+
+    @Test
     public void testAdaptivePartialAggregation()
     {
         List<Integer> hashChannels = Ints.asList(0);
@@ -1603,7 +1693,20 @@ public class TestHashAggregationOperator
 
     private DriverContext createDriverContext(long memoryLimit)
     {
-        return TestingTaskContext.builder(executor, scheduledExecutor, TEST_SESSION)
+        return createDriverContext(memoryLimit, TEST_SESSION);
+    }
+
+    private DriverContext createDriverContext(long memoryLimit, boolean flatAggregationState)
+    {
+        Session session = Session.builder(TEST_SESSION)
+                .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, Boolean.toString(flatAggregationState))
+                .build();
+        return createDriverContext(memoryLimit, session);
+    }
+
+    private DriverContext createDriverContext(long memoryLimit, Session session)
+    {
+        return TestingTaskContext.builder(executor, scheduledExecutor, session)
                 .setMemoryPoolSize(succinctBytes(memoryLimit))
                 .build()
                 .addPipelineContext(0, true, true, false)

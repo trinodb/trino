@@ -26,6 +26,9 @@ import io.trino.array.LongBigArray;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.BlockBuilderStatus;
+import io.trino.spi.block.Int128ArrayBlock;
+import io.trino.spi.block.Int128ArrayBlockBuilder;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
@@ -34,28 +37,49 @@ import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.AccumulatorStateSerializer;
 import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.function.InOut;
+import io.trino.spi.function.InternalDataAccessor;
+import io.trino.spi.type.AbstractType;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.FixedWidthType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeDescriptor;
+import io.trino.spi.type.UuidType;
 import io.trino.sql.gen.IsolatedClass;
 import org.junit.jupiter.api.Test;
 
 import java.lang.constant.ClassDesc;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.Parameter.arg;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createBooleansBlock;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.operator.FixedSizeRecords.MAX_SLAB_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.UnknownType.UNKNOWN;
@@ -892,6 +916,227 @@ public class TestStateCompiler
         assertThat(getLast.invoke(grouped)).isEqualTo(404L);
     }
 
+    @Test
+    public void testFlatState()
+    {
+        AccumulatorStateFactory<TestFlatState> factory = StateCompiler.generateStateFactory(TestFlatState.class);
+        assertThat(factory).isInstanceOf(FlatStateFactory.class);
+        FlatStateFactory<?> flatFactory = (FlatStateFactory<?>) factory;
+        // long and double in the wide part; int, byte, and boolean in the narrow part; the rarely
+        // non-zero long outside the row
+        assertThat(flatFactory.wideWidth()).isEqualTo(16);
+        assertThat(flatFactory.narrowWidth()).isEqualTo(6);
+
+        // two placements of the same state in one row must not overlap
+        FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(ImmutableList.of(flatFactory, flatFactory)).orElseThrow();
+        assertThat(layout.rowSize()).isEqualTo(44);
+        FlatStateRows rows = layout.createRows();
+        List<TestFlatState> flatStates = layout.createStates(rows).stream()
+                .map(TestFlatState.class::cast)
+                .collect(toImmutableList());
+        List<TestFlatState> bigArrayStates = ImmutableList.of(factory.createGroupedState(), factory.createGroupedState());
+
+        // cross the first slab's growth steps and two slab boundaries, growing as groups appear
+        int groupCount = 2 * (rows.records().mask() + 1) + 7;
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            for (int state = 0; state < 2; state++) {
+                for (TestFlatState groupedState : ImmutableList.of(flatStates.get(state), bigArrayStates.get(state))) {
+                    GroupedAccumulatorState grouped = (GroupedAccumulatorState) groupedState;
+                    grouped.ensureCapacity(groupId + 1);
+                    grouped.setGroupId(groupId);
+                    if (groupId % 3 != state) {
+                        groupedState.setLong(groupId * 3L + state);
+                        groupedState.setDouble(groupId / 2.0 - state);
+                        groupedState.setFlag(groupId % 2 == state);
+                        groupedState.setByte((byte) (groupId + state));
+                        groupedState.setInt(-groupId - state);
+                        // only the first state sets the rarely non-zero field, once some groups
+                        // exist, and every other time sets it back to zero
+                        if (state == 0 && groupId % 1000 == 500) {
+                            groupedState.setRare(groupId);
+                            if (groupId % 2000 == 1500) {
+                                groupedState.setRare(0);
+                            }
+                        }
+                        else {
+                            groupedState.setRare(0);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            for (int state = 0; state < 2; state++) {
+                TestFlatState flatState = flatStates.get(state);
+                TestFlatState bigArrayState = bigArrayStates.get(state);
+                ((GroupedAccumulatorState) flatState).setGroupId(groupId);
+                ((GroupedAccumulatorState) bigArrayState).setGroupId(groupId);
+                assertThat(flatState.getLong()).isEqualTo(bigArrayState.getLong());
+                assertThat(flatState.getDouble()).isEqualTo(bigArrayState.getDouble());
+                assertThat(flatState.isFlag()).isEqualTo(bigArrayState.isFlag());
+                assertThat(flatState.getByte()).isEqualTo(bigArrayState.getByte());
+                assertThat(flatState.getInt()).isEqualTo(bigArrayState.getInt());
+                assertThat(flatState.getRare()).isEqualTo(bigArrayState.getRare());
+                if (groupId % 3 == state) {
+                    assertThat(flatState.getLong()).isEqualTo(7);
+                    assertThat(flatState.getDouble()).isEqualTo(1.5);
+                    assertThat(flatState.isFlag()).isTrue();
+                }
+            }
+        }
+
+        // the rows are accounted by their owner, and the array of the rarely non-zero field by the
+        // state, which creates it only once the field is set to a value other than zero
+        LongBigArray rareValues = new LongBigArray();
+        rareValues.ensureCapacity(groupCount);
+        assertThat(flatStates.get(0).getEstimatedSize()).isEqualTo(instanceSize(flatStates.get(0).getClass()) + rareValues.sizeOf());
+        assertThat(flatStates.get(1).getEstimatedSize()).isEqualTo(instanceSize(flatStates.get(1).getClass()));
+
+        // the overflow counters of decimal sum and average stay out of the row, so a group's row
+        // costs the bytes of their per-field states: a null flag and a 128-bit sum, and a count
+        // and a 128-bit sum
+        List<FlatStateFactory<?>> decimalFactories = ImmutableList.of(
+                (FlatStateFactory<?>) StateCompiler.generateStateFactory(LongDecimalWithOverflowState.class),
+                (FlatStateFactory<?>) StateCompiler.generateStateFactory(LongDecimalWithOverflowAndLongState.class));
+        assertThat(FlatAggregationStateLayout.create(decimalFactories).orElseThrow().rowSize()).isEqualTo(17 + 24);
+
+        // a row larger than a slab would make every slab a humongous allocation, so the states stay per field
+        int statesPastSlab = MAX_SLAB_BYTES / (flatFactory.wideWidth() + flatFactory.narrowWidth()) + 1;
+        assertThat(FlatAggregationStateLayout.create(nCopies(statesPastSlab, flatFactory))).isEmpty();
+
+        assertThat(StateCompiler.generateStateFactory(TestComplexState.class)).isNotInstanceOf(FlatStateFactory.class);
+    }
+
+    @Test
+    public void testInvalidFlatStateDeclarations()
+    {
+        assertThatThrownBy(() -> StateCompiler.generateStateFactory(RarelyNonZeroDoubleState.class))
+                .hasMessage("getValue does not return a long, but is annotated with @RarelyNonZero");
+        assertThatThrownBy(() -> StateCompiler.generateStateFactory(RarelyNonZeroInitialValueState.class))
+                .hasMessage("getValue is annotated with @RarelyNonZero, so it cannot have an initial value");
+        assertThatThrownBy(() -> StateCompiler.generateStateFactory(RarelyNonZeroSetterState.class))
+                .hasMessage("@RarelyNonZero not allowed on setter");
+        // a hand-written factory can declare its states flattenable only if every field is fixed-width
+        assertThatThrownBy(() -> StateCompiler.withFlatStates(SliceState.class, FlattenableStateFactory.class))
+                .hasMessageContaining("field Slice is not fixed-width");
+    }
+
+    @Test
+    public void testInOutFlatState()
+    {
+        // values of the last three types are objects kept in their flat form
+        List<Type> types = ImmutableList.of(BIGINT, DOUBLE, BOOLEAN, createDecimalType(38, 2), TIMESTAMP_TZ_NANOS, UuidType.UUID);
+        List<Block> values = ImmutableList.of(
+                createLongsBlock(null, 5L, -3L),
+                createDoublesBlock(null, 2.5, -0.5),
+                createBooleansBlock(null, true, false),
+                nativeValuesBlock(types.get(3), null, Int128.valueOf(5), Int128.valueOf("-1234567890123456789012345678901234567")),
+                nativeValuesBlock(types.get(4), null, LongTimestampWithTimeZone.fromEpochMillisAndFraction(1_000, 123_000, UTC_KEY), LongTimestampWithTimeZone.fromEpochMillisAndFraction(-5, 999_000, getTimeZoneKey("Asia/Kathmandu"))),
+                nativeValuesBlock(types.get(5), null, javaUuidToTrinoUuid(new UUID(1, 2)), javaUuidToTrinoUuid(new UUID(-3, 4))));
+
+        List<AccumulatorStateFactory<InOut>> factories = types.stream()
+                .map(StateCompiler::generateInOutStateFactory)
+                .collect(toImmutableList());
+        List<FlatStateFactory<?>> flatFactories = factories.stream()
+                .map(factory -> (FlatStateFactory<?>) factory)
+                .collect(toImmutableList());
+        FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(flatFactories).orElseThrow();
+        // 8-byte bigint and double values, three 16-byte flat slots (one holds timestamp with time
+        // zone's 12-byte flat form), then the six null flags and the boolean value, with no unused
+        // bytes after them
+        assertThat(layout.rowSize()).isEqualTo(71);
+        FlatStateRows rows = layout.createRows();
+
+        List<InOut> flatStates = layout.createStates(rows).stream()
+                .map(InOut.class::cast)
+                .collect(toImmutableList());
+        List<InOut> bigArrayStates = new ArrayList<>();
+        List<InOut> otherStates = new ArrayList<>();
+        List<InOut> nullStates = new ArrayList<>();
+        for (int i = 0; i < types.size(); i++) {
+            bigArrayStates.add(factories.get(i).createGroupedState());
+            InOut otherState = factories.get(i).createSingleState();
+            otherState.set(values.get(i), 2);
+            otherStates.add(otherState);
+            nullStates.add(factories.get(i).createSingleState());
+        }
+
+        // cross the first slab's growth steps and a slab boundary
+        int groupCount = rows.records().mask() + 1 + 3;
+        for (int groupId = 0; groupId < groupCount; groupId++) {
+            for (int i = 0; i < types.size(); i++) {
+                for (InOut state : ImmutableList.of(flatStates.get(i), bigArrayStates.get(i))) {
+                    GroupedAccumulatorState grouped = (GroupedAccumulatorState) state;
+                    grouped.ensureCapacity(groupId + 1);
+                    grouped.setGroupId(groupId);
+                    switch ((groupId + i) % 5) {
+                        case 0 -> {}
+                        case 1 -> state.set(values.get(i), 1);
+                        case 2 -> {
+                            state.set(values.get(i), 2);
+                            state.set(values.get(i), 0);
+                        }
+                        case 3 -> state.set(otherStates.get(i));
+                        default -> {
+                            state.set(values.get(i), 1);
+                            state.set(nullStates.get(i));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int i = 0; i < types.size(); i++) {
+            Type type = types.get(i);
+            BlockBuilder flatOutput = type.createBlockBuilder(null, groupCount);
+            BlockBuilder bigArrayOutput = type.createBlockBuilder(null, groupCount);
+            for (int groupId = 0; groupId < groupCount; groupId++) {
+                InOut flatState = flatStates.get(i);
+                InOut bigArrayState = bigArrayStates.get(i);
+                ((GroupedAccumulatorState) flatState).setGroupId(groupId);
+                ((GroupedAccumulatorState) bigArrayState).setGroupId(groupId);
+                assertThat(flatState.isNull()).isEqualTo(bigArrayState.isNull());
+                assertThat(inOutValue(flatState)).isEqualTo(inOutValue(bigArrayState));
+                flatState.get(flatOutput);
+                bigArrayState.get(bigArrayOutput);
+            }
+            assertBlockEquals(type, flatOutput.build(), bigArrayOutput.build());
+            assertThat(flatStates.get(i).getType()).isEqualTo(type);
+        }
+
+        assertThat(StateCompiler.generateInOutStateFactory(VARCHAR)).isNotInstanceOf(FlatStateFactory.class);
+        // a row is rebuilt from its flat form on every read, so it keeps its own state
+        assertThat(StateCompiler.generateInOutStateFactory(RowType.anonymousRow(BIGINT, DOUBLE))).isNotInstanceOf(FlatStateFactory.class);
+        assertThat(StateCompiler.generateInOutStateFactory(new FixedWidthTypeWithoutFlatOperators())).isNotInstanceOf(FlatStateFactory.class);
+    }
+
+    // the value through the typed getter that min, max, and copying from another state use
+    private static Object inOutValue(InOut state)
+    {
+        InternalDataAccessor accessor = (InternalDataAccessor) state;
+        Class<?> javaType = state.getType().getJavaType();
+        if (javaType == long.class) {
+            return accessor.getLongValue();
+        }
+        if (javaType == double.class) {
+            return accessor.getDoubleValue();
+        }
+        if (javaType == boolean.class) {
+            return accessor.getBooleanValue();
+        }
+        return accessor.getObjectValue();
+    }
+
+    private static Block nativeValuesBlock(Type type, Object... values)
+    {
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, values.length);
+        for (Object value : values) {
+            writeNativeValue(type, blockBuilder, value);
+        }
+        return blockBuilder.build();
+    }
+
     private static Slice toSlice(double... values)
     {
         Slice slice = Slices.allocate(values.length * Double.BYTES);
@@ -912,6 +1157,66 @@ public class TestStateCompiler
         double getDouble();
 
         void setDouble(double value);
+    }
+
+    public interface TestFlatState
+            extends AccumulatorState
+    {
+        @InitialLongValue(7)
+        long getLong();
+
+        void setLong(long value);
+
+        @InitialDoubleValue(1.5)
+        double getDouble();
+
+        void setDouble(double value);
+
+        @InitialBooleanValue(true)
+        boolean isFlag();
+
+        void setFlag(boolean value);
+
+        byte getByte();
+
+        void setByte(byte value);
+
+        int getInt();
+
+        void setInt(int value);
+
+        @RarelyNonZero
+        long getRare();
+
+        void setRare(long value);
+    }
+
+    public interface RarelyNonZeroDoubleState
+            extends AccumulatorState
+    {
+        @RarelyNonZero
+        double getValue();
+
+        void setValue(double value);
+    }
+
+    public interface RarelyNonZeroInitialValueState
+            extends AccumulatorState
+    {
+        @RarelyNonZero
+        @InitialLongValue(1)
+        long getValue();
+
+        void setValue(long value);
+    }
+
+    public interface RarelyNonZeroSetterState
+            extends AccumulatorState
+    {
+        long getValue();
+
+        @RarelyNonZero
+        void setValue(long value);
     }
 
     public interface TestComplexState
@@ -1066,5 +1371,48 @@ public class TestStateCompiler
         double getMiddle();
 
         void setMiddle(double value);
+    }
+
+    /**
+     * A plugin type that declares a fixed-size flat form but no flat read and write operators.
+     */
+    private static final class FixedWidthTypeWithoutFlatOperators
+            extends AbstractType
+            implements FixedWidthType
+    {
+        private FixedWidthTypeWithoutFlatOperators()
+        {
+            super(new TypeDescriptor("fixed_width_without_flat_operators"), Object.class, Int128ArrayBlock.class);
+        }
+
+        @Override
+        public int getFixedSize()
+        {
+            return Int128.SIZE;
+        }
+
+        @Override
+        public int getFlatFixedSize()
+        {
+            return Int128.SIZE;
+        }
+
+        @Override
+        public BlockBuilder createBlockBuilder(BlockBuilderStatus blockBuilderStatus, int expectedEntries)
+        {
+            return new Int128ArrayBlockBuilder(blockBuilderStatus, expectedEntries);
+        }
+
+        @Override
+        public BlockBuilder createFixedSizeBlockBuilder(int positionCount)
+        {
+            return new Int128ArrayBlockBuilder(null, positionCount);
+        }
+
+        @Override
+        public Object getObjectValue(Block block, int position)
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 }

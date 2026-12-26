@@ -41,11 +41,9 @@ public class LongDecimalWithOverflowStateSerializer
         }
 
         long overflow = state.getOverflow();
-        long[] decimal = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
         Slice buffer = Slices.allocate(Long.BYTES * 3);
-        long low = decimal[offset + 1];
-        long high = decimal[offset];
+        long low = state.getDecimalLow();
+        long high = state.getDecimalHigh();
         buffer.setLong(0, low);
         buffer.setLong(Long.BYTES, high);
         buffer.setLong(Long.BYTES * 2, overflow);
@@ -71,9 +69,6 @@ public class LongDecimalWithOverflowStateSerializer
         int sliceOffset = variableWidthBlock.getRawSliceOffset(index);
         int sliceLength = variableWidthBlock.getSliceLength(index);
 
-        long[] decimal = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-
         long low = slice.getLong(sliceOffset);
         long high = 0;
         long overflow = 0;
@@ -86,9 +81,8 @@ public class LongDecimalWithOverflowStateSerializer
                 high = slice.getLong(sliceOffset + Long.BYTES);
         }
 
-        decimal[offset + 1] = low;
-        decimal[offset] = high;
+        state.setDecimal(high, low);
         state.setOverflow(overflow);
-        state.setNotNull();
+        state.setNotNull(true);
     }
 }

@@ -228,6 +228,7 @@ public final class SystemSessionProperties
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
     public static final String COLUMNAR_PROJECTION_ENABLED = "columnar_projection_enabled";
     public static final String VECTORIZED_EXPRESSIONS_ENABLED = "vectorized_expressions_enabled";
+    public static final String FLAT_AGGREGATION_STATE_ENABLED = "flat_aggregation_state_enabled";
     public static final String ADAPTIVE_FILTER_REORDERING_ENABLED = "adaptive_filter_reordering_enabled";
     public static final String FLAT_SORT_BUFFER_ENABLED = "flat_sort_buffer_enabled";
     public static final String SPOOLING_ENABLED = "spooling_enabled";
@@ -1170,6 +1171,11 @@ public final class SystemSessionProperties
                         VECTORIZED_EXPRESSIONS_ENABLED,
                         "Evaluates supported filters and projections many rows at a time, with vector instructions where the hardware supports them; requires columnar evaluation",
                         featuresConfig.isVectorizedExpressionsEnabled(),
+                        false),
+                booleanProperty(
+                        FLAT_AGGREGATION_STATE_ENABLED,
+                        "Store the fixed-width state of hash aggregations with at least two fixed-width aggregations flat, in one row per group",
+                        featuresConfig.isFlatAggregationStateEnabled(),
                         false),
                 booleanProperty(
                         ADAPTIVE_FILTER_REORDERING_ENABLED,
@@ -2128,6 +2134,11 @@ public final class SystemSessionProperties
     public static boolean isVectorizedExpressionsEnabled(Session session)
     {
         return session.getSystemProperty(VECTORIZED_EXPRESSIONS_ENABLED, Boolean.class);
+    }
+
+    public static boolean isFlatAggregationStateEnabled(Session session)
+    {
+        return session.getSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, Boolean.class);
     }
 
     public static boolean isAdaptiveFilterReorderingEnabled(Session session)

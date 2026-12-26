@@ -69,6 +69,7 @@ import static io.trino.operator.aggregation.state.StateCompiler.generateInOutSta
 import static io.trino.operator.aggregation.state.StateCompiler.generateStateFactory;
 import static io.trino.operator.aggregation.state.StateCompiler.generateStateSerializer;
 import static io.trino.operator.aggregation.state.StateCompiler.getMetadataAnnotation;
+import static io.trino.operator.aggregation.state.StateCompiler.withFlatStates;
 import static io.trino.operator.annotations.FunctionsParserHelper.parseDescription;
 import static io.trino.operator.annotations.ImplementationDependency.Factory.createDependency;
 import static io.trino.operator.annotations.ImplementationDependency.getImplementationDependencyAnnotation;
@@ -448,7 +449,9 @@ public final class AggregationFromAnnotationsParser
         if (metadata.stateFactoryClass().isPresent()) {
             Constructor<?> constructor = getOnlyConstructor(metadata.stateFactoryClass().get());
             List<ImplementationDependency> dependencies = parseImplementationDependencies(typeParameterMapping, constructor);
-            factoryGenerator = new TypedFactory<>(constructor, dependencies);
+            TypedFactory<AccumulatorStateFactory<T>> typedFactory = new TypedFactory<>(constructor, dependencies);
+            // the flat fields are computed once, so every binding shares one flat state class
+            factoryGenerator = typedFactory.andThen(withFlatStates(stateClass, metadata.stateFactoryClass().get()));
             allDependencies.addAll(dependencies);
         }
         else {
