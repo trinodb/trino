@@ -21,6 +21,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -53,8 +54,14 @@ public class LocalOutputFile
     {
         try {
             Files.createDirectories(path.getParent());
-            OutputStream stream = Files.newOutputStream(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
-            return new LocalOutputStream(location, path, stream);
+            if (Files.exists(path)) {
+                throw new FileAlreadyExistsException(path.toString());
+            }
+            // The stream moves the complete file into place on close. The name has no leading dot, because
+            // Delta Lake VACUUM skips hidden files and would never remove a file left behind by a crash.
+            Path tempPath = path.resolveSibling("%s.%s.tmp".formatted(path.getFileName(), randomUUID()));
+            OutputStream stream = Files.newOutputStream(tempPath, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            return new LocalOutputStream(location, tempPath, path, stream);
         }
         catch (IOException e) {
             throw handleException(location, e);
