@@ -84,7 +84,7 @@ final class TestCassandraTls
     void setUp()
             throws Exception
     {
-        cluster = new TestingCassandraTlsCluster(List.of("localhost.pem", "iponly.pem"));
+        cluster = TestingCassandraTlsCluster.create(List.of("localhost.pem", "iponly.pem"));
         queryRunner = DistributedQueryRunner.builder(testSessionBuilder().build())
                 .setWorkerCount(0)
                 .build();

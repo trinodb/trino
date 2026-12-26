@@ -56,7 +56,7 @@ final class TestCassandraMutualTls
     {
         truststore = directory.resolve("truststore.p12");
         writePkcs12Truststore("ca.crt", truststore, TRUSTSTORE_PASSWORD);
-        cluster = new TestingCassandraTlsCluster(List.of("localhost.pem"), Optional.of("client.pem"));
+        cluster = TestingCassandraTlsCluster.create(List.of("localhost.pem"), Optional.of("client.pem"));
         queryRunner = DistributedQueryRunner.builder(testSessionBuilder().build())
                 .setWorkerCount(0)
                 .build();
