@@ -32,6 +32,7 @@ import java.util.stream.IntStream;
 
 import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.block.BlockAssertions.createRandomDictionaryBlock;
+import static io.trino.operator.HashGenerator.INITIAL_HASH_VALUE;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -213,6 +214,18 @@ class TestInterpretedHashGenerator
         for (int position : positions) {
             assertThat(blockArrayHashes[position]).isEqualTo(pageHashes[position]);
         }
+    }
+
+    @Test
+    void testHashWithoutChannels()
+    {
+        // without channels every row hashes to the initial value, whatever the reused buffer held
+        InterpretedHashGenerator hashGenerator = createPagePrefixHashGenerator(ImmutableList.of(), compiler);
+        Page page = new Page(4);
+        long[] hashes = {1, 2, 3, 4, 5};
+        hashGenerator.hash(page, 0, 4, hashes);
+        assertThat(hashes).containsExactly(INITIAL_HASH_VALUE, INITIAL_HASH_VALUE, INITIAL_HASH_VALUE, INITIAL_HASH_VALUE, 5);
+        assertThat(hashGenerator.hashPosition(0, page)).isEqualTo(INITIAL_HASH_VALUE);
     }
 
     @Test

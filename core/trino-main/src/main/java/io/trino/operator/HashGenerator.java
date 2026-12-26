@@ -31,10 +31,15 @@ public interface HashGenerator
 
     default void getPartitions(int partitionCount, int positionOffset, Page page, int length, int[] partitions)
     {
-        long[] hashes = new long[length];
-        hash(page, positionOffset, length, hashes);
+        getPartitions(partitionCount, positionOffset, page, length, partitions, new long[length]);
+    }
+
+    /// Computes the partitions, and leaves in `rawHashes` the raw hash of each position, from which its partition derives.
+    default void getPartitions(int partitionCount, int positionOffset, Page page, int length, int[] partitions, long[] rawHashes)
+    {
+        hash(page, positionOffset, length, rawHashes);
         for (int i = 0; i < length; i++) {
-            partitions[i] = processRawHash(hashes[i], partitionCount);
+            partitions[i] = processRawHash(rawHashes[i], partitionCount);
         }
     }
 
