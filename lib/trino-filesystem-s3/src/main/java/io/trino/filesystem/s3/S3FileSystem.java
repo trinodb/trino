@@ -26,11 +26,11 @@ import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.UriLocation;
 import io.trino.filesystem.encryption.EncryptionKey;
 import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.retries.api.BackoffStrategy;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
-import software.amazon.awssdk.services.s3.model.DeleteObjectsResponse;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
@@ -42,11 +42,13 @@ import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignReques
 import software.amazon.awssdk.services.s3.presigner.model.PresignedGetObjectRequest;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.URISyntaxException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -73,6 +75,8 @@ final class S3FileSystem
         implements TrinoFileSystem
 {
     static final int DELETE_BATCH_SIZE = 1000;
+    private static final int MAX_DELETE_OBJECTS_INTERNAL_ERROR_ATTEMPTS = 5;
+    private static final BackoffStrategy DELETE_OBJECTS_BACKOFF = BackoffStrategy.exponentialDelay(java.time.Duration.ofMillis(50), java.time.Duration.ofSeconds(20));
 
     private final Executor uploadExecutor;
     private final S3Client client;
@@ -207,8 +211,7 @@ final class S3FileSystem
                         .build();
 
                 try {
-                    DeleteObjectsResponse response = client.deleteObjects(request);
-                    for (S3Error error : response.errors()) {
+                    for (S3Error error : deleteObjects(request)) {
                         String filePath = "s3://%s/%s".formatted(bucket, error.key());
                         if (error.message() == null) {
                             // If the error message is null, we just use the error code
@@ -227,6 +230,52 @@ final class S3FileSystem
 
         if (!failures.isEmpty()) {
             throw new IOException("Failed to delete one or more files: " + failures);
+        }
+    }
+
+    private List<S3Error> deleteObjects(DeleteObjectsRequest request)
+            throws IOException
+    {
+        int maxAttempts = client.serviceClientConfiguration().overrideConfiguration().retryStrategy()
+                .map(strategy -> Math.min(strategy.maxAttempts(), MAX_DELETE_OBJECTS_INTERNAL_ERROR_ATTEMPTS))
+                .orElse(MAX_DELETE_OBJECTS_INTERNAL_ERROR_ATTEMPTS);
+        List<S3Error> failures = new ArrayList<>();
+        for (int attempt = 1; ; attempt++) {
+            List<S3Error> errors = client.deleteObjects(request).errors();
+            if (errors.isEmpty()) {
+                return failures;
+            }
+            Set<String> requestedKeys = request.delete().objects().stream()
+                    .map(ObjectIdentifier::key)
+                    .collect(toImmutableSet());
+            // DeleteObjects reports per-key errors in an HTTP 200 response, outside the SDK's retry loop.
+            Set<String> retryKeys = new HashSet<>();
+            for (S3Error error : errors) {
+                if (attempt < maxAttempts && "InternalError".equals(error.code()) && error.key() != null && requestedKeys.contains(error.key())) {
+                    retryKeys.add(error.key());
+                }
+                else {
+                    failures.add(error);
+                }
+            }
+            if (retryKeys.isEmpty()) {
+                return failures;
+            }
+            try {
+                Thread.sleep(DELETE_OBJECTS_BACKOFF.computeDelay(attempt + 1));
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                InterruptedIOException failure = new InterruptedIOException("Interrupted while batch deleting files");
+                failure.initCause(e);
+                throw failure;
+            }
+            List<ObjectIdentifier> retryObjects = request.delete().objects().stream()
+                    .filter(object -> retryKeys.contains(object.key()))
+                    .toList();
+            request = request.toBuilder()
+                    .delete(request.delete().toBuilder().objects(retryObjects).build())
+                    .build();
         }
     }
 
