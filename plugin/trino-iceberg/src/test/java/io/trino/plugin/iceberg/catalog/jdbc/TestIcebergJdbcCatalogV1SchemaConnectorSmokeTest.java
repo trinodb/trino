@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg.catalog.jdbc;
 
 import io.trino.plugin.iceberg.catalog.jdbc.IcebergJdbcCatalogConfig.SchemaVersion;
+import io.trino.testing.TestingSession;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.view.View;
 import org.junit.jupiter.api.Test;
@@ -62,5 +63,34 @@ final class TestIcebergJdbcCatalogV1SchemaConnectorSmokeTest
         assertThat(view.location()).isEqualTo(viewLocation);
 
         assertUpdate("DROP  VIEW " + viewName);
+    }
+
+    @Test
+    void testViewUsesCreationSchemaForUnqualifiedRelations()
+    {
+        String sourceSchema = "test_view_source_" + randomNameSuffix();
+        String viewSchema = "test_view_target_" + randomNameSuffix();
+
+        assertUpdate("CREATE SCHEMA " + sourceSchema);
+        assertUpdate("CREATE SCHEMA " + viewSchema);
+
+        try {
+            assertUpdate("CREATE TABLE " + sourceSchema + ".source_table AS SELECT 42 value", 1);
+
+            assertUpdate(
+                    TestingSession.testSessionBuilder()
+                            .setCatalog("iceberg")
+                            .setSchema(sourceSchema)
+                            .build(),
+                    "CREATE VIEW " + viewSchema + ".test_view AS SELECT value FROM source_table");
+
+            assertQuery(
+                    "SELECT value FROM " + viewSchema + ".test_view",
+                    "VALUES 42");
+        }
+        finally {
+            assertUpdate("DROP SCHEMA " + viewSchema + " CASCADE");
+            assertUpdate("DROP SCHEMA " + sourceSchema + " CASCADE");
+        }
     }
 }

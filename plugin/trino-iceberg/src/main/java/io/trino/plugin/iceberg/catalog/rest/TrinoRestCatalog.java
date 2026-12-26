@@ -809,7 +809,9 @@ public class TrinoRestCatalog
         }
         viewBuilder = viewBuilder.withSchema(schema)
                 .withQuery("trino", definition.getOriginalSql())
-                .withDefaultNamespace(toRemoteNamespace(session, toNamespace(schemaViewName.getSchemaName())))
+                .withDefaultNamespace(definition.getSchema()
+                        .map(schemaName -> toRemoteNamespace(session, toNamespace(schemaName)))
+                        .orElseGet(() -> toRemoteNamespace(session, toNamespace(schemaViewName.getSchemaName()))))
                 .withDefaultCatalog(definition.getCatalog().orElse(null))
                 .withProperties(properties.buildOrThrow())
                 .withLocation(viewLocation);

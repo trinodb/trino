@@ -508,7 +508,9 @@ public class TrinoJdbcCatalog
         }
         viewBuilder = viewBuilder.withSchema(schema)
                 .withQuery("trino", definition.getOriginalSql())
-                .withDefaultNamespace(Namespace.of(schemaViewName.getSchemaName()))
+                .withDefaultNamespace(definition.getSchema()
+                        .map(Namespace::of)
+                        .orElseGet(() -> Namespace.of(schemaViewName.getSchemaName())))
                 .withDefaultCatalog(definition.getCatalog().orElse(null))
                 .withProperties(properties.buildOrThrow())
                 .withLocation(viewLocation);
