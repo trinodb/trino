@@ -29,10 +29,14 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -49,6 +53,8 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.RunnerException;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -63,15 +69,20 @@ import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.project.PageProcessor.MAX_BATCH_SIZE;
 import static io.trino.spi.function.OperatorType.ADD;
+import static io.trino.spi.function.OperatorType.LESS_THAN;
+import static io.trino.spi.function.OperatorType.LESS_THAN_OR_EQUAL;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
+import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
+import static java.util.stream.Collectors.toCollection;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @BenchmarkMode(Mode.AverageTime)
@@ -82,6 +93,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class BenchmarkTiledProjection
 {
     private static final int POSITIONS = MAX_BATCH_SIZE;
+    private static final double EVEN_MATCH_RATE = 0.5;
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
 
     /// The types of the inputs, which are named `a`, `b`, and so on, and an expression over them.
@@ -134,7 +146,175 @@ public class BenchmarkTiledProjection
             {
                 return operator(MULTIPLY, new Cast(input(0), createDecimalType(11, 0)), input(1));
             }
+        },
+        /// COALESCE(CAST(return_amount AS decimal(12,2)), 0.00)
+        RETURN_AMOUNT_OR_ZERO(createDecimalType(7, 2)) {
+            @Override
+            Expression create()
+            {
+                return returnAmountOr(0);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return returnAmountOr(1);
+            }
+
+            private Expression returnAmountOr(long unscaledValue)
+            {
+                Type type = createDecimalType(12, 2);
+                return new Coalesce(new Cast(input(0), type, REINTERPRET), new Constant(type, unscaledValue));
+            }
+
+            @Override
+            double coldStartNullRate()
+            {
+                return MOSTLY_NULL;
+            }
+        },
+        /// quantity - COALESCE(return_quantity, 0)
+        QUANTITY_WITHOUT_RETURNS(INTEGER, INTEGER) {
+            @Override
+            Expression create()
+            {
+                return subtractReturnsOr(0);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return subtractReturnsOr(1);
+            }
+
+            private Expression subtractReturnsOr(long value)
+            {
+                return operator(SUBTRACT, input(0), new Coalesce(input(1), new Constant(INTEGER, value)));
+            }
+
+            /// Every sale has a quantity, but not every sale has a return.
+            @Override
+            double nullRate(int channel, double nullRate)
+            {
+                return channel == 0 ? 0 : super.nullRate(channel, nullRate);
+            }
+
+            @Override
+            int dictionaryChannel()
+            {
+                return 1;
+            }
+
+            @Override
+            double coldStartNullRate()
+            {
+                return MOSTLY_NULL;
+            }
+        },
+        /// CAST(CASE WHEN 30 < returned - sold AND returned - sold <= 60 THEN 1 ELSE 0 END AS bigint)
+        RETURNED_WITHIN_DAYS(BIGINT, BIGINT) {
+            @Override
+            Expression create()
+            {
+                return countDays(30, 60);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return countDays(60, 90);
+            }
+
+            private Expression countDays(long from, long to)
+            {
+                Expression days = operator(SUBTRACT, input(0), input(1));
+                return new Cast(
+                        new Case(
+                                ImmutableList.of(new WhenClause(
+                                        Logical.and(
+                                                operator(LESS_THAN, new Constant(BIGINT, from), days),
+                                                operator(LESS_THAN_OR_EQUAL, days, new Constant(BIGINT, to))),
+                                        new Constant(INTEGER, 1L))),
+                                new Constant(INTEGER, 0L)),
+                        BIGINT);
+            }
+
+            /// The first comparison holds for half of the rows, and the second one for half of those.
+            @Override
+            int valueBound(int channel)
+            {
+                return channel == 0 ? 120 : 60;
+            }
+        },
+        /// CASE WHEN date < DATE '...' THEN price - COALESCE(refund, 0.00) ELSE 0.00 END
+        PRICE_WITHOUT_REFUND_BEFORE_DATE(DATE, createDecimalType(12, 2), createDecimalType(12, 2)) {
+            @Override
+            Expression create()
+            {
+                return priceBefore(5_000);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return priceBefore(4_000);
+            }
+
+            /// The dates are spread evenly over 10,000 days.
+            private Expression priceBefore(long epochDay)
+            {
+                Expression price = operator(SUBTRACT, input(1), new Coalesce(input(2), new Constant(input(2).type(), 0L)));
+                return new Case(
+                        ImmutableList.of(new WhenClause(operator(LESS_THAN, input(0), new Constant(DATE, epochDay)), price)),
+                        new Constant(price.type(), 0L));
+            }
+
+            /// Every sale has a date and a price, but not every sale has a refund.
+            @Override
+            double nullRate(int channel, double nullRate)
+            {
+                return channel == 2 ? super.nullRate(channel, nullRate) : 0;
+            }
+
+            @Override
+            double coldStartNullRate()
+            {
+                return MOSTLY_NULL;
+            }
+        },
+        /// CASE WHEN x < 1 THEN price ELSE 0.00 END
+        PRICE_OR_ZERO(INTEGER, createDecimalType(12, 2)) {
+            @Override
+            Expression create()
+            {
+                return priceOr(0);
+            }
+
+            @Override
+            Expression createOther()
+            {
+                return priceOr(1);
+            }
+
+            private Expression priceOr(long unscaledValue)
+            {
+                return new Case(
+                        ImmutableList.of(new WhenClause(operator(LESS_THAN, input(0), new Constant(INTEGER, 1L)), input(1))),
+                        new Constant(input(1).type(), unscaledValue));
+            }
+
+            @Override
+            Block createInput(int channel, Random random, int positions, double nullRate, double matchRate)
+            {
+                if (channel == 0) {
+                    return createUnmatched(random, positions, matchRate);
+                }
+                return super.createInput(channel, random, positions, nullRate, matchRate);
+            }
         };
+
+        /// Most sales have no return.
+        private static final double MOSTLY_NULL = 0.9;
 
         private final List<Type> inputTypes;
 
@@ -148,9 +328,11 @@ public class BenchmarkTiledProjection
         /// Creates a different expression over the same inputs that uses the same tile kernels.
         abstract Expression createOther();
 
+        /// A vectorized projection also tries tiles for the pages for which a query would use the generated projection.
         PageProjection compile(PageFunctionCompiler compiler, Expression expression, boolean vectorized)
         {
-            return compiler.compileProjection(expression, createLayout(), SQL_STANDARD, Optional.empty(), true, vectorized).get();
+            PageProjection projection = compiler.compileProjection(expression, createLayout(), SQL_STANDARD, Optional.empty(), true, vectorized).get();
+            return vectorized ? ((TilePageProjection) projection).withAlwaysTryTiles() : projection;
         }
 
         /// Verifies that the projection is the variant that was measured, and that it returns the result of the other variant.
@@ -158,21 +340,23 @@ public class BenchmarkTiledProjection
         void verify(PageProjection projection, Expression expression, boolean vectorized, SourcePage page, SelectedPositions selectedPositions)
         {
             assertThat(projection).isExactlyInstanceOf(vectorized ? TilePageProjection.class : GeneratedPageProjection.class);
-            assertBlockEquals(
-                    expression.type(),
-                    projection.project(SESSION, page, selectedPositions),
-                    compile(createCompiler(), expression, !vectorized).project(SESSION, page, selectedPositions));
+            Block result = projection.project(SESSION, page, selectedPositions);
+            assertBlockEquals(expression.type(), result, compile(createCompiler(), expression, !vectorized).project(SESSION, page, selectedPositions));
 
-            // A replay would measure the generated projection
+            // A compiled projection numbers its channels in the order in which the expression reads them. The benchmarks pass the
+            // page as it is, so that must be the order of the inputs, which this projection always uses.
+            // A replay would measure the generated projection.
             Map<Symbol, Integer> layout = createLayout();
-            new TilePageProjection(
+            Block expected = new TilePageProjection(
                     expression,
                     compileTileProgram(expression, layout).orElseThrow(),
                     new InputChannels(ImmutableList.copyOf(layout.values())),
                     () -> {
                         throw new AssertionError("Tiles replay the page: " + expression);
                     })
+                    .withAlwaysTryTiles()
                     .project(SESSION, page, selectedPositions);
+            assertBlockEquals(expression.type(), result, expected);
         }
 
         private Map<Symbol, Integer> createLayout()
@@ -186,24 +370,51 @@ public class BenchmarkTiledProjection
 
         Page createPage(double nullRate, boolean dictionary)
         {
+            return createPage(POSITIONS, nullRate, dictionary, EVEN_MATCH_RATE);
+        }
+
+        Page createPage(int positions, double nullRate, boolean dictionary, double matchRate)
+        {
             Random random = new Random(42);
             Block[] blocks = new Block[inputTypes.size()];
             for (int channel = 0; channel < blocks.length; channel++) {
-                blocks[channel] = createBlock(inputTypes.get(channel), random, valueBound(channel), nullRate);
+                blocks[channel] = createInput(channel, random, positions, nullRate, matchRate);
             }
             if (dictionary) {
-                blocks[0] = DictionaryBlock.create(
-                        POSITIONS,
-                        blocks[0].copyRegion(0, 1000),
-                        IntStream.generate(() -> random.nextInt(1000)).limit(POSITIONS).toArray());
+                int dictionarySize = Math.min(1000, positions);
+                blocks[dictionaryChannel()] = DictionaryBlock.create(
+                        positions,
+                        blocks[dictionaryChannel()].copyRegion(0, dictionarySize),
+                        IntStream.generate(() -> random.nextInt(dictionarySize)).limit(positions).toArray());
             }
             return new Page(blocks);
+        }
+
+        Block createInput(int channel, Random random, int positions, double nullRate, double matchRate)
+        {
+            return createBlock(inputTypes.get(channel), random, positions, valueBound(channel), nullRate(channel, nullRate));
         }
 
         /// The unscaled values are from zero to this bound, exclusive.
         int valueBound(int channel)
         {
             return 10_000;
+        }
+
+        double nullRate(int channel, double nullRate)
+        {
+            return nullRate;
+        }
+
+        int dictionaryChannel()
+        {
+            return 0;
+        }
+
+        /// The null rate of the pages of [BenchmarkTiledProjectionColdStart].
+        double coldStartNullRate()
+        {
+            return 0;
         }
 
         Reference input(int channel)
@@ -229,11 +440,18 @@ public class BenchmarkTiledProjection
         @Param({"1.0", "0.2"})
         double selectivity;
 
-        @Param({"0.0", "0.1"})
+        @Param({"0.0", "0.1", "0.9"})
         double nullRate;
 
         @Param({"false", "true"})
         boolean dictionary;
+
+        /// The share of the rows that match the condition of `PRICE_OR_ZERO`. The other expressions ignore it.
+        @Param("0.5")
+        double matchRate;
+
+        @Param("8192")
+        int positions;
 
         private PageProjection projection;
         private SourcePage page;
@@ -244,16 +462,16 @@ public class BenchmarkTiledProjection
         @Setup
         public void setup()
         {
-            page = SourcePage.create(expression.createPage(nullRate, dictionary));
+            page = SourcePage.create(expression.createPage(positions, nullRate, dictionary, matchRate));
             if (selectivity == 1.0) {
-                selectedPositions = SelectedPositions.positionsRange(0, POSITIONS);
+                selectedPositions = SelectedPositions.positionsRange(0, positions);
             }
             else {
                 Random random = new Random(7);
-                int[] positions = IntStream.range(0, POSITIONS)
+                int[] selected = IntStream.range(0, positions)
                         .filter(_ -> random.nextDouble() < selectivity)
                         .toArray();
-                selectedPositions = SelectedPositions.positionsList(positions, 0, positions.length);
+                selectedPositions = SelectedPositions.positionsList(selected, 0, selected.length);
             }
 
             projectedExpression = expression.create();
@@ -337,10 +555,10 @@ public class BenchmarkTiledProjection
         return call(FUNCTIONS.resolveOperator(operator, ImmutableList.of(left.type(), right.type())), left, right);
     }
 
-    private static Block createBlock(Type type, Random random, int valueBound, double nullRate)
+    private static Block createBlock(Type type, Random random, int positions, int valueBound, double nullRate)
     {
-        BlockBuilder builder = type.createBlockBuilder(null, POSITIONS);
-        for (int position = 0; position < POSITIONS; position++) {
+        BlockBuilder builder = type.createBlockBuilder(null, positions);
+        for (int position = 0; position < positions; position++) {
             if (random.nextDouble() < nullRate) {
                 builder.appendNull();
             }
@@ -351,16 +569,30 @@ public class BenchmarkTiledProjection
         return builder.build();
     }
 
+    /// Creates 0 for the rows that match a condition and 1 for the others, in random order.
+    private static Block createUnmatched(Random random, int positions, double matchRate)
+    {
+        List<Integer> unmatched = IntStream.range(0, positions)
+                .mapToObj(position -> (position + 0.5) / positions < matchRate ? 0 : 1)
+                .collect(toCollection(ArrayList::new));
+        Collections.shuffle(unmatched, random);
+        BlockBuilder builder = INTEGER.createBlockBuilder(null, positions);
+        unmatched.forEach(value -> INTEGER.writeLong(builder, value));
+        return builder.build();
+    }
+
     @Test
     void testBenchmark()
     {
         ProjectionState projectionState = new ProjectionState();
         projectionState.vectorized = true;
+        projectionState.matchRate = EVEN_MATCH_RATE;
+        projectionState.positions = POSITIONS;
         for (BenchmarkExpression expression : BenchmarkExpression.values()) {
             projectionState.expression = expression;
             for (double selectivity : ImmutableList.of(1.0, 0.2)) {
                 projectionState.selectivity = selectivity;
-                for (double nullRate : ImmutableList.of(0.0, 0.1)) {
+                for (double nullRate : ImmutableList.of(0.0, 0.1, 0.9)) {
                     projectionState.nullRate = nullRate;
                     for (boolean dictionary : ImmutableList.of(false, true)) {
                         projectionState.dictionary = dictionary;
@@ -369,6 +601,21 @@ public class BenchmarkTiledProjection
                         projectionState.verify();
                     }
                 }
+            }
+        }
+
+        // The other match rates, and small pages
+        projectionState.selectivity = 1.0;
+        projectionState.nullRate = 0.1;
+        projectionState.dictionary = false;
+        projectionState.positions = 100;
+        for (BenchmarkExpression expression : BenchmarkExpression.values()) {
+            projectionState.expression = expression;
+            for (double matchRate : ImmutableList.of(0.01, 0.9, 0.99)) {
+                projectionState.matchRate = matchRate;
+                projectionState.setup();
+                project(projectionState);
+                projectionState.verify();
             }
         }
 

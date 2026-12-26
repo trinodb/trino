@@ -15,17 +15,25 @@ package io.trino.sql.gen.tile;
 
 import jakarta.annotation.Nullable;
 
+import static io.trino.spi.block.Bitmap.getBits;
+import static io.trino.sql.gen.tile.NullMasks.intNullMask;
 import static java.util.Objects.requireNonNull;
 
 /// One operand or result of a kernel: consecutive rows of an array, which is part of a block, a constant, or scratch space.
 final class TileRegister
 {
+    private TileStorage storage;
     private Object values;
     private int offset;
     // Null when every row is valid
     @Nullable
     private long[] validity;
     private int validityOffset;
+
+    public TileStorage storage()
+    {
+        return storage;
+    }
 
     public Object values()
     {
@@ -60,8 +68,45 @@ final class TileRegister
         return validityOffset;
     }
 
-    public void setValues(Object values, int offset)
+    /// Returns a bit for each of up to 64 rows from `position`, which is set if the row is not null.
+    public long validityBits(int position, int count)
     {
+        if (validity == null) {
+            return -1L >>> (Long.SIZE - count);
+        }
+        return getBits(validity, validityOffset, position, count);
+    }
+
+    /// Returns a bit for each of up to 64 rows from `position`, which is set if the boolean is true.
+    public long booleanBits(int position, int count)
+    {
+        int[] values = ints();
+        long bits = 0;
+        for (int bit = 0; bit < count; bit++) {
+            bits |= (values[position + bit] & 1L) << bit;
+        }
+        return bits;
+    }
+
+    /// Sets the booleans that are null to false.
+    public void clearNullBooleans(int length)
+    {
+        if (validity == null) {
+            return;
+        }
+        int[] values = ints();
+        for (int start = 0; start < length; start += Integer.SIZE) {
+            int end = Math.min(start + Integer.SIZE, length);
+            int groupValidity = (int) validityBits(start, end - start);
+            for (int row = start; row < end; row++) {
+                values[row] &= ~intNullMask(groupValidity, row);
+            }
+        }
+    }
+
+    public void setValues(TileStorage storage, Object values, int offset)
+    {
+        this.storage = requireNonNull(storage, "storage is null");
         this.values = requireNonNull(values, "values is null");
         this.offset = offset;
     }

@@ -14,6 +14,8 @@
 package io.trino.sql.gen.tile;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.operator.project.SelectedPositions;
+import jakarta.annotation.Nullable;
 
 import java.util.List;
 
@@ -22,12 +24,34 @@ import static java.util.Objects.requireNonNull;
 
 /// An expression as a sequence of kernels over numbered registers. A program is immutable and shared by all drivers.
 ///
-/// The last step writes the result, and its output register is neither read by another step nor backed by scratch space.
-public record TileProgram(int registerCount, List<Load> loads, List<Constant> constants, List<Scratch> scratch, List<Step> steps, TileStorage outputStorage)
+/// The last step writes the result, and no step reads it. Its output register is part of the result block, except for booleans,
+/// which are converted from scratch space.
+///
+/// The row-wise code evaluates some operands only for a part of the rows, for example the second operand of `COALESCE` where
+/// the first one is null, or a branch of `CASE` where its condition is true. A guard is that part of the rows, and is named by
+/// a number. A step is skipped in a tile where no row is in its guard. Otherwise it evaluates the whole tile, and its results
+/// are arbitrary outside of the guard.
+///
+/// A program is conditional if its expression contains `CASE`, `COALESCE`, `AND` or `OR`. It has a minimum number of rows if tiles
+/// are slower than the row-wise code for smaller pages, and 0 otherwise.
+public record TileProgram(
+        int registerCount,
+        int guardCount,
+        List<Load> loads,
+        List<Constant> constants,
+        List<Scratch> scratch,
+        List<Step> steps,
+        int output,
+        TileStorage outputStorage,
+        boolean conditional,
+        int minRows)
 {
     /// The number of rows evaluated at a time, so intermediate results stay in the cache. It is a multiple of the 64 rows
     /// in a validity word, so every tile starts at a new word.
     static final int TILE_SIZE = 1024;
+
+    /// The guard of the steps that every row needs.
+    static final int ALL_ROWS = 0;
 
     public TileProgram
     {
@@ -40,6 +64,15 @@ public record TileProgram(int registerCount, List<Load> loads, List<Constant> co
         checkArgument(!steps.isEmpty(), "steps is empty");
     }
 
+    /// Returns true if the generated code is likely to evaluate these rows faster than tiles.
+    ///
+    /// The generated code skips the operands of a conditional program that a row does not need, so tiles save less for it than for
+    /// other programs. Gathering the rows of a list costs more than that.
+    public boolean prefersGeneratedCode(SelectedPositions selectedPositions)
+    {
+        return (conditional && selectedPositions.isList()) || selectedPositions.size() < minRows;
+    }
+
     /// Makes the rows of an input channel available in a register, which has offset 0 if a kernel needs that.
     record Load(int channel, int register, boolean zeroOffset)
     {
@@ -50,10 +83,39 @@ public record TileProgram(int registerCount, List<Load> loads, List<Constant> co
     }
 
     /// A register whose array holds the same value for every row of a tile, so kernels need no separate form for constants.
-    record Constant(int register, Object values) {}
+    /// The validity is null unless the constant is null.
+    record Constant(int register, TileStorage storage, Object values, @Nullable long[] validity) {}
 
     /// A register for intermediate results, which later steps reuse after the last read.
     record Scratch(int register, TileStorage storage) {}
 
-    record Step(TileKernel kernel, int left, int right, int output) {}
+    sealed interface Step
+            permits GuardStep,
+                    KernelStep,
+                    SelectStep {}
+
+    /// Computes a guard: the rows of the parent guard where the operand meets the condition.
+    record GuardStep(int parent, int operand, GuardCondition condition, int guard)
+            implements Step {}
+
+    /// Runs a kernel for the rows of a guard. The right guard has the rows that need the right operand, and is the same guard
+    /// unless the row-wise code can skip that operand.
+    record KernelStep(TileKernel kernel, int left, int right, int output, int guard, int rightGuard)
+            implements Step {}
+
+    /// Selects the left operand where the condition is true, and the right one elsewhere. Each operand has the guard of the rows
+    /// that need it.
+    record SelectStep(TileSelectKernel kernel, int condition, int left, int right, int output, int guard, int leftGuard, int rightGuard)
+            implements Step {}
+
+    enum GuardCondition
+    {
+        IS_NULL,
+        IS_NOT_NULL,
+        IS_TRUE,
+        /// The operand is false or null.
+        IS_NOT_TRUE,
+        /// The operand is true or null.
+        IS_NOT_FALSE,
+    }
 }

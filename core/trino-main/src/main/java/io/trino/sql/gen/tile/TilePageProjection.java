@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen.tile;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageProjection;
@@ -21,8 +22,10 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
-import io.trino.sql.gen.tile.TileProgram.Load;
-import io.trino.sql.gen.tile.TileProgram.Scratch;
+import io.trino.sql.gen.tile.TileKernel.NullRule;
+import io.trino.sql.gen.tile.TileProgram.GuardStep;
+import io.trino.sql.gen.tile.TileProgram.KernelStep;
+import io.trino.sql.gen.tile.TileProgram.SelectStep;
 import io.trino.sql.gen.tile.TileProgram.Step;
 import io.trino.sql.ir.Expression;
 import jakarta.annotation.Nullable;
@@ -33,21 +36,24 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static io.trino.spi.block.Bitmap.copyBits;
-import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
+import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
-import static io.trino.sql.gen.tile.TileLoader.createTileLoader;
+import static io.trino.sql.gen.tile.TileFailures.isNeededRowFailed;
+import static io.trino.sql.gen.tile.TileKernel.NullRule.ANY_NULL;
 import static io.trino.sql.gen.tile.TileProgram.TILE_SIZE;
 import static java.util.Objects.requireNonNull;
 
 /// Evaluates an expression one operation at a time over tiles of rows, instead of one row at a time.
 ///
-/// Kernels do not raise errors. When one reports that a row may have failed, the output is discarded, and the generated
-/// projection evaluates the same positions. It either raises the error of the first row that fails, or returns the correct
-/// block, because a null argument kept it from evaluating the reported failure. Values under a null are arbitrary, so the
-/// second case can repeat for every page. After [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated
-/// projection.
+/// Kernels do not raise errors. When a row that needs the result of a kernel has failed, the output is discarded, and the
+/// generated projection evaluates the same positions. It either raises the error of the first row that fails, or returns the
+/// correct block, because it did not evaluate the failure: a call stops at a null argument, while tiles only skip a later
+/// argument if it reads a column that may not have to be loaded. The second case can repeat for every page. After
+/// [#MAX_SUCCESSFUL_REPLAYS] such cases, this instance only uses the generated projection.
+///
+/// The generated projection also evaluates the pages that [TileProgram#prefersGeneratedCode] selects. These are not replays.
 ///
 /// Scratch space is not kept between calls, as a query can have many projections in every driver.
 @NotThreadSafe
@@ -60,19 +66,38 @@ public final class TilePageProjection
     private final TileProgram program;
     private final InputChannels inputChannels;
     private final Supplier<PageProjection> generatedProjectionSupplier;
+    private final boolean alwaysTryTiles;
 
     @Nullable
     private PageProjection generatedProjection;
     private int successfulReplays;
 
-    /// @param generatedProjectionSupplier creates the projection for replays, which reads the page that contains only the columns
-    ///         of `inputChannels`, as channels `0..n-1`
+    /// @param generatedProjectionSupplier called when a page first needs it, for a projection that reads the page that contains
+    ///         only the columns of `inputChannels`, as channels `0..n-1`
     public TilePageProjection(Expression projection, TileProgram program, InputChannels inputChannels, Supplier<PageProjection> generatedProjectionSupplier)
+    {
+        this(projection, program, inputChannels, generatedProjectionSupplier, false);
+    }
+
+    private TilePageProjection(
+            Expression projection,
+            TileProgram program,
+            InputChannels inputChannels,
+            Supplier<PageProjection> generatedProjectionSupplier,
+            boolean alwaysTryTiles)
     {
         this.projection = requireNonNull(projection, "projection is null");
         this.program = requireNonNull(program, "program is null");
         this.inputChannels = requireNonNull(inputChannels, "inputChannels is null");
         this.generatedProjectionSupplier = requireNonNull(generatedProjectionSupplier, "generatedProjectionSupplier is null");
+        this.alwaysTryTiles = alwaysTryTiles;
+    }
+
+    /// Returns a projection that also tries tiles for the pages that the generated code is likely to evaluate faster.
+    @VisibleForTesting
+    public TilePageProjection withAlwaysTryTiles()
+    {
+        return new TilePageProjection(projection, program, inputChannels, generatedProjectionSupplier, true);
     }
 
     @Override
@@ -94,6 +119,10 @@ public final class TilePageProjection
             return projection.type().createBlockBuilder(null, 0).build();
         }
 
+        if (!alwaysTryTiles && program.prefersGeneratedCode(selectedPositions)) {
+            return generatedProjection().project(session, page, selectedPositions);
+        }
+
         if (successfulReplays < MAX_SUCCESSFUL_REPLAYS) {
             Optional<Block> result = evaluate(page, selectedPositions);
             if (result.isPresent()) {
@@ -101,15 +130,20 @@ public final class TilePageProjection
             }
         }
 
-        if (generatedProjection == null) {
-            generatedProjection = generatedProjectionSupplier.get();
-        }
-        Block result = generatedProjection.project(session, page, selectedPositions);
+        Block result = generatedProjection().project(session, page, selectedPositions);
         if (successfulReplays < MAX_SUCCESSFUL_REPLAYS) {
             // TODO: record replays, and the switch to the generated projection, in PageProcessorMetrics before enabling tiles by default
             successfulReplays++;
         }
         return result;
+    }
+
+    private PageProjection generatedProjection()
+    {
+        if (generatedProjection == null) {
+            generatedProjection = generatedProjectionSupplier.get();
+        }
+        return generatedProjection;
     }
 
     /// Returns empty if a row may have failed.
@@ -118,86 +152,180 @@ public final class TilePageProjection
         int positionCount = selectedPositions.size();
         int capacity = Math.min(TILE_SIZE, positionCount);
 
-        TileRegister[] registers = new TileRegister[program.registerCount()];
-        for (int register = 0; register < registers.length; register++) {
-            registers[register] = new TileRegister();
-        }
-        for (TileProgram.Constant constant : program.constants()) {
-            registers[constant.register()].setValues(constant.values(), 0);
-        }
-        for (Scratch scratch : program.scratch()) {
-            registers[scratch.register()].setValues(scratch.storage().allocate(capacity), 0);
-        }
-
-        List<Load> loads = program.loads();
-        TileLoader[] loaders = new TileLoader[loads.size()];
-        for (int index = 0; index < loaders.length; index++) {
-            Load load = loads.get(index);
-            loaders[index] = createTileLoader(registers[load.register()], load.zeroOffset(), page.getBlock(load.channel()), selectedPositions, capacity);
-        }
-
+        TileRegisters registers = new TileRegisters(program, page, selectedPositions, capacity);
+        TileGuards guards = new TileGuards(program.guardCount(), capacity);
         List<Step> steps = program.steps();
         // A result can share the bitmap of its operand, which outlives the register of the operand. Bitmaps therefore belong
         // to the step that computes them, and are not reused by later steps.
         long[][] stepValidity = new long[steps.size()][];
-        TileRegister output = registers[steps.getLast().output()];
-        Object outputValues = program.outputStorage().allocate(positionCount);
+        TileRegister output = registers.output(program.output());
+        TileStorage outputStorage = program.outputStorage();
+        Object outputValues = outputStorage.allocateBlockValues(positionCount);
         long[] outputValidity = null;
 
         for (int start = 0; start < positionCount; start += TILE_SIZE) {
             int length = Math.min(TILE_SIZE, positionCount - start);
-            for (TileLoader loader : loaders) {
-                loader.load(start, length);
+            registers.startTile(start, length);
+            if (outputStorage != TileStorage.BOOLEAN) {
+                output.setValues(outputStorage, outputValues, start * outputStorage.elementsPerValue());
             }
-            output.setValues(outputValues, start * program.outputStorage().elementsPerValue());
             for (int index = 0; index < steps.size(); index++) {
-                Step step = steps.get(index);
-                TileRegister left = registers[step.left()];
-                TileRegister right = registers[step.right()];
-                TileRegister result = registers[step.output()];
-                if (step.kernel().evaluate(left, right, result, length)) {
-                    return Optional.empty();
-                }
-
-                if (left.validity() == null) {
-                    result.setValidity(right.validity(), right.validityOffset());
-                }
-                else if (right.validity() == null || left == right) {
-                    result.setValidity(left.validity(), left.validityOffset());
-                }
-                else {
-                    if (stepValidity[index] == null) {
-                        stepValidity[index] = new long[wordsForBits(capacity)];
+                switch (steps.get(index)) {
+                    case GuardStep step -> {
+                        if (guards.isEmpty(step.parent())) {
+                            guards.setEmpty(step.guard());
+                        }
+                        else {
+                            guards.evaluate(step, registers.read(step.operand()), length);
+                        }
                     }
-                    intersectValidity(left, right, stepValidity[index], length);
-                    result.setValidity(stepValidity[index], 0);
+                    case KernelStep step -> {
+                        if (!guards.isEmpty(step.guard()) && !evaluate(step, registers, guards, stepValidity, index, length)) {
+                            return Optional.empty();
+                        }
+                    }
+                    case SelectStep step -> {
+                        if (!guards.isEmpty(step.guard())) {
+                            select(step, registers, guards, stepValidity, index, length);
+                        }
+                    }
                 }
             }
-            // A block has a bitmap for all of its rows or for none, so this is the same for every tile
+            if (outputStorage == TileStorage.BOOLEAN) {
+                packBooleans(output, (long[]) outputValues, start, length);
+            }
+            // A tile that skips a step can have no bitmap while others have one
             if (output.validity() != null) {
                 if (outputValidity == null) {
                     outputValidity = new long[wordsForBits(positionCount)];
+                    setBits(outputValidity, 0, 0, start);
                 }
                 copyBits(output.validity(), output.validityOffset(), outputValidity, start, length);
+            }
+            else if (outputValidity != null) {
+                setBits(outputValidity, 0, start, length);
             }
         }
 
         if (!hasUnsetBit(outputValidity, 0, positionCount)) {
-            return Optional.of(program.outputStorage().createBlock(positionCount, Optional.empty(), outputValues));
+            return Optional.of(outputStorage.createBlock(positionCount, Optional.empty(), outputValues));
         }
         if (!hasSetBit(outputValidity, 0, positionCount)) {
             return Optional.of(RunLengthEncodedBlock.create(projection.type(), null, positionCount));
         }
-        return Optional.of(program.outputStorage().createBlock(positionCount, Optional.of(outputValidity), outputValues));
+        return Optional.of(outputStorage.createBlock(positionCount, Optional.of(outputValidity), outputValues));
     }
 
-    private static void intersectValidity(TileRegister left, TileRegister right, long[] output, int length)
+    /// Returns false if a row that needs the result has failed.
+    private static boolean evaluate(KernelStep step, TileRegisters registers, TileGuards guards, long[][] stepValidity, int index, int length)
     {
+        NullRule nullRule = step.kernel().nullRule();
+        TileRegister result = registers.output(step.output());
+        TileRegister left = registers.read(step.left());
+        if (guards.isEmpty(step.rightGuard())) {
+            // No row of the guard needs the right operand, so it has no values
+            switch (nullRule) {
+                // The left operand is null in every row of the guard, and so is the result
+                case ANY_NULL -> {
+                    result.setValidity(left.validity(), left.validityOffset());
+                    if (result.storage() == TileStorage.BOOLEAN) {
+                        result.clearNullBooleans(length);
+                    }
+                }
+                // The left operand is valid and decides the result in every row of the guard. The
+                // kernel copies an operand that it gets twice.
+                case BOTH_NULL, AND, OR -> {
+                    step.kernel().evaluate(left, left, result, length);
+                    result.setValidity(null, 0);
+                }
+                case NEVER_NULL -> throw new IllegalArgumentException("The operand is always needed");
+            }
+            return true;
+        }
+
+        TileRegister right = registers.read(step.right());
+        if (step.kernel().evaluate(left, right, result, length) && isNeededRowFailed(step, left, right, result, guards, length)) {
+            return false;
+        }
+
+        boolean bothNullable = left.validity() != null && right.validity() != null;
+        TileRegister nullable = left.validity() == null ? right : left;
+        switch (nullRule) {
+            case ANY_NULL -> {
+                if (bothNullable && left != right) {
+                    result.setValidity(combineValidity(nullRule, left, right, stepValidity, index, length), 0);
+                }
+                else {
+                    result.setValidity(nullable.validity(), nullable.validityOffset());
+                }
+            }
+            case BOTH_NULL -> result.setValidity(bothNullable ? combineValidity(nullRule, left, right, stepValidity, index, length) : null, 0);
+            case AND, OR -> result.setValidity(nullable.validity() != null ? combineValidity(nullRule, left, right, stepValidity, index, length) : null, 0);
+            case NEVER_NULL -> result.setValidity(null, 0);
+        }
+        // The other rules never make a value null that is not stored as false
+        if (result.storage() == TileStorage.BOOLEAN && nullRule == ANY_NULL) {
+            result.clearNullBooleans(length);
+        }
+        return true;
+    }
+
+    private static void select(SelectStep step, TileRegisters registers, TileGuards guards, long[][] stepValidity, int index, int length)
+    {
+        TileRegister result = registers.output(step.output());
+        TileRegister condition = registers.read(step.condition());
+        // If no row needs one of the operands, it has no values, and the result is the other one
+        TileRegister left = registers.read(guards.isEmpty(step.leftGuard()) ? step.right() : step.left());
+        TileRegister right = registers.read(guards.isEmpty(step.rightGuard()) ? step.left() : step.right());
+        step.kernel().evaluate(condition, left, right, result, length);
+
+        if (left == right || (left.validity() == null && right.validity() == null)) {
+            result.setValidity(left.validity(), left.validityOffset());
+            return;
+        }
+        long[] validity = stepValidity(stepValidity, index, length);
         for (int position = 0; position < length; position += Long.SIZE) {
             int count = Math.min(Long.SIZE, length - position);
-            output[position / Long.SIZE] = getBits(left.validity(), left.validityOffset(), position, count) &
-                    getBits(right.validity(), right.validityOffset(), position, count);
+            long conditionBits = condition.booleanBits(position, count);
+            validity[position / Long.SIZE] = (left.validityBits(position, count) & conditionBits) | (right.validityBits(position, count) & ~conditionBits);
         }
+        result.setValidity(validity, 0);
+    }
+
+    /// Every tile starts at a new word. A null is stored as false, so the bits of nulls are not set.
+    private static void packBooleans(TileRegister booleans, long[] output, int start, int length)
+    {
+        for (int position = 0; position < length; position += Long.SIZE) {
+            output[(start + position) / Long.SIZE] = booleans.booleanBits(position, Math.min(Long.SIZE, length - position));
+        }
+    }
+
+    private static long[] stepValidity(long[][] stepValidity, int index, int length)
+    {
+        if (stepValidity[index] == null) {
+            stepValidity[index] = new long[wordsForBits(length)];
+        }
+        return stepValidity[index];
+    }
+
+    private static long[] combineValidity(NullRule nullRule, TileRegister left, TileRegister right, long[][] stepValidity, int index, int length)
+    {
+        long[] output = stepValidity(stepValidity, index, length);
+        for (int position = 0; position < length; position += Long.SIZE) {
+            int count = Math.min(Long.SIZE, length - position);
+            long leftBits = left.validityBits(position, count);
+            long rightBits = right.validityBits(position, count);
+            output[position / Long.SIZE] = switch (nullRule) {
+                case ANY_NULL -> leftBits & rightBits;
+                case BOTH_NULL -> leftBits | rightBits;
+                case NEVER_NULL -> throw new IllegalArgumentException("The result is never null");
+                // An operand that is false makes the result false
+                case AND -> (leftBits & rightBits) | (leftBits & ~left.booleanBits(position, count)) | (rightBits & ~right.booleanBits(position, count));
+                // An operand that is true makes the result true. A null is not true.
+                case OR -> (leftBits & rightBits) | left.booleanBits(position, count) | right.booleanBits(position, count);
+            };
+        }
+        return output;
     }
 
     @Override
