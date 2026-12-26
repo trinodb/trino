@@ -118,8 +118,9 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// acknowledged it, unless it is being written, so consumers that keep up cause no
 /// spill unless memory runs out. Pages are spilled in a [BufferSegment], the oldest
 /// first, and are read from memory until the segment is written. A spilled segment
-/// is deleted when nobody needs its pages anymore. A broadcast buffer needs every
-/// page until all consumers are known.
+/// is deleted when nobody needs its pages anymore. Until then, the size and
+/// position of each page stay in memory and are charged. A broadcast buffer needs
+/// every page until all consumers are known.
 ///
 /// Reading spilled pages takes new memory, while a read from memory shares the
 /// pages. The new memory has a limit of its own, which is as large as the one for
@@ -1017,6 +1018,7 @@ public class SpillableMultiConsumerOutputBuffer
             }
             else if (segment.neededBytes() == 0 && segment.spilled() != null) {
                 writtenSegments.remove(segment);
+                effects.releasedBytes += segment.indexBytes();
                 deleteSegment(segment.spilled().handle(), effects);
             }
         }
@@ -1196,11 +1198,9 @@ public class SpillableMultiConsumerOutputBuffer
                 return new WriteEnd(effects, 0, failure, false);
             }
 
-            effects.releasedBytes += write.bytes;
             if (spilled != null) {
                 totalSpilledBytes.add(write.bytes);
                 totalSpilledSegments.increment();
-                write.segment.finishWrite(spilled);
             }
             if (!needed) {
                 writtenSegments.remove(write.segment);
@@ -1208,12 +1208,18 @@ public class SpillableMultiConsumerOutputBuffer
                     deleteSegment(spilled.handle(), effects);
                 }
             }
+            else if (spilled != null) {
+                // Every write has to free memory, because that is what wakes a producer that waits for the memory pool.
+                write.segment.finishWrite(spilled, write.bytes / 2);
+            }
+            long freedBytes = write.bytes - write.segment.indexBytes();
+            effects.releasedBytes += freedBytes;
             // The memory manager does not block after any release, so it cannot tell whether memory is still exhausted.
             boolean spillEverything = spillAfterWrites && inFlightSpillBytes.get() == 0;
             if (spillEverything) {
                 spillAfterWrites = false;
             }
-            return new WriteEnd(effects, write.bytes, null, spillEverything);
+            return new WriteEnd(effects, freedBytes, null, spillEverything);
         }
     }
 

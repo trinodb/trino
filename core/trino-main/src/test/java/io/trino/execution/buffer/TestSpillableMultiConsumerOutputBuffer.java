@@ -256,7 +256,7 @@ final class TestSpillableMultiConsumerOutputBuffer
         assertThat(full.isDone()).isTrue();
         Duration bufferFullTime = bufferFullTime(buffer);
         assertThat(bufferFullTime).isPositive();
-        assertThat(memory.reserved()).isEqualTo(6 * PAGE_BYTES);
+        assertIndexOfSpilledPages(memory.reserved() - 6 * PAGE_BYTES, 2);
         store.releaseWrite();
         executor.run();
         // The producer does not wait for the consumers, so the task needs no fewer drivers because of them.
@@ -270,9 +270,23 @@ final class TestSpillableMultiConsumerOutputBuffer
             store.releaseWrite();
             executor.run();
         }
-        assertThat(memory.reserved()).isZero();
+        assertIndexOfSpilledPages(memory.reserved(), 9);
         assertMetrics(buffer, 8, 9, 0, 5);
         assertThat(bufferFullTime(buffer)).isEqualTo(bufferFullTime);
+
+        // Each write frees some memory, also when the segment has a single small page. The producer waits for that.
+        buffer.enqueue(0, pages.subList(0, 1));
+        full = buffer.isFull();
+        assertThat(full.isDone()).isFalse();
+        store.releaseWrite();
+        executor.run();
+        assertThat(full.isDone()).isTrue();
+
+        // The index of a segment goes with it.
+        buffer.acknowledge(FIRST, 10);
+        assertIndexOfSpilledPages(memory.reserved(), 10);
+        buffer.acknowledge(SECOND, 10);
+        assertThat(memory.reserved()).isZero();
 
         // Pages that arrive while one is written share a segment, instead of getting one each.
         SpillableMultiConsumerOutputBuffer largeBuffer = createBuffer(PARTITIONED, 1, 2, sizeOfPages(100), 10, 100);
@@ -295,7 +309,13 @@ final class TestSpillableMultiConsumerOutputBuffer
             executor.run();
         }
         assertThat(store.writes() - writes).isEqualTo(2);
-        assertThat(memory.reserved()).isZero();
+        // The index of a segment with several pages is smaller than the half of them that it may take at most.
+        assertThat(memory.reserved()).isPositive().isLessThan(8 * PAGE_BYTES / 2);
+    }
+
+    private static void assertIndexOfSpilledPages(long bytes, int spilledPages)
+    {
+        assertThat(bytes).isPositive().isLessThanOrEqualTo(spilledPages * PAGE_BYTES / 2);
     }
 
     /// A client gives up on a request after some time, and asks again for the same pages.
@@ -550,18 +570,19 @@ final class TestSpillableMultiConsumerOutputBuffer
         assertThat(getDone(buffer.get(SECOND, 0, sizeOfPages(1))).serializedPages()).isEqualTo(pages.subList(0, 1));
         assertThat(budget.reclaimableBytes()).isEqualTo(8 * PAGE_BYTES);
 
-        ListenableFuture<Void> peer = budget.reserveOrWait(PEER_TASK_ID, "peer", 6 * PAGE_BYTES);
+        ListenableFuture<Void> peer = budget.reserveOrWait(PEER_TASK_ID, "peer", 5 * PAGE_BYTES);
         executor.run();
         assertThat(peer.isDone()).isFalse();
         assertThat(store.heldWrites()).isEqualTo(1);
         // What is being written cannot be reclaimed, but the peer still waits for it.
         assertThat(budget.reclaimableBytes()).isEqualTo(6 * PAGE_BYTES);
         // This includes what the peer waits for.
-        assertThat(budget.usedBytes()).isEqualTo(14 * PAGE_BYTES);
+        assertThat(budget.usedBytes()).isEqualTo(13 * PAGE_BYTES);
         store.releaseWrite();
         executor.run();
         assertThat(peer.isDone()).isTrue();
         getDone(peer);
+        // The index of these small pages takes half of what the write has freed.
         assertThat(budget.usedBytes()).isEqualTo(12 * PAGE_BYTES);
 
         budget.setBudget(0, EVACUATION);
@@ -571,7 +592,7 @@ final class TestSpillableMultiConsumerOutputBuffer
             store.releaseWrite();
             executor.run();
         }
-        assertThat(budget.usedBytes()).isEqualTo(6 * PAGE_BYTES);
+        assertThat(budget.usedBytes()).isEqualTo(9 * PAGE_BYTES);
         assertThat(budget.reclaimableBytes()).isZero();
         assertThat(budget.hasOutstandingReclaim()).isFalse();
         assertThat(headroom.availableBytes()).isEqualTo(headroom.maxBytes());
