@@ -119,6 +119,7 @@ import io.trino.server.protocol.ExecutingStatementResource;
 import io.trino.server.protocol.ProtocolQueryFactory;
 import io.trino.server.protocol.QueryInfoUrlFactory;
 import io.trino.server.remotetask.RemoteTaskStats;
+import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.server.ui.WebUiModule;
 import io.trino.server.ui.WorkerResource;
 import io.trino.spi.VersionEmbedder;
@@ -343,6 +344,11 @@ public class CoordinatorModule
 
         // dynamic filtering service
         binder.bind(DynamicFilterService.class).in(Scopes.SINGLETON);
+
+        // runtime constraint payloads, which tasks fetch rather than receive in task updates
+        binder.bind(RuntimeConstraintPayloadStore.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(RuntimeConstraintPayloadStore.class).withGeneratedName();
+        jaxrsBinder(binder).bind(RuntimeConstraintPayloadResource.class);
 
         // language functions
         binder.bind(LanguageFunctionManager.class).in(Scopes.SINGLETON);

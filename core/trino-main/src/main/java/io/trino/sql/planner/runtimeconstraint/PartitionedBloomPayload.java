@@ -17,7 +17,13 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
+import io.airlift.slice.SliceInput;
+import io.airlift.slice.SliceOutput;
+import io.airlift.slice.Slices;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeId;
+import io.trino.spi.type.TypeManager;
 
 import java.util.Arrays;
 import java.util.List;
@@ -26,11 +32,15 @@ import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION;
 import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.MIN_BITS_PER_KEY;
+import static java.lang.Math.toIntExact;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
 /// Split-block Bloom filters over the build key tuple of a partitioned join, one per partition of the probe side exchange.
@@ -38,6 +48,12 @@ import static java.util.Objects.requireNonNull;
 /// Each join task contributes the filter of its own build keys as one partition, so a probe side producer tests a row only
 /// against the filter of the partition it sends the row to. A partition that has not contributed is absent, and one that
 /// passes every key holds no filter.
+///
+/// The coordinator sends the payload to the probe side's producers in a binary form, which holds only little-endian values.
+/// Its header is the format version, the partition count, the number of key types followed by each key type's id as UTF-8
+/// after its byte length, and the number of partitions present followed by each one's index, key count, and slab length,
+/// which is zero for a partition passing every key. The slabs of the present partitions follow in the same order, each in
+/// Parquet's split-block layout.
 public final class PartitionedBloomPayload
         implements RuntimeConstraintPayload
 {
@@ -46,6 +62,10 @@ public final class PartitionedBloomPayload
     private static final long ENCODED_PAYLOAD_OVERHEAD = 128;
     private static final long ENCODED_KEY_TYPE_OVERHEAD = 64;
     private static final long ENCODED_PARTITION_OVERHEAD = 48;
+    // the format version, partition count, key type count, and present partition count
+    private static final int BINARY_HEADER_BYTES = 4 * Integer.BYTES;
+    // the index, key count, and slab length of a present partition
+    private static final int BINARY_PARTITION_HEADER_BYTES = Integer.BYTES + Long.BYTES + Integer.BYTES;
     // far above any stage's task count, and low enough that a malformed payload cannot allocate a huge partition array
     public static final int MAX_PARTITION_COUNT = 1 << 16;
 
@@ -95,6 +115,53 @@ public final class PartitionedBloomPayload
     public static PartitionedBloomPayload ofPartition(int partitionCount, List<Type> keyTypes, int partition, Optional<SplitBlockBloomFilter> filter)
     {
         return new PartitionedBloomPayload(partitionCount, keyTypes, ImmutableList.of(new Partition(partition, filter)));
+    }
+
+    /// Decodes the binary form [#encode] wrote. Malformed input, including a key type the type manager does not know, is
+    /// rejected with an exception.
+    public static PartitionedBloomPayload decode(Slice encoded, TypeManager typeManager)
+    {
+        requireNonNull(typeManager, "typeManager is null");
+        SliceInput input = encoded.getInput();
+        int formatVersion = readInt(input);
+        checkArgument(formatVersion == CURRENT_FORMAT_VERSION, "unsupported Bloom payload format version: %s", formatVersion);
+        int partitionCount = readInt(input);
+        checkArgument(partitionCount > 0 && partitionCount <= MAX_PARTITION_COUNT, "invalid partitionCount: %s", partitionCount);
+        int keyTypeCount = readInt(input);
+        checkArgument(keyTypeCount >= 0 && keyTypeCount <= input.available() / Integer.BYTES, "invalid key type count: %s", keyTypeCount);
+        ImmutableList.Builder<Type> keyTypes = ImmutableList.builderWithExpectedSize(keyTypeCount);
+        for (int index = 0; index < keyTypeCount; index++) {
+            int length = readInt(input);
+            checkArgument(length >= 0 && length <= input.available(), "invalid key type length: %s", length);
+            keyTypes.add(typeManager.getType(TypeId.of(input.readSlice(length).toStringUtf8())));
+        }
+        int presentCount = readInt(input);
+        checkArgument(presentCount >= 0 && presentCount <= input.available() / BINARY_PARTITION_HEADER_BYTES, "invalid partition count: %s", presentCount);
+        int[] partitionIndexes = new int[presentCount];
+        long[] keyCounts = new long[presentCount];
+        int[] slabBytes = new int[presentCount];
+        for (int index = 0; index < presentCount; index++) {
+            partitionIndexes[index] = input.readInt();
+            keyCounts[index] = input.readLong();
+            slabBytes[index] = input.readInt();
+            checkArgument(slabBytes[index] >= 0, "invalid slab size: %s", slabBytes[index]);
+        }
+        ImmutableList.Builder<Partition> partitions = ImmutableList.builderWithExpectedSize(presentCount);
+        for (int index = 0; index < presentCount; index++) {
+            Optional<SplitBlockBloomFilter> filter = Optional.empty();
+            if (slabBytes[index] != 0) {
+                filter = Optional.of(SplitBlockBloomFilter.readSlab(keyCounts[index], slabBytes[index], input));
+            }
+            partitions.add(new Partition(partitionIndexes[index], filter));
+        }
+        checkArgument(input.available() == 0, "Bloom payload has %s trailing bytes", input.available());
+        return new PartitionedBloomPayload(partitionCount, keyTypes.build(), partitions.build());
+    }
+
+    private static int readInt(SliceInput input)
+    {
+        checkArgument(input.available() >= Integer.BYTES, "Bloom payload is truncated");
+        return input.readInt();
     }
 
     @JsonProperty
@@ -163,6 +230,43 @@ public final class PartitionedBloomPayload
     public long getRetainedSizeInBytes()
     {
         return retainedSizeInBytes;
+    }
+
+    /// The payload's binary form, described in the class documentation.
+    public Slice encode()
+    {
+        List<byte[]> keyTypeIds = keyTypes.stream()
+                .map(type -> type.getTypeId().getId().getBytes(UTF_8))
+                .collect(toImmutableList());
+        List<Partition> present = partitions();
+        long size = BINARY_HEADER_BYTES + (long) BINARY_PARTITION_HEADER_BYTES * present.size();
+        for (byte[] keyTypeId : keyTypeIds) {
+            size += Integer.BYTES + keyTypeId.length;
+        }
+        for (Partition partition : present) {
+            size += partition.filter().map(SplitBlockBloomFilter::slabSizeInBytes).orElse(0);
+        }
+
+        Slice encoded = Slices.allocate(toIntExact(size));
+        SliceOutput output = encoded.getOutput();
+        output.writeInt(CURRENT_FORMAT_VERSION);
+        output.writeInt(partitionCount);
+        output.writeInt(keyTypeIds.size());
+        for (byte[] keyTypeId : keyTypeIds) {
+            output.writeInt(keyTypeId.length);
+            output.writeBytes(keyTypeId);
+        }
+        output.writeInt(present.size());
+        for (Partition partition : present) {
+            output.writeInt(partition.partition());
+            output.writeLong(partition.filter().map(SplitBlockBloomFilter::keyCount).orElse(0L));
+            output.writeInt(partition.filter().map(SplitBlockBloomFilter::slabSizeInBytes).orElse(0));
+        }
+        for (Partition partition : present) {
+            partition.filter().ifPresent(filter -> filter.writeSlab(output));
+        }
+        verify(output.size() == encoded.length(), "encoded %s of %s bytes", output.size(), encoded.length());
+        return encoded;
     }
 
     @JsonIgnore

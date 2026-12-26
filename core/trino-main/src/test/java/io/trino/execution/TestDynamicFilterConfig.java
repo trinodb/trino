@@ -16,6 +16,7 @@ package io.trino.execution;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MaxDataSize;
 import io.airlift.units.MaxRatio;
 import io.airlift.units.Ratio;
 import org.junit.jupiter.api.Test;
@@ -54,7 +55,8 @@ public class TestDynamicFilterConfig
                 .setMaxSizePerFilter(DataSize.of(10, MEGABYTE))
                 .setWaitPolicy(FIXED)
                 .setMaxWait(new Duration(60, SECONDS))
-                .setBlockingMaxWait(new Duration(10, SECONDS)));
+                .setBlockingMaxWait(new Duration(10, SECONDS))
+                .setBloomFilterMaxSize(DataSize.of(16, MEGABYTE)));
     }
 
     @Test
@@ -76,6 +78,7 @@ public class TestDynamicFilterConfig
                 .put("dynamic-filtering.wait-policy", "ADAPTIVE")
                 .put("dynamic-filtering.max-wait", "2m")
                 .put("dynamic-filtering.blocking-max-wait", "5s")
+                .put("dynamic-filtering.bloom-filter.max-size", "4MB")
                 .buildOrThrow();
 
         DynamicFilterConfig expected = new DynamicFilterConfig()
@@ -93,7 +96,8 @@ public class TestDynamicFilterConfig
                 .setMaxSizePerFilter(DataSize.of(3411, KILOBYTE))
                 .setWaitPolicy(ADAPTIVE)
                 .setMaxWait(new Duration(2, MINUTES))
-                .setBlockingMaxWait(new Duration(5, SECONDS));
+                .setBlockingMaxWait(new Duration(5, SECONDS))
+                .setBloomFilterMaxSize(DataSize.of(4, MEGABYTE));
 
         assertFullMapping(properties, expected);
     }
@@ -108,5 +112,17 @@ public class TestDynamicFilterConfig
                 "dynamicRowFilterSelectivityThreshold",
                 "must be less than or equal to 1",
                 MaxRatio.class);
+    }
+
+    @Test
+    public void testBloomFilterMaxSizeValidation()
+    {
+        // a filter larger than the exchange client reads could never reach a task
+        assertValidates(new DynamicFilterConfig().setBloomFilterMaxSize(DataSize.of(63, MEGABYTE)));
+        assertFailsValidation(
+                new DynamicFilterConfig().setBloomFilterMaxSize(DataSize.of(64, MEGABYTE)),
+                "bloomFilterMaxSize",
+                "must be less than or equal to 63MB",
+                MaxDataSize.class);
     }
 }

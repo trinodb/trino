@@ -98,6 +98,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Maps.uniqueIndex;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -1032,7 +1033,8 @@ public class TestLocalDirectExchangeClient
                 new FeaturesConfig(),
                 new TestingGcMonitor(),
                 noopTracer(),
-                exchangeManagerRegistry);
+                exchangeManagerRegistry,
+                _ -> immediateFailedFuture(new UnsupportedOperationException()));
     }
 
     private static int drainPages(DirectExchangeClient client, ListenableFuture<Void> initialBlocked)

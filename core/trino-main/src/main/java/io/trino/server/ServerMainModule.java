@@ -114,10 +114,12 @@ import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.FlatSortPageSorter;
 import io.trino.operator.ForExchange;
 import io.trino.operator.GroupByHashPageIndexerFactory;
+import io.trino.operator.HttpRuntimeConstraintPayloadLoader;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
 import io.trino.operator.RetryPolicy;
+import io.trino.operator.RuntimeConstraintPayloadLoader;
 import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexManager;
@@ -290,6 +292,7 @@ public class ServerMainModule
         newExporter(binder).export(TaskResource.class).withGeneratedName();
         binder.bind(TaskManagementExecutor.class).in(Scopes.SINGLETON);
         binder.bind(SqlTaskManager.class).in(Scopes.SINGLETON);
+        binder.bind(RuntimeConstraintPayloadLoader.class).to(HttpRuntimeConstraintPayloadLoader.class).in(Scopes.SINGLETON);
         binder.bind(TableExecuteContextManager.class).in(Scopes.SINGLETON);
 
         // memory revoking scheduler

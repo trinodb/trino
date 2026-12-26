@@ -15,6 +15,7 @@ package io.trino.execution;
 
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
+import io.airlift.configuration.ConfigHidden;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
@@ -89,6 +90,7 @@ public class DynamicFilterConfig
     private DynamicFilterWaitPolicy waitPolicy = DynamicFilterWaitPolicy.FIXED;
     private Duration maxWait = new Duration(60, SECONDS);
     private Duration blockingMaxWait = new Duration(10, SECONDS);
+    private DataSize bloomFilterMaxSize = DataSize.of(16, MEGABYTE);
 
     public boolean isEnableDynamicFiltering()
     {
@@ -296,6 +298,23 @@ public class DynamicFilterConfig
     public DynamicFilterConfig setBlockingMaxWait(Duration blockingMaxWait)
     {
         this.blockingMaxWait = blockingMaxWait;
+        return this;
+    }
+
+    // a task fetches the filters through the exchange client, which reads at most 64 MB, with 1 MB left for their header
+    @NotNull
+    @MaxDataSize("63MB")
+    public DataSize getBloomFilterMaxSize()
+    {
+        return bloomFilterMaxSize;
+    }
+
+    @ConfigHidden
+    @Config("dynamic-filtering.bloom-filter.max-size")
+    @ConfigDescription("Maximum size of the Bloom filters of one join, over all of its partitions")
+    public DynamicFilterConfig setBloomFilterMaxSize(DataSize bloomFilterMaxSize)
+    {
+        this.bloomFilterMaxSize = bloomFilterMaxSize;
         return this;
     }
 
