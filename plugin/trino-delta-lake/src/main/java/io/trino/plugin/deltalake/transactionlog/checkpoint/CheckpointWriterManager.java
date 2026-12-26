@@ -36,17 +36,20 @@ import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtoco
 import io.trino.plugin.deltalake.transactionlog.TransactionEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointWriter.CheckpointFileWriter;
+import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeParquetFileStatistics;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -60,6 +63,8 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterOptions;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.convertParquetToJsonStatistics;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.serializeStatsAsJson;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.LAST_CHECKPOINT_FILENAME;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogDir;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.ADD;
@@ -192,6 +197,9 @@ public class CheckpointWriterManager
                                     logTailEntries.addFileEntries().stream().map(FileEntryKey::of),
                                     logTailEntries.removeFileEntries().stream().map(FileEntryKey::of))
                             .collect(toImmutableSet());
+                    MetadataAndProtocolEntry lastCheckpoint = lastCheckpointMetadataAndProtocol.get();
+                    Map<String, Type> lastCheckpointColumnTypes = checkpointWriter.getColumnTypeMapping(lastCheckpoint.metadataEntry(), lastCheckpoint.protocolEntry());
+                    boolean columnTypesChanged = !lastCheckpointColumnTypes.equals(checkpointWriter.getColumnTypeMapping(logTailEntries.metadataEntry(), logTailEntries.protocolEntry()));
                     try (Stream<DeltaLakeTransactionLogEntry> checkpointLogEntriesStream = snapshot.getCheckpointTransactionLogEntries(
                             session,
                             ImmutableSet.of(ADD, REMOVE),
@@ -208,6 +216,9 @@ public class CheckpointWriterManager
                             try {
                                 AddFileEntry addFileEntry = logEntry.getAdd();
                                 if (addFileEntry != null && !logTailFileKeys.contains(FileEntryKey.of(addFileEntry))) {
+                                    if (columnTypesChanged) {
+                                        addFileEntry = withJsonStatistics(addFileEntry, lastCheckpointColumnTypes);
+                                    }
                                     checkpointFileWriter.writeAddFile(addFileEntry);
                                 }
                                 RemoveFileEntry removeFileEntry = logEntry.getRemove();
@@ -241,5 +252,27 @@ public class CheckpointWriterManager
         catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * Statistics read from a checkpoint hold the fields of a row by position, which is only valid for the column types of that checkpoint.
+     * JSON statistics hold the fields by name, so they can be written with other column types.
+     */
+    private static AddFileEntry withJsonStatistics(AddFileEntry entry, Map<String, Type> columnTypes)
+    {
+        if (!(entry.getStats().orElse(null) instanceof DeltaLakeParquetFileStatistics statistics)) {
+            return entry;
+        }
+        return new AddFileEntry(
+                entry.getPath(),
+                entry.getPartitionValues(),
+                entry.getCanonicalPartitionValues(),
+                entry.getSize(),
+                entry.getModificationTime(),
+                entry.isDataChange(),
+                Optional.of(serializeStatsAsJson(convertParquetToJsonStatistics(columnTypes, statistics))),
+                Optional.empty(),
+                entry.getTags(),
+                entry.getDeletionVector());
     }
 }

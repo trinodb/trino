@@ -218,6 +218,20 @@ public class TestDeltaLakeParquetStatisticsUtils
     }
 
     @Test
+    public void testRowWithDroppedFieldJsonValueToTrinoValue()
+    {
+        RowType rowType = RowType.rowType(field("a", IntegerType.INTEGER));
+
+        SqlRow row = (SqlRow) jsonValueToTrinoValue(rowType, ImmutableMap.of("a", 1, "dropped", "x"));
+        assertThat(row.getFieldCount()).isEqualTo(1);
+        assertThat(IntegerType.INTEGER.getInt(row.getRawFieldBlock(0), row.getRawIndex())).isEqualTo(1);
+
+        assertThatThrownBy(() -> jsonValueToTrinoValue(rowType, ImmutableMap.of("a", 1, "A", 2)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageStartingWith("Duplicate field a in statistics");
+    }
+
+    @Test
     public void testTimestampStatisticsMillisPrecision()
     {
         String columnName = "t_timestamp";

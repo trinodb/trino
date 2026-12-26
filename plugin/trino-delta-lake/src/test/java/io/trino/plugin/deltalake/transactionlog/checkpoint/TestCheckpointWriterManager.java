@@ -16,6 +16,7 @@ package io.trino.plugin.deltalake.transactionlog.checkpoint;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.json.JsonMapperProvider;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.ForwardingTrinoFileSystem;
 import io.trino.filesystem.Location;
@@ -29,46 +30,64 @@ import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.deltalake.DefaultDeltaLakeFileSystemFactory;
+import io.trino.plugin.deltalake.DeltaLakeColumnMetadata;
 import io.trino.plugin.deltalake.DeltaLakeConfig;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
 import io.trino.plugin.deltalake.DeltaLakeSessionProperties;
 import io.trino.plugin.deltalake.NoOpTableCredentialsProvider;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
+import io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
+import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReader;
 import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReaderFactory;
+import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeJsonFileStatistics;
+import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeParquetFileStatistics;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.plugin.hive.parquet.TrinoParquetDataSource;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.Type;
 import io.trino.testing.TestingConnectorSession;
 import org.apache.parquet.column.Encoding;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
+import static com.google.common.base.Predicates.alwaysTrue;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.hash.Hashing.sha256;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.plugin.deltalake.DeltaLakeConfig.DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE;
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.convertParquetToJsonStatistics;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.serializeStatsAsJson;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.readLastCheckpoint;
+import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.ADD;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
@@ -79,15 +98,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class TestCheckpointWriterManager
 {
     private static final String SCHEMA_STRING = "{\"type\":\"struct\",\"fields\":[{\"name\":\"col\",\"type\":\"integer\",\"nullable\":true,\"metadata\":{}}]}";
-    private static final MetadataEntry METADATA_ENTRY = new MetadataEntry(
-            "id",
-            "name",
-            "description",
-            new MetadataEntry.Format("parquet", ImmutableMap.of()),
-            SCHEMA_STRING,
-            ImmutableList.of(),
-            ImmutableMap.of(),
-            1000);
+    private static final MetadataEntry METADATA_ENTRY = metadataEntry(SCHEMA_STRING);
     private static final ProtocolEntry PROTOCOL_ENTRY = new ProtocolEntry(1, 2, Optional.empty(), Optional.empty());
     private static final String TAIL_ADD_JSON = "{\"add\":{\"path\":\"tail.parquet\",\"partitionValues\":{},\"size\":1000,\"modificationTime\":1001,\"dataChange\":true}}\n";
     private static final LastCheckpoint PREVIOUS_LAST_CHECKPOINT = new LastCheckpoint(0, 3, Optional.empty(), Optional.empty());
@@ -144,6 +155,149 @@ public class TestCheckpointWriterManager
         assertThat(readLastCheckpoint(fileSystem, tableLocation))
                 .contains(new LastCheckpoint(1, previousCheckpointAdds.size() + 3, Optional.empty(), Optional.empty()));
         assertThat(fileSystem.newInputFile(transactionLogDirectory.appendPath("00000000000000000001.checkpoint.parquet")).exists()).isTrue();
+    }
+
+    @Test
+    public void testNestedStatisticsAfterStructChange(@TempDir Path tempDirectory)
+            throws Exception
+    {
+        // Drops s.a and s.n.x, and adds s.c and s.d, so s gains a field and s.n loses one
+        assertStatisticsAfterSchemaChange(
+                tempDirectory.resolve("drop_and_add"),
+                metadataEntry(structType(
+                        structField(
+                                "s",
+                                integerField("a"),
+                                integerField("b"),
+                                structField("n", integerField("x"), integerField("y"))))),
+                metadataEntry(structType(
+                        structField(
+                                "s",
+                                integerField("b"),
+                                integerField("c"),
+                                integerField("d"),
+                                structField("n", integerField("y"))))),
+                """
+                {
+                  "numRecords": 10,
+                  "minValues": {"s": {"a": 1, "b": 100, "n": {"x": 1000, "y": 10000}}},
+                  "maxValues": {"s": {"a": 2, "b": 200, "n": {"x": 2000, "y": 20000}}},
+                  "nullCount": {"s": {"a": 3, "b": 4, "n": {"x": 5, "y": 6}}}
+                }""",
+                """
+                {
+                  "numRecords": 10,
+                  "minValues": {"s": {"b": 100, "n": {"y": 10000}}},
+                  "maxValues": {"s": {"b": 200, "n": {"y": 20000}}},
+                  "nullCount": {"s": {"b": 4, "n": {"y": 6}}}
+                }""");
+
+        // Reorders the fields of s and widens s.b, which keeps all statistics. The file has no statistics for s.c and s.n
+        String stats =
+                """
+                {
+                  "numRecords": 10,
+                  "minValues": {"s": {"a": 1, "b": 2}, "decimal": "-12345678901234567890.123456789012345678", "string": "a", "ts": "2024-01-15T10:30:00.123Z"},
+                  "maxValues": {"s": {"a": 3, "b": 4}, "decimal": "12345678901234567890.123456789012345678", "string": "z", "ts": "2024-01-15T10:30:00.456Z"},
+                  "nullCount": {"s": {"a": 5, "b": 6, "c": 10}, "decimal": 7, "string": 8, "ts": 9},
+                  "tightBounds": false
+                }""";
+        assertStatisticsAfterSchemaChange(
+                tempDirectory.resolve("reorder_and_widen"),
+                metadataEntry(structType(
+                        structField("s", integerField("a"), primitiveField("b", "byte"), integerField("c"), structField("n", integerField("x"))),
+                        primitiveField("decimal", "decimal(38,18)"),
+                        primitiveField("string", "string"),
+                        primitiveField("ts", "timestamp"))),
+                metadataEntry(structType(
+                        structField("s", structField("n", integerField("x")), integerField("c"), integerField("b"), integerField("a")),
+                        primitiveField("decimal", "decimal(38,18)"),
+                        primitiveField("string", "string"),
+                        primitiveField("ts", "timestamp"))),
+                stats,
+                stats);
+
+        // Drops s.a and renames s.b to s.a. The statistics use the physical names, which a rename does not change
+        MetadataEntry previousMappedMetadata = MetadataEntry.builder(metadataEntry(structType(
+                        mappedField("s", 1, "col-s", structType(
+                                mappedField("a", 2, "col-a", "\"integer\""),
+                                mappedField("b", 3, "col-b", "\"integer\""))))))
+                .setConfiguration(ImmutableMap.of("delta.columnMapping.mode", "name"))
+                .build();
+        MetadataEntry currentMappedMetadata = MetadataEntry.builder(previousMappedMetadata)
+                .setSchemaString(structType(
+                        mappedField("s", 1, "col-s", structType(
+                                mappedField("a", 3, "col-b", "\"integer\"")))))
+                .build();
+        assertStatisticsAfterSchemaChange(
+                tempDirectory.resolve("rename"),
+                previousMappedMetadata,
+                currentMappedMetadata,
+                """
+                {
+                  "numRecords": 10,
+                  "minValues": {"col-s": {"col-a": 1, "col-b": 100}},
+                  "maxValues": {"col-s": {"col-a": 2, "col-b": 200}},
+                  "nullCount": {"col-s": {"col-a": 3, "col-b": 4}}
+                }""",
+                """
+                {
+                  "numRecords": 10,
+                  "minValues": {"col-s": {"col-b": 100}},
+                  "maxValues": {"col-s": {"col-b": 200}},
+                  "nullCount": {"col-s": {"col-b": 4}}
+                }""");
+    }
+
+    /**
+     * Changes the table schema after a checkpoint and a commit, and checks the statistics that the next checkpoint has for the files of both
+     */
+    private void assertStatisticsAfterSchemaChange(Path tableDirectory, MetadataEntry previousMetadata, MetadataEntry currentMetadata, String stats, String expectedStats)
+            throws IOException
+    {
+        String tableLocation = tableDirectory.toUri().toString();
+        Location transactionLogDirectory = Location.of(tableLocation).appendPath("_delta_log");
+        ProtocolEntry protocolEntry = new ProtocolEntry(2, 5, Optional.empty(), Optional.empty());
+
+        new CheckpointWriter(TESTING_TYPE_MANAGER, checkpointSchemaManager, "test", ParquetWriterOptions.builder().build()).write(
+                new CheckpointEntries(previousMetadata, protocolEntry, ImmutableSet.of(), ImmutableSet.of(addFileEntry("previous.parquet", stats)), ImmutableSet.of()),
+                fileSystem.newOutputFile(transactionLogDirectory.appendPath("00000000000000000000.checkpoint.parquet")));
+        fileSystem.newOutputFile(transactionLogDirectory.appendPath("_last_checkpoint"))
+                .createOrOverwrite(jsonCodec(LastCheckpoint.class).toJsonBytes(PREVIOUS_LAST_CHECKPOINT));
+        JsonMapper jsonMapper = new JsonMapperProvider().get();
+        Files.writeString(
+                tableDirectory.resolve("_delta_log/00000000000000000001.json"),
+                jsonMapper.writeValueAsString(DeltaLakeTransactionLogEntry.addFileEntry(addFileEntry("tail.parquet", stats))) + "\n");
+        Files.writeString(
+                tableDirectory.resolve("_delta_log/00000000000000000002.json"),
+                jsonMapper.writeValueAsString(DeltaLakeTransactionLogEntry.metadataEntry(currentMetadata)) + "\n");
+
+        DeltaLakeFileSystemFactory fileSystemFactory = new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider());
+        checkpointWriterManager(fileSystemFactory, new FileFormatDataSourceStats(), new ParquetWriterConfig())
+                .writeCheckpoint(SESSION, loadSnapshot(tableLocation, fileSystemFactory, ParquetReaderOptions.defaultOptions()), Optional.empty());
+
+        Map<String, Type> columnTypes = extractSchema(currentMetadata, protocolEntry, TESTING_TYPE_MANAGER).stream()
+                .collect(toImmutableMap(DeltaLakeColumnMetadata::physicalName, DeltaLakeColumnMetadata::physicalColumnType));
+        Map<String, DeltaLakeJsonFileStatistics> statistics;
+        try (Stream<DeltaLakeTransactionLogEntry> entries = loadSnapshot(tableLocation, fileSystemFactory, ParquetReaderOptions.defaultOptions()).getCheckpointTransactionLogEntries(
+                SESSION,
+                ImmutableSet.of(ADD),
+                checkpointSchemaManager,
+                TESTING_TYPE_MANAGER,
+                fileSystem,
+                new FileFormatDataSourceStats(),
+                Optional.of(new MetadataAndProtocolEntry(currentMetadata, protocolEntry)),
+                TupleDomain.all(),
+                Optional.of(alwaysTrue()),
+                directExecutor())) {
+            statistics = entries
+                    .map(DeltaLakeTransactionLogEntry::getAdd)
+                    .filter(Objects::nonNull)
+                    .collect(toImmutableMap(AddFileEntry::getPath, entry -> DeltaLakeJsonFileStatistics.create(serializeStatsAsJson(
+                            convertParquetToJsonStatistics(columnTypes, (DeltaLakeParquetFileStatistics) entry.getStats().orElseThrow())))));
+        }
+        DeltaLakeJsonFileStatistics expected = DeltaLakeJsonFileStatistics.create(expectedStats);
+        assertThat(statistics).isEqualTo(ImmutableMap.of("previous.parquet", expected, "tail.parquet", expected));
     }
 
     @Test
@@ -294,7 +448,50 @@ public class TestCheckpointWriterManager
         return new DefaultDeltaLakeFileSystemFactory(_ -> interceptingFileSystem, new NoOpTableCredentialsProvider());
     }
 
+    private static MetadataEntry metadataEntry(String schemaString)
+    {
+        return new MetadataEntry(
+                "id",
+                "name",
+                "description",
+                new MetadataEntry.Format("parquet", ImmutableMap.of()),
+                schemaString,
+                ImmutableList.of(),
+                ImmutableMap.of(),
+                1000);
+    }
+
+    private static String structType(String... fields)
+    {
+        return "{\"type\":\"struct\",\"fields\":[%s]}".formatted(String.join(",", fields));
+    }
+
+    private static String integerField(String name)
+    {
+        return primitiveField(name, "integer");
+    }
+
+    private static String primitiveField(String name, String type)
+    {
+        return "{\"name\":\"%s\",\"type\":\"%s\",\"nullable\":true,\"metadata\":{}}".formatted(name, type);
+    }
+
+    private static String mappedField(String name, int id, String physicalName, String type)
+    {
+        return "{\"name\":\"%s\",\"type\":%s,\"nullable\":true,\"metadata\":{\"delta.columnMapping.id\":%s,\"delta.columnMapping.physicalName\":\"%s\"}}".formatted(name, type, id, physicalName);
+    }
+
+    private static String structField(String name, String... fields)
+    {
+        return "{\"name\":\"%s\",\"type\":%s,\"nullable\":true,\"metadata\":{}}".formatted(name, structType(fields));
+    }
+
     private static AddFileEntry addFileEntry(String path)
+    {
+        return addFileEntry(path, "{\"numRecords\":1,\"minValues\":{\"col\":1},\"maxValues\":{\"col\":1},\"nullCount\":{\"col\":0}}");
+    }
+
+    private static AddFileEntry addFileEntry(String path, String stats)
     {
         return new AddFileEntry(
                 path,
@@ -302,7 +499,7 @@ public class TestCheckpointWriterManager
                 1000,
                 1001,
                 true,
-                Optional.of("{\"numRecords\":1,\"minValues\":{\"col\":1},\"maxValues\":{\"col\":1},\"nullCount\":{\"col\":0}}"),
+                Optional.of(stats),
                 Optional.empty(),
                 ImmutableMap.of(),
                 Optional.empty());
