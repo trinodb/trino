@@ -315,6 +315,7 @@ public class TestTrinoRestCatalog
             assertUnsupportedOperation(() -> catalog.registerTable(SESSION, tableName, metadata), Endpoint.V1_REGISTER_TABLE);
             assertUnsupportedOperation(() -> catalog.unregisterTable(SESSION, tableName), Endpoint.V1_DELETE_TABLE);
             assertUnsupportedOperation(() -> catalog.dropTable(SESSION, tableName), Endpoint.V1_DELETE_TABLE);
+            assertUnsupportedOperation(() -> catalog.dropTableWithoutPurge(SESSION, tableName), Endpoint.V1_DELETE_TABLE);
             assertUnsupportedOperation(() -> catalog.renameTable(SESSION, tableName, new SchemaTableName("test", "renamed_table")), Endpoint.V1_RENAME_TABLE);
             assertUnsupportedOperation(
                     () -> catalog.newCreateTableTransaction(SESSION, tableName, schema, PartitionSpec.unpartitioned(), SortOrder.unsorted(), Optional.of("file:///unused"), ImmutableMap.of()),
@@ -504,6 +505,7 @@ public class TestTrinoRestCatalog
                 UNSUPPORTED_DELETION_VECTOR_WRITER,
                 Optional.empty(),
                 false,
+                true,
                 new OrcReaderConfig().toOrcReaderOptions(),
                 new ParquetReaderConfig().toParquetReaderOptions(),
                 _ -> false,

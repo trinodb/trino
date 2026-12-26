@@ -162,6 +162,10 @@ implementation is used:
 * - `iceberg.hive-catalog-name`
   - Catalog to redirect to when a Hive table is referenced.
   -
+* - `iceberg.purge-data-on-drop-table.enabled`
+  - Delete the data and metadata files of a table when the table is dropped. Set
+    to `false` to keep the files. See [](iceberg-drop-table) for details.
+  - `true`
 * - `iceberg.register-table-procedure.enabled`
   - Enable to allow user to call [`register_table` procedure](iceberg-register-table).
   - `false`
@@ -1983,6 +1987,7 @@ SELECT * FROM example.system.iceberg_tables;
  tpch         | orders      |       
 ```
 
+(iceberg-drop-table)=
 #### DROP TABLE
 
 The Iceberg connector supports dropping a table by using the
@@ -1991,6 +1996,30 @@ Iceberg table and also the information related to the table in the metastore
 service are removed. Dropping tables that have their data/metadata stored in a
 different location than the table's corresponding base directory on the object
 store is not supported.
+
+Set the `iceberg.purge-data-on-drop-table.enabled` catalog configuration property
+to `false` to only remove the table from the metastore service, and keep its data
+and metadata files. The property also applies to tables dropped with
+`DROP SCHEMA ... CASCADE`. It does not apply to materialized views, whose storage
+is always deleted.
+
+If the catalog supports the
+[`register_table` procedure](iceberg-register-table), you can use it to restore a
+table dropped this way. Trino no longer tracks the files of the dropped table,
+and you must delete them with other tools when they are no longer needed. Until
+then, creating a new table at the same location fails. This can happen when
+`iceberg.unique-table-location` is set to `false`, or when the new table sets the
+`location` table property.
+
+The following catalogs and configurations behave differently:
+
+- With a REST catalog, Trino requests to drop the table without purging it, and
+  the catalog server decides whether to keep the files.
+- With a Nessie catalog, `DROP TABLE` always keeps the files, regardless of the
+  value of the property.
+- With a Hive metastore catalog, `DROP SCHEMA` can delete the schema location,
+  including the kept files, if `iceberg.delete-schema-locations-fallback` is set
+  to `true` and Trino cannot check whether the location contains files.
 
 (iceberg-comment)=
 #### COMMENT
