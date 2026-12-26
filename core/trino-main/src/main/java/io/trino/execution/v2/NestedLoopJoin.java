@@ -202,7 +202,9 @@ public final class NestedLoopJoin
         @Override
         public void start()
         {
-            if (isJoinShortCircuitEnabled(context.session())) {
+            // Like stock's set builder, a build that collects a filter finishes even after
+            // every probe has, so the coordinator still completes the filter
+            if (shard == null && isJoinShortCircuitEnabled(context.session())) {
                 context.control().stopWhen(probes.getFreeFuture());
                 context.checkpoint();
             }

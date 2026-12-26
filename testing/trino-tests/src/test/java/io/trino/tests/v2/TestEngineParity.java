@@ -2023,6 +2023,14 @@ public class TestEngineParity
                         .operators("HashBuilderOperator", "LookupJoinOperator", "NestedLoopBuildOperator", "NestedLoopJoinOperator")
                         .runsOnV2("TableScanBatchSource", "HashBuilderSink", "HashJoinOperator", "NestedLoopBuildSink", "NestedLoopJoinOperator")
                         .build(),
+                // As Q54 does at scale, the cross joins bound a column of the equi-join's build, so only the stage scanning it consumes their filters
+                statement("source_cross_joins_with_filters_for_other_stages", JOIN, "SELECT count(*), sum(o.orderkey) FROM tpch_unpartitioned.tiny.orders o JOIN nation n ON o.custkey = n.nationkey " +
+                        "WHERE n.regionkey BETWEEN (SELECT min(regionkey) + 1 FROM region) AND (SELECT max(regionkey) - 1 FROM region)")
+                        .session(JOIN_DISTRIBUTION_TYPE, "BROADCAST")
+                        .session(JOIN_REORDERING_STRATEGY, "NONE")
+                        .operators("DynamicFilterSourceOperator", "HashBuilderOperator", "LookupJoinOperator", "NestedLoopBuildOperator", "NestedLoopJoinOperator")
+                        .runsOnV2("TableScanBatchSource", "HashBuilderSink", "HashJoinOperator", "NestedLoopBuildSink", "NestedLoopJoinOperator")
+                        .build(),
                 statement("connector_cross_join_over_partitioned_join", JOIN, "SELECT count(*), sum(l.orderkey + r.regionkey) FROM lineitem l JOIN orders o ON l.orderkey = o.orderkey CROSS JOIN (SELECT regionkey FROM region WHERE regionkey <= 2) r")
                         .session(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
                         .session(SystemSessionProperties.COLOCATED_JOIN, "false")
