@@ -108,4 +108,16 @@ public class TestProtocolEntry
         assertThat(ProtocolEntry.builder(1, 2).enableTimestampNtz().build())
                 .isEqualTo(new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("timestampNtz")), Optional.of(ImmutableSet.of("timestampNtz"))));
     }
+
+    @Test
+    public void testEnableVariantType()
+    {
+        assertThat(ProtocolEntry.builder(1, 2).enableVariantType().build())
+                .isEqualTo(new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("variantType")), Optional.of(ImmutableSet.of("variantType"))));
+
+        // The preview feature is kept, and the final feature is not added next to it
+        ProtocolEntry previewProtocolEntry = new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("variantType-preview")), Optional.of(ImmutableSet.of("variantType-preview")));
+        assertThat(ProtocolEntry.builder(previewProtocolEntry).enableVariantType().build())
+                .isEqualTo(previewProtocolEntry);
+    }
 }

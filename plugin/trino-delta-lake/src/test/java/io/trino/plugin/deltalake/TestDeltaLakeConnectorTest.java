@@ -426,6 +426,9 @@ public class TestDeltaLakeConnectorTest
         assertQueryFails(
                 "CREATE TABLE " + tableName + "(a INT, part VARBINARY) WITH (partitioned_by = ARRAY['part'])",
                 "Unsupported partition column type: varbinary");
+        assertQueryFails(
+                "CREATE TABLE " + tableName + "(a INT, part VARIANT) WITH (partitioned_by = ARRAY['part'])",
+                "Unsupported partition column type: variant");
     }
 
     @Test
@@ -444,6 +447,9 @@ public class TestDeltaLakeConnectorTest
         assertQueryFails(
                 "CREATE TABLE " + tableName + " WITH (partitioned_by = ARRAY['part']) AS SELECT 1 a, X'01' part",
                 "Unsupported partition column type: varbinary");
+        assertQueryFails(
+                "CREATE TABLE " + tableName + " WITH (partitioned_by = ARRAY['part']) AS SELECT 1 a, CAST(1 AS VARIANT) part",
+                "Unsupported partition column type: variant");
     }
 
     @Test

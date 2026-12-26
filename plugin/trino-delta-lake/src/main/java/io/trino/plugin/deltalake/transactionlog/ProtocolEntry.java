@@ -48,6 +48,8 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.IN
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.MIN_VERSION_SUPPORTS_READER_FEATURES;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.MIN_VERSION_SUPPORTS_WRITER_FEATURES;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.TIMESTAMP_NTZ_FEATURE_NAME;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.VARIANT_TYPE_FEATURE_NAME;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.VARIANT_TYPE_PREVIEW_FEATURE_NAME;
 import static java.util.Objects.requireNonNull;
 
 public record ProtocolEntry(
@@ -199,6 +201,19 @@ public record ProtocolEntry(
             writerVersion = max(writerVersion, TIMESTAMP_NTZ_SUPPORTED_WRITER_VERSION);
             readerFeatures.add(TIMESTAMP_NTZ_FEATURE_NAME);
             writerFeatures.add(TIMESTAMP_NTZ_FEATURE_NAME);
+            return this;
+        }
+
+        public Builder enableVariantType()
+        {
+            // The preview feature has the same specification, so like Delta Lake, keep using it for tables which already have it
+            if (readerFeatures.contains(VARIANT_TYPE_PREVIEW_FEATURE_NAME) && writerFeatures.contains(VARIANT_TYPE_PREVIEW_FEATURE_NAME)) {
+                return this;
+            }
+            readerVersion = max(readerVersion, MIN_VERSION_SUPPORTS_READER_FEATURES);
+            writerVersion = max(writerVersion, MIN_VERSION_SUPPORTS_WRITER_FEATURES);
+            readerFeatures.add(VARIANT_TYPE_FEATURE_NAME);
+            writerFeatures.add(VARIANT_TYPE_FEATURE_NAME);
             return this;
         }
 
