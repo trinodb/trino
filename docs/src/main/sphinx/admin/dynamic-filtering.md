@@ -226,6 +226,40 @@ especially when a range of values is selected from the build side of the join.
 The limits for min-max filters collection are defined by the properties
 based on `range-row-limit-per-driver`.
 
+## Waiting for dynamic filters
+
+Before the coordinator enumerates the splits of a table scan, it can wait for
+the dynamic filters of the scan, so that the connector can use them to prune
+partitions and files. Each connector requests how long to wait, typically with
+a `dynamic_filtering_wait_timeout` catalog session property. A connector that
+requests no wait opts out.
+
+The `dynamic-filtering.wait-policy` configuration property, or the
+`dynamic_filtering_wait_policy` session property, selects how long a scan
+waits:
+
+- `FIXED`, the default, waits for the time the connector requests.
+- `ADAPTIVE` also uses the query plan between the scan and the join producing
+  the dynamic filter, and never waits less than `FIXED`. When only streaming
+  operators, such as filters, projections, exchanges, partial aggregations, and
+  the probe side of other joins, lie between the scan and the join, the join
+  holds the scan back until the build side finishes anyway. The scan then waits
+  until the dynamic filter is collected, up to `dynamic-filtering.max-wait`,
+  60 seconds by default, from the first split request of the scan, unless the
+  table statistics predict that the dynamic filter saves little work, because
+  the scan sends too little data to the join or the dynamic filter removes too
+  few rows. When a blocking operator, such as a final aggregation or the build
+  side of another join, lies between the scan and the join, and the table
+  statistics predict that the dynamic filter removes most rows of the probe side
+  at low wait cost relative to the probe work saved, the scan waits up to
+  `dynamic-filtering.breaker-max-wait`, 10 seconds by default, after query
+  scheduling starts. In all other cases it waits for the time the connector
+  requests. The `ADAPTIVE` policy applies only when fault-tolerant execution is
+  disabled.
+
+The session properties `dynamic_filtering_max_wait` and
+`dynamic_filtering_breaker_max_wait` override these limits for a query.
+
 ## Dimension tables layout
 
 Dynamic filtering works best for dimension tables where

@@ -1256,6 +1256,14 @@ public class PipelinedQueryScheduler
             Set<StageId> finishedStages = ConcurrentHashMap.newKeySet();
             for (StageExecution stageExecution : stageExecutions.values()) {
                 stageExecution.addStateChangeListener(state -> {
+                    if (state.isDone()) {
+                        dynamicFilterService.stageTerminated(
+                                queryStateMachine.getQueryId(),
+                                stageExecution.getAttemptId(),
+                                stageExecution.getFragment().getId(),
+                                state,
+                                stageExecution.getAllTasks().size());
+                    }
                     if (stateMachine.getState().isDone()) {
                         return;
                     }

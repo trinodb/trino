@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.CompressionCodec;
@@ -146,6 +147,13 @@ public final class SystemSessionProperties
     public static final String ENABLE_DYNAMIC_FILTERING = "enable_dynamic_filtering";
     public static final String ENABLE_DYNAMIC_ROW_FILTERING = "enable_dynamic_row_filtering";
     public static final String DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD = "dynamic_row_filtering_selectivity_threshold";
+    public static final String DYNAMIC_FILTERING_WAIT_POLICY = "dynamic_filtering_wait_policy";
+    public static final String DYNAMIC_FILTERING_MAX_WAIT = "dynamic_filtering_max_wait";
+    public static final String DYNAMIC_FILTERING_BREAKER_MAX_WAIT = "dynamic_filtering_breaker_max_wait";
+    public static final String DYNAMIC_FILTERING_BREAKER_MIN_BENEFIT = "dynamic_filtering_breaker_min_benefit";
+    public static final String DYNAMIC_FILTERING_BREAKER_COST_RATIO = "dynamic_filtering_breaker_cost_ratio";
+    public static final String DYNAMIC_FILTERING_STREAMING_MIN_PROBE_WORK = "dynamic_filtering_streaming_min_probe_work";
+    public static final String DYNAMIC_FILTERING_STREAMING_MIN_PROBE_BUILD_RATIO = "dynamic_filtering_streaming_min_probe_build_ratio";
     public static final String QUERY_MAX_MEMORY_PER_NODE = "query_max_memory_per_node";
     public static final String IGNORE_DOWNSTREAM_PREFERENCES = "ignore_downstream_preferences";
     public static final String FILTERING_SEMI_JOIN_TO_INNER = "rewrite_filtering_semi_join_to_inner_join";
@@ -722,6 +730,45 @@ public final class SystemSessionProperties
                             }
                         },
                         false),
+                enumProperty(
+                        DYNAMIC_FILTERING_WAIT_POLICY,
+                        "How long table scans wait for dynamic filters before enumerating splits: FIXED waits for the time the connector requests, ADAPTIVE also uses the query plan",
+                        DynamicFilterWaitPolicy.class,
+                        dynamicFilterConfig.getWaitPolicy(),
+                        false),
+                durationProperty(
+                        DYNAMIC_FILTERING_MAX_WAIT,
+                        "Under the ADAPTIVE wait policy, maximum time a table scan waits for a dynamic filter when waiting does not delay the query",
+                        dynamicFilterConfig.getMaxWait(),
+                        false),
+                durationProperty(
+                        DYNAMIC_FILTERING_BREAKER_MAX_WAIT,
+                        "Under the ADAPTIVE wait policy, maximum time after query scheduling starts that a table scan waits for a dynamic filter predicted to be beneficial",
+                        dynamicFilterConfig.getBreakerMaxWait(),
+                        false),
+                doubleProperty(
+                        DYNAMIC_FILTERING_BREAKER_MIN_BENEFIT,
+                        "Under the ADAPTIVE wait policy, minimum estimated fraction of probe rows a dynamic filter must remove for a longer wait",
+                        0.5,
+                        value -> validateDoubleRange(value, DYNAMIC_FILTERING_BREAKER_MIN_BENEFIT, 0.0, 1.0),
+                        true),
+                doubleProperty(
+                        DYNAMIC_FILTERING_BREAKER_COST_RATIO,
+                        "Under the ADAPTIVE wait policy, maximum ratio of the work a longer wait costs to the probe side work a dynamic filter saves",
+                        0.25,
+                        value -> validateNonNegativeDouble(value, DYNAMIC_FILTERING_BREAKER_COST_RATIO),
+                        true),
+                dataSizeProperty(
+                        DYNAMIC_FILTERING_STREAMING_MIN_PROBE_WORK,
+                        "Under the ADAPTIVE wait policy, minimum estimated probe side work for a table scan behind only streaming operators to wait longer than the connector requests",
+                        DataSize.of(100, MEGABYTE),
+                        true),
+                doubleProperty(
+                        DYNAMIC_FILTERING_STREAMING_MIN_PROBE_BUILD_RATIO,
+                        "Under the ADAPTIVE wait policy, minimum ratio of the estimated probe side work to the build side work for a table scan behind only streaming operators to wait longer than the connector requests when a filter on an aggregate with no estimate, such as a HAVING clause, restricts the build keys",
+                        0.05,
+                        value -> validateNonNegativeDouble(value, DYNAMIC_FILTERING_STREAMING_MIN_PROBE_BUILD_RATIO),
+                        true),
                 dataSizeProperty(
                         QUERY_MAX_MEMORY_PER_NODE,
                         "Maximum amount of memory a query can use per node",
@@ -1644,10 +1691,17 @@ public final class SystemSessionProperties
         }
     }
 
+    private static void validateNonNegativeDouble(double value, String property)
+    {
+        if (!Double.isFinite(value) || value < 0) {
+            throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be a finite number greater than or equal to 0: %s", property, value));
+        }
+    }
+
     private static double validateDoubleRange(Object value, String property, double lowerBoundIncluded, double upperBoundIncluded)
     {
         double doubleValue = (double) value;
-        if (doubleValue < lowerBoundIncluded || doubleValue > upperBoundIncluded) {
+        if (!Double.isFinite(doubleValue) || doubleValue < lowerBoundIncluded || doubleValue > upperBoundIncluded) {
             throw new TrinoException(
                     INVALID_SESSION_PROPERTY,
                     format("%s must be in the range [%.2f, %.2f]: %.2f", property, lowerBoundIncluded, upperBoundIncluded, doubleValue));
@@ -1723,6 +1777,41 @@ public final class SystemSessionProperties
     public static double getDynamicRowFilterSelectivityThreshold(Session session)
     {
         return session.getSystemProperty(DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, Double.class);
+    }
+
+    public static DynamicFilterWaitPolicy getDynamicFilteringWaitPolicy(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_WAIT_POLICY, DynamicFilterWaitPolicy.class);
+    }
+
+    public static Duration getDynamicFilteringMaxWait(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_MAX_WAIT, Duration.class);
+    }
+
+    public static Duration getDynamicFilteringBreakerMaxWait(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_BREAKER_MAX_WAIT, Duration.class);
+    }
+
+    public static double getDynamicFilteringBreakerMinBenefit(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_BREAKER_MIN_BENEFIT, Double.class);
+    }
+
+    public static double getDynamicFilteringBreakerCostRatio(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_BREAKER_COST_RATIO, Double.class);
+    }
+
+    public static DataSize getDynamicFilteringStreamingMinProbeWork(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_STREAMING_MIN_PROBE_WORK, DataSize.class);
+    }
+
+    public static double getDynamicFilteringStreamingMinProbeBuildRatio(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_STREAMING_MIN_PROBE_BUILD_RATIO, Double.class);
     }
 
     public static DataSize getQueryMaxMemoryPerNode(Session session)
