@@ -277,6 +277,7 @@ public class AdaptiveReorderPartitionedJoin
                     context.getIdAllocator().getNextId(),
                     LOCAL,
                     node.getSources(),
+                    node.getInputs(),
                     node.getOutputSymbols());
         }
     }
@@ -317,6 +318,7 @@ public class AdaptiveReorderPartitionedJoin
                         context.getIdAllocator().getNextId(),
                         LOCAL,
                         node.getSources(),
+                        node.getInputs(),
                         buildSymbols,
                         node.getOutputSymbols());
             }

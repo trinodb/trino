@@ -30,7 +30,6 @@ import java.util.Optional;
 import java.util.OptionalInt;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
@@ -152,11 +151,8 @@ public class ExchangeNode
                 Optional.empty());
     }
 
-    public static ExchangeNode partitionedExchange(PlanNodeId id, Scope scope, List<PlanNode> sources, List<Symbol> partitioningColumns, List<Symbol> outputSymbols)
+    public static ExchangeNode partitionedExchange(PlanNodeId id, Scope scope, List<PlanNode> sources, List<List<Symbol>> inputs, List<Symbol> partitioningColumns, List<Symbol> outputSymbols)
     {
-        List<List<Symbol>> sourceInputs = sources.stream()
-                .map(PlanNode::getOutputSymbols)
-                .collect(toImmutableList());
         return new ExchangeNode(
                 id,
                 ExchangeNode.Type.REPARTITION,
@@ -165,7 +161,7 @@ public class ExchangeNode
                         Partitioning.create(FIXED_HASH_DISTRIBUTION, partitioningColumns),
                         outputSymbols),
                 sources,
-                sourceInputs,
+                inputs,
                 Optional.empty());
     }
 
@@ -202,18 +198,15 @@ public class ExchangeNode
                 new PartitioningScheme(Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()), child.getOutputSymbols()));
     }
 
-    public static ExchangeNode roundRobinExchange(PlanNodeId id, Scope scope, List<PlanNode> sources, List<Symbol> outputSymbols)
+    public static ExchangeNode roundRobinExchange(PlanNodeId id, Scope scope, List<PlanNode> sources, List<List<Symbol>> inputs, List<Symbol> outputSymbols)
     {
-        List<List<Symbol>> sourceInputs = sources.stream()
-                .map(PlanNode::getOutputSymbols)
-                .collect(toImmutableList());
         return new ExchangeNode(
                 id,
                 ExchangeNode.Type.REPARTITION,
                 scope,
                 new PartitioningScheme(Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()), outputSymbols),
                 sources,
-                sourceInputs,
+                inputs,
                 Optional.empty());
     }
 

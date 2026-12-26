@@ -32,8 +32,13 @@ import java.util.List;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.testing.Closeables.closeAllSuppress;
+import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_ENABLED;
+import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_MIN_SIZE_THRESHOLD;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.execution.StageState.ABORTED;
 import static io.trino.execution.scheduler.faulttolerant.EventDrivenFaultTolerantQueryScheduler.NO_FINAL_TASK_INFO_CHECK_INTERVAL;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
@@ -132,6 +137,47 @@ public class TestDistributedFaultTolerantEngineOnlyQueries
         assertThat(query("SELECT * FROM blackhole.default.delay UNION ALL SELECT * FROM blackhole.default.fast"))
                 .succeeds()
                 .matches("VALUES BIGINT '0', BIGINT '0'");
+    }
+
+    @Test
+    public void testAdaptiveJoinReorderingWithUnionBranchesInDifferentColumnOrder()
+    {
+        assertQuery(
+                adaptiveJoinReorderingSession(),
+                """
+                SELECT count(*), sum(x.v), sum(length(x.c))
+                FROM (SELECT nationkey AS k FROM nation WHERE regionkey = 0) s
+                JOIN (
+                    SELECT nationkey AS k, custkey AS v, comment AS c FROM customer
+                    UNION ALL
+                    SELECT nationkey AS k, suppkey AS v, comment AS c FROM supplier) x
+                ON s.k = x.k
+                """,
+                "VALUES (323, 231668, 22803)");
+        assertQuery(
+                adaptiveJoinReorderingSession(),
+                """
+                SELECT count(*), sum(s.v), sum(length(s.c)), sum(length(x.comment))
+                FROM (
+                    SELECT nationkey AS k, custkey AS v, comment AS c FROM customer WHERE custkey < 40
+                    UNION ALL
+                    SELECT nationkey AS k, suppkey AS v, comment AS c FROM supplier WHERE suppkey < 40) s
+                JOIN customer x ON s.k = x.nationkey
+                """,
+                "VALUES (4766, 95759, 316087, 348135)");
+    }
+
+    private Session adaptiveJoinReorderingSession()
+    {
+        return Session.builder(getSession())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
+                .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
+                .setSystemProperty(FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_ENABLED, "true")
+                .setSystemProperty(FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_MIN_SIZE_THRESHOLD, "0B")
+                .build();
     }
 
     @Test
