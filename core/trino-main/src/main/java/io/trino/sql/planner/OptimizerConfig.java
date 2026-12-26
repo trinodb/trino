@@ -80,7 +80,7 @@ public class OptimizerConfig
     private boolean enableIntermediateAggregations;
     private boolean pushPartialAggregationThroughJoin = true;
     private boolean preAggregateCaseAggregationsEnabled = true;
-    private boolean fuseGlobalAggregationsEnabled;
+    private boolean fuseGlobalAggregationsEnabled = true;
     private boolean enableForcedExchangeBelowGroupId = true;
     private boolean optimizeTopNRanking = true;
     private boolean skipRedundantSort = true;

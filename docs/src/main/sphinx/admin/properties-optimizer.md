@@ -59,7 +59,7 @@ based on input data statistics.
 ## `optimizer.fuse-global-aggregations.enabled`
 
 - **Type:** {ref}`prop-type-boolean`
-- **Default value:** `false`
+- **Default value:** `true`
 - **Session property:** `fuse_global_aggregations_enabled`
 
 Compute several global aggregations over the same table with a single scan of the
