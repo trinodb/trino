@@ -264,6 +264,11 @@ public class IcebergSplitSource
                 "Cannot enforce LIMIT %s with unenforced predicate %s present",
                 tableHandle.getLimit(),
                 tableHandle.getUnenforcedPredicate());
+        checkArgument(
+                tableHandle.getVariantPredicates().isEmpty() || tableHandle.getLimit().isEmpty(),
+                "Cannot enforce LIMIT %s with variant predicates %s present",
+                tableHandle.getLimit(),
+                tableHandle.getVariantPredicates());
         this.limit = tableHandle.getLimit();
         this.predicatedColumnIds = Stream.concat(
                         tableHandle.getUnenforcedPredicate().getDomains().orElse(ImmutableMap.of()).keySet().stream(),

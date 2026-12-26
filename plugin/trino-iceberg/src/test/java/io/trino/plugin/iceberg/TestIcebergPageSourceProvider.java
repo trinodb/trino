@@ -15,6 +15,7 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -166,6 +167,7 @@ class TestIcebergPageSourceProvider
                 ImmutableList.of(equalityDelete),
                 DynamicFilter.EMPTY,
                 TupleDomain.all(),
+                ImmutableSet.of(),
                 TupleDomain.all(),
                 dataInputFile.location().toString(),
                 0,
@@ -218,6 +220,7 @@ class TestIcebergPageSourceProvider
                 ImmutableList.of(),
                 DynamicFilter.EMPTY,
                 TupleDomain.all(),
+                ImmutableSet.of(),
                 TupleDomain.all(),
                 dataInputFile.location().toString(),
                 0,
@@ -263,6 +266,7 @@ class TestIcebergPageSourceProvider
                 ImmutableList.of(),
                 DynamicFilter.EMPTY,
                 TupleDomain.all(),
+                ImmutableSet.of(),
                 TupleDomain.all(),
                 dataInputFile.location().toString(),
                 0,

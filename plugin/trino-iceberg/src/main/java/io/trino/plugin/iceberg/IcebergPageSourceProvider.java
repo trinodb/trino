@@ -44,6 +44,7 @@ import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.ParquetVariantUtils.ShreddedColumn;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
 import io.trino.parquet.crypto.DecryptionKeyRetriever;
@@ -51,6 +52,7 @@ import io.trino.parquet.crypto.FileDecryptionProperties;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
@@ -184,6 +186,8 @@ import static io.trino.orc.OrcReader.INITIAL_BATCH_SIZE;
 import static io.trino.orc.OrcReader.fullyProjectedLayout;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
+import static io.trino.parquet.ParquetVariantUtils.findShreddedColumn;
+import static io.trino.parquet.ParquetVariantUtils.pruneVariantType;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createDataSource;
@@ -361,6 +365,7 @@ public class IcebergPageSourceProvider
                 split.deletes(),
                 dynamicFilter,
                 tableHandle.getUnenforcedPredicate(),
+                tableHandle.getVariantPredicates(),
                 split.fileStatisticsDomain(),
                 split.path(),
                 split.start(),
@@ -385,6 +390,7 @@ public class IcebergPageSourceProvider
             List<DeleteFile> deletes,
             DynamicFilter dynamicFilter,
             TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            Set<VariantPredicate> variantPredicates,
             TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
             String path,
             long start,
@@ -437,9 +443,13 @@ public class IcebergPageSourceProvider
             throw new UncheckedIOException(e);
         }
 
-        List<IcebergColumnHandle> requiredColumns = new ArrayList<>(icebergColumns);
-
         Set<IcebergColumnHandle> deleteFilterRequiredColumns = requiredColumnsForDeletes(tableSchema, deletes);
+        List<IcebergColumnHandle> requiredColumns = new ArrayList<>();
+        for (IcebergColumnHandle column : icebergColumns) {
+            // An equality delete compares whole variants
+            boolean wholeVariant = !column.getVariantPaths().isEmpty() && deleteFilterRequiredColumns.stream().anyMatch(required -> required.getId() == column.getId());
+            requiredColumns.add(wholeVariant ? column.withoutVariantPaths() : column);
+        }
         // compare by field id not handle; IcebergColumnHandle can differ when fields have comments
         // skip metadata columns, as partition field ids can equal data column ids
         Set<Integer> projectedIds = icebergColumns.stream()
@@ -464,6 +474,7 @@ public class IcebergPageSourceProvider
                 tableSchema,
                 requiredColumns,
                 effectivePredicate,
+                variantPredicates,
                 nameMapping,
                 partitionFieldValues,
                 partitionKeys,
@@ -695,6 +706,7 @@ public class IcebergPageSourceProvider
                 schemaFromHandles(columns),
                 columns,
                 tupleDomain,
+                ImmutableSet.of(),
                 Optional.empty(),
                 ImmutableMap.of(),
                 ImmutableMap.of(),
@@ -718,6 +730,7 @@ public class IcebergPageSourceProvider
             Schema fileSchema,
             List<IcebergColumnHandle> dataColumns,
             TupleDomain<IcebergColumnHandle> predicate,
+            Set<VariantPredicate> variantPredicates,
             Optional<NameMapping> nameMapping,
             Map<Integer, Object> partitionFieldValues,
             Map<Integer, Optional<String>> partitionKeys,
@@ -760,6 +773,7 @@ public class IcebergPageSourceProvider
                     dataColumns,
                     withSessionParquetReaderOptions(parquetReaderOptions, session),
                     predicate,
+                    variantPredicates,
                     domainCompactionThreshold,
                     fileFormatDataSourceStats,
                     parquetFooterCache,
@@ -1185,6 +1199,7 @@ public class IcebergPageSourceProvider
             List<IcebergColumnHandle> columns,
             ParquetReaderOptions options,
             TupleDomain<IcebergColumnHandle> effectivePredicate,
+            Set<VariantPredicate> variantPredicates,
             int domainCompactionThreshold,
             FileFormatDataSourceStats fileFormatDataSourceStats,
             ParquetFooterCache parquetFooterCache,
@@ -1219,10 +1234,11 @@ public class IcebergPageSourceProvider
                         .build();
             }
 
-            MessageType requestedSchema = getMessageType(columnsForRead, fileSchema.getName(), parquetIdToFieldName);
+            MessageType requestedSchema = getMessageType(dataSource.getId(), columnsForRead, fileSchema.getName(), parquetIdToFieldName);
             Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, requestedSchema);
             TupleDomain<ColumnDescriptor> parquetTupleDomain = options.isIgnoreStatistics() ? TupleDomain.all() : getParquetTupleDomain(descriptorsByPath, effectivePredicate);
-            TupleDomainParquetPredicate parquetPredicate = buildPredicate(requestedSchema, parquetTupleDomain, descriptorsByPath, UTC);
+            List<GuardedDomain> variantDomains = options.isIgnoreStatistics() ? ImmutableList.of() : getVariantDomains(dataSource.getId(), variantPredicates, parquetIdToFieldName, descriptorsByPath, domainCompactionThreshold);
+            TupleDomainParquetPredicate parquetPredicate = buildPredicate(requestedSchema, parquetTupleDomain, variantDomains, descriptorsByPath, UTC);
 
             MessageColumnIO messageColumnIO = getColumnIO(fileSchema, requestedSchema);
 
@@ -1478,10 +1494,10 @@ public class IcebergPageSourceProvider
         }
     }
 
-    private static MessageType getMessageType(List<IcebergColumnHandle> regularColumns, String fileSchemaName, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    private static MessageType getMessageType(ParquetDataSourceId dataSourceId, List<IcebergColumnHandle> regularColumns, String fileSchemaName, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
     {
         return projectSufficientColumns(regularColumns).stream()
-                .map(column -> getColumnType(column, parquetIdToField))
+                .map(column -> getColumnType(dataSourceId, column, parquetIdToField))
                 .filter(Optional::isPresent)
                 .map(Optional::get)
                 .map(type -> new MessageType(fileSchemaName, type))
@@ -1815,9 +1831,17 @@ public class IcebergPageSourceProvider
         return sufficientColumns;
     }
 
-    private static Optional<org.apache.parquet.schema.Type> getColumnType(IcebergColumnHandle column, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
+    private static Optional<org.apache.parquet.schema.Type> getColumnType(ParquetDataSourceId dataSourceId, IcebergColumnHandle column, Map<Integer, org.apache.parquet.schema.Type> parquetIdToField)
     {
         Optional<org.apache.parquet.schema.Type> baseColumnType = Optional.ofNullable(parquetIdToField.get(column.getBaseColumnId()));
+        if (!column.getVariantPaths().isEmpty() && baseColumnType.orElse(null) instanceof GroupType variantType) {
+            return Optional.of(pruneVariantType(
+                    dataSourceId,
+                    variantType,
+                    column.getVariantPaths().stream()
+                            .map(VariantPath::fieldNames)
+                            .collect(toImmutableList())));
+        }
         if (baseColumnType.isEmpty() || column.getPath().isEmpty()) {
             return baseColumnType;
         }
@@ -1864,6 +1888,39 @@ public class IcebergPageSourceProvider
             }
         });
         return TupleDomain.withColumnDomains(predicate.buildOrThrow());
+    }
+
+    /// Returns the domains of the shredded columns that hold the fields of the predicates. The value of a field can also be in an untyped
+    /// value column, so the domain does not hold for a row group with any untyped value of the field or of an object around it.
+    private static List<GuardedDomain> getVariantDomains(
+            ParquetDataSourceId dataSourceId,
+            Set<VariantPredicate> predicates,
+            Map<Integer, org.apache.parquet.schema.Type> parquetIdToField,
+            Map<List<String>, ColumnDescriptor> descriptorsByPath,
+            int domainCompactionThreshold)
+    {
+        ImmutableList.Builder<GuardedDomain> domains = ImmutableList.builder();
+        for (VariantPredicate predicate : predicates) {
+            // The type in the file has all untyped value columns, including any that are not read
+            if (!(parquetIdToField.get(predicate.column().getId()) instanceof GroupType variantType)) {
+                continue;
+            }
+            Optional<ShreddedColumn> shreddedColumn = findShreddedColumn(dataSourceId, variantType, predicate.path().fieldNames());
+            if (shreddedColumn.isEmpty()) {
+                continue;
+            }
+            Optional<Domain> domain = predicate.toColumnDomain(shreddedColumn.get().type());
+            if (domain.isEmpty()) {
+                continue;
+            }
+            ColumnDescriptor column = shreddedColumn.get().column();
+            List<ColumnDescriptor> untypedValues = shreddedColumn.get().untypedValues();
+            // Statistics are only available for the columns that are read
+            if (Stream.concat(Stream.of(column), untypedValues.stream()).allMatch(descriptor -> descriptorsByPath.containsKey(ImmutableList.copyOf(descriptor.getPath())))) {
+                domains.add(new GuardedDomain(column, domain.get().simplify(domainCompactionThreshold), untypedValues));
+            }
+        }
+        return domains.build();
     }
 
     private static TrinoException handleException(OrcDataSourceId dataSourceId, Exception exception)

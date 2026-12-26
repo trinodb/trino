@@ -20,6 +20,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.parquet.writer.ParquetSchemaConverter;
@@ -165,6 +166,19 @@ public class ParquetTestUtils
     public static ParquetReader createParquetReader(
             ParquetDataSource input,
             ParquetMetadata parquetMetadata,
+            MessageType requestedSchema,
+            ParquetReaderOptions options,
+            List<Type> types,
+            List<String> columnNames,
+            List<GuardedDomain> guardedDomains)
+            throws IOException
+    {
+        return createParquetReader(input, parquetMetadata, requestedSchema, options, newSimpleAggregatedMemoryContext(), types, columnNames, TupleDomain.all(), guardedDomains, false, UTC, RuntimeException::new);
+    }
+
+    public static ParquetReader createParquetReader(
+            ParquetDataSource input,
+            ParquetMetadata parquetMetadata,
             AggregatedMemoryContext memoryContext,
             List<Type> types,
             List<String> columnNames)
@@ -231,9 +245,27 @@ public class ParquetTestUtils
             Function<Exception, RuntimeException> exceptionTransform)
             throws IOException
     {
+        return createParquetReader(input, parquetMetadata, parquetMetadata.getFileMetaData().getSchema(), options, memoryContext, types, columnNames, predicate, ImmutableList.of(), forceSelectedPositionsPushdown, timeZone, exceptionTransform);
+    }
+
+    public static ParquetReader createParquetReader(
+            ParquetDataSource input,
+            ParquetMetadata parquetMetadata,
+            MessageType requestedSchema,
+            ParquetReaderOptions options,
+            AggregatedMemoryContext memoryContext,
+            List<Type> types,
+            List<String> columnNames,
+            TupleDomain<String> predicate,
+            List<GuardedDomain> guardedDomains,
+            boolean forceSelectedPositionsPushdown,
+            DateTimeZone timeZone,
+            Function<Exception, RuntimeException> exceptionTransform)
+            throws IOException
+    {
         FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
         MessageType fileSchema = fileMetaData.getSchema();
-        MessageColumnIO messageColumnIO = getColumnIO(fileSchema, fileSchema);
+        MessageColumnIO messageColumnIO = getColumnIO(fileSchema, requestedSchema);
         ImmutableList.Builder<Column> columnFields = ImmutableList.builder();
         for (int i = 0; i < types.size(); i++) {
             columnFields.add(new Column(
@@ -244,10 +276,10 @@ public class ParquetTestUtils
                             lookupColumnByName(messageColumnIO, columnNames.get(i)))
                             .orElseThrow()));
         }
-        Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, fileSchema);
+        Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, requestedSchema);
         TupleDomain<ColumnDescriptor> parquetTupleDomain = predicate.transformKeys(
                 columnName -> descriptorsByPath.get(ImmutableList.of(columnName.toLowerCase(ENGLISH))));
-        TupleDomainParquetPredicate parquetPredicate = buildPredicate(fileSchema, parquetTupleDomain, descriptorsByPath, timeZone);
+        TupleDomainParquetPredicate parquetPredicate = buildPredicate(requestedSchema, parquetTupleDomain, guardedDomains, descriptorsByPath, timeZone);
         List<RowGroupInfo> rowGroups = getFilteredRowGroups(
                 0,
                 input.getEstimatedSize(),

@@ -1026,6 +1026,7 @@ public class TestIcebergSplitSource
                 1,
                 unenforcedPredicate,
                 TupleDomain.all(),
+                ImmutableSet.of(),
                 OptionalLong.empty(),
                 projectedColumns,
                 Optional.empty(),
