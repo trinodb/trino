@@ -60,6 +60,7 @@ public class TestDynamicFilterConfig
                 .setBlockingMaxWait(new Duration(10, SECONDS))
                 .setBloomFilterEnabled(false)
                 .setBloomFilterMaxSize(DataSize.of(16, MEGABYTE))
+                .setBloomFilterWaitTimeout(new Duration(1, SECONDS))
                 .setBloomFilterMaxTotalSizePerQuery(DataSize.of(64, MEGABYTE))
                 // HeapSizeParser rounds relative sizes down
                 .setBloomFilterMaxTotalSizePerCoordinator(DataSize.ofBytes(roundToLong(Runtime.getRuntime().maxMemory() * 5.0 / 100, DOWN)).toString()));
@@ -86,6 +87,7 @@ public class TestDynamicFilterConfig
                 .put("dynamic-filtering.blocking-max-wait", "5s")
                 .put("dynamic-filtering.bloom-filter.enabled", "true")
                 .put("dynamic-filtering.bloom-filter.max-size", "4MB")
+                .put("dynamic-filtering.bloom-filter.wait-timeout", "5s")
                 .put("dynamic-filtering.bloom-filter.max-total-size-per-query", "32MB")
                 .put("dynamic-filtering.bloom-filter.max-total-size-per-coordinator", "10%")
                 .buildOrThrow();
@@ -108,6 +110,7 @@ public class TestDynamicFilterConfig
                 .setBlockingMaxWait(new Duration(5, SECONDS))
                 .setBloomFilterEnabled(true)
                 .setBloomFilterMaxSize(DataSize.of(4, MEGABYTE))
+                .setBloomFilterWaitTimeout(new Duration(5, SECONDS))
                 .setBloomFilterMaxTotalSizePerQuery(DataSize.of(32, MEGABYTE))
                 .setBloomFilterMaxTotalSizePerCoordinator("10%");
 

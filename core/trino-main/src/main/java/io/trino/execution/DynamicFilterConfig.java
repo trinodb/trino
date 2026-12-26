@@ -93,6 +93,7 @@ public class DynamicFilterConfig
     private Duration blockingMaxWait = new Duration(10, SECONDS);
     private boolean bloomFilterEnabled;
     private DataSize bloomFilterMaxSize = DataSize.of(16, MEGABYTE);
+    private Duration bloomFilterWaitTimeout = new Duration(1, SECONDS);
     private DataSize bloomFilterMaxTotalSizePerQuery = DataSize.of(64, MEGABYTE);
     private DataSize bloomFilterMaxTotalSizePerCoordinator = HeapSizeParser.DEFAULT.parse("5%");
 
@@ -310,7 +311,6 @@ public class DynamicFilterConfig
         return bloomFilterEnabled;
     }
 
-    @ConfigHidden
     @Config("dynamic-filtering.bloom-filter.enabled")
     @ConfigDescription("Filter the probe side of partitioned joins before it is shuffled, with a Bloom filter of each join task's build keys")
     public DynamicFilterConfig setBloomFilterEnabled(boolean bloomFilterEnabled)
@@ -327,12 +327,25 @@ public class DynamicFilterConfig
         return bloomFilterMaxSize;
     }
 
-    @ConfigHidden
     @Config("dynamic-filtering.bloom-filter.max-size")
     @ConfigDescription("Maximum size of the Bloom filters of one join, over all of its partitions")
     public DynamicFilterConfig setBloomFilterMaxSize(DataSize bloomFilterMaxSize)
     {
         this.bloomFilterMaxSize = bloomFilterMaxSize;
+        return this;
+    }
+
+    @NotNull
+    public Duration getBloomFilterWaitTimeout()
+    {
+        return bloomFilterWaitTimeout;
+    }
+
+    @Config("dynamic-filtering.bloom-filter.wait-timeout")
+    @ConfigDescription("Maximum time the probe side of a join waits for its Bloom filter before it sends rows unfiltered")
+    public DynamicFilterConfig setBloomFilterWaitTimeout(Duration bloomFilterWaitTimeout)
+    {
+        this.bloomFilterWaitTimeout = bloomFilterWaitTimeout;
         return this;
     }
 
