@@ -820,7 +820,9 @@ public final class HttpRemoteTask
                 outputBuffers.get(),
                 dynamicFilterDomains.getDynamicFilterDomains(),
                 session.getExchangeEncryptionKey(),
-                speculative.get());
+                speculative.get(),
+                Optional.empty(),
+                0);
         byte[] taskUpdateRequestJson = taskUpdateRequestCodec.toJsonBytes(updateRequest);
 
         // try to adjust batch size to meet expected request size

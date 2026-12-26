@@ -43,7 +43,9 @@ import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.memory.QueryContext;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.PipelineStatus;
+import io.trino.operator.RuntimeConstraintPayloadLoader;
 import io.trino.operator.TaskContext;
+import io.trino.operator.TaskRuntimeConstraintManager;
 import io.trino.operator.TaskStats;
 import io.trino.plugin.base.util.Lazy;
 import io.trino.spi.connector.ConnectorTableCredentials;
@@ -51,6 +53,8 @@ import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import io.trino.tracing.TrinoAttributes;
 import jakarta.annotation.Nullable;
 
@@ -113,6 +117,7 @@ public class SqlTask
     private final SqlTaskExecutionFactory sqlTaskExecutionFactory;
     private final Consumer<PlanFragment> onPlan;
     private final Executor taskNotificationExecutor;
+    private final RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader;
 
     private final AtomicReference<Instant> lastHeartbeat = new AtomicReference<>(Instant.now());
     private final AtomicLong taskStatusVersion = new AtomicLong(TaskStatus.STARTING_VERSION);
@@ -143,9 +148,10 @@ public class SqlTask
             DataSize maxBufferSize,
             DataSize maxBroadcastBufferSize,
             ExchangeManagerRegistry exchangeManagerRegistry,
+            RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader,
             CounterStat failedTasks)
     {
-        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry);
+        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry, runtimeConstraintPayloadLoader);
         sqlTask.initialize(onDone, failedTasks);
         return sqlTask;
     }
@@ -161,7 +167,8 @@ public class SqlTask
             Consumer<PlanFragment> onPlan,
             DataSize maxBufferSize,
             DataSize maxBroadcastBufferSize,
-            ExchangeManagerRegistry exchangeManagerRegistry)
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader)
     {
         this.taskId = requireNonNull(taskId, "taskId is null");
         this.onPlan = requireNonNull(onPlan, "onPlan is null");
@@ -172,6 +179,7 @@ public class SqlTask
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.sqlTaskExecutionFactory = requireNonNull(sqlTaskExecutionFactory, "sqlTaskExecutionFactory is null");
         this.taskNotificationExecutor = requireNonNull(taskNotificationExecutor, "taskNotificationExecutor is null");
+        this.runtimeConstraintPayloadLoader = requireNonNull(runtimeConstraintPayloadLoader, "runtimeConstraintPayloadLoader is null");
         requireNonNull(maxBufferSize, "maxBufferSize is null");
 
         outputBuffer = new LazyOutputBuffer(
@@ -236,16 +244,30 @@ public class SqlTask
 
                     // store final task info
                     boolean finished = false;
+                    TaskRuntimeConstraintManager runtimeConstraintManager = null;
                     synchronized (taskHolderLock) {
                         TaskHolder taskHolder = taskHolderReference.get();
                         if (!taskHolder.isFinished()) {
+                            runtimeConstraintManager = taskHolder.getRuntimeConstraintManager();
                             TaskHolder newHolder = new TaskHolder(
                                     createTaskInfo(taskHolder, false),
                                     taskHolder.getIoTotals(),
                                     taskHolder.getDynamicFilterDomains(),
-                                    taskHolder.getAbandonedRemoteSources());
+                                    taskHolder.getAbandonedRemoteSources(),
+                                    runtimeConstraintManager);
                             checkState(taskHolderReference.compareAndSet(taskHolder, newHolder), "unsynchronized concurrent task holder update");
                             finished = true;
+                        }
+                    }
+                    // Completes the waiters of the task's consumers off taskHolderLock, like the buffer cleanup above
+                    if (runtimeConstraintManager != null) {
+                        if (newState == FINISHED) {
+                            // the coordinator still fetches the contributions
+                            runtimeConstraintManager.taskFinished();
+                        }
+                        else {
+                            // nothing reads the contributions of a task that did not finish, so their memory is released now
+                            runtimeConstraintManager.close();
                         }
                     }
                     // Final task info is set; call the completion handler
@@ -379,6 +401,11 @@ public class SqlTask
         return taskHolderReference.get().acknowledgeAndGetNewDynamicFilterDomains(callersDynamicFiltersVersion);
     }
 
+    public RuntimeConstraintContributionBatch acknowledgeAndGetRuntimeConstraintContributions(long callersRuntimeConstraintSequence)
+    {
+        return taskHolderReference.get().acknowledgeAndGetRuntimeConstraintContributions(callersRuntimeConstraintSequence);
+    }
+
     private synchronized void notifyStatusChanged()
     {
         taskStatusVersion.incrementAndGet();
@@ -412,6 +439,8 @@ public class SqlTask
         long fullGcCount = 0;
         Duration fullGcTime = succinctDuration(0, MILLISECONDS);
         long dynamicFiltersVersion = INITIAL_DYNAMIC_FILTERS_VERSION;
+        long runtimeConstraintContributionsSequence = 0;
+        long runtimeConstraintUpdateAcknowledgement = 0;
         if (taskHolder.getFinalTaskInfo() != null) {
             TaskInfo taskInfo = taskHolder.getFinalTaskInfo();
             TaskStats taskStats = taskInfo.stats();
@@ -429,6 +458,8 @@ public class SqlTask
             fullGcCount = taskStats.fullGcCount();
             fullGcTime = taskStats.fullGcTime();
             dynamicFiltersVersion = taskHolder.getDynamicFiltersVersion();
+            runtimeConstraintContributionsSequence = taskHolder.getRuntimeConstraintContributionsSequence();
+            runtimeConstraintUpdateAcknowledgement = taskInfo.taskStatus().runtimeConstraintUpdateAcknowledgement();
         }
         else if (taskHolder.getTaskExecution() != null) {
             long physicalWrittenBytes = 0;
@@ -451,6 +482,8 @@ public class SqlTask
             fullGcCount = taskContext.getFullGcCount();
             fullGcTime = taskContext.getFullGcTime();
             dynamicFiltersVersion = taskContext.getDynamicFiltersVersion();
+            runtimeConstraintContributionsSequence = taskContext.getRuntimeConstraintContributionsSequence();
+            runtimeConstraintUpdateAcknowledgement = taskContext.getRuntimeConstraintUpdateAcknowledgement();
         }
         else if (state == FINISHED) {
             // if task FINISHED successfully but taskHolder is not yet updated with SqlTaskExecution or FinalTaskInfo
@@ -485,6 +518,8 @@ public class SqlTask
                 dynamicFiltersVersion,
                 queuedPartitionedSplitsWeight,
                 runningPartitionedSplitsWeight,
+                runtimeConstraintContributionsSequence,
+                runtimeConstraintUpdateAcknowledgement,
                 taskHolder.getAbandonedRemoteSources());
     }
 
@@ -575,6 +610,8 @@ public class SqlTask
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             boolean speculative,
+            Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
+            long runtimeConstraintContributionAcknowledgement,
             boolean summarize)
     {
         try {
@@ -600,7 +637,10 @@ public class SqlTask
             }
             // taskExecution can still be null if the creation was skipped
             if (taskExecution != null) {
-                taskExecution.getTaskContext().addDynamicFilter(dynamicFilterDomains);
+                TaskContext taskContext = taskExecution.getTaskContext();
+                taskContext.addDynamicFilter(dynamicFilterDomains);
+                runtimeConstraintUpdates.ifPresent(updates -> taskContext.addRuntimeConstraintUpdates(updates, runtimeConstraintPayloadLoader));
+                taskContext.acknowledgeRuntimeConstraintContributions(runtimeConstraintContributionAcknowledgement);
                 taskExecution.addSplitAssignments(splitAssignments);
             }
 
@@ -756,6 +796,8 @@ public class SqlTask
         private final SqlTaskIoTotals finalIoTotals;
         private final VersionedDynamicFilterDomains finalDynamicFilterDomains;
         private final Set<PlanNodeId> finalAbandonedRemoteSources;
+        // the finished task's manager, which keeps its contributions until the coordinator fetches them
+        private final TaskRuntimeConstraintManager finalRuntimeConstraintManager;
 
         private TaskHolder()
         {
@@ -764,6 +806,7 @@ public class SqlTask
             this.finalIoTotals = null;
             this.finalDynamicFilterDomains = null;
             this.finalAbandonedRemoteSources = null;
+            this.finalRuntimeConstraintManager = null;
         }
 
         private TaskHolder(SqlTaskExecution taskExecution)
@@ -773,15 +816,22 @@ public class SqlTask
             this.finalIoTotals = null;
             this.finalDynamicFilterDomains = null;
             this.finalAbandonedRemoteSources = null;
+            this.finalRuntimeConstraintManager = null;
         }
 
-        private TaskHolder(TaskInfo finalTaskInfo, SqlTaskIoTotals finalIoTotals, VersionedDynamicFilterDomains finalDynamicFilterDomains, Set<PlanNodeId> finalAbandonedRemoteSources)
+        private TaskHolder(
+                TaskInfo finalTaskInfo,
+                SqlTaskIoTotals finalIoTotals,
+                VersionedDynamicFilterDomains finalDynamicFilterDomains,
+                Set<PlanNodeId> finalAbandonedRemoteSources,
+                @Nullable TaskRuntimeConstraintManager finalRuntimeConstraintManager)
         {
             this.taskExecution = null;
             this.finalTaskInfo = requireNonNull(finalTaskInfo, "finalTaskInfo is null");
             this.finalIoTotals = requireNonNull(finalIoTotals, "finalIoTotals is null");
             this.finalDynamicFilterDomains = requireNonNull(finalDynamicFilterDomains, "finalDynamicFilterDomains is null");
             this.finalAbandonedRemoteSources = ImmutableSet.copyOf(finalAbandonedRemoteSources);
+            this.finalRuntimeConstraintManager = finalRuntimeConstraintManager;
         }
 
         public Set<PlanNodeId> getAbandonedRemoteSources()
@@ -862,6 +912,49 @@ public class SqlTask
             // get VersionedDynamicFilterDomains from the current task execution
             return taskExecution.getTaskContext().getCurrentDynamicFilterDomains();
         }
+
+        public RuntimeConstraintContributionBatch acknowledgeAndGetRuntimeConstraintContributions(long callersRuntimeConstraintSequence)
+        {
+            if (finalTaskInfo != null) {
+                return finalRuntimeConstraintManager == null
+                        ? RuntimeConstraintContributionBatch.empty(0)
+                        : finalRuntimeConstraintManager.acknowledgeContributionsAndGetBatch(callersRuntimeConstraintSequence);
+            }
+            if (taskExecution == null) {
+                return RuntimeConstraintContributionBatch.empty(0);
+            }
+            return taskExecution.getTaskContext().acknowledgeAndGetRuntimeConstraintContributions(callersRuntimeConstraintSequence);
+        }
+
+        public long getRuntimeConstraintContributionsSequence()
+        {
+            if (finalTaskInfo != null) {
+                return finalRuntimeConstraintManager == null ? 0 : finalRuntimeConstraintManager.getContributionSequence();
+            }
+            requireNonNull(taskExecution, "taskExecution is null");
+            return taskExecution.getTaskContext().getRuntimeConstraintContributionsSequence();
+        }
+
+        /// The task's manager, which the final holder keeps to serve its contributions, or null when the task never
+        /// exchanged a runtime constraint.
+        @Nullable
+        public TaskRuntimeConstraintManager getRuntimeConstraintManager()
+        {
+            if (taskExecution == null) {
+                return null;
+            }
+            return taskExecution.getTaskContext().getRuntimeConstraintManagerIfCreated().orElse(null);
+        }
+
+        public void closeRuntimeConstraintManager()
+        {
+            if (finalRuntimeConstraintManager != null) {
+                finalRuntimeConstraintManager.close();
+            }
+            else if (taskExecution != null) {
+                taskExecution.getTaskContext().getRuntimeConstraintManagerIfCreated().ifPresent(TaskRuntimeConstraintManager::close);
+            }
+        }
     }
 
     /**
@@ -877,6 +970,14 @@ public class SqlTask
     public void addSourceTaskFailureListener(TaskFailureListener listener)
     {
         taskStateMachine.addSourceTaskFailureListener(listener);
+    }
+
+    /// Releases what the task's runtime constraints still hold once the task is dropped.
+    public void destroy()
+    {
+        synchronized (taskHolderLock) {
+            taskHolderReference.get().closeRuntimeConstraintManager();
+        }
     }
 
     public QueryContext getQueryContext()

@@ -475,7 +475,9 @@ public class TestV2ControlPlane
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 Optional.empty(),
-                false);
+                false,
+                Optional.empty(),
+                0);
         CreateTaskCommand create = new CreateTaskCommand(taskId, 1, SplitWeight.standard().getRawValue(), request);
         UpdateTaskCommand noMoreSplits = new UpdateTaskCommand(taskId, 2, ImmutableList.of(new SplitAssignment(scan, ImmutableSet.of(), true)), Optional.empty(), ImmutableMap.of());
 

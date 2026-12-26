@@ -227,6 +227,8 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                         PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                         ImmutableMap.of(),
                         false,
+                        Optional.empty(),
+                        0,
                         false);
                 try {
                     Thread.sleep(0, ThreadLocalRandom.current().nextInt(25, 75));

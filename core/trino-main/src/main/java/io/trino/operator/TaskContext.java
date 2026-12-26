@@ -40,6 +40,8 @@ import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.LocalDynamicFiltersCollector;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import jakarta.annotation.Nullable;
 
 import java.time.Instant;
@@ -62,6 +64,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.Iterables.transform;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
+import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -125,6 +128,9 @@ public class TaskContext
     // as well as from local build-side of replicated joins. It is also shared
     // with multiple table scans (e.g. co-located joins).
     private final LocalDynamicFiltersCollector localDynamicFiltersCollector;
+    private final Object runtimeConstraintManagerLock = new Object();
+    // created when the task first exchanges a runtime constraint, so a task without one holds no manager
+    private volatile TaskRuntimeConstraintManager runtimeConstraintManager;
 
     public static TaskContext createTaskContext(
             QueryContext queryContext,
@@ -244,6 +250,7 @@ public class TaskContext
             terminatingStartTime.compareAndSet(null, Instant.now());
         }
         else if (newState.isDone()) {
+            getRuntimeConstraintManagerIfCreated().ifPresent(TaskRuntimeConstraintManager::taskFinished);
             Instant now = Instant.now();
             long majorGcCount = gcMonitor.getMajorGcCount();
             long majorGcTime = gcMonitor.getMajorGcTime().roundTo(NANOSECONDS);
@@ -539,6 +546,71 @@ public class TaskContext
     public VersionedDynamicFilterDomains getCurrentDynamicFilterDomains()
     {
         return dynamicFiltersCollector.getCurrentDynamicFilterDomains();
+    }
+
+    /// Returns the task's runtime constraint manager, creating it on first use.
+    public TaskRuntimeConstraintManager getRuntimeConstraintManager()
+    {
+        TaskRuntimeConstraintManager manager = runtimeConstraintManager;
+        if (manager != null) {
+            return manager;
+        }
+        synchronized (runtimeConstraintManagerLock) {
+            if (runtimeConstraintManager == null) {
+                runtimeConstraintManager = new TaskRuntimeConstraintManager(
+                        taskStateMachine.getTaskId(),
+                        getRuntimeConstraintGeneration(),
+                        taskMemoryContext.aggregateUserMemoryContext().newLocalMemoryContext(TaskRuntimeConstraintManager.class.getSimpleName()),
+                        notifyStatusChanged);
+                // the state listener may have run before the manager existed
+                if (taskStateMachine.getState().isDone()) {
+                    runtimeConstraintManager.taskFinished();
+                }
+            }
+            return runtimeConstraintManager;
+        }
+    }
+
+    public Optional<TaskRuntimeConstraintManager> getRuntimeConstraintManagerIfCreated()
+    {
+        return Optional.ofNullable(runtimeConstraintManager);
+    }
+
+    public long getRuntimeConstraintContributionsSequence()
+    {
+        return getRuntimeConstraintManagerIfCreated().map(TaskRuntimeConstraintManager::getContributionSequence).orElse(0L);
+    }
+
+    public long getRuntimeConstraintUpdateAcknowledgement()
+    {
+        return getRuntimeConstraintManagerIfCreated().map(TaskRuntimeConstraintManager::getUpdateAcknowledgement).orElse(0L);
+    }
+
+    public RuntimeConstraintContributionBatch acknowledgeAndGetRuntimeConstraintContributions(long acknowledgedSequence)
+    {
+        return getRuntimeConstraintManagerIfCreated()
+                .map(manager -> manager.acknowledgeContributionsAndGetBatch(acknowledgedSequence))
+                .orElseGet(() -> RuntimeConstraintContributionBatch.empty(getRuntimeConstraintGeneration()));
+    }
+
+    public void acknowledgeRuntimeConstraintContributions(long acknowledgedSequence)
+    {
+        // contribution sequences start at 1, so the acknowledgement of a task update that fetched nothing releases nothing
+        if (acknowledgedSequence == 0) {
+            return;
+        }
+        getRuntimeConstraintManagerIfCreated().ifPresent(manager -> manager.acknowledgeContributions(acknowledgedSequence));
+    }
+
+    public void addRuntimeConstraintUpdates(RuntimeConstraintUpdateBatch updates, RuntimeConstraintPayloadLoader payloadLoader)
+    {
+        getRuntimeConstraintManager().applyUpdates(updates, payloadLoader);
+    }
+
+    private long getRuntimeConstraintGeneration()
+    {
+        // a retried query starts its tasks over in a new attempt, whose constraints must not mix with the previous attempt's
+        return getRetryPolicy(session) == RetryPolicy.QUERY ? taskStateMachine.getTaskId().attemptId() : 0;
     }
 
     public TaskStats getTaskStats()

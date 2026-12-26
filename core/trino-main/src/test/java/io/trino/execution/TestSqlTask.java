@@ -47,6 +47,7 @@ import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.TaskContext;
+import io.trino.operator.TaskRuntimeConstraintManager;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.QueryId;
 import io.trino.spi.metrics.Metrics;
@@ -54,6 +55,15 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
+import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
+import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -67,6 +77,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.net.URI;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
@@ -75,6 +86,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.threadsNamed;
@@ -99,6 +111,10 @@ import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTIT
 import static io.trino.execution.v2.TestingV2LocalExecutionPlanner.createTestingV2Planner;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.CLOSED;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
+import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.util.EmbedVersion.testingVersionEmbedder;
@@ -189,6 +205,8 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(taskInfo.taskStatus().version()).isEqualTo(STARTING_VERSION);
@@ -207,6 +225,8 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FINISHED);
 
@@ -232,6 +252,8 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
 
         TaskInfo taskInfo = sqlTask.getTaskInfo(STARTING_VERSION).get();
@@ -267,6 +289,67 @@ public class TestSqlTask
     }
 
     @Test
+    @Timeout(30)
+    public void testFinishedTaskKeepsRuntimeConstraintContributionsUntilFetched()
+            throws Exception
+    {
+        SqlTask sqlTask = createInitialTask();
+        OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withNoMoreBufferIds();
+        sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), false, Optional.empty(), 0, false);
+        TaskContext taskContext = sqlTask.getTaskContext().orElseThrow();
+        // a task creates no manager until it exchanges a runtime constraint
+        assertThat(taskContext.getRuntimeConstraintManagerIfCreated()).isEmpty();
+        assertThat(sqlTask.getTaskStatus().runtimeConstraintContributionsSequence()).isZero();
+        TaskRuntimeConstraintManager manager = taskContext.getRuntimeConstraintManager();
+
+        // the task fetches the payload of the coordinator's snapshot of a constraint it consumes, and acknowledges the
+        // snapshot in its status
+        RuntimeConstraintId constraintId = new RuntimeConstraintId("constraint");
+        manager.registerConsumer(constraintId);
+        RuntimeConstraintUpdateBatch updates = new RuntimeConstraintUpdateBatch(
+                CURRENT_FORMAT_VERSION,
+                1,
+                manager.getGeneration(),
+                ImmutableList.of(RuntimeConstraintSnapshotReference.finalSnapshot(constraintId, manager.getGeneration(), 1, URI.create("http://coordinator/v1/runtimeconstraint/query/constraint/1"), 1024)));
+        TaskInfo taskInfo = sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), false, Optional.of(updates), 0, false);
+        assertThat(taskInfo.taskStatus().runtimeConstraintUpdateAcknowledgement()).isEqualTo(1);
+        assertThat(manager.getSnapshot(constraintId).orElseThrow().state()).isEqualTo(FINAL);
+
+        PartitionedBloomPayload contribution = bloomFilter(11);
+        assertThat(manager.addContribution(new ProducerGroupId("join"), new ProducerBindingId("join"), contribution, OptionalLong.empty())).isTrue();
+        assertThat(sqlTask.getTaskStatus().runtimeConstraintContributionsSequence()).isEqualTo(1);
+
+        // close the sources, which finishes the task
+        taskInfo = sqlTask.updateTask(
+                TEST_SESSION,
+                Span.getInvalid(),
+                Optional.of(PLAN_FRAGMENT),
+                ImmutableMap.of(),
+                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
+                outputBuffers,
+                ImmutableMap.of(),
+                false,
+                Optional.empty(),
+                0,
+                false);
+        assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FINISHED);
+        // the task releases its execution once it holds the final task info
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(sqlTask.getTaskContext()).isEmpty());
+        TaskStatus finalStatus = sqlTask.getTaskStatus();
+        assertThat(finalStatus.runtimeConstraintContributionsSequence()).isEqualTo(1);
+        assertThat(finalStatus.runtimeConstraintUpdateAcknowledgement()).isEqualTo(1);
+
+        // the finished task released the snapshot, but keeps the contribution until the coordinator fetches it
+        assertThat(manager.getSnapshot(constraintId).orElseThrow().state()).isEqualTo(CLOSED);
+        assertThat(manager.getRetainedBytes()).isEqualTo(contribution.getRetainedSizeInBytes());
+        RuntimeConstraintContributionBatch batch = sqlTask.acknowledgeAndGetRuntimeConstraintContributions(0);
+        assertThat(batch.sequence()).isEqualTo(1);
+        assertThat(batch.contributions()).singleElement().satisfies(fetched -> assertThat(fetched.payload()).isEqualTo(contribution));
+        sqlTask.acknowledgeAndGetRuntimeConstraintContributions(1);
+        assertThat(manager.getRetainedBytes()).isZero();
+    }
+
+    @Test
     public void testCancel()
     {
         SqlTask sqlTask = createInitialTask();
@@ -282,9 +365,13 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(taskInfo.stats().endTime()).isNull();
+        TaskRuntimeConstraintManager manager = sqlTask.getTaskContext().orElseThrow().getRuntimeConstraintManager();
+        assertThat(manager.addContribution(new ProducerGroupId("join"), new ProducerBindingId("join"), bloomFilter(11), OptionalLong.empty())).isTrue();
 
         taskInfo = sqlTask.getTaskInfo();
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
@@ -313,6 +400,9 @@ public class TestSqlTask
         taskInfo = sqlTask.getTaskInfo();
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.CANCELED);
         assertThat(taskInfo.stats().endTime()).isNotNull();
+        // nothing reads the contributions of a task that did not finish, so it releases them without waiting for a fetch
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(manager.getRetainedBytes()).isZero());
+        assertThat(sqlTask.acknowledgeAndGetRuntimeConstraintContributions(0).contributions()).isEmpty();
     }
 
     @Test
@@ -367,6 +457,8 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
 
         TaskInfo taskInfo = sqlTask.getTaskInfo(STARTING_VERSION).get();
@@ -477,6 +569,8 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
 
         assertThat(sqlTask.getTaskStatus().dynamicFiltersVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION);
@@ -509,6 +603,8 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
 
         assertThat(sqlTask.getTaskStatus().dynamicFiltersVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION);
@@ -548,6 +644,8 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
         // runs after the task execution's listener for the same state, which closes the dynamic filter source
         SettableFuture<Void> terminatingStateNotified = SettableFuture.create();
@@ -691,6 +789,8 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 true);
         assertThat(runningSummarized.taskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(runningSummarized.stats().pipelines()).isEmpty();
@@ -720,6 +820,8 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 true);
 
         // Starting the split may also report its drained split queue while the task is still running
@@ -764,6 +866,8 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 true);
         assertThat(updateAfterDoneSummarized.taskStatus().state()).isEqualTo(TaskState.FINISHED);
         assertThat(updateAfterDoneSummarized.stats().pipelines()).isNotEmpty();
@@ -808,6 +912,8 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 true);
         assertThat(failedOnUpdate.taskStatus().state().isTerminatingOrDone()).isTrue();
         assertThat(failedOnUpdate.outputBuffers().type()).isEqualTo("PARTITIONED");
@@ -863,7 +969,22 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
+    }
+
+    /// Every payload a test references is the filter of raw hash 13.
+    private static ListenableFuture<RuntimeConstraintPayload> loadRuntimeConstraintPayload(RuntimeConstraintSnapshotReference reference)
+    {
+        return immediateFuture(bloomFilter(13));
+    }
+
+    private static PartitionedBloomPayload bloomFilter(long rawHash)
+    {
+        SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
+        builder.insert(new long[] {rawHash}, 1);
+        return PartitionedBloomPayload.ofPartition(1, ImmutableList.of(BIGINT), 0, builder.build());
     }
 
     private SqlTask createInitialTask()
@@ -919,6 +1040,7 @@ public class TestSqlTask
                 DataSize.of(32, MEGABYTE),
                 DataSize.of(200, MEGABYTE),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                TestSqlTask::loadRuntimeConstraintPayload,
                 new CounterStat());
     }
 }

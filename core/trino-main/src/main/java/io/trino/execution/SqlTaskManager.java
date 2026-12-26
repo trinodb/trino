@@ -69,6 +69,8 @@ import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.weakref.jmx.Flatten;
@@ -96,6 +98,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.trino.SystemSessionProperties.getQueryMaxMemoryPerNode;
@@ -299,6 +302,8 @@ public class SqlTaskManager
                             maxBufferSize,
                             maxBroadcastBufferSize,
                             exchangeManagerRegistry,
+                            // the coordinator does not serve snapshot payloads yet, so a FINAL snapshot lets every row pass
+                            _ -> immediateFailedFuture(new UnsupportedOperationException("runtime constraint payloads are not served")),
                             failedTasks);
                 }));
 
@@ -590,6 +595,19 @@ public class SqlTaskManager
         return sqlTask.acknowledgeAndGetNewDynamicFilterDomains(currentDynamicFiltersVersion);
     }
 
+    public RuntimeConstraintContributionBatch acknowledgeAndGetRuntimeConstraintContributions(TaskId taskId, long currentRuntimeConstraintSequence)
+    {
+        requireNonNull(taskId, "taskId is null");
+        if (v2Tasks.containsKey(taskId)) {
+            // a task of the control plane exchanges no runtime constraints
+            return RuntimeConstraintContributionBatch.empty(0);
+        }
+
+        SqlTask sqlTask = tasks.getUnchecked(taskId);
+        sqlTask.recordHeartbeat();
+        return sqlTask.acknowledgeAndGetRuntimeConstraintContributions(currentRuntimeConstraintSequence);
+    }
+
     public void pruneCatalogs(Set<CatalogHandle> activeCatalogs)
     {
         Set<CatalogHandle> catalogsInUse = new HashSet<>(activeCatalogs);
@@ -622,10 +640,12 @@ public class SqlTaskManager
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             boolean speculative,
+            Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
+            long runtimeConstraintContributionAcknowledgement,
             boolean summarize)
     {
         try {
-            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, summarize)).call();
+            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize)).call();
         }
         catch (Exception e) {
             throwIfUnchecked(e);
@@ -644,6 +664,8 @@ public class SqlTaskManager
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             boolean speculative,
+            Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
+            long runtimeConstraintContributionAcknowledgement,
             boolean summarize)
     {
         requireNonNull(session, "session is null");
@@ -669,7 +691,7 @@ public class SqlTaskManager
                 });
 
         sqlTask.recordHeartbeat();
-        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, summarize);
+        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize);
     }
 
     private void initializeMemoryLimits(Session session, QueryContext queryContext)
@@ -944,6 +966,7 @@ public class SqlTaskManager
                     try {
                         Instant endTime = sqlTask.getTaskEndTime();
                         if (endTime != null && endTime.isBefore(oldestAllowedTask)) {
+                            sqlTask.destroy();
                             // The removal here is concurrency safe with respect to any concurrent loads: the cache has no expiration,
                             // the taskId is in the cache, so there mustn't be an ongoing load.
                             tasks.unsafeInvalidate(taskId);

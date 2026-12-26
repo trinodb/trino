@@ -273,6 +273,8 @@ public class TestingRemoteTaskFactory
                     INITIAL_DYNAMIC_FILTERS_VERSION,
                     0,
                     0,
+                    0,
+                    0,
                     ImmutableSet.of());
         }
 

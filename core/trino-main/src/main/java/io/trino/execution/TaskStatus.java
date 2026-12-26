@@ -58,6 +58,8 @@ public record TaskStatus(
         long dynamicFiltersVersion,
         long queuedPartitionedSplitsWeight,
         long runningPartitionedSplitsWeight,
+        long runtimeConstraintContributionsSequence,
+        long runtimeConstraintUpdateAcknowledgement,
         // remote sources the task stopped reading before it received all their locations
         Set<PlanNodeId> abandonedRemoteSources)
 {
@@ -101,6 +103,8 @@ public record TaskStatus(
         checkArgument(fullGcCount >= 0, "fullGcCount is negative");
         requireNonNull(fullGcTime, "fullGcTime is null");
         checkArgument(dynamicFiltersVersion >= INITIAL_DYNAMIC_FILTERS_VERSION, "dynamicFiltersVersion must be >= INITIAL_DYNAMIC_FILTERS_VERSION");
+        checkArgument(runtimeConstraintContributionsSequence >= 0, "runtimeConstraintContributionsSequence is negative");
+        checkArgument(runtimeConstraintUpdateAcknowledgement >= 0, "runtimeConstraintUpdateAcknowledgement is negative");
         abandonedRemoteSources = ImmutableSet.copyOf(requireNonNull(abandonedRemoteSources, "abandonedRemoteSources is null"));
     }
 
@@ -139,6 +143,8 @@ public record TaskStatus(
                 INITIAL_DYNAMIC_FILTERS_VERSION,
                 0L,
                 0L,
+                0,
+                0,
                 ImmutableSet.of());
     }
 
@@ -168,6 +174,8 @@ public record TaskStatus(
                 taskStatus.dynamicFiltersVersion(),
                 taskStatus.queuedPartitionedSplitsWeight(),
                 taskStatus.runningPartitionedSplitsWeight(),
+                taskStatus.runtimeConstraintContributionsSequence(),
+                taskStatus.runtimeConstraintUpdateAcknowledgement(),
                 taskStatus.abandonedRemoteSources());
     }
 }
