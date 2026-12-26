@@ -564,6 +564,9 @@ jobs:
           if [ ! -f gib-impacted.log ] || grep -qE 'core/trino-spi|lib/trino-parquet' gib-impacted.log; then
             $MAVEN test ${MAVEN_TEST} -pl :trino-spi,:trino-parquet
           fi
+          if [ ! -f gib-impacted.log ] || grep -q 'core/trino-main' gib-impacted.log; then
+            $MAVEN test ${MAVEN_TEST} -pl :trino-main -Dtest=TestPagesSerde
+          fi
       - name: Upload test results
         uses: $/.github/actions/process-test-results
         if: always()
