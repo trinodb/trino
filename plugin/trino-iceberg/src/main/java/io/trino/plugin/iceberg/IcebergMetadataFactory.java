@@ -51,6 +51,7 @@ public class IcebergMetadataFactory
     private final TableStatisticsWriter tableStatisticsWriter;
     private final Optional<HiveMetastoreFactory> metastoreFactory;
     private final boolean addFilesProcedureEnabled;
+    private final boolean purgeDataOnDropTableEnabled;
     private final OrcReaderOptions orcReaderOptions;
     private final ParquetReaderOptions parquetReaderOptions;
     private final Predicate<String> allowedExtraProperties;
@@ -94,6 +95,7 @@ public class IcebergMetadataFactory
         this.metastoreFactory = requireNonNull(metastoreFactory, "metastoreFactory is null");
         this.icebergScanExecutor = requireNonNull(icebergScanExecutor, "icebergScanExecutor is null");
         this.addFilesProcedureEnabled = config.isAddFilesProcedureEnabled();
+        this.purgeDataOnDropTableEnabled = config.isPurgeDataOnDropTableEnabled();
         this.orcReaderOptions = orcReaderConfig.toOrcReaderOptions();
         this.parquetReaderOptions = parquetReaderConfig.toParquetReaderOptions();
         if (config.getAllowedExtraProperties().equals(ImmutableList.of("*"))) {
@@ -129,6 +131,7 @@ public class IcebergMetadataFactory
                 deletionVectorWriter,
                 metastoreFactory,
                 addFilesProcedureEnabled,
+                purgeDataOnDropTableEnabled,
                 orcReaderOptions,
                 parquetReaderOptions,
                 allowedExtraProperties,

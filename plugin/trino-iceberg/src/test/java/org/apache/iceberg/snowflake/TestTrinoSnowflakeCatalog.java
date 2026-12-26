@@ -242,6 +242,7 @@ public class TestTrinoSnowflakeCatalog
                 UNSUPPORTED_DELETION_VECTOR_WRITER,
                 Optional.empty(),
                 false,
+                true,
                 new OrcReaderConfig().toOrcReaderOptions(),
                 new ParquetReaderConfig().toParquetReaderOptions(),
                 _ -> false,
@@ -282,6 +283,14 @@ public class TestTrinoSnowflakeCatalog
                                 tableProperties)
                         .commitTransaction())
                 .hasMessageContaining("Snowflake managed Iceberg tables do not support modifications");
+    }
+
+    @Test
+    @Override
+    public void testDropTableWithoutPurge()
+    {
+        assertThatThrownBy(super::testDropTableWithoutPurge)
+                .hasMessageContaining("Iceberg Snowflake catalog schemas do not support modifications");
     }
 
     // Overridden to assert correct method calls as the tested feature is not supported

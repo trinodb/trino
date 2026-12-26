@@ -560,6 +560,17 @@ public class TrinoRestCatalog
     @Override
     public void unregisterTable(ConnectorSession session, SchemaTableName tableName)
     {
+        dropTableWithoutPurge(session, tableName, "Failed to unregister table '%s'".formatted(tableName.getTableName()));
+    }
+
+    @Override
+    public void dropTableWithoutPurge(ConnectorSession session, SchemaTableName schemaTableName)
+    {
+        dropTableWithoutPurge(session, schemaTableName, "Failed to drop table '%s'".formatted(schemaTableName.getTableName()));
+    }
+
+    private void dropTableWithoutPurge(ConnectorSession session, SchemaTableName tableName, String errorMessage)
+    {
         try {
             SessionContext sessionContext = convert(session);
             TableIdentifier remoteTable = toRemoteTable(session, tableName, true);
@@ -571,7 +582,7 @@ public class TrinoRestCatalog
             throw unsupportedOperation(e);
         }
         catch (RESTException e) {
-            throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to unregister table '%s'".formatted(tableName.getTableName()), e);
+            throw new TrinoException(ICEBERG_CATALOG_ERROR, errorMessage, e);
         }
         finally {
             invalidateTableCache(tableName);
