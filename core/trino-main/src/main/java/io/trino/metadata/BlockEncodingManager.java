@@ -14,6 +14,16 @@
 package io.trino.metadata;
 
 import com.google.inject.Inject;
+import io.trino.execution.buffer.PackedArrayBlockEncoding;
+import io.trino.execution.buffer.PackedDictionaryBlockEncoding;
+import io.trino.execution.buffer.PackedFixed12BlockEncoding;
+import io.trino.execution.buffer.PackedInt128ArrayBlockEncoding;
+import io.trino.execution.buffer.PackedIntArrayBlockEncoding;
+import io.trino.execution.buffer.PackedJsonBlockEncoding;
+import io.trino.execution.buffer.PackedLongArrayBlockEncoding;
+import io.trino.execution.buffer.PackedMapBlockEncoding;
+import io.trino.execution.buffer.PackedShortArrayBlockEncoding;
+import io.trino.execution.buffer.PackedVariableWidthBlockEncoding;
 import io.trino.json.JsonBlockEncoding;
 import io.trino.simd.BlockEncodingSimdSupport;
 import io.trino.simd.SimdSupport;
@@ -54,6 +64,8 @@ public final class BlockEncodingManager
     private final Map<String, BlockEncoding> blockEncodingsByName = new ConcurrentHashMap<>();
     // for serialization
     private final Map<Class<? extends Block>, BlockEncoding> blockEncodingNamesByClass = new ConcurrentHashMap<>();
+    // for serialization of exchange pages with packed block encodings
+    private final Map<Class<? extends Block>, BlockEncoding> packedBlockEncodingsByClass = new ConcurrentHashMap<>();
 
     @Inject
     public BlockEncodingManager(BlockEncodingSimdSupport blockEncodingSimdSupport)
@@ -75,6 +87,18 @@ public final class BlockEncodingManager
         addBlockEncoding(new RowBlockEncoding());
         addBlockEncoding(new RunLengthBlockEncoding());
         addBlockEncoding(new JsonBlockEncoding());
+
+        // every node reads the packed block encodings, whichever encodings it writes
+        addPackedBlockEncoding(new PackedLongArrayBlockEncoding());
+        addPackedBlockEncoding(new PackedIntArrayBlockEncoding());
+        addPackedBlockEncoding(new PackedShortArrayBlockEncoding());
+        addPackedBlockEncoding(new PackedInt128ArrayBlockEncoding());
+        addPackedBlockEncoding(new PackedFixed12BlockEncoding());
+        addPackedBlockEncoding(new PackedVariableWidthBlockEncoding());
+        addPackedBlockEncoding(new PackedJsonBlockEncoding());
+        addPackedBlockEncoding(new PackedDictionaryBlockEncoding());
+        addPackedBlockEncoding(new PackedArrayBlockEncoding());
+        addPackedBlockEncoding(new PackedMapBlockEncoding());
     }
 
     public BlockEncoding getBlockEncodingByName(String encodingName)
@@ -91,11 +115,30 @@ public final class BlockEncodingManager
         return blockEncoding;
     }
 
+    /// Returns the packed block encoding for exchange pages of the block class, or the default encoding if the class has
+    /// no packed encoding.
+    public BlockEncoding getPackedBlockEncodingByBlockClass(Class<? extends Block> clazz)
+    {
+        BlockEncoding blockEncoding = packedBlockEncodingsByClass.get(clazz);
+        if (blockEncoding != null) {
+            return blockEncoding;
+        }
+        return getBlockEncodingByBlockClass(clazz);
+    }
+
     public void addBlockEncoding(BlockEncoding blockEncoding)
     {
         requireNonNull(blockEncoding, "blockEncoding is null");
         BlockEncoding existingEntryByClass = blockEncodingNamesByClass.putIfAbsent(blockEncoding.getBlockClass(), blockEncoding);
         checkArgument(existingEntryByClass == null, "Encoding already registered: %s", blockEncoding.getName());
+        BlockEncoding existingEntryByName = blockEncodingsByName.putIfAbsent(blockEncoding.getName(), blockEncoding);
+        checkArgument(existingEntryByName == null, "Encoding already registered: %s", blockEncoding.getName());
+    }
+
+    private void addPackedBlockEncoding(BlockEncoding blockEncoding)
+    {
+        BlockEncoding existingEntryByClass = packedBlockEncodingsByClass.putIfAbsent(blockEncoding.getBlockClass(), blockEncoding);
+        checkArgument(existingEntryByClass == null, "Packed encoding already registered: %s", blockEncoding.getName());
         BlockEncoding existingEntryByName = blockEncodingsByName.putIfAbsent(blockEncoding.getName(), blockEncoding);
         checkArgument(existingEntryByName == null, "Encoding already registered: %s", blockEncoding.getName());
     }

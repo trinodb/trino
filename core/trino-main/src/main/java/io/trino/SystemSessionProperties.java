@@ -114,6 +114,7 @@ public final class SystemSessionProperties
     public static final String ITERATIVE_OPTIMIZER_TIMEOUT = "iterative_optimizer_timeout";
     public static final String ENABLE_FORCED_EXCHANGE_BELOW_GROUP_ID = "enable_forced_exchange_below_group_id";
     public static final String EXCHANGE_COMPRESSION_CODEC = "exchange_compression_codec";
+    public static final String EXCHANGE_PACKED_BLOCK_ENCODINGS_ENABLED = "exchange_packed_block_encodings_enabled";
     public static final String ENABLE_INTERMEDIATE_AGGREGATIONS = "enable_intermediate_aggregations";
     public static final String PUSH_AGGREGATION_THROUGH_OUTER_JOIN = "push_aggregation_through_outer_join";
     public static final String PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN = "push_partial_aggregation_through_join";
@@ -544,6 +545,11 @@ public final class SystemSessionProperties
                         "Compression codec used for data in exchanges, supports NONE, LZ4, ZSTD",
                         CompressionCodec.class,
                         featuresConfig.getExchangeCompressionCodec(),
+                        false),
+                booleanProperty(
+                        EXCHANGE_PACKED_BLOCK_ENCODINGS_ENABLED,
+                        "Serialize exchange data with packed block encodings",
+                        featuresConfig.isExchangePackedBlockEncodingsEnabled(),
                         false),
                 booleanProperty(
                         ENABLE_INTERMEDIATE_AGGREGATIONS,
@@ -1486,6 +1492,11 @@ public final class SystemSessionProperties
     public static CompressionCodec getExchangeCompressionCodec(Session session)
     {
         return session.getSystemProperty(EXCHANGE_COMPRESSION_CODEC, CompressionCodec.class);
+    }
+
+    public static boolean isExchangePackedBlockEncodingsEnabled(Session session)
+    {
+        return session.getSystemProperty(EXCHANGE_PACKED_BLOCK_ENCODINGS_ENABLED, Boolean.class);
     }
 
     public static boolean isEnableIntermediateAggregations(Session session)

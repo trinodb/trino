@@ -18,6 +18,7 @@ import com.google.inject.Inject;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
+import io.trino.execution.buffer.PackedBlockEncodingSerde;
 import io.trino.simd.BlockEncodingSimdSupport;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncoding;
@@ -47,6 +48,7 @@ public final class InternalBlockEncodingSerde
 
     private final Function<String, BlockEncoding> nameToEncoding; // for deserialization
     private final Function<Class<? extends Block>, BlockEncoding> blockToEncoding; // for serialization
+    private final Function<Class<? extends Block>, BlockEncoding> blockToPackedEncoding; // for serialization of exchange pages
     private final Function<TypeId, Type> types;
 
     // caches avoid encoding or decoding the encoding name for every block
@@ -56,15 +58,32 @@ public final class InternalBlockEncodingSerde
     @Inject
     public InternalBlockEncodingSerde(BlockEncodingManager blockEncodingManager, TypeManager typeManager)
     {
-        this(blockEncodingManager::getBlockEncodingByName, blockEncodingManager::getBlockEncodingByBlockClass, typeManager::getType);
+        this(blockEncodingManager::getBlockEncodingByName, blockEncodingManager::getBlockEncodingByBlockClass, blockEncodingManager::getPackedBlockEncodingByBlockClass, typeManager::getType);
     }
 
     @VisibleForTesting
     InternalBlockEncodingSerde(Function<String, BlockEncoding> nameToEncoding, Function<Class<? extends Block>, BlockEncoding> blockToEncoding, Function<TypeId, Type> types)
     {
+        this(nameToEncoding, blockToEncoding, blockToEncoding, types);
+    }
+
+    private InternalBlockEncodingSerde(
+            Function<String, BlockEncoding> nameToEncoding,
+            Function<Class<? extends Block>, BlockEncoding> blockToEncoding,
+            Function<Class<? extends Block>, BlockEncoding> blockToPackedEncoding,
+            Function<TypeId, Type> types)
+    {
         this.nameToEncoding = requireNonNull(nameToEncoding, "nameToEncoding is null");
         this.blockToEncoding = requireNonNull(blockToEncoding, "blockToEncoding is null");
+        this.blockToPackedEncoding = requireNonNull(blockToPackedEncoding, "blockToPackedEncoding is null");
         this.types = requireNonNull(types, "types is null");
+    }
+
+    /// Returns a serde for one exchange page serializer that writes the packed block encodings in place of the default
+    /// ones. With `compress`, the encodings compress the values that a sample shows to be compressible.
+    public PackedBlockEncodingSerde createPackedWriteSerde(boolean compress)
+    {
+        return new PackedBlockEncodingSerde(this, blockToPackedEncoding, compress);
     }
 
     @Override
