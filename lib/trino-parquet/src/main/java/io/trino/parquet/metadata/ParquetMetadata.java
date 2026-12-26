@@ -47,8 +47,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -148,7 +148,7 @@ public class ParquetMetadata
                     if (cryptoMetaData == null) {
                         // Plaintext column
                         metaData = columnChunk.getMeta_data();
-                        columnPath = getPath(metaData.getPath_in_schema());
+                        columnPath = getPath(messageType, metaData.getPath_in_schema());
                         decryptionContext.ifPresent(context -> context.initPlaintextColumn(columnPath));
                     }
                     else {
@@ -157,13 +157,13 @@ public class ParquetMetadata
                             // Column encrypted with footer key
                             validateParquetCrypto(columnChunk.getMeta_data() != null, dataSourceId, "Column metadata is null");
                             metaData = columnChunk.getMeta_data();
-                            columnPath = getPath(metaData.getPath_in_schema());
+                            columnPath = getPath(messageType, metaData.getPath_in_schema());
                             decryptionContext.get().initializeColumnCryptoMetadata(columnPath, true, Optional.empty());
                         }
                         else {
                             // Column encrypted with column key
                             EncryptionWithColumnKey columnKeyStruct = cryptoMetaData.getENCRYPTION_WITH_COLUMN_KEY();
-                            columnPath = getPath(columnKeyStruct.getPath_in_schema());
+                            columnPath = getPath(messageType, columnKeyStruct.getPath_in_schema());
                             Optional<ColumnMetaData> decryptedMetadata = decryptColumnMetadata(columnPath, rowGroup, columnKeyStruct.getKey_metadata(), columnChunk, decryptionContext.get(), columnOrdinal);
                             if (decryptedMetadata.isEmpty()) {
                                 // User does not have access to the column key. Column is considered hidden.
@@ -232,21 +232,22 @@ public class ParquetMetadata
 
     private static MessageType readParquetSchema(List<SchemaElement> schema)
     {
-        Iterator<SchemaElement> schemaIterator = schema.iterator();
+        ListIterator<SchemaElement> schemaIterator = schema.listIterator();
         SchemaElement rootSchema = schemaIterator.next();
         Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
+        readTypeSchema(builder, schema, schemaIterator, rootSchema.getNum_children(), false);
         return builder.named(rootSchema.name);
     }
 
-    private static void readTypeSchema(Types.GroupBuilder<?> builder, Iterator<SchemaElement> schemaIterator, int typeCount)
+    private static void readTypeSchema(Types.GroupBuilder<?> builder, List<SchemaElement> schema, ListIterator<SchemaElement> schemaIterator, int typeCount, boolean insideVariant)
     {
         for (int i = 0; i < typeCount; i++) {
+            int elementIndex = schemaIterator.nextIndex();
             SchemaElement element = schemaIterator.next();
             Types.Builder<?, ?> typeBuilder;
             if (element.type == null) {
                 typeBuilder = builder.group(Type.Repetition.valueOf(element.repetition_type.name()));
-                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schemaIterator, element.num_children);
+                readTypeSchema((Types.GroupBuilder<?>) typeBuilder, schema, schemaIterator, element.num_children, insideVariant || isVariant(schema, elementIndex));
             }
             else {
                 Types.PrimitiveBuilder<?> primitiveBuilder = builder.primitive(getPrimitive(element.type), Type.Repetition.valueOf(element.repetition_type.name()));
@@ -298,8 +299,53 @@ public class ParquetMetadata
             if (element.isSetField_id()) {
                 typeBuilder.id(element.field_id);
             }
-            typeBuilder.named(element.name.toLowerCase(Locale.ENGLISH));
+            // The names inside a shredded variant are the keys of its objects, which are data
+            typeBuilder.named(insideVariant ? element.name : element.name.toLowerCase(Locale.ENGLISH));
         }
+    }
+
+    /// Some writers do not annotate variant columns, so a group with the columns of a shredded variant is also one. This can
+    /// be wrong for a struct with the same columns.
+    private static boolean isVariant(List<SchemaElement> schema, int groupIndex)
+    {
+        SchemaElement group = schema.get(groupIndex);
+        if (group.isSetLogicalType() && group.getLogicalType().isSetVARIANT()) {
+            return true;
+        }
+        if (group.getNum_children() != 2 && group.getNum_children() != 3) {
+            return false;
+        }
+        boolean hasMetadata = false;
+        boolean hasTypedValue = false;
+        int childIndex = groupIndex + 1;
+        for (int i = 0; i < group.getNum_children(); i++) {
+            SchemaElement child = schema.get(childIndex);
+            switch (child.getName()) {
+                case "metadata", "value" -> {
+                    if (child.getType() != org.apache.parquet.format.Type.BYTE_ARRAY || child.isSetLogicalType() || child.isSetConverted_type()) {
+                        return false;
+                    }
+                    hasMetadata |= child.getName().equals("metadata");
+                }
+                case "typed_value" -> hasTypedValue = true;
+                default -> {
+                    return false;
+                }
+            }
+            childIndex = skipElement(schema, childIndex);
+        }
+        return hasMetadata && hasTypedValue;
+    }
+
+    /// Returns the index of the first element after an element and its descendants.
+    private static int skipElement(List<SchemaElement> schema, int index)
+    {
+        int remaining = 1;
+        while (remaining > 0) {
+            remaining += schema.get(index).getNum_children() - 1;
+            index++;
+        }
+        return index;
     }
 
     private static Optional<ColumnMetaData> decryptColumnMetadata(ColumnPath columnPath, RowGroup rowGroup, byte[] columnKeyMetadata, ColumnChunk columnChunk, FileDecryptionContext decryptionContext, int columnOrdinal)
@@ -318,12 +364,22 @@ public class ParquetMetadata
         return Optional.of(Util.readColumnMetaData(tempInputStream, columnDecryptionContext.get().metadataDecryptor(), columnMetaDataAAD));
     }
 
-    private static ColumnPath getPath(List<String> pathInSchema)
+    /// Returns the path with the names of the schema, which are lower case except inside a variant.
+    private static ColumnPath getPath(MessageType schema, List<String> pathInSchema)
     {
         requireNonNull(pathInSchema, "pathInSchema is null");
-        String[] path = pathInSchema.stream()
-                .map(value -> value.toLowerCase(Locale.ENGLISH))
-                .toArray(String[]::new);
+        String[] path = new String[pathInSchema.size()];
+        Type parent = schema;
+        for (int i = 0; i < path.length; i++) {
+            String name = pathInSchema.get(i);
+            if (parent.isPrimitive() || !parent.asGroupType().containsField(name)) {
+                name = name.toLowerCase(Locale.ENGLISH);
+            }
+            path[i] = name;
+            if (!parent.isPrimitive() && parent.asGroupType().containsField(name)) {
+                parent = parent.asGroupType().getType(name);
+            }
+        }
         return ColumnPath.get(path);
     }
 
@@ -342,11 +398,7 @@ public class ParquetMetadata
         List<SchemaElement> schema = parquetMetadata.getSchema();
         validateParquet(!schema.isEmpty(), dataSourceId, "Schema is empty");
 
-        Iterator<SchemaElement> schemaIterator = schema.iterator();
-        SchemaElement rootSchema = schemaIterator.next();
-        Types.MessageTypeBuilder builder = Types.buildMessage();
-        readTypeSchema(builder, schemaIterator, rootSchema.getNum_children());
-        return builder.named(rootSchema.name);
+        return readParquetSchema(schema);
     }
 
     private static Map<String, String> keyValueMetaData(FileMetaData parquetMetadata)

@@ -121,7 +121,8 @@ public record IcebergStatistics(
                         }
                     }
                 }
-                else {
+                // The bounds of a variant are for its shredded fields
+                else if (trinoType.isOrderable()) {
                     Object lowerBound = convertIcebergValueToTrino(
                             column.type(),
                             Conversions.fromByteBuffer(column.type(), Optional.ofNullable(dataFile.lowerBounds()).map(a -> a.get(id)).orElse(null)));

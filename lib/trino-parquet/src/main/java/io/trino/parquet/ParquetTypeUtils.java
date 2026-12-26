@@ -40,9 +40,9 @@ import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.parquet.ParquetVariantUtils.constructVariantField;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.StandardTypes.JSON;
-import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.String.format;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
@@ -110,8 +110,8 @@ public final class ParquetTypeUtils
 
     public static Map<List<String>, ColumnDescriptor> getDescriptors(MessageType fileSchema, MessageType requestedSchema)
     {
-        // io.trino.parquet.reader.MetadataReader.readFooter performs lower casing of all column names in fileSchema.
-        // requestedSchema also contains lower cased columns because of being derived from fileSchema.
+        // io.trino.parquet.reader.MetadataReader.readFooter performs lower casing of all column names in fileSchema, except inside variants.
+        // requestedSchema contains the same names because of being derived from fileSchema.
         // io.trino.parquet.ParquetTypeUtils.getParquetTypeByName takes care of case-insensitive matching if needed.
         // Therefore, we don't need to repeat case-insensitive matching here.
         return getColumns(fileSchema, requestedSchema)
@@ -274,12 +274,14 @@ public final class ParquetTypeUtils
     /**
      * Assumes the parent of columnIO is a MessageColumnIO, i.e. columnIO should be a top level column in the schema.
      */
-    public static Optional<Field> constructField(Type type, ColumnIO columnIO)
+    public static Optional<Field> constructField(ParquetDataSourceId dataSourceId, Type type, ColumnIO columnIO)
+            throws ParquetCorruptionException
     {
-        return constructField(type, columnIO, true);
+        return constructField(dataSourceId, type, columnIO, true);
     }
 
-    private static Optional<Field> constructField(Type type, ColumnIO columnIO, boolean isTopLevel)
+    private static Optional<Field> constructField(ParquetDataSourceId dataSourceId, Type type, ColumnIO columnIO, boolean isTopLevel)
+            throws ParquetCorruptionException
     {
         if (columnIO == null) {
             return Optional.empty();
@@ -288,24 +290,7 @@ public final class ParquetTypeUtils
         int repetitionLevel = columnIO.getRepetitionLevel();
         int definitionLevel = columnIO.getDefinitionLevel();
         if (isVariantType(type, columnIO)) {
-            if (!(columnIO instanceof GroupColumnIO groupColumnIo)) {
-                throw new IllegalStateException("Expected columnIO to be GroupColumnIO but got %s".formatted(columnIO.getClass().getSimpleName()));
-            }
-            PrimitiveField valueField = (PrimitiveField) constructField(VARBINARY, groupColumnIo.getChild("value"), false).orElseThrow();
-            PrimitiveField metadataField = (PrimitiveField) constructField(VARBINARY, groupColumnIo.getChild("metadata"), false).orElseThrow();
-            if (type == VARIANT) {
-                // Like row fields, the leaves are read null-suppressed and expanded to the variant positions in ParquetReader.readVariant
-                return Optional.of(new VariantField(type, repetitionLevel, definitionLevel, required, valueField, metadataField));
-            }
-            return Optional.of(new VariantField(
-                    type,
-                    repetitionLevel,
-                    definitionLevel,
-                    required,
-                    // ParquetReader.readVariantAsJson walks one entry per variant position. When the variant group is optional,
-                    // marking the leaves as optional gives one entry per position, with an empty entry for a null variant.
-                    new PrimitiveField(valueField.getType(), false, valueField.getDescriptor(), valueField.getId()),
-                    new PrimitiveField(metadataField.getType(), false, metadataField.getDescriptor(), metadataField.getId())));
+            return Optional.of(constructVariantField(dataSourceId, type, columnIO));
         }
         if (type instanceof RowType rowType) {
             GroupColumnIO groupColumnIO = (GroupColumnIO) columnIO;
@@ -314,7 +299,7 @@ public final class ParquetTypeUtils
             boolean structHasParameters = false;
             for (RowType.Field rowField : fields) {
                 String name = rowField.getName().orElseThrow().toLowerCase(Locale.ENGLISH);
-                Optional<Field> field = constructField(rowField.getType(), lookupColumnByName(groupColumnIO, name), false);
+                Optional<Field> field = constructField(dataSourceId, rowField.getType(), lookupColumnByName(groupColumnIO, name), false);
                 structHasParameters |= field.isPresent();
                 fieldsBuilder.add(field);
             }
@@ -329,8 +314,8 @@ public final class ParquetTypeUtils
             if (keyValueColumnIO.getChildrenCount() != 2) {
                 return Optional.empty();
             }
-            Optional<Field> keyField = constructField(mapType.getKeyType(), keyValueColumnIO.getChild(0), false);
-            Optional<Field> valueField = constructField(mapType.getValueType(), keyValueColumnIO.getChild(1), false);
+            Optional<Field> keyField = constructField(dataSourceId, mapType.getKeyType(), keyValueColumnIO.getChild(0), false);
+            Optional<Field> valueField = constructField(dataSourceId, mapType.getValueType(), keyValueColumnIO.getChild(1), false);
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(keyField, valueField)));
         }
         if (type instanceof ArrayType arrayType) {
@@ -357,7 +342,7 @@ public final class ParquetTypeUtils
             if (groupColumnIO.getChildrenCount() != 1) {
                 return Optional.empty();
             }
-            Optional<Field> field = constructField(arrayType.getElementType(), getArrayElementColumn(arrayType.getElementType(), groupColumnIO.getChild(0)), false);
+            Optional<Field> field = constructField(dataSourceId, arrayType.getElementType(), getArrayElementColumn(arrayType.getElementType(), groupColumnIO.getChild(0)), false);
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(field)));
         }
         PrimitiveColumnIO primitiveColumnIO = (PrimitiveColumnIO) columnIO;
@@ -369,10 +354,7 @@ public final class ParquetTypeUtils
 
     private static boolean isVariantType(Type type, ColumnIO columnIO)
     {
-        return (type == VARIANT || type.getBaseName().equals(JSON)) &&
-                columnIO instanceof GroupColumnIO groupColumnIo &&
-                groupColumnIo.getChildrenCount() == 2 &&
-                groupColumnIo.getChild("value") != null &&
-                groupColumnIo.getChild("metadata") != null;
+        // JSON is also stored as text in a primitive column
+        return type == VARIANT || (type.getBaseName().equals(JSON) && columnIO instanceof GroupColumnIO);
     }
 }

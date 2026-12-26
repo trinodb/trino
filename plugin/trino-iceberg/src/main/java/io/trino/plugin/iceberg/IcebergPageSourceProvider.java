@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.SetMultimap;
 import io.airlift.slice.Slice;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -146,6 +147,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -159,6 +161,7 @@ import java.util.function.Function;
 import java.util.function.ObjLongConsumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -167,6 +170,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.ImmutableSetMultimap.toImmutableSetMultimap;
 import static com.google.common.collect.Maps.uniqueIndex;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -1199,8 +1203,7 @@ public class IcebergPageSourceProvider
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
             MessageType fileSchema = fileMetaData.getSchema();
             if (nameMapping.isPresent() && !ParquetSchemaUtil.hasIds(fileSchema)) {
-                // NameMapping conversion is necessary because MetadataReader converts all column names to lowercase and NameMapping is case sensitive
-                fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToLowercase(nameMapping.get()));
+                fileSchema = ParquetSchemaUtil.applyNameMapping(fileSchema, convertToFileNames(nameMapping.get(), fileSchema));
             }
 
             // Mapping from Iceberg field ID to Parquet fields.
@@ -1258,6 +1261,7 @@ public class IcebergPageSourceProvider
                         IcebergColumnHandle rowIdColumn = IcebergColumnHandle.rowIdColumnHandle();
                         String parquetFieldName = requireNonNull(parquetIdToFieldName.get(rowIdColumn.getId())).getName();
                         Optional<Field> field = IcebergParquetColumnIOConverter.constructField(
+                                dataSource.getId(),
                                 new FieldContext(rowIdColumn.getType(), rowIdColumn.getColumnIdentity()),
                                 messageColumnIO.getChild(parquetFieldName));
                         if (field.isPresent()) {
@@ -1303,6 +1307,7 @@ public class IcebergPageSourceProvider
 
                         // The top level columns are already mapped by name/id appropriately.
                         Optional<Field> field = IcebergParquetColumnIOConverter.constructField(
+                                dataSource.getId(),
                                 new FieldContext(baseColumn.getType(), baseColumn.getColumnIdentity()),
                                 messageColumnIO.getChild(parquetFieldName));
                         if (field.isEmpty()) {
@@ -1712,32 +1717,32 @@ public class IcebergPageSourceProvider
         return fieldsById.buildOrThrow();
     }
 
-    /**
-     * Create a new NameMapping with the same names but converted to lowercase.
-     *
-     * @param nameMapping The original NameMapping, potentially containing non-lowercase characters
-     */
-    private static NameMapping convertToLowercase(NameMapping nameMapping)
+    /// Creates a new NameMapping that finds the names in the file schema, because NameMapping is case sensitive.
+    ///
+    /// MetadataReader converts column names to lowercase, except inside a group with the columns of a variant. That group
+    /// can also be a struct, so the mapping has the names as they are in the file too.
+    private static NameMapping convertToFileNames(NameMapping nameMapping, MessageType fileSchema)
     {
-        return NameMapping.of(convertToLowercase(nameMapping.asMappedFields().fields()));
+        SetMultimap<String, String> fileNames = fileSchema.getPaths().stream()
+                .flatMap(Arrays::stream)
+                .collect(toImmutableSetMultimap(name -> name.toLowerCase(ENGLISH), identity()));
+        return NameMapping.of(convertToFileNames(nameMapping.asMappedFields(), fileNames));
     }
 
-    private static MappedFields convertToLowercase(MappedFields mappedFields)
+    private static MappedFields convertToFileNames(@Nullable MappedFields mappedFields, SetMultimap<String, String> fileNames)
     {
         if (mappedFields == null) {
             return null;
         }
-        return MappedFields.of(convertToLowercase(mappedFields.fields()));
-    }
-
-    private static List<MappedField> convertToLowercase(List<MappedField> fields)
-    {
-        return fields.stream()
+        return MappedFields.of(mappedFields.fields().stream()
                 .map(mappedField -> {
-                    Set<String> lowercaseNames = mappedField.names().stream().map(name -> name.toLowerCase(ENGLISH)).collect(toImmutableSet());
-                    return MappedField.of(mappedField.id(), lowercaseNames, convertToLowercase(mappedField.nestedMapping()));
+                    Set<String> names = mappedField.names().stream()
+                            .map(name -> name.toLowerCase(ENGLISH))
+                            .flatMap(name -> Stream.concat(Stream.of(name), fileNames.get(name).stream()))
+                            .collect(toImmutableSet());
+                    return MappedField.of(mappedField.id(), names, convertToFileNames(mappedField.nestedMapping(), fileNames));
                 })
-                .collect(toImmutableList());
+                .collect(toImmutableList()));
     }
 
     @Nullable
