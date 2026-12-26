@@ -521,6 +521,36 @@ public class TestDynamicFilterService
     }
 
     @Test
+    public void testPartitionedJoinBecomesReplicated()
+    {
+        DynamicFilterId filterId = new DynamicFilterId("df");
+        QueryId queryId = session.getQueryId();
+        StageId stageId = new StageId(queryId, 0);
+        PlanFragment partitioned = createPlan(filterId, FIXED_HASH_DISTRIBUTION, REPARTITION);
+        PlanFragment replicated = createPlan(filterId, SOURCE_DISTRIBUTION, REPLICATE);
+        TaskId firstTask = new TaskId(stageId, 0, 0);
+
+        DynamicFilterService unchanged = createDynamicFilterService();
+        unchanged.registerQuery(session, partitioned.getRoot(), StatsAndCosts.empty(), new SubPlan(partitioned, ImmutableList.of()));
+        assertThat(unchanged.getDynamicFilteringStats(queryId).getReplicatedDynamicFilters()).isEqualTo(0);
+        unchanged.addTaskDynamicFilters(firstTask, ImmutableMap.of(filterId, singleValue(VARCHAR, utf8Slice("a"))));
+        assertThat(unchanged.getSummary(queryId, filterId)).isEmpty();
+        assertThatThrownBy(() -> unchanged.registerReplicatedJoins(queryId, replicated))
+                .hasMessage("Dynamic filter is already collected from a partitioned join");
+
+        DynamicFilterService changed = createDynamicFilterService();
+        changed.registerQuery(session, partitioned.getRoot(), StatsAndCosts.empty(), new SubPlan(partitioned, ImmutableList.of()));
+        // The consumers of the filter may exist before the change
+        Map<DynamicFilterId, Domain> consumed = new HashMap<>();
+        changed.registerDynamicFilterConsumer(queryId, 0, ImmutableSet.of(filterId), consumed::putAll);
+        changed.registerReplicatedJoins(queryId, replicated);
+        assertThat(changed.getDynamicFilteringStats(queryId).getReplicatedDynamicFilters()).isEqualTo(1);
+        assertThat(consumed).isEmpty();
+        changed.addTaskDynamicFilters(firstTask, ImmutableMap.of(filterId, singleValue(VARCHAR, utf8Slice("a"))));
+        assertThat(consumed).isEqualTo(ImmutableMap.of(filterId, singleValue(VARCHAR, utf8Slice("a"))));
+    }
+
+    @Test
     public void testReplicatedDynamicFilterConsecutiveValues()
     {
         DynamicFilterService dynamicFilterService = createDynamicFilterService();
