@@ -284,6 +284,39 @@ implementation is used:
     predicates. If necessary, adjust the threshold to ensure a balance between
     performance and predicate pushdown.
   - `1000`
+* - `iceberg.parquet-variant-shredding-mode`
+  - How `VARIANT` columns are stored in Parquet files. Shredding stores common
+    fields of the variants in their own columns, so that queries can read and
+    filter them without reading the complete variants. Possible values are:
+    - `DISABLED`: Do not shred variants.
+    - `PRESERVE`: Keep the shredding of variants that are read from a shredded
+      file and written without changes to the data layout, for example when
+      copying or optimizing an unpartitioned table. Do not shred other variants.
+      Partitioned or sorted writes, joins, aggregations, `UPDATE`, `MERGE`, and
+      very selective filters lose the shredding.
+      Each file uses the shredding of its first shredded input, which must be
+      within about the first 4096 rows or 4 MB of the file. Otherwise, the
+      variants of the file are not shredded.
+    - `AUTO`: Choose the shredded fields for each file from the first rows that
+      are written to it.
+
+    `AUTO` is recommended if all engines that read the tables support shredded
+    variants, because queries on fields of the variants are much faster:
+
+    - If you do not use Spark, set the property to `AUTO`.
+    - If you use Spark, upgrade it to Iceberg 1.12.1 or later first, then turn on
+      shredding in both engines. Set this property to `AUTO` in Trino, and
+      `spark.sql.iceberg.shred-variants` to `true` in Spark. With Iceberg 1.12.0,
+      Spark queries that do not select the `VARIANT` column
+      [fail on shredded files](https://github.com/apache/iceberg/issues/18430).
+
+    Some readers cannot read shredded variants at all, including older versions
+    of Trino. If such readers use the tables, do not use `AUTO`. Set the property
+    to `DISABLED` if tables can already have shredded files.
+
+    The equivalent catalog session property is `parquet_variant_shredding_mode`.
+    The `parquet_variant_shredding_mode` table property overrides both.
+  - `PRESERVE`
 * - `iceberg.encryption.kms-type`
   - Key Management Service type for
     [Iceberg table encryption](https://iceberg.apache.org/docs/latest/encryption/).
@@ -1266,6 +1299,16 @@ connector using a {doc}`WITH </sql/create-table-as>` clause.
     written by this table.
     Defaults to the value of the `parquet.writer.row-group-size` Parquet
     writer configuration property.
+* - `parquet_variant_shredding_mode`
+  - Whether `VARIANT` columns are shredded in Parquet files written to this
+    table. Set to `AUTO` to shred the fields that are common in the data, or to
+    `DISABLED` to never shred. `PRESERVE` is not allowed for a table. Stored as
+    the Iceberg table property `write.parquet.shred-variants`, which other
+    engines also use. `AUTO` therefore turns on shredding in Spark as well. See
+    `iceberg.parquet-variant-shredding-mode` for when to use it.
+    When not set, the `parquet_variant_shredding_mode` catalog session property
+    applies, which defaults to the value of the
+    `iceberg.parquet-variant-shredding-mode` catalog configuration property.
 * - `gc_enabled`
   - Allows garbage collection operations such as expiring snapshots and
     removing orphan files. Defaults to `true`. See Iceberg's

@@ -34,6 +34,7 @@ import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import io.trino.spi.type.VariantType;
 import jakarta.annotation.Nullable;
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
@@ -255,7 +256,8 @@ public final class TableStatisticsReader
                 double nonNullCount = recordCount - requireNonNullElse(nullCount, 0L);
                 columnBuilder.setDataSize(Estimate.of(fixedType.length() * nonNullCount));
             }
-            else if (summary.columnSizes() != null) {
+            // Only files written by Trino have the size of a variant, so the sum can be much smaller than the column
+            else if (summary.columnSizes() != null && !(columnHandle.getType() instanceof VariantType)) {
                 Long columnSize = summary.columnSizes().get(fieldId);
                 if (columnSize != null) {
                     // columnSize is the size on disk and Trino column stats is size in memory.

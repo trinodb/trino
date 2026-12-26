@@ -38,6 +38,11 @@ import io.trino.parquet.writer.valuewriter.TrinoValuesWriterFactory;
 import io.trino.parquet.writer.valuewriter.UuidValueWriter;
 import io.trino.parquet.writer.valuewriter.ValuesWriter;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.VariantShreddingSchema;
+import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
+import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
+import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
+import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.TimestampType;
@@ -67,6 +72,7 @@ import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.writer.ParquetWriter.SUPPORTED_BLOOM_FILTER_TYPES;
+import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.findShreddingSchema;
 import static io.trino.parquet.writer.valuewriter.ColumnDescriptorValuesWriter.newDefinitionLevelWriter;
 import static io.trino.parquet.writer.valuewriter.ColumnDescriptorValuesWriter.newRepetitionLevelWriter;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
@@ -282,11 +288,6 @@ final class ParquetWriters
                     LogicalTypeAnnotation.variantType(Header.VERSION).equals(variant.getLogicalTypeAnnotation()),
                     "VARIANT group must be annotated with VARIANT logical type: %s",
                     variant);
-            checkArgument(
-                    variant.getFieldCount() == 2,
-                    "Unsupported VARIANT schema (expected exactly 2 fields: metadata, value): %s",
-                    variant);
-
             org.apache.parquet.schema.Type metadataType = variant.getType("metadata");
             org.apache.parquet.schema.Type valueType = variant.getType("value");
 
@@ -307,17 +308,53 @@ final class ParquetWriters
                     "VARIANT metadata field must be required: %s",
                     metadataPrimitive);
 
-            // For now, we only support the unshredded form: required value
-            checkArgument(
-                    valuePrimitive.getRepetition() == Repetition.REQUIRED,
-                    "VARIANT value field must be required (unshredded only supported): %s",
-                    valuePrimitive);
-
             String[] path = currentPath();
             ColumnWriter metadataColumnWriter = primitive(metadataPrimitive, ObjectArrays.concat(path, "metadata"), VARBINARY);
-            ColumnWriter valueColumnWriter = primitive(valuePrimitive, ObjectArrays.concat(path, "value"), VARBINARY);
             int fieldDefinitionLevel = type.getMaxDefinitionLevel(path);
+
+            Optional<VariantShreddingSchema> shreddingSchema = findShreddingSchema(variant);
+            if (shreddingSchema.isPresent()) {
+                List<ColumnWriter> columnWriters = ImmutableList.<ColumnWriter>builder()
+                        .add(metadataColumnWriter)
+                        .addAll(shreddedValue(variant, path, shreddingSchema.orElseThrow()))
+                        .build();
+                return new ShreddedVariantColumnWriter(new StructColumnWriter(columnWriters, fieldDefinitionLevel), shreddingSchema.orElseThrow());
+            }
+
+            checkArgument(
+                    valuePrimitive.getRepetition() == Repetition.REQUIRED,
+                    "VARIANT value field must be required when the variant is not shredded: %s",
+                    valuePrimitive);
+            ColumnWriter valueColumnWriter = primitive(valuePrimitive, ObjectArrays.concat(path, "value"), VARBINARY);
             return new VariantColumnWriter(metadataColumnWriter, valueColumnWriter, fieldDefinitionLevel);
+        }
+
+        /// Returns the writers for the untyped and the typed value in the group. The groups of object fields are required, so
+        /// they do not have a definition level, and the writer of the object writes the columns of all fields.
+        private List<ColumnWriter> shreddedValue(GroupType group, String[] path, VariantShreddingSchema schema)
+        {
+            ColumnWriter untypedValue = primitive(group.getType("value").asPrimitiveType(), ObjectArrays.concat(path, "value"), VARBINARY);
+            String[] typedPath = ObjectArrays.concat(path, "typed_value");
+            return switch (schema) {
+                case UntypedSchema _ -> ImmutableList.of(untypedValue);
+                case PrimitiveSchema(Type trinoType, _) -> ImmutableList.of(untypedValue, primitive(group.getType("typed_value").asPrimitiveType(), typedPath, trinoType));
+                case ObjectSchema objectSchema -> {
+                    GroupType object = group.getType("typed_value").asGroupType();
+                    ImmutableList.Builder<ColumnWriter> fields = ImmutableList.builder();
+                    for (ObjectSchema.Field field : objectSchema.fields()) {
+                        String name = field.name().toStringUtf8();
+                        fields.addAll(shreddedValue(object.getType(name).asGroupType(), ObjectArrays.concat(typedPath, name), field.schema()));
+                    }
+                    yield ImmutableList.of(untypedValue, new StructColumnWriter(fields.build(), type.getMaxDefinitionLevel(typedPath)));
+                }
+                case ArraySchema(VariantShreddingSchema elementSchema, _) -> {
+                    GroupType list = group.getType("typed_value").asGroupType().getType(0).asGroupType();
+                    String[] listPath = ObjectArrays.concat(typedPath, list.getName());
+                    String[] elementPath = ObjectArrays.concat(listPath, list.getFieldName(0));
+                    ColumnWriter element = new StructColumnWriter(shreddedValue(list.getType(0).asGroupType(), elementPath, elementSchema), type.getMaxDefinitionLevel(elementPath));
+                    yield ImmutableList.of(untypedValue, new ArrayColumnWriter(element, type.getMaxDefinitionLevel(listPath), type.getMaxRepetitionLevel(listPath)));
+                }
+            };
         }
 
         @Override

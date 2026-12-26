@@ -23,6 +23,7 @@ import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.geospatial.serde.JtsGeometrySerde;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.RollbackAction;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
 import io.trino.spi.Page;
@@ -88,8 +89,10 @@ import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_TOO_MANY_OPEN_PARTITIONS;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
+import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterValidatePercentage;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isSortedWritingEnabled;
+import static io.trino.plugin.iceberg.IcebergUtil.getParquetVariantShreddingMode;
 import static io.trino.plugin.iceberg.IcebergUtil.getTopLevelColumns;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
 import static io.trino.plugin.iceberg.util.Timestamps.getTimestampTzMicros;
@@ -220,8 +223,10 @@ public class IcebergPageSink
         this.pageSorter = requireNonNull(pageSorter, "pageSorter is null");
         // Keep sorted writers and validated ORC writers on the driver thread so sort/merge/encode
         // and write-validation CPU stay counted against the query (ThreadMXBean returns -1 on virtual threads).
+        // The same holds for Parquet writers that choose how variants are shredded: a small file is shredded and encoded
+        // when it is closed. This takes much more memory than the buffered pages, so only one file does it at a time.
         requireNonNull(writerCloseExecutor, "writerCloseExecutor is null");
-        Executor closeExecutor = useSortedWriters() || (fileFormat == ORC && getOrcWriterValidatePercentage(session) > 0.0)
+        Executor closeExecutor = useSortedWriters() || (fileFormat == ORC && getOrcWriterValidatePercentage(session) > 0.0) || choosesVariantShredding()
                 ? directExecutor()
                 : writerCloseExecutor;
         this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
@@ -637,6 +642,13 @@ public class IcebergPageSink
     private boolean useSortedWriters()
     {
         return !sortFields.isEmpty() && sortedWritingEnabled;
+    }
+
+    private boolean choosesVariantShredding()
+    {
+        return fileFormat == PARQUET &&
+                getParquetVariantShreddingMode(session, storageProperties) == VariantShreddingMode.AUTO &&
+                TypeUtil.find(outputSchema, org.apache.iceberg.types.Type::isVariantType) != null;
     }
 
     private void closeWriter(int writerIndex)

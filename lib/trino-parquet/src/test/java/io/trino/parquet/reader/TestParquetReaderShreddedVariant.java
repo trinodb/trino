@@ -15,13 +15,22 @@ package io.trino.parquet.reader;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.writer.ParquetWriterOptions;
+import io.trino.parquet.writer.VariantShreddingMode;
+import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlock;
+import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.MapBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.ShreddedVariantNode;
 import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
 import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
@@ -43,6 +52,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
@@ -60,10 +70,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.ObjIntConsumer;
 import java.util.stream.IntStream;
 
@@ -71,17 +85,28 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.block.ShreddedVariantTesting.assertNotConverted;
-import static io.trino.block.ShreddedVariantTesting.randomShreddingSchema;
+import static io.trino.block.ShreddedVariantTesting.createVariantBlock;
+import static io.trino.block.ShreddedVariantTesting.randomFileSchema;
 import static io.trino.block.ShreddedVariantTesting.randomVariant;
 import static io.trino.block.ShreddedVariantTesting.shred;
+import static io.trino.block.ShreddedVariantTesting.widenIntegers;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
+import static io.trino.parquet.ParquetTestUtils.createVariantGroup;
+import static io.trino.parquet.ParquetTestUtils.getShreddedVariants;
+import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.reader.ShreddedVariantGroups.toParquetType;
 import static io.trino.parquet.reader.ShreddedVariantGroups.writeVariant;
+import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.shredVariantType;
+import static io.trino.spi.block.Bitmap.wordsForBits;
+import static io.trino.spi.block.ColumnarArray.toColumnarArray;
+import static io.trino.spi.block.ColumnarMap.toColumnarMap;
+import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.type.JsonType.JSON;
@@ -127,9 +152,9 @@ class TestParquetReaderShreddedVariant
     private int assertReadRandomVariants(Random random)
             throws IOException
     {
-        VariantShreddingSchema schema = randomFileSchema(random);
+        VariantShreddingSchema schema = randomFileSchema(random, 3);
         // Values that stop matching the schema of the file leave the typed columns of the later pages empty
-        VariantShreddingSchema laterSchema = random.nextInt(3) == 0 ? randomFileSchema(random) : schema;
+        VariantShreddingSchema laterSchema = random.nextInt(3) == 0 ? randomFileSchema(random, 3) : schema;
         Repetition repetition = random.nextInt(3) == 0 ? REQUIRED : OPTIONAL;
         int rowCount = random.nextInt(1, 200);
         List<Variant> values = new ArrayList<>();
@@ -141,24 +166,7 @@ class TestParquetReaderShreddedVariant
         // Writers can omit the value column when all values are shredded
         VariantShreddingSchema fileSchema = omitUnusedValues(random, schema, shredded.getShreddedRoot());
 
-        MessageType messageType = Types.buildMessage()
-                .required(INT64).named("id")
-                .addField(toParquetType("v", repetition, fileSchema, random))
-                .optionalGroup()
-                .addField(toParquetType("v", repetition, fileSchema, random))
-                .named("r")
-                .optionalGroup().as(listType())
-                .repeatedGroup()
-                .addField(toParquetType("element", repetition, fileSchema, random))
-                .named("list")
-                .named("a")
-                .optionalGroup().as(mapType())
-                .repeatedGroup()
-                .required(BINARY).as(stringType()).named("key")
-                .addField(toParquetType("value", repetition, fileSchema, random))
-                .named("key_value")
-                .named("m")
-                .named("schema");
+        MessageType messageType = createMessageType(name -> toParquetType(name, repetition, fileSchema, random));
         ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(new LocalOutputFile(directory.resolve("random.parquet")))
                 .withWriterVersion(random.nextBoolean() ? WriterVersion.PARQUET_1_0 : WriterVersion.PARQUET_2_0)
                 .withDictionaryEncoding(random.nextBoolean())
@@ -199,7 +207,7 @@ class TestParquetReaderShreddedVariant
                 .build();
         ParquetDataSource dataSource = dataSource(directory.resolve("random.parquet"), options);
 
-        assertThat(readRows(dataSource, options, TupleDomain.all(), random, false, fileSchema, values, completeMetadata))
+        assertThat(readRows(dataSource, options, TupleDomain.all(), random, false, values, completeMetadata, page -> assertShredded(page, Optional.of(fileSchema))))
                 .containsExactlyElementsOf(IntStream.range(0, rowCount).boxed().toList());
 
         // Skips the pages without any of the rows, and parts of the other pages
@@ -207,9 +215,188 @@ class TestParquetReaderShreddedVariant
         int lastRow = random.nextInt(firstRow, rowCount);
         TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of(
                 "id", Domain.create(ValueSet.ofRanges(Range.range(BIGINT, (long) firstRow, true, (long) lastRow, true)), false)));
-        List<Integer> rows = readRows(dataSource, options, predicate, random, true, fileSchema, values, completeMetadata);
+        List<Integer> rows = readRows(dataSource, options, predicate, random, true, values, completeMetadata, page -> assertShredded(page, Optional.of(fileSchema)));
         assertThat(rows).containsAll(IntStream.rangeClosed(firstRow, lastRow).boxed().toList());
         return rowCount - rows.size();
+    }
+
+    @Test
+    void testWriteRandomVariants()
+    {
+        Set<String> inferredColumns = new HashSet<>();
+        for (int seed = 0; seed < 300; seed++) {
+            try {
+                assertWriteRandomVariants(new Random(seed), inferredColumns);
+            }
+            catch (Throwable e) {
+                throw new AssertionError("Failed for seed " + seed, e);
+            }
+        }
+        assertThat(inferredColumns).containsExactlyInAnyOrder("v", "r.v", "a.list.element", "m.key_value.value");
+    }
+
+    /// @param inferredColumns collects the paths of the variants that the writer decided to shred
+    private static void assertWriteRandomVariants(Random random, Set<String> inferredColumns)
+            throws IOException
+    {
+        VariantShreddingSchema schema = randomFileSchema(random, 3);
+        VariantShreddingSchema otherSchema = randomFileSchema(random, 3);
+        Repetition repetition = random.nextInt(3) == 0 ? REQUIRED : OPTIONAL;
+        int rowCount = random.nextInt(1, 200);
+        List<Variant> values = new ArrayList<>();
+        for (int row = 0; row < rowCount; row++) {
+            values.add(repetition == OPTIONAL && random.nextInt(8) == 0 ? null : randomVariant(random, random.nextInt(4) == 0 ? otherSchema : schema));
+        }
+
+        // Every page has the values in one of these forms
+        List<VariantBlock> forms = ImmutableList.of(
+                shred(values, schema, true),
+                shred(values, schema, false),
+                shred(values, otherSchema, true),
+                createVariantBlock(values));
+        List<Page> pages = new ArrayList<>();
+        int startRow = 0;
+        while (startRow < rowCount) {
+            int endRow = random.nextInt(startRow, rowCount) + 1;
+            pages.add(createPage(forms.get(random.nextInt(forms.size())), startRow, endRow, random.nextBoolean()));
+            startRow = endRow;
+        }
+
+        VariantShreddingMode mode = VariantShreddingMode.values()[random.nextInt(VariantShreddingMode.values().length)];
+        MessageType messageType = createMessageType(name -> createVariantGroup(name, repetition));
+        if (mode == VariantShreddingMode.DISABLED) {
+            // Without a mode the writer can still be given a schema
+            messageType = createMessageType(name -> shredVariantType(createVariantGroup(name, repetition), schema));
+        }
+        ParquetWriterOptions writerOptions = ParquetWriterOptions.builder()
+                .setVariantShreddingMode(mode)
+                .setMaxRowGroupRowCount(random.nextInt(20, 200))
+                .setMaxPageValueCount(random.nextInt(1, 100))
+                .setBatchSize(random.nextInt(1, 100))
+                .build();
+        Slice file = writeParquetFile(writerOptions, messageType, ImmutableMap.of(ImmutableList.of("id"), BIGINT, ImmutableList.of("m", "key_value", "key"), VARCHAR), pages);
+
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(random.nextInt(1, 100))
+                .build();
+        ParquetDataSource dataSource = new TestingParquetDataSource(file, options);
+        Consumer<SourcePage> assertColumns = switch (mode) {
+            case DISABLED -> page -> assertShredded(page, Optional.of(withAllValues(schema)));
+            case PRESERVE -> {
+                Optional<VariantShreddingSchema> firstSchema = pages.stream()
+                        .map(page -> (VariantBlock) page.getBlock(1).getUnderlyingValueBlock())
+                        .filter(VariantBlock::isShredded)
+                        .findFirst()
+                        .map(block -> withAllValues(block.getShreddingSchema()));
+                yield page -> assertShredded(page, firstSchema);
+            }
+            case AUTO -> {
+                inferredColumns.addAll(getShreddedVariants(MetadataReader.readFooter(dataSource, Optional.empty()).getFileMetaData().getSchema()));
+                yield _ -> {};
+            }
+        };
+        List<Integer> rows = readRows(dataSource, options, TupleDomain.all(), random, false, values, false, page -> {
+            assertMetadataIsComplete(page, values);
+            assertColumns.accept(page);
+        });
+        assertThat(rows).containsExactlyElementsOf(IntStream.range(0, rowCount).boxed().toList());
+    }
+
+    /// Creates a page with the columns of [#assertPage].
+    private static Page createPage(VariantBlock values, int startRow, int endRow, boolean dictionary)
+    {
+        int pageRows = endRow - startRow;
+        int nullPosition = values.getPositionCount();
+        Block valuesAndNull = values.copyWithAppendedNull();
+        BlockBuilder ids = BIGINT.createFixedSizeBlockBuilder(pageRows);
+        BlockBuilder keys = VARCHAR.createBlockBuilder(null, pageRows);
+        long[] rowIsValid = new long[wordsForBits(pageRows)];
+        long[] arrayIsValid = new long[wordsForBits(pageRows)];
+        int[] rowPositions = new int[pageRows];
+        int[] offsets = new int[pageRows + 1];
+        IntArrayList elements = new IntArrayList();
+        for (int i = 0; i < pageRows; i++) {
+            BIGINT.writeLong(ids, startRow + i);
+            int rowPosition = rowPosition(startRow + i, values.getPositionCount());
+            rowPositions[i] = rowPosition < 0 ? nullPosition : rowPosition;
+            if (rowPosition >= 0) {
+                Bitmap.set(rowIsValid, 0, i);
+            }
+            int[] elementPositions = elementPositions(startRow + i, values.getPositionCount());
+            if (elementPositions != null) {
+                Bitmap.set(arrayIsValid, 0, i);
+                for (int position : elementPositions) {
+                    elements.add(position);
+                    VARCHAR.writeSlice(keys, utf8Slice("key" + position));
+                }
+            }
+            offsets[i + 1] = elements.size();
+        }
+        Block variants = dictionary ?
+                DictionaryBlock.create(pageRows, valuesAndNull, IntStream.range(startRow, endRow).toArray()) :
+                values.getRegion(startRow, pageRows);
+        Block elementBlock = DictionaryBlock.create(elements.size(), valuesAndNull, elements.toIntArray());
+        return new Page(
+                ids.build(),
+                variants,
+                RowBlock.fromNotNullSuppressedFieldBlocks(pageRows, Optional.of(rowIsValid), new Block[] {DictionaryBlock.create(pageRows, valuesAndNull, rowPositions)}),
+                ArrayBlock.fromElementBlock(pageRows, Optional.of(arrayIsValid), offsets, elementBlock),
+                MapBlock.fromKeyValueBlock(Optional.of(arrayIsValid), offsets, keys.build(), elementBlock, (MapType) TYPES.get(4)));
+    }
+
+    /// The specification requires every field name in the metadata, although the Trino reader does not need them.
+    private static void assertMetadataIsComplete(SourcePage page, List<Variant> values)
+    {
+        VariantBlock block = (VariantBlock) page.getBlock(1);
+        Block metadata = block.isShredded() ? block.getShreddedMetadata() : block.getMetadata();
+        for (int position = 0; position < block.getPositionCount(); position++) {
+            Variant value = values.get((int) BIGINT.getLong(page.getBlock(0), position));
+            if (value != null) {
+                assertThat(fieldNames(Metadata.from(VARBINARY.getSlice(metadata, position)))).containsAll(fieldNames(value.metadata()));
+            }
+        }
+    }
+
+    private static List<Slice> fieldNames(Metadata metadata)
+    {
+        return IntStream.range(0, metadata.dictionarySize()).mapToObj(metadata::get).toList();
+    }
+
+    private static VariantShreddingSchema withAllValues(VariantShreddingSchema schema)
+    {
+        return switch (schema) {
+            case UntypedSchema _ -> schema;
+            case PrimitiveSchema(Type type, _) -> new PrimitiveSchema(type, true);
+            case ObjectSchema objectSchema -> new ObjectSchema(
+                    objectSchema.fields().stream()
+                            .map(field -> new ObjectSchema.Field(field.name(), withAllValues(field.schema())))
+                            .toList(),
+                    true);
+            case ArraySchema(VariantShreddingSchema elementSchema, _) -> new ArraySchema(withAllValues(elementSchema), true);
+        };
+    }
+
+    /// Creates the schema for the columns of [#TYPES].
+    private static MessageType createMessageType(Function<String, org.apache.parquet.schema.Type> variantType)
+    {
+        return Types.buildMessage()
+                .required(INT64).named("id")
+                .addField(variantType.apply("v"))
+                .optionalGroup()
+                .addField(variantType.apply("v"))
+                .named("r")
+                .optionalGroup().as(listType())
+                .repeatedGroup()
+                .addField(variantType.apply("element"))
+                .named("list")
+                .named("a")
+                .optionalGroup().as(mapType())
+                .repeatedGroup()
+                .required(BINARY).as(stringType()).named("key")
+                .addField(variantType.apply("value"))
+                .named("key_value")
+                .named("m")
+                .named("schema");
     }
 
     /// Reads and checks the rows, and returns their numbers.
@@ -219,9 +406,9 @@ class TestParquetReaderShreddedVariant
             TupleDomain<String> predicate,
             Random random,
             boolean skipRows,
-            VariantShreddingSchema fileSchema,
             List<Variant> values,
-            boolean sameBytes)
+            boolean sameBytes,
+            Consumer<SourcePage> assertColumns)
             throws IOException
     {
         List<Integer> rows = new ArrayList<>();
@@ -239,13 +426,14 @@ class TestParquetReaderShreddedVariant
                     int[] positions = IntStream.range(0, page.getPositionCount()).filter(_ -> random.nextInt(3) == 0).toArray();
                     page.selectPositions(positions, 0, positions.length);
                 }
-                assertPage(page, fileSchema, values, sameBytes);
+                assertPage(page, values, sameBytes);
+                assertColumns.accept(page);
             }
         }
         return rows;
     }
 
-    private static void assertPage(SourcePage page, VariantShreddingSchema fileSchema, List<Variant> values, boolean sameBytes)
+    private static void assertPage(SourcePage page, List<Variant> values, boolean sameBytes)
     {
         int rowCount = values.size();
         for (int position = 0; position < page.getPositionCount(); position++) {
@@ -277,9 +465,24 @@ class TestParquetReaderShreddedVariant
                 assertVariant(map.get("key" + elementPositions[i]), values.get(elementPositions[i]), sameBytes);
             }
         }
-        VariantBlock block = (VariantBlock) page.getBlock(1).getUnderlyingValueBlock();
-        assertThat(block.getShreddingSchema()).isEqualTo(fileSchema);
-        assertNotConverted(block);
+    }
+
+    /// Verifies the columns of [#TYPES] that hold variants, after the variants are read.
+    private static void assertShredded(SourcePage page, Optional<VariantShreddingSchema> fileSchema)
+    {
+        List<Block> columns = ImmutableList.of(
+                page.getBlock(1),
+                getRowFieldsFromBlock(page.getBlock(2)).getFirst(),
+                toColumnarArray(page.getBlock(3)).getElementsBlock(),
+                toColumnarMap(page.getBlock(4)).getValuesBlock());
+        for (Block column : columns) {
+            VariantBlock block = (VariantBlock) column.getUnderlyingValueBlock();
+            assertThat(block.isShredded()).isEqualTo(fileSchema.isPresent());
+            if (fileSchema.isPresent()) {
+                assertThat(block.getShreddingSchema()).isEqualTo(fileSchema.get());
+                assertNotConverted(block);
+            }
+        }
     }
 
     private static void assertVariant(Block block, int position, Variant expected, boolean sameBytes)
@@ -293,8 +496,8 @@ class TestParquetReaderShreddedVariant
             assertThat(actual).isNull();
             return;
         }
-        // Variant equality ignores differences such as the width of integers, and NaN is not equal to itself
-        assertThat(((Variant) actual).toObject()).isEqualTo(expected.toObject());
+        // Variant equality ignores differences such as the scale of decimals, and NaN is not equal to itself
+        assertThat(widenIntegers(((Variant) actual).toObject())).isEqualTo(widenIntegers(expected.toObject()));
         if (sameBytes) {
             assertThat(((Variant) actual).data()).isEqualTo(expected.data());
             assertThat(((Variant) actual).metadata()).isEqualTo(expected.metadata());
@@ -314,27 +517,6 @@ class TestParquetReaderShreddedVariant
             return null;
         }
         return IntStream.range(row, Math.min(row + row % 4, rowCount)).toArray();
-    }
-
-    private static VariantShreddingSchema randomFileSchema(Random random)
-    {
-        while (true) {
-            VariantShreddingSchema schema = randomShreddingSchema(random, 3);
-            // Parquet does not have groups without columns
-            if (!hasObjectWithoutFields(schema)) {
-                return schema;
-            }
-        }
-    }
-
-    private static boolean hasObjectWithoutFields(VariantShreddingSchema schema)
-    {
-        return switch (schema) {
-            case UntypedSchema _, PrimitiveSchema _ -> false;
-            case ObjectSchema objectSchema -> objectSchema.fields().isEmpty() ||
-                    objectSchema.fields().stream().anyMatch(field -> hasObjectWithoutFields(field.schema()));
-            case ArraySchema(VariantShreddingSchema elementSchema, _) -> hasObjectWithoutFields(elementSchema);
-        };
     }
 
     private static VariantShreddingSchema omitUnusedValues(Random random, VariantShreddingSchema schema, ShreddedVariantNode node)
