@@ -1147,6 +1147,14 @@ public abstract class BaseOpenSearchConnectorTest
                 "SELECT " +
                 "text_column " +
                 "FROM " + indexName + " " +
+                "WHERE keyword_column LIKE 'soome tex\\\\%' ESCAPE '\\'"))
+                .matches("VALUES VARCHAR 'soome tex\\t'")
+                .isFullyPushedDown();
+
+        assertThat(query("" +
+                "SELECT " +
+                "text_column " +
+                "FROM " + indexName + " " +
                 "WHERE keyword_column LIKE '中%'"))
                 .matches("VALUES VARCHAR '中文'")
                 .isFullyPushedDown();
