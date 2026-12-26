@@ -23,6 +23,7 @@ import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.operator.BucketPartitionFunction;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PartitionFunction;
 import io.trino.spi.Page;
@@ -32,6 +33,7 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.type.Type;
+import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.util.Ciphers;
 import it.unimi.dsi.fastutil.ints.IntArrays;
 import jakarta.annotation.Nullable;
@@ -47,6 +49,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
+import static io.trino.operator.output.AppliedBloomFilter.PUBLISH_ROWS;
 import static io.trino.operator.output.PositionsAppenderPageBuilder.isFullPage;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static java.lang.Math.clamp;
@@ -98,6 +101,25 @@ public class PagePartitioner
     @Nullable
     private PageSerializer serializer;
     private boolean hasAnyRowBeenReplicated;
+
+    // The partitioner's part of the task's Bloom filter short-circuit, which outlives the operators that use the
+    // partitioner: the filter, the partitions that still test as of the stopped count last read, and per partition the
+    // rows tested and passed since they were last added to the task's counts.
+    @Nullable
+    private AppliedBloomFilter bloomFilter;
+    private boolean[] bloomTesting;
+    private int bloomStoppedPartitions;
+    private int[] bloomPendingTested;
+    private int[] bloomPendingPassed;
+    // the page's raw hashes, the positions that pass, and the rows that pass untested because a key is null; the page's
+    // partitions go in partitionPerPosition; allocated by the first page a filter tests, and the null keys by the first
+    // page whose keys may be null
+    @Nullable
+    private long[] bloomHashes;
+    @Nullable
+    private int[] bloomPositions;
+    @Nullable
+    private boolean[] bloomNullKeys;
     // outputSizeInBytes that has already been reported to the operator stats during release and should be subtracted
     // from future stats reporting to avoid double counting
     private long outputSizeReportedBeforeRelease;
@@ -255,6 +277,146 @@ public class PagePartitioner
         outputSizeInBytes += flushPositionsAppenders(false);
         updateMemoryUsage();
         operatorContext.recordOutput(outputSizeInBytes, count);
+    }
+
+    /// Partitions the rows of the page that may match a build row of the join task their partition goes to, by the Bloom
+    /// filter of that partition, and drops the rest before they are appended. A row with a null key always passes. The
+    /// partitions and the hashes come from one batch, so each row is hashed and partitioned once when the filter hashes
+    /// the partitioning's columns. The rows that pass are appended from the page itself, by position. The partitions of
+    /// the filter stop testing by the task's short-circuit (see [AppliedBloomFilter]), and once no partition of the
+    /// partitioner's view tests, the page is partitioned as if there were no filter.
+    void partitionPage(Page page, PartitionedOutputBloomFilter.Binding binding, AppliedBloomFilter filter, BloomFilterStats stats, OperatorContext operatorContext)
+    {
+        int positionCount = page.getPositionCount();
+        if (positionCount == 0) {
+            return;
+        }
+        if (bloomFilter != filter) {
+            startBloomFilter(filter);
+        }
+        if (bloomStoppedPartitions != filter.stoppedPartitions()) {
+            bloomStoppedPartitions = filter.copyTesting(bloomTesting);
+        }
+        if (bloomStoppedPartitions == bloomTesting.length) {
+            partitionPage(page, operatorContext);
+            return;
+        }
+        int[] partitions = IntArrays.ensureCapacity(partitionPerPosition, positionCount, 0);
+        partitionPerPosition = partitions;
+        if (bloomHashes == null || bloomHashes.length < positionCount) {
+            bloomHashes = new long[positionCount];
+            bloomPositions = new int[positionCount];
+        }
+        long[] hashes = bloomHashes;
+        int[] positions = bloomPositions;
+        Page partitionFunctionArgs = getPartitionFunctionArguments(page);
+        if (binding.reusesPartitionHashes()) {
+            ((BucketPartitionFunction) partitionFunction).getPartitions(partitionFunctionArgs, 0, positionCount, partitions, hashes);
+        }
+        else {
+            partitionFunction.getPartitions(partitionFunctionArgs, 0, positionCount, partitions);
+            binding.hashKeys(page, positionCount, hashes);
+            stats.recordRehashed(positionCount);
+        }
+
+        PartitionedBloomPayload payload = filter.payload();
+        boolean[] nullKeys = markNullKeys(page, binding, positionCount);
+        int retained = 0;
+        long tested = 0;
+        for (int position = 0; position < positionCount; position++) {
+            int partition = partitions[position];
+            boolean passed = true;
+            if (bloomTesting[partition] && (nullKeys == null || !nullKeys[position])) {
+                tested++;
+                passed = payload.mightContain(partition, hashes[position]);
+                if (passed) {
+                    bloomPendingPassed[partition]++;
+                }
+                bloomPendingTested[partition]++;
+                if (bloomPendingTested[partition] >= PUBLISH_ROWS) {
+                    publishBloomCounts(partition, stats);
+                }
+            }
+            if (passed) {
+                // retained <= position, so the partitions of the retained rows compact in place
+                positions[retained] = position;
+                partitions[retained] = partition;
+                retained++;
+            }
+        }
+        int dropped = positionCount - retained;
+        long droppedBytes = 0;
+        if (dropped > 0) {
+            // a page's rows are taken to hold equal shares of its bytes, split so the product cannot overflow
+            long pageBytes = page.getSizeInBytes();
+            droppedBytes = (pageBytes / positionCount) * dropped + (pageBytes % positionCount) * dropped / positionCount;
+        }
+        stats.recordTested(tested, dropped, droppedBytes);
+        partitionPositions(page, positions, partitions, retained, operatorContext);
+    }
+
+    /// Adds the rows the partitioner tested and passed since it last added them to the task's counts. An operator does this
+    /// when it finishes, so the rows of a split count however few they are, whether the pool keeps or closes the
+    /// partitioner next.
+    void publishBloomCounts(BloomFilterStats stats)
+    {
+        if (bloomFilter == null) {
+            return;
+        }
+        for (int partition = 0; partition < bloomPendingTested.length; partition++) {
+            if (bloomPendingTested[partition] > 0) {
+                publishBloomCounts(partition, stats);
+            }
+        }
+    }
+
+    private void publishBloomCounts(int partition, BloomFilterStats stats)
+    {
+        if (bloomFilter.addCounts(partition, bloomPendingTested[partition], bloomPendingPassed[partition])) {
+            stats.recordShortCircuit();
+            // the rest of the page passes the partition untested too
+            bloomTesting[partition] = false;
+        }
+        bloomPendingTested[partition] = 0;
+        bloomPendingPassed[partition] = 0;
+    }
+
+    private void startBloomFilter(AppliedBloomFilter filter)
+    {
+        int partitionCount = partitionFunction.partitionCount();
+        checkArgument(filter.partitionCount() == partitionCount, "Bloom filter has %s partitions, not %s", filter.partitionCount(), partitionCount);
+        bloomFilter = filter;
+        bloomTesting = new boolean[partitionCount];
+        bloomStoppedPartitions = filter.copyTesting(bloomTesting);
+        bloomPendingTested = new int[partitionCount];
+        bloomPendingPassed = new int[partitionCount];
+    }
+
+    /// The rows with a null key, which pass untested, or null when the page has none.
+    @Nullable
+    private boolean[] markNullKeys(Page page, PartitionedOutputBloomFilter.Binding binding, int positionCount)
+    {
+        boolean mayHaveNullKey = false;
+        for (int key = 0; key < binding.keyChannelCount(); key++) {
+            mayHaveNullKey |= page.getBlock(binding.keyChannel(key)).mayHaveNull();
+        }
+        if (!mayHaveNullKey) {
+            return null;
+        }
+        if (bloomNullKeys == null || bloomNullKeys.length < positionCount) {
+            bloomNullKeys = new boolean[positionCount];
+        }
+        boolean[] nullKeys = bloomNullKeys;
+        Arrays.fill(nullKeys, 0, positionCount, false);
+        for (int key = 0; key < binding.keyChannelCount(); key++) {
+            Block block = page.getBlock(binding.keyChannel(key));
+            if (block.mayHaveNull()) {
+                for (int position = 0; position < positionCount; position++) {
+                    nullKeys[position] |= block.isNull(position);
+                }
+            }
+        }
+        return nullKeys;
     }
 
     private long adjustFlushedOutputSizeWithEagerlyReportedBytes(long flushedOutputSize)
@@ -705,6 +867,13 @@ public class PagePartitioner
             partitionPerPosition = IntArrays.EMPTY_ARRAY;
             partitionedPositions = IntArrays.EMPTY_ARRAY;
             sealScratch = null;
+            bloomFilter = null;
+            bloomTesting = null;
+            bloomPendingTested = null;
+            bloomPendingPassed = null;
+            bloomHashes = null;
+            bloomPositions = null;
+            bloomNullKeys = null;
             memoryContext.close();
         }
     }
@@ -763,7 +932,9 @@ public class PagePartitioner
     @VisibleForTesting
     long getRetainedSizeInBytesWithoutPageBuilders()
     {
-        return sizeOf(partitionPerPosition) + sizeOf(partitionedPositions) + sizeOf(partitionCounts) + sizeOf(partitionOffsets) + sealScratch.getRetainedSizeInBytes() + serializer.getRetainedSizeInBytes();
+        return sizeOf(partitionPerPosition) + sizeOf(partitionedPositions) + sizeOf(partitionCounts) + sizeOf(partitionOffsets) +
+                sizeOf(bloomHashes) + sizeOf(bloomPositions) + sizeOf(bloomNullKeys) + sizeOf(bloomTesting) + sizeOf(bloomPendingTested) + sizeOf(bloomPendingPassed) +
+                sealScratch.getRetainedSizeInBytes() + serializer.getRetainedSizeInBytes();
     }
 
     public Metrics getMetrics()

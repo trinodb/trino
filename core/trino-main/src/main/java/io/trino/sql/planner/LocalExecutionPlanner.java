@@ -594,7 +594,8 @@ public class LocalExecutionPlanner
                         exchangeEncryptionKey,
                         taskContext.newAggregateMemoryContext(),
                         getPagePartitioningBufferPoolSize(taskContext.getSession()),
-                        outputPartitionFunction.rebalancer()));
+                        outputPartitionFunction.rebalancer(),
+                        hashCompiler));
     }
 
     public LocalExecutionPlan plan(

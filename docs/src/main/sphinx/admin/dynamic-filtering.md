@@ -272,6 +272,33 @@ applicable one of the following limits:
 
 In all other cases a scan waits for the time the connector requests.
 
+## Bloom filters for partitioned joins
+
+For a partitioned join, Trino can also collect a Bloom filter of the build-side
+join keys of each partition, and use it to drop probe-side rows whose keys
+cannot match before they are sent over the network to the join. This applies
+to inner and right joins on equality conditions between keys of the same type,
+and to `IN` predicates on keys of the same type that filter the rows of a
+query. Inner joins do not use Bloom filters when [spilling to disk](/admin/spill)
+is enabled, even if they never spill. Bloom filters require dynamic filtering to be enabled, and
+are not used for queries with a retry policy other than `NONE`, such as queries
+that run with [](/admin/fault-tolerant-execution).
+
+Bloom filters are disabled by default. They can be enabled by setting either
+the `dynamic-filtering.bloom-filter.enabled` configuration property, or the
+session property `enable_bloom_dynamic_filtering` to `true`. The size of the
+filters of one join is limited by `dynamic-filtering.bloom-filter.max-size`,
+16 MB by default. The probe side waits up to
+`dynamic-filtering.bloom-filter.wait-timeout`, or the
+`bloom_dynamic_filtering_wait_timeout` session property, for the filter before
+it sends rows unfiltered, 1 second by default.
+
+The probe side starts filtering only once the coordinator has told it about the
+join, about one task update after the join's tasks start, so a probe side that
+finishes sooner sends all its rows unfiltered. The rows each partitioned output
+tested and dropped, and how long it waited for the filter, are shown in the
+operator metrics of [](/sql/explain-analyze) with the `VERBOSE` option.
+
 ## Dimension tables layout
 
 Dynamic filtering works best for dimension tables where
