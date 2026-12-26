@@ -58,6 +58,7 @@ import io.trino.sql.ir.optimizer.rule.FlattenConcat;
 import io.trino.sql.ir.optimizer.rule.FlattenLogical;
 import io.trino.sql.ir.optimizer.rule.FlattenMatch;
 import io.trino.sql.ir.optimizer.rule.InlineTrivialLet;
+import io.trino.sql.ir.optimizer.rule.PropagateConstantEqualityInConjuncts;
 import io.trino.sql.ir.optimizer.rule.RemoveRedundantArithmetic;
 import io.trino.sql.ir.optimizer.rule.RemoveRedundantCaseClauses;
 import io.trino.sql.ir.optimizer.rule.RemoveRedundantCoalesceArguments;
@@ -137,6 +138,7 @@ public class IrExpressionOptimizer
                 new EvaluateLogical(),
                 new FlattenLogical(),
                 new RemoveRedundantLogicalTerms(),
+                new PropagateConstantEqualityInConjuncts(context),
                 new DistributeComparisonOverMatch(context),
                 new DistributeComparisonOverCase(context),
                 new SimplifyRedundantCase(context),
