@@ -30,6 +30,7 @@ import org.junit.jupiter.api.TestInstance;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.ArrayList;
@@ -136,6 +137,40 @@ public class TestFileSingleStreamSpillerFactory
         spillers.forEach(SingleStreamSpiller::close);
         assertThat(listFiles(spillPath1.toPath())).isEmpty();
         assertThat(listFiles(spillPath2.toPath())).isEmpty();
+    }
+
+    @Test
+    public void testDistributesSpillOverPathsRemovedDisk()
+            throws Exception
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        Path removedSpillPath = spillPath1.toPath().resolve("removed");
+        Path healthySpillPath = spillPath2.toPath().resolve("healthy");
+        FileSingleStreamSpillerFactory spillerFactory = spillerFactoryFactory(ImmutableList.of(removedSpillPath, healthySpillPath));
+
+        // Remove first spill path after initialization to emulate a spill directory disappearing during runtime
+        deleteRecursively(removedSpillPath, ALLOW_INSECURE);
+
+        Page page = buildPage();
+        List<SingleStreamSpiller> spillers = new ArrayList<>();
+        int numberOfSpills = 10;
+        for (int i = 0; i < numberOfSpills; ++i) {
+            SingleStreamSpiller singleStreamSpiller = spillerFactory.create(types, _ -> {}, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"));
+            getUnchecked(singleStreamSpiller.spill(page));
+            spillers.add(singleStreamSpiller);
+        }
+
+        // the removed path receives no spills, so the healthy path takes every one
+        assertThat(listFiles(healthySpillPath)).hasSize(numberOfSpills);
+
+        spillers.forEach(SingleStreamSpiller::close);
+        assertThat(listFiles(healthySpillPath)).isEmpty();
+
+        // spilling fails only when no spill path is usable, and reports why
+        deleteRecursively(healthySpillPath, ALLOW_INSECURE);
+        assertThatThrownBy(() -> spillerFactory.create(types, _ -> {}, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test")))
+                .hasMessage("No free or healthy space available for spill")
+                .satisfies(exception -> assertThat(exception.getSuppressed()).hasSize(2).allMatch(NoSuchFileException.class::isInstance));
     }
 
     private Page buildPage()

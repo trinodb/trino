@@ -18,6 +18,7 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.FeaturesConfig;
@@ -40,7 +41,9 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.FileStore;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
@@ -84,6 +87,8 @@ public class FileSingleStreamSpillerFactory
     private final int spillFileCount;
     private int roundRobinIndex;
     private final NonKeyEvictableLoadingCache<Path, Boolean> spillPathHealthCache;
+    @GuardedBy("this")
+    private final Map<Path, IOException> freeSpaceFailures = new HashMap<>();
 
     @Inject
     public FileSingleStreamSpillerFactory(BlockEncodingSerde blockEncodingSerde, SpillerStats spillerStats, FeaturesConfig featuresConfig, NodeSpillConfig nodeSpillConfig, TaskManagerConfig taskManagerConfig)
@@ -202,17 +207,26 @@ public class FileSingleStreamSpillerFactory
         if (spillPaths.isEmpty()) {
             throw new TrinoException(OUT_OF_SPILL_SPACE, "No spill paths configured");
         }
-        throw new TrinoException(OUT_OF_SPILL_SPACE, "No free or healthy space available for spill");
+        TrinoException exception = new TrinoException(OUT_OF_SPILL_SPACE, "No free or healthy space available for spill");
+        freeSpaceFailures.values().forEach(exception::addSuppressed);
+        throw exception;
     }
 
+    @GuardedBy("this")
     private boolean hasEnoughDiskSpace(Path path)
     {
         try {
             FileStore fileStore = getFileStore(path);
-            return fileStore.getUsableSpace() > fileStore.getTotalSpace() * (1.0 - maxUsedSpaceThreshold);
+            long usableSpace = fileStore.getUsableSpace();
+            long totalSpace = fileStore.getTotalSpace();
+            freeSpaceFailures.remove(path);
+            return usableSpace > totalSpace * (1.0 - maxUsedSpaceThreshold);
         }
         catch (IOException e) {
-            throw new TrinoException(OUT_OF_SPILL_SPACE, "Cannot determine free space for spill", e);
+            if (freeSpaceFailures.put(path, e) == null) {
+                log.warn(e, "Cannot determine free space for spill %s", path);
+            }
+            return false;
         }
     }
 
