@@ -18,13 +18,20 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 
 import java.util.List;
+import java.util.function.IntPredicate;
+import java.util.function.IntUnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
 /// A request for a runtime constraint on the rows an operator receives, over the ordered tuple of `channel` and
 /// `additionalChannels`. A remote exchange reports it to the coordinator, which sends it to the tasks producing those rows,
 /// and only a producer task's output consumes it.
+///
+/// The request is scoped to producer outputs: the operators it crosses map its channels or stop it, but never subscribe to
+/// its constraint, and every other consumer, such as a scan, stops it. A tuple maps as a unit, so an operator that cannot
+/// map every lane stops the whole request.
 public record RuntimeConstraintRequest(
         RuntimeConstraintId constraintId,
         int channel,
@@ -56,5 +63,23 @@ public record RuntimeConstraintRequest(
     public List<Integer> channels()
     {
         return ImmutableList.<Integer>builder().add(channel).addAll(additionalChannels).build();
+    }
+
+    public boolean channelsMatch(IntPredicate predicate)
+    {
+        requireNonNull(predicate, "predicate is null");
+        return predicate.test(channel) && additionalChannels.stream().allMatch(predicate::test);
+    }
+
+    /// The same request over the channels that `mapping` gives each lane, as an operator's input carries them.
+    public RuntimeConstraintRequest mapChannels(IntUnaryOperator mapping)
+    {
+        requireNonNull(mapping, "mapping is null");
+        return new RuntimeConstraintRequest(
+                constraintId,
+                mapping.applyAsInt(channel),
+                additionalChannels.stream()
+                        .map(mapping::applyAsInt)
+                        .collect(toImmutableList()));
     }
 }

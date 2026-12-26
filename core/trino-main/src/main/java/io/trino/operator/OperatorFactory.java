@@ -13,6 +13,11 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableList;
+
+import java.util.List;
+import java.util.function.Consumer;
+
 public interface OperatorFactory
 {
     Operator createOperator(DriverContext driverContext);
@@ -27,4 +32,33 @@ public interface OperatorFactory
     void noMoreOperators();
 
     OperatorFactory duplicate();
+
+    /**
+     * Propagates a runtime constraint request on this operator's output to requests on its input, which it hands to
+     * {@code input}. Operators are barriers, and stop the request, unless they provide a rule explicitly.
+     */
+    default void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+    {
+        context.stop(this, request);
+    }
+
+    /**
+     * Called once while the task is planned, after the factory received the requests its plan originates.
+     */
+    default void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context) {}
+
+    /**
+     * Called on the last operator of each pipeline while the task is planned, which hands {@code requests} the requests
+     * that reach it as the task's other pipelines are wired, such as a local exchange sink receiving the requests of the
+     * pipelines its exchange feeds.
+     */
+    default void registerRuntimeConstraintInput(Consumer<List<RuntimeConstraintRequest>> requests, RuntimeConstraintWiringContext context) {}
+
+    /**
+     * Returns the runtime constraint requests this operator originates, expressed on its input channels.
+     */
+    default List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+    {
+        return ImmutableList.of();
+    }
 }
