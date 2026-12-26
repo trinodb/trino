@@ -684,6 +684,57 @@ public class TestGroupByHash
     }
 
     @Test
+    public void testLargeTableFindsKeysOfSameBatch()
+    {
+        // 400,012 rows, so the last of the batches of 128 rows has only 12
+        int groupCount = 100_003;
+        // The keys are 0 0 0 0, 1 0 1 1, 2 1 2 2, 3 1 3 3, 4 2 4 4, and so on: a new key n, the key n / 2, and n twice more. So a batch
+        // repeats its own new keys, and all but the first few batches also find keys of earlier ones.
+        long[] keys = IntStream.range(0, groupCount * 4)
+                .mapToLong(position -> position % 4 == 1 ? position / 8 : position / 4)
+                .toArray();
+        Page page = new Page(new LongArrayBlock(keys.length, Optional.empty(), keys));
+        // the groups are numbered in the order of their first position
+        int[] expectedGroupIds = Arrays.stream(keys).mapToInt(Math::toIntExact).toArray();
+
+        for (boolean cacheHashValue : new boolean[] {false, true}) {
+            // the keys are new either to addPage or to getGroupIds
+            for (boolean addPageFirst : new boolean[] {true, false}) {
+                AtomicInteger availableUpdates = new AtomicInteger();
+                FlatGroupByHash groupByHash = new FlatGroupByHash(
+                        ImmutableList.of(BIGINT),
+                        cacheHashValue,
+                        1,
+                        false,
+                        HASH_STRATEGY_COMPILER,
+                        () -> availableUpdates.getAndDecrement() > 0);
+
+                if (addPageFirst) {
+                    processWithMemoryYields(groupByHash.addPage(page), groupByHash, availableUpdates);
+                    assertThat(groupByHash.getGroupCount()).isEqualTo(groupCount);
+                }
+                Work<int[]> getGroupIds = groupByHash.getGroupIds(page);
+                processWithMemoryYields(getGroupIds, groupByHash, availableUpdates);
+                assertThat(getGroupIds.getResult()).isEqualTo(expectedGroupIds);
+                assertThat(groupByHash.getGroupCount()).isEqualTo(groupCount);
+                assertThat(groupByHash.hasProbedInBatches()).isTrue();
+            }
+        }
+    }
+
+    private static void processWithMemoryYields(Work<?> work, FlatGroupByHash groupByHash, AtomicInteger availableUpdates)
+    {
+        // every growth waits for memory first, and adds nothing while it waits
+        while (!work.process()) {
+            int groupCountWhenBlocked = groupByHash.getGroupCount();
+            assertThat(work.process()).isFalse();
+            assertThat(groupByHash.getGroupCount()).isEqualTo(groupCountWhenBlocked);
+            // a growth asks once for the memory, and once more when it is done
+            availableUpdates.set(2);
+        }
+    }
+
+    @Test
     public void testInputChargedUntilHashIsDone()
     {
         // a small region shares, and so retains, its block's whole backing array

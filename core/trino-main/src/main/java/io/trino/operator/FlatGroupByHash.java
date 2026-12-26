@@ -242,6 +242,12 @@ public class FlatGroupByHash
         return currentHashes;
     }
 
+    @VisibleForTesting
+    boolean hasProbedInBatches()
+    {
+        return flatHash.hasProbedInBatches();
+    }
+
     private Block[] getBlocksFromPage(Page page)
     {
         Block[] blocks = currentBlocks;
