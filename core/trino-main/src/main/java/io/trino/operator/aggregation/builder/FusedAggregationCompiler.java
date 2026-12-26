@@ -65,8 +65,8 @@ import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.HOURS;
 
 /**
- * Generates loops that add raw input to several aggregations whose states share flat rows, so
- * every aggregation of a batch updates a group's row together, finding it once, instead of each
+ * Generates loops that add raw input to one or more aggregations whose states are in flat rows.
+ * Several aggregations of a batch update a group's row together, finding it once, instead of each
  * aggregation making its own pass over the page. For each position, a loop finds the group's row
  * once, and for each member creates a view of the row at the member's state placements (see
  * {@code FlatStateCompiler}) and calls the member's own input function with it. With the input

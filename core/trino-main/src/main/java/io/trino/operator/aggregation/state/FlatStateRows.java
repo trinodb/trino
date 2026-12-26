@@ -28,9 +28,9 @@ import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
 
 /**
- * The fixed-width state of several grouped aggregations, one row per group in
- * {@link FixedSizeRecords}: a row holds the state fields of every aggregation sharing it, so
- * updating all aggregations of a group touches one row instead of one array per field.
+ * The fixed-width state of one or more grouped aggregations, one row per group in
+ * {@link FixedSizeRecords}: a row holds the state fields of all its aggregations, so
+ * updating a group touches one row instead of one array per field.
  * <p>
  * Rows are not padded, so a field is generally not aligned in its slab; the accessors read and
  * write through byte array views, which allow unaligned offsets. Every new row starts as a copy

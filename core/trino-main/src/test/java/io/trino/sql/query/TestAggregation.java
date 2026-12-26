@@ -24,6 +24,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 
 import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
+import static io.trino.SystemSessionProperties.FUSED_AGGREGATION_UPDATE_ENABLED;
 import static io.trino.SystemSessionProperties.PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
@@ -143,14 +144,14 @@ public class TestAggregation
     {
         Session flat = Session.builder(assertions.getDefaultSession())
                 .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "true")
+                .setSystemProperty(FUSED_AGGREGATION_UPDATE_ENABLED, "true")
                 .build();
-        // count(*) gives the sum a second fixed-width aggregation, so the sum's state shares a flat row;
         // the sum wraps past the 128-bit range to a value within the decimal range, so only the
         // overflow counter, kept outside the flat row, makes the query fail
         assertThat(assertions.query(
                 flat,
                 """
-                SELECT k, sum(v), count(*)
+                SELECT k, sum(v)
                 FROM (VALUES
                     (1, DECIMAL '99999999999999999999999999999999999999'),
                     (1, DECIMAL '99999999999999999999999999999999999999'),

@@ -39,7 +39,7 @@ import static io.trino.operator.aggregation.builder.FusedBatchPlanner.planBatche
 import static java.util.Objects.requireNonNull;
 
 /**
- * Adds raw input to aggregations whose flat states are updated together by the generated loops of
+ * Adds raw input to aggregations whose flat states are updated by the generated loops of
  * a {@link CompiledFusedUpdate}, two loops per batch of aggregations. Each aggregation selects its
  * arguments and positions as it does on its own, so a fused update adds exactly the positions the
  * aggregations would. On each page, an aggregation fuses only if it selects every position, and a

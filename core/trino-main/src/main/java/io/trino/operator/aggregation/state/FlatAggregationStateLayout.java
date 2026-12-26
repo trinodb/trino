@@ -27,7 +27,7 @@ import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 
 /**
- * Places several flat states in one {@link FlatStateRows} row: the wide parts of all
+ * Places one or more flat states in one {@link FlatStateRows} row: the wide parts of all
  * states first, then their narrow parts (see {@link FlatStateFactory}), each in the order the
  * states are given, so the 1-byte null flags and booleans of different states share bytes
  * instead of each padding its state to 8 bytes. Rows and parts are packed without padding, and
