@@ -14,13 +14,13 @@
 package io.trino.plugin.iceberg.catalog.nessie;
 
 import io.trino.plugin.iceberg.catalog.AbstractIcebergTableOperations;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 import org.apache.iceberg.TableMetadata;
-import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.nessie.NessieIcebergClient;
@@ -54,9 +54,10 @@ public class IcebergNessieTableOperations
             String table,
             Optional<String> owner,
             Optional<String> location,
-            EncryptionManagerFactory encryptionManagerFactory)
+            EncryptionManagerFactory encryptionManagerFactory,
+            TableMetadataReader tableMetadataReader)
     {
-        super(fileIo, session, database, table, owner, location, encryptionManagerFactory);
+        super(fileIo, session, database, table, owner, location, encryptionManagerFactory, tableMetadataReader);
         this.nessieClient = requireNonNull(nessieClient, "nessieClient is null");
     }
 
@@ -90,7 +91,7 @@ public class IcebergNessieTableOperations
         super.refreshFromMetadataLocation(
                 newLocation,
                 location -> NessieUtil.updateTableMetadataWithNessieSpecificProperties(
-                        TableMetadataParser.read(io(), location),
+                        readMetadata(location),
                         location,
                         table,
                         getSchemaTableName().toString(),

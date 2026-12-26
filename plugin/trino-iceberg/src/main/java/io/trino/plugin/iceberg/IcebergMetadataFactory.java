@@ -25,6 +25,7 @@ import io.trino.orc.OrcReaderOptions;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalogFactory;
 import io.trino.plugin.iceberg.delete.DeletionVectorWriter;
 import io.trino.spi.catalog.CatalogName;
@@ -62,6 +63,7 @@ public class IcebergMetadataFactory
     private final int materializedViewRefreshMaxSnapshotsToExpire;
     private final Duration materializedViewRefreshSnapshotRetentionPeriod;
     private final ConnectorExpressionEvaluator evaluator;
+    private final TableMetadataReader tableMetadataReader;
 
     @Inject
     public IcebergMetadataFactory(
@@ -81,7 +83,8 @@ public class IcebergMetadataFactory
             IcebergConfig config,
             OrcReaderConfig orcReaderConfig,
             ParquetReaderConfig parquetReaderConfig,
-            ConnectorExpressionEvaluator evaluator)
+            ConnectorExpressionEvaluator evaluator,
+            TableMetadataReader tableMetadataReader)
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
@@ -114,6 +117,7 @@ public class IcebergMetadataFactory
         this.materializedViewRefreshMaxSnapshotsToExpire = config.getMaterializedViewRefreshMaxSnapshotsToExpire();
         this.materializedViewRefreshSnapshotRetentionPeriod = config.getMaterializedViewRefreshSnapshotRetentionPeriod();
         this.evaluator = requireNonNull(evaluator, "evaluator is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     public IcebergMetadata create(ConnectorIdentity identity)
@@ -138,6 +142,7 @@ public class IcebergMetadataFactory
                 icebergFileDeleteExecutor,
                 materializedViewRefreshMaxSnapshotsToExpire,
                 materializedViewRefreshSnapshotRetentionPeriod,
-                evaluator);
+                evaluator,
+                tableMetadataReader);
     }
 }

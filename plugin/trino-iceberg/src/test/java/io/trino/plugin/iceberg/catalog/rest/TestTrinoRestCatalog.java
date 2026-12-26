@@ -30,6 +30,7 @@ import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.IcebergSessionProperties;
 import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.Security;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType;
@@ -140,6 +141,13 @@ public class TestTrinoRestCatalog
             throws IOException
     {
         return createTrinoRestCatalog(useUniqueTableLocations, ImmutableMap.of());
+    }
+
+    // The REST catalog reads table metadata from the server rather than from metadata files
+    @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
     }
 
     @Override
@@ -513,7 +521,8 @@ public class TestTrinoRestCatalog
                 newDirectExecutorService(),
                 0,
                 ZERO,
-                ConnectorExpressionEvaluator.NO_OP);
+                ConnectorExpressionEvaluator.NO_OP,
+                TableMetadataReader.uncached());
     }
 
     private static RESTSessionCatalog restCatalogWithEndpoints(List<Endpoint> endpoints)
