@@ -32,6 +32,7 @@ import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.GroupedAggregator;
+import io.trino.operator.aggregation.GroupedAggregator.PageInput;
 import io.trino.operator.aggregation.state.FlatAggregationStateLayout;
 import io.trino.operator.aggregation.state.FlatStateFactory;
 import io.trino.operator.aggregation.state.FlatStateRows;
@@ -56,18 +57,28 @@ import static com.google.common.collect.Iterators.limit;
 import static io.trino.SystemSessionProperties.isFlatAggregationStateEnabled;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.Math.min;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
 public class InMemoryHashAggregationBuilder
         implements HashAggregationBuilder
 {
+    // flat state rows up to this size still fit in L2 on Graviton and current x86
+    @VisibleForTesting
+    public static final long MAX_CACHED_STATE_ROWS_BYTES = 1024 * 1024;
+    // shorter strips spend more on calls per aggregation, longer ones push wide rows out of cache
+    @VisibleForTesting
+    public static final int STATE_ROWS_STRIP_POSITIONS = 512;
+
     private final int[] groupByChannels;
     private final GroupByHash groupByHash;
     private final List<Type> groupByOutputTypes;
     private final List<GroupedAggregator> groupedAggregators;
     // shared by the aggregators whose states it holds, so it is accounted here once
     private final Optional<FlatStateRows> stateRows;
+    private final List<GroupedAggregator> flatStateAggregators;
+    private final List<GroupedAggregator> perFieldStateAggregators;
     private final boolean partial;
     private final OptionalLong maxPartialMemory;
     private final UpdateMemory updateMemory;
@@ -136,17 +147,29 @@ public class InMemoryHashAggregationBuilder
         FlatStates flatStates = createFlatStates(aggregatorFactories, isFlatAggregationStateEnabled(operatorContext.getSession()));
         this.stateRows = flatStates.rows();
         ImmutableList.Builder<GroupedAggregator> builder = ImmutableList.builderWithExpectedSize(aggregatorFactories.size());
+        ImmutableList.Builder<GroupedAggregator> flatStateAggregators = ImmutableList.builder();
+        ImmutableList.Builder<GroupedAggregator> perFieldStateAggregators = ImmutableList.builder();
         for (int i = 0; i < aggregatorFactories.size(); i++) {
             AggregatorFactory accumulatorFactory = aggregatorFactories.get(i);
             Optional<List<GroupedAccumulatorState>> states = flatStates.states().get(i);
+            GroupedAggregator aggregator;
             if (unspillIntermediateChannelOffset.isPresent()) {
-                builder.add(accumulatorFactory.createUnspillGroupedAggregator(step, unspillIntermediateChannelOffset.get() + i, aggregationMetrics, states));
+                aggregator = accumulatorFactory.createUnspillGroupedAggregator(step, unspillIntermediateChannelOffset.get() + i, aggregationMetrics, states);
             }
             else {
-                builder.add(accumulatorFactory.createGroupedAggregator(aggregationMetrics, states));
+                aggregator = accumulatorFactory.createGroupedAggregator(aggregationMetrics, states);
+            }
+            builder.add(aggregator);
+            if (states.isPresent()) {
+                flatStateAggregators.add(aggregator);
+            }
+            else {
+                perFieldStateAggregators.add(aggregator);
             }
         }
         groupedAggregators = builder.build();
+        this.flatStateAggregators = flatStateAggregators.build();
+        this.perFieldStateAggregators = perFieldStateAggregators.build();
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
         compactionMemory = operatorContext.newLocalUserMemoryContext(InMemoryHashAggregationBuilder.class.getSimpleName());
     }
@@ -214,12 +237,48 @@ public class InMemoryHashAggregationBuilder
                 new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByChannels)), aggregationMetrics),
                 groupByIdBlock -> {
                     int groupCount = groupByHash.getGroupCount();
-                    for (GroupedAggregator groupedAggregator : groupedAggregators) {
+                    for (GroupedAggregator groupedAggregator : perFieldStateAggregators) {
                         groupedAggregator.processPage(groupCount, groupByIdBlock, page);
                     }
+                    processFlatStatePage(groupCount, groupByIdBlock, page);
                     // we do not need any output from TransformWork for this case
                     return null;
                 });
+    }
+
+    /**
+     * Updates the flat state rows strip by strip: every aggregation adds a strip of positions before
+     * any moves on to the next, so the rows of the strip's groups are still in cache for each of them.
+     */
+    private void processFlatStatePage(int groupCount, int[] groupIds, Page page)
+    {
+        if (flatStateAggregators.isEmpty()) {
+            return;
+        }
+        PageInput[] inputs = new PageInput[flatStateAggregators.size()];
+        for (int i = 0; i < inputs.length; i++) {
+            inputs[i] = flatStateAggregators.get(i).prepareInput(groupCount, page);
+        }
+        int positionCount = page.getPositionCount();
+        int stripPositions = stripPositions(positionCount);
+        long start = System.nanoTime();
+        for (int fromPosition = 0; fromPosition < positionCount; fromPosition += stripPositions) {
+            int toPosition = min(fromPosition + stripPositions, positionCount);
+            for (PageInput input : inputs) {
+                input.addPositions(groupIds, fromPosition, toPosition);
+            }
+        }
+        aggregationMetrics.recordAccumulatorUpdateTimeSince(start);
+    }
+
+    // Strips pay off only once the rows no longer fit in cache. The rows already include this
+    // page's new groups, since preparing the inputs grew them.
+    private int stripPositions(int positionCount)
+    {
+        if (stateRows.orElseThrow().getRetainedSizeInBytes() <= MAX_CACHED_STATE_ROWS_BYTES) {
+            return positionCount;
+        }
+        return STATE_ROWS_STRIP_POSITIONS;
     }
 
     @Override

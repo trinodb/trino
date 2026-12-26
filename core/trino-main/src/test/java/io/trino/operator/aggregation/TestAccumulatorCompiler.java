@@ -443,6 +443,49 @@ public class TestAccumulatorCompiler
                 BIGINT,
                 accumulatorFactory);
         assertThat(AggregationTestUtils.aggregation(aggregationFunction, createPage(1234))).isEqualTo(1234L);
+
+        // a sparse mask, and one that selects every position
+        assertGroupedRangeAdds(accumulatorFactory, stateSerializer, AggregationMask.createSelectedPositions(10, new int[] {1, 2, 3, 8, 9}, 5), 2L, 3L);
+        assertGroupedRangeAdds(accumulatorFactory, stateSerializer, AggregationMask.createSelectAll(10), 4L, 6L);
+    }
+
+    // a grouped accumulator adds the selected positions of each range, including a range with none,
+    // as it adds the whole page, for raw and intermediate input
+    private static void assertGroupedRangeAdds(AccumulatorFactory accumulatorFactory, AccumulatorStateSerializer<?> stateSerializer, AggregationMask mask, long group0, long group1)
+    {
+        Page page = createPage(10);
+        int[] groupIds = {1, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+
+        GroupedAccumulator wholePage = accumulatorFactory.createGroupedAccumulator(ImmutableList.of());
+        wholePage.setGroupCount(2);
+        wholePage.addInput(groupIds, page, mask);
+        GroupedAccumulator ranges = accumulatorFactory.createGroupedAccumulator(ImmutableList.of());
+        ranges.setGroupCount(2);
+        ranges.addInput(groupIds, page, mask, 0, 4);
+        ranges.addInput(groupIds, page, mask, 4, 8);
+        ranges.addInput(groupIds, page, mask, 8, 10);
+        assertThat(evaluateFinal(wholePage)).containsExactly(group0, group1);
+        assertThat(evaluateFinal(ranges)).containsExactly(group0, group1);
+
+        BlockBuilder intermediate = stateSerializer.getSerializedType().createBlockBuilder(null, 2);
+        wholePage.evaluateIntermediate(0, intermediate);
+        wholePage.evaluateIntermediate(1, intermediate);
+        Block intermediateBlock = intermediate.build();
+        GroupedAccumulator merged = accumulatorFactory.createGroupedIntermediateAccumulator(ImmutableList.of());
+        merged.setGroupCount(2);
+        merged.addIntermediate(new int[] {1, 0}, intermediateBlock, 0, 1);
+        merged.addIntermediate(new int[] {1, 0}, intermediateBlock, 1, 1);
+        merged.addIntermediate(new int[] {1, 0}, intermediateBlock, 1, 2);
+        assertThat(evaluateFinal(merged)).containsExactly(group1, group0);
+    }
+
+    private static List<Long> evaluateFinal(GroupedAccumulator accumulator)
+    {
+        BlockBuilder output = BIGINT.createBlockBuilder(null, 2);
+        accumulator.evaluateFinal(0, output);
+        accumulator.evaluateFinal(1, output);
+        Block block = output.build();
+        return ImmutableList.of(BIGINT.getLong(block, 0), BIGINT.getLong(block, 1));
     }
 
     private static Page createPage(int count)
