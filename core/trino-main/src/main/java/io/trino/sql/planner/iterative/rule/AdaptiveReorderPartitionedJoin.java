@@ -15,11 +15,9 @@
 package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import io.airlift.units.DataSize;
 import io.trino.Session;
-import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.metadata.Metadata;
@@ -36,7 +34,6 @@ import io.trino.sql.planner.plan.SimplePlanRewriter;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -52,15 +49,10 @@ import static io.trino.sql.planner.optimizations.StreamPropertyDerivations.deriv
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
-import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.ExchangeNode.partitionedExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.roundRobinExchange;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
-import static io.trino.sql.planner.plan.Patterns.Join.right;
-import static io.trino.sql.planner.plan.Patterns.aggregation;
-import static io.trino.sql.planner.plan.Patterns.exchange;
 import static io.trino.sql.planner.plan.Patterns.join;
-import static io.trino.sql.planner.plan.Patterns.source;
 import static io.trino.sql.planner.plan.SimplePlanRewriter.rewriteWith;
 import static java.util.Objects.requireNonNull;
 
@@ -82,30 +74,14 @@ import static java.util.Objects.requireNonNull;
  *      - Exchange (LOCAL) (if needed, derived using source stream properties)
  *          - left side (partitioned)
  * </pre>
+ * A right side with no local exchange on top, whose streams are partitioned on exactly the join keys, in join order,
+ * moves to the left unchanged.
  */
 public class AdaptiveReorderPartitionedJoin
         implements Rule<JoinNode>
 {
-    private static final Capture<ExchangeNode> LOCAL_EXCHANGE_NODE = Capture.newCapture();
     private static final Pattern<JoinNode> PATTERN = join()
-            .matching(AdaptiveReorderPartitionedJoin::isPartitionedJoin)
-            .or(
-                    // In case partial aggregation is missing
-                    prev -> prev.with(right().matching(
-                            exchange()
-                                    .matching(exchangeNode -> exchangeNode.getScope().equals(LOCAL)
-                                            // Skip when exchange is gather
-                                            && !exchangeNode.getType().equals(GATHER))
-                                    .capturedAs(LOCAL_EXCHANGE_NODE))),
-                    // In case partial aggregation is present
-                    prev -> prev.with(right().matching(
-                            aggregation().matching(node -> node.getStep() == PARTIAL)
-                                    .with(source().matching(
-                                            exchange()
-                                                    .matching(exchangeNode -> exchangeNode.getScope().equals(LOCAL)
-                                                            // Skip when exchange is gather
-                                                            && !exchangeNode.getType().equals(GATHER))
-                                                    .capturedAs(LOCAL_EXCHANGE_NODE))))));
+            .matching(AdaptiveReorderPartitionedJoin::isPartitionedJoin);
 
     private final Metadata metadata;
 
@@ -116,7 +92,6 @@ public class AdaptiveReorderPartitionedJoin
 
     private static boolean isPartitionedJoin(JoinNode joinNode)
     {
-        // Check if the join is partitioned and does not have hash symbols
         return joinNode.getDistributionType().equals(Optional.of(PARTITIONED));
     }
 
@@ -136,28 +111,41 @@ public class AdaptiveReorderPartitionedJoin
     @Override
     public Result apply(JoinNode joinNode, Captures captures, Context context)
     {
-        ExchangeNode localExchangeNode = captures.get(LOCAL_EXCHANGE_NODE);
-        // Check if the captured exchange node is the build side local exchange node, otherwise bail out
-        List<Symbol> buildSymbols = Lists.transform(joinNode.getCriteria(), JoinNode.EquiJoinClause::getRight);
-        if (!isBuildSideLocalExchangeNode(localExchangeNode, ImmutableSet.copyOf(buildSymbols))) {
+        if (!flipJoinBasedOnStats(joinNode, context)) {
             return Result.empty();
         }
-
-        if (flipJoinBasedOnStats(joinNode, context) && !hasOutputStreamGuarantees(joinNode, metadata, context)) {
-            return Result.ofPlanNode(flipJoinAndFixLocalExchanges(joinNode, localExchangeNode.getId(), metadata, context));
+        List<Symbol> buildSymbols = Lists.transform(joinNode.getCriteria(), JoinNode.EquiJoinClause::getRight);
+        if (!isExactlyPartitionedOnBuildSymbols(joinNode.getRight(), buildSymbols, metadata, context)) {
+            return Result.empty();
         }
-        return Result.empty();
+        if (hasOutputStreamGuarantees(joinNode, metadata, context)) {
+            return Result.empty();
+        }
+        Optional<PlanNodeId> buildSideLocalExchangeId = findBuildSideLocalExchange(joinNode.getRight(), context.getLookup())
+                .map(ExchangeNode::getId);
+        return Result.ofPlanNode(flipJoinAndFixLocalExchanges(joinNode, buildSideLocalExchangeId, metadata, context));
     }
 
-    private static boolean isBuildSideLocalExchangeNode(ExchangeNode exchangeNode, Set<Symbol> rightSymbols)
+    // Returns the local exchange on top of the build side, or below a partial aggregation on top of it
+    private static Optional<ExchangeNode> findBuildSideLocalExchange(PlanNode buildSide, Lookup lookup)
     {
-        return exchangeNode.getScope() == LOCAL
-                && exchangeNode.getPartitioningScheme().getPartitioning().getColumns().equals(rightSymbols);
+        PlanNode node = lookup.resolve(buildSide);
+        if (node instanceof AggregationNode aggregationNode && aggregationNode.getStep() == PARTIAL) {
+            node = lookup.resolve(aggregationNode.getSource());
+        }
+        if (node instanceof ExchangeNode exchangeNode && exchangeNode.getScope() == LOCAL) {
+            return Optional.of(exchangeNode);
+        }
+        return Optional.empty();
     }
 
     // The lookup source routes probe rows by the hash of all join keys in join order
     private static boolean isExactlyPartitionedOnBuildSymbols(PlanNode buildSide, List<Symbol> buildSymbols, Metadata metadata, Context context)
     {
+        // A RIGHT or FULL join can have no join keys, and exactlyPartitionedOn of no columns asks for a single stream
+        if (buildSymbols.isEmpty()) {
+            return false;
+        }
         StreamProperties buildProperties = deriveStreamPropertiesRecursively(buildSide, metadata, context.getLookup(), context.getSession());
         return exactlyPartitionedOn(buildSymbols).isSatisfiedBy(buildProperties);
     }
@@ -171,19 +159,17 @@ public class AdaptiveReorderPartitionedJoin
 
     private static JoinNode flipJoinAndFixLocalExchanges(
             JoinNode joinNode,
-            PlanNodeId buildSideLocalExchangeId,
+            Optional<PlanNodeId> buildSideLocalExchangeId,
             Metadata metadata,
             Context context)
     {
         JoinNode flippedJoinNode = joinNode.flipChildren();
 
         // Fix local exchange on probe side
-        BuildToProbeLocalExchangeRewriter buildToProbeLocalExchangeRewriter = new BuildToProbeLocalExchangeRewriter(
-                buildSideLocalExchangeId,
-                context);
-        PlanNode probeSide = rewriteWith(
-                buildToProbeLocalExchangeRewriter,
-                context.getLookup().resolve(flippedJoinNode.getLeft()));
+        PlanNode probeSide = flippedJoinNode.getLeft();
+        if (buildSideLocalExchangeId.isPresent()) {
+            probeSide = rewriteWith(new BuildToProbeLocalExchangeRewriter(buildSideLocalExchangeId.get(), context), context.getLookup().resolve(probeSide));
+        }
 
         // Fix local exchange on build side
         PlanNode buildSide = flippedJoinNode.getRight();
@@ -259,8 +245,7 @@ public class AdaptiveReorderPartitionedJoin
         @Override
         public PlanNode visitAggregation(AggregationNode node, RewriteContext<Void> ctx)
         {
-            // Other than partial aggregation is not possible in this rule since pattern matches either
-            // (partial aggregation + local exchange) or (local exchange) on build side
+            // findBuildSideLocalExchange only looks through a partial aggregation
             verify(node.getStep() == PARTIAL, "Unexpected aggregation step: %s", node.getStep());
             // Skip partial aggregation and rewrite sources which contains build side local exchange
             return rewriteSources(this, node, context);

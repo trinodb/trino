@@ -33,6 +33,7 @@ import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
@@ -51,6 +52,7 @@ import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 
 public class TestAdaptiveReorderPartitionedJoin
@@ -290,6 +292,94 @@ public class TestAdaptiveReorderPartitionedJoin
                                                         ImmutableList.of(new PlanFragmentId("1")),
                                                         ImmutableList.of("probeSymbol1", "probeSymbol2"),
                                                         REPARTITION))))));
+    }
+
+    @Test
+    public void testReorderPartitionedJoinWithBuildPartitionedBelowFinalAggregation()
+    {
+        assertWithFinalAggregationOverLocalExchange(new Symbol(BIGINT, "buildSymbol1"), new Symbol(BIGINT, "buildSymbol2"))
+                .matches(
+                        join(INNER, builder -> builder
+                                .equiCriteria(ImmutableList.of(
+                                        equiJoinClause("buildSymbol1", "probeSymbol1"),
+                                        equiJoinClause("buildSymbol2", "probeSymbol2")))
+                                .distributionType(PARTITIONED)
+                                .left(aggregation(
+                                        ImmutableMap.of(),
+                                        FINAL,
+                                        exchange(
+                                                LOCAL,
+                                                REPARTITION,
+                                                ImmutableList.of(),
+                                                ImmutableSet.of("buildSymbol1", "buildSymbol2"),
+                                                remoteSource(
+                                                        ImmutableList.of(new PlanFragmentId("2")),
+                                                        ImmutableList.of("buildSymbol1", "buildSymbol2", "buildSymbol3"),
+                                                        REPARTITION))))
+                                .right(exchange(
+                                        LOCAL,
+                                        REPARTITION,
+                                        ImmutableList.of(),
+                                        ImmutableSet.of("probeSymbol1", "probeSymbol2"),
+                                        remoteSource(
+                                                ImmutableList.of(new PlanFragmentId("1")),
+                                                ImmutableList.of("probeSymbol1", "probeSymbol2"),
+                                                REPARTITION)))));
+    }
+
+    @Test
+    public void testNoChangesWhenBuildIsPartitionedInAnotherKeyOrderBelowFinalAggregation()
+    {
+        assertWithFinalAggregationOverLocalExchange(new Symbol(BIGINT, "buildSymbol2"), new Symbol(BIGINT, "buildSymbol1"))
+                .doesNotFire();
+    }
+
+    @Test
+    public void testNoChangesWhenBuildIsPartitionedOnSubsetOfJoinKeysBelowFinalAggregation()
+    {
+        assertWithFinalAggregationOverLocalExchange(new Symbol(BIGINT, "buildSymbol1"))
+                .doesNotFire();
+    }
+
+    @Test
+    public void testNoChangesWhenBuildIsPartitionedOnSupersetOfJoinKeysBelowFinalAggregation()
+    {
+        assertWithFinalAggregationOverLocalExchange(new Symbol(BIGINT, "buildSymbol1"), new Symbol(BIGINT, "buildSymbol2"), new Symbol(BIGINT, "buildSymbol3"))
+                .doesNotFire();
+    }
+
+    @Test
+    public void testNoChangesWhenBuildIsNotPartitioned()
+    {
+        assertWithBuildSide((_, buildRemoteSource) -> buildRemoteSource)
+                .doesNotFire();
+    }
+
+    @Test
+    public void testNoChangesWhenBuildExchangeIsNotOnJoinKeys()
+    {
+        assertWithBuildSide((p, buildRemoteSource) -> localHashExchange(p, buildRemoteSource, p.symbol("symbol1", BIGINT)))
+                .doesNotFire();
+    }
+
+    @Test
+    public void testNoChangesWhenJoinHasNoKeys()
+    {
+        RuleTester ruleTester = tester();
+        ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
+                .setSystemProperty(RETRY_POLICY, TASK.name())
+                .overrideStats("buildRemoteSourceId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(20_000_000_000L)
+                        .build())
+                .overrideStats("probeRemoteSourceId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(10_000_000_000L)
+                        .build())
+                .on(p -> p.join(
+                        RIGHT,
+                        PARTITIONED,
+                        remoteSourceNode(p, "probeRemoteSourceId", "1", p.symbol("probeSymbol", BIGINT)),
+                        p.gatheringExchange(LOCAL, remoteSourceNode(p, "buildRemoteSourceId", "2", p.symbol("buildSymbol", BIGINT)))))
+                .doesNotFire();
     }
 
     @Test
@@ -629,6 +719,62 @@ public class TestAdaptiveReorderPartitionedJoin
                             Optional.empty(),
                             Optional.of(PARTITIONED),
                             ImmutableMap.of());
+                });
+    }
+
+    private RuleAssert assertWithFinalAggregationOverLocalExchange(Symbol... buildPartitioningColumns)
+    {
+        RuleTester ruleTester = tester();
+        return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
+                .setSystemProperty(RETRY_POLICY, TASK.name())
+                .overrideStats("buildAggregationId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(20_000_000_000L)
+                        .build())
+                .overrideStats("probeRemoteSourceId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(10_000_000_000L)
+                        .build())
+                .on(p -> {
+                    Symbol buildSymbol1 = p.symbol("buildSymbol1", BIGINT);
+                    Symbol buildSymbol2 = p.symbol("buildSymbol2", BIGINT);
+                    Symbol buildSymbol3 = p.symbol("buildSymbol3", BIGINT);
+                    Symbol probeSymbol1 = p.symbol("probeSymbol1", BIGINT);
+                    Symbol probeSymbol2 = p.symbol("probeSymbol2", BIGINT);
+                    return p.join(
+                            INNER,
+                            PARTITIONED,
+                            remoteSourceNode(p, "probeRemoteSourceId", "1", probeSymbol1, probeSymbol2),
+                            p.aggregation(aggregationBuilder -> aggregationBuilder
+                                    .nodeId(new PlanNodeId("buildAggregationId"))
+                                    .step(FINAL)
+                                    .singleGroupingSet(buildSymbol1, buildSymbol2, buildSymbol3)
+                                    .source(localHashExchange(p, remoteSourceNode(p, "buildRemoteSourceId", "2", buildSymbol1, buildSymbol2, buildSymbol3), buildPartitioningColumns))),
+                            new JoinNode.EquiJoinClause(probeSymbol1, buildSymbol1),
+                            new JoinNode.EquiJoinClause(probeSymbol2, buildSymbol2));
+                });
+    }
+
+    private RuleAssert assertWithBuildSide(BiFunction<PlanBuilder, PlanNode, PlanNode> buildSide)
+    {
+        RuleTester ruleTester = tester();
+        return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
+                .setSystemProperty(RETRY_POLICY, TASK.name())
+                .overrideStats("buildRemoteSourceId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(20_000_000_000L)
+                        .build())
+                .overrideStats("probeRemoteSourceId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(10_000_000_000L)
+                        .build())
+                .on(p -> {
+                    Symbol buildSymbol = p.symbol("buildSymbol", BIGINT);
+                    Symbol symbol1 = p.symbol("symbol1", BIGINT);
+                    Symbol probeSymbol = p.symbol("probeSymbol", BIGINT);
+                    Symbol symbol2 = p.symbol("symbol2", BIGINT);
+                    return p.join(
+                            INNER,
+                            PARTITIONED,
+                            remoteSourceNode(p, "probeRemoteSourceId", "1", probeSymbol, symbol2),
+                            buildSide.apply(p, remoteSourceNode(p, "buildRemoteSourceId", "2", buildSymbol, symbol1)),
+                            new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
                 });
     }
 
