@@ -4202,8 +4202,9 @@ final class TestV2LocalExecutionPlanner
     void testLocallyPartitionedBuilds()
     {
         // Each reader of a local exchange hashing the join key holds whole groups of it, also above
-        // a PARTIAL over repartitioned joins (TPC-DS Q95), a filter, a cross join probe and a FINAL
-        // grouped on the key (Q23), or a deterministic filter on the groups (Q64)
+        // a repartitioned join (TPC-DS Q77), a PARTIAL over one, and the probe of another join (Q95),
+        // a filter, a cross join probe and a FINAL grouped on the key (Q23), or a deterministic
+        // filter on the groups (Q64)
         var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
         var distinctJoin = distinctBuildJoin(INTEGER);
         var probe = distinctJoin.getLeft();
@@ -4225,6 +4226,20 @@ final class TestV2LocalExecutionPlanner
         var finalDistinct = (AggregationNode) distinctJoin.getRight();
         var partialDistinct = AggregationNode.builderFrom(finalDistinct).setId(new PlanNodeId("partial")).setSource(returnedOrders).setStep(Step.PARTIAL).build();
         var overPartial = finalDistinct.replaceChildren(ImmutableList.of(partitionedExchange(new PlanNodeId("hash"), LOCAL, partialDistinct, ImmutableList.of(key))));
+        var overJoin = finalDistinct.replaceChildren(ImmutableList.of(partitionedExchange(new PlanNodeId("hash"), LOCAL, returnedOrders, ImmutableList.of(key))));
+        var shipped = new Symbol(INTEGER, "shipped");
+        var shipments = new RemoteSourceNode(new PlanNodeId("shipments"), new PlanFragmentId("shipments_stage"), ImmutableList.of(shipped), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var shippedOrders = builder.join(
+                new PlanNodeId("shipped_orders"),
+                INNER,
+                overPartial,
+                partitionedExchange(new PlanNodeId("shipments_hash"), LOCAL, shipments, ImmutableList.of(shipped)),
+                ImmutableList.of(new EquiJoinClause(key, shipped)),
+                ImmutableList.of(key),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of());
 
         var groupedJoin = groupedBuildJoin(INTEGER);
         var counts = (AggregationNode) groupedJoin.getRight();
@@ -4240,6 +4255,8 @@ final class TestV2LocalExecutionPlanner
 
         for (var supported : ImmutableList.of(
                 distinctJoin.replaceChildren(ImmutableList.of(probe, overPartial)),
+                distinctJoin.replaceChildren(ImmutableList.of(probe, overJoin)),
+                distinctJoin.replaceChildren(ImmutableList.of(probe, shippedOrders)),
                 distinctJoin.replaceChildren(ImmutableList.of(probe, singleDistinct)),
                 // The hash aggregation below already holds every key of the streamable distinct, also across a unique id
                 distinctJoin.replaceChildren(ImmutableList.of(probe, streamingDistinct)),
@@ -4256,6 +4273,7 @@ final class TestV2LocalExecutionPlanner
         var sampledCounts = new FilterNode(new PlanNodeId("sampled"), counts, comparison(LESS_THAN, random, new Constant(DOUBLE, 0.5)));
         for (var unsupported : ImmutableList.of(
                 distinctJoin.replaceChildren(ImmutableList.of(probe, overReplicated)),
+                distinctJoin.replaceChildren(ImmutableList.of(probe, shippedOrders.replaceChildren(ImmutableList.of(overReplicated, shippedOrders.getRight())))),
                 groupedJoin.replaceChildren(ImmutableList.of(probe, sampledCounts)))) {
             assertThat(prepare(TEST_SESSION, fragment(unsupported, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isEqualTo(new Declined("Single stream required above exchange hash"));
         }

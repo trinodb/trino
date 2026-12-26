@@ -1820,12 +1820,13 @@ public final class V2LocalExecutionPlanner
             }
             // Other nodes that keep each row and its key on its stream, such as a final ranking, also
             // leave each builder whole partitions, and each node's own arm keeps it correct per stream.
-            // The exchange must be unordered and read one repartitioned remote input unchanged, and the
-            // join must follow a grouped build's rules for dynamic filters and a join filter.
+            // The exchange must be unordered and read one input unchanged, which reads only repartitioned
+            // remote sources, and the join must follow a grouped build's rules for dynamic filters and a
+            // join filter.
             else if (localStream(join.getRight(), keys.build()).orElse(null) instanceof LocalStream(ExchangeNode exchange, List<PlanNode> path) &&
                     path.stream().allMatch(Planning::isGroupedBuildLink) &&
                     exchange.getOrderingScheme().isEmpty() && readsOneInputUnchanged(exchange) &&
-                    isRepartitionedRemoteSource(getOnlyElement(exchange.getSources())) &&
+                    isRepartitionedRemoteProbe(getOnlyElement(exchange.getSources())) &&
                     hasGroupedBuildDynamicFilters(join, keys.build()) && filtersWithinPartition(join, keys.build())) {
                 source = exchange;
             }
@@ -1923,14 +1924,14 @@ public final class V2LocalExecutionPlanner
             return Optional.empty();
         }
 
-        // Replication detection stops at the aggregation, so the exchange must read one
-        // repartitioned remote input, unchanged, or a PARTIAL over repartitioned remote
-        // inputs that scans nothing in this stage. In a single-node fragment it may instead
-        // read only VALUES, for a join without dynamic filters, and in a fixed connector
-        // fragment the PARTIAL may read its only scan for a remote probe. Multi-key INNER joins may also
-        // pass through DF-free broadcast cross joins (whose replicated build preserves each
-        // probe stream's keys) and a multi-input local hash exchange whose inputs are all
-        // repartitioned remotes.
+        // Replication detection stops at the aggregation, so the exchange must read one input,
+        // unchanged, that reads only repartitioned remote sources. The exchange hashes whatever
+        // rows the joins and partial aggregations over them leave, and waits for no scan of this
+        // stage. In a single-node fragment it may instead read only VALUES, for a join without
+        // dynamic filters, and in a fixed connector fragment a PARTIAL may read its only scan for
+        // a remote probe. Multi-key INNER joins may also pass through DF-free broadcast cross
+        // joins (whose replicated build preserves each probe stream's keys) and a multi-input
+        // local hash exchange whose inputs are all repartitioned remotes.
         private Optional<ExchangeNode> groupedFinalBuild(JoinNode join, List<Symbol> keys)
         {
             if (!filtersWithinPartition(join, keys)) {
@@ -1944,9 +1945,7 @@ public final class V2LocalExecutionPlanner
             AggregationNode grouped = aggregation.get();
             Optional<ExchangeNode> singleInput = singleInputGroupedExchange(grouped)
                     .map(GroupedBuild::exchange)
-                    .filter(exchange -> isRepartitionedRemoteSource(getOnlyElement(exchange.getSources())) ||
-                            (getOnlyElement(exchange.getSources()) instanceof AggregationNode partial && partial.getStep() == Step.PARTIAL &&
-                                    partial.getGroupingSetCount() == 1 && isRepartitionedRemoteProbe(partial.getSource())) ||
+                    .filter(exchange -> isRepartitionedRemoteProbe(getOnlyElement(exchange.getSources())) ||
                             (fragment.getPartitioning().isSingleNode() && join.getDynamicFilters().isEmpty() &&
                                     readsOnlyValues(getOnlyElement(exchange.getSources()), grouped.getGroupingKeys())) ||
                             aggregatesOnlyBucketedScan(join, getOnlyElement(exchange.getSources())));
