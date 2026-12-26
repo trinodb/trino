@@ -68,11 +68,15 @@ class TestFlatHashStrategy
         for (int typeCount : List.of(1, 500, 501, 999, 1000, 1001, 2000, 2001)) {
             List<Type> types = bigTypeSet.subList(0, typeCount);
             FlatHashStrategy flatHashStrategy = compiler.getFlatHashStrategy(types);
+            FlatJoinKeyStrategy joinKeyStrategy = compiler.getFlatJoinKeyStrategy(types);
             assertThat(flatHashStrategy.isAnyVariableWidth()).isEqualTo(types.stream().anyMatch(Type::isFlatVariableWidth));
             int flatFixedLength = flatHashStrategy.getTotalFlatFixedLength();
             assertThat(flatFixedLength).isEqualTo(types.stream().mapToInt(Type::getFlatFixedSize).sum() + types.size());
 
             Block[] blocks = createRandomData(types, 10, 0.0f);
+            byte[] otherFixedChunk = new byte[flatFixedLength];
+            byte[] otherVariableChunk = new byte[flatHashStrategy.getTotalVariableWidth(blocks, 3)];
+            joinKeyStrategy.writeFlat(blocks, 3, otherFixedChunk, 0, otherVariableChunk, 0);
             for (int position : List.of(0, 5, 9)) {
                 int variableWidth = flatHashStrategy.getTotalVariableWidth(blocks, position);
                 assertThat(variableWidth).isEqualTo(manualGetTotalVariableWidth(types, blocks, position));
@@ -90,6 +94,16 @@ class TestFlatHashStrategy
                 assertThat(flatHashStrategy.hash(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET)).isEqualTo(manualHash(types, blocks, position));
                 assertThat(flatHashStrategy.valueIdentical(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET, blocks, position)).isTrue();
                 assertThat(flatHashStrategy.valueIdentical(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET, blocks, 3)).isFalse();
+
+                // the random values hold no NULL or NaN, so = agrees with IS NOT DISTINCT FROM
+                assertThat(joinKeyStrategy.valueEqual(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET, blocks, position)).isTrue();
+                assertThat(joinKeyStrategy.valueEqual(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET, blocks, 3)).isFalse();
+                byte[] copyFixedChunk = new byte[flatFixedLength];
+                byte[] copyVariableChunk = new byte[variableWidth];
+                joinKeyStrategy.writeFlat(blocks, position, copyFixedChunk, 0, copyVariableChunk, 0);
+                assertThat(joinKeyStrategy.flatValueEqual(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET, copyFixedChunk, 0, copyVariableChunk, 0)).isTrue();
+                assertThat(joinKeyStrategy.flatValueEqual(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET, otherFixedChunk, 0, otherVariableChunk, 0)).isFalse();
+                assertThat(joinKeyStrategy.hash(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET)).isEqualTo(manualHash(types, blocks, position));
 
                 BlockBuilder[] blockBuilders = types.stream().map(type -> type.createBlockBuilder(null, 1)).toArray(BlockBuilder[]::new);
                 flatHashStrategy.readFlat(fixedChunk, FIXED_CHUNK_OFFSET, variableChunk, VARIABLE_CHUNK_OFFSET, blockBuilders);
