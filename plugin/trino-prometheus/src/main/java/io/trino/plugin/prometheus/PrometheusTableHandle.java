@@ -18,7 +18,6 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 
-import java.util.Objects;
 import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
@@ -41,27 +40,6 @@ public record PrometheusTableHandle(String schemaName, String tableName, Optiona
     public PrometheusTableHandle withPredicate(TupleDomain<ColumnHandle> predicate)
     {
         return new PrometheusTableHandle(schemaName, tableName, Optional.of(predicate));
-    }
-
-    @Override
-    public int hashCode()
-    {
-        return Objects.hash(schemaName, tableName);
-    }
-
-    @Override
-    public boolean equals(Object obj)
-    {
-        if (this == obj) {
-            return true;
-        }
-        if ((obj == null) || (getClass() != obj.getClass())) {
-            return false;
-        }
-
-        PrometheusTableHandle other = (PrometheusTableHandle) obj;
-        return Objects.equals(this.schemaName, other.schemaName) &&
-                Objects.equals(this.tableName, other.tableName);
     }
 
     @Override

@@ -13,13 +13,18 @@
  */
 package io.trino.plugin.prometheus;
 
+import com.google.common.collect.ImmutableMap;
 import io.airlift.json.JsonCodec;
 import io.airlift.testing.EquivalenceTester;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.TupleDomain;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
 import static io.airlift.json.JsonCodec.jsonCodec;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPrometheusTableHandle
@@ -42,7 +47,14 @@ public class TestPrometheusTableHandle
                 .addEquivalentGroup(newTableHandle("schema", "table"), newTableHandle("schema", "table"))
                 .addEquivalentGroup(newTableHandle("schemaX", "table"), newTableHandle("schemaX", "table"))
                 .addEquivalentGroup(newTableHandle("schema", "tableX"), newTableHandle("schema", "tableX"))
+                .addEquivalentGroup(newTableHandle("schema", "table").withPredicate(valueIs(1)), newTableHandle("schema", "table").withPredicate(valueIs(1)))
+                .addEquivalentGroup(newTableHandle("schema", "table").withPredicate(valueIs(2)), newTableHandle("schema", "table").withPredicate(valueIs(2)))
                 .check();
+    }
+
+    private static TupleDomain<ColumnHandle> valueIs(double value)
+    {
+        return TupleDomain.withColumnDomains(ImmutableMap.of(new PrometheusColumnHandle("value", DOUBLE, 2), Domain.singleValue(DOUBLE, value)));
     }
 
     public static PrometheusTableHandle newTableHandle(String schemaName, String tableName)
