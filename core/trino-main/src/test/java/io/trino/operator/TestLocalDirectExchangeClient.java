@@ -1074,6 +1074,8 @@ public class TestLocalDirectExchangeClient
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
     }
 

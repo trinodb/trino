@@ -579,6 +579,9 @@ public final class V2WorkerTask
                 dynamicFiltersVersion,
                 queuedPartitionedSplitsWeight,
                 runningPartitionedSplitsWeight,
+                // a task of the control plane exchanges no runtime constraints
+                0,
+                0,
                 abandonedRemoteSources);
     }
 

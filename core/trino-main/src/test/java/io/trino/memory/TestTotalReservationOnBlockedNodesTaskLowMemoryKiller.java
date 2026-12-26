@@ -246,6 +246,8 @@ public class TestTotalReservationOnBlockedNodesTaskLowMemoryKiller
                         0,
                         1,
                         1,
+                        0,
+                        0,
                         ImmutableSet.of()),
                 Instant.now(),
                 new OutputBufferInfo(

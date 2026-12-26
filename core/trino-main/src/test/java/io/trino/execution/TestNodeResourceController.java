@@ -80,6 +80,7 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
@@ -1001,6 +1002,7 @@ final class TestNodeResourceController
                 DataSize.of(1, MEGABYTE),
                 DataSize.of(1, MEGABYTE),
                 exchangeManagerRegistry,
+                _ -> immediateFailedFuture(new UnsupportedOperationException()),
                 new CounterStat());
     }
 

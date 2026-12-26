@@ -315,7 +315,10 @@ public final class TaskRuntimeConstraintManager
         requireNonNull(maxRetainedBytes, "maxRetainedBytes is null");
         boolean changed;
         synchronized (this) {
-            checkState(!closed, "runtime constraint manager is closed");
+            if (closed) {
+                // a closed manager accepts nothing more; nothing reads what it would hold
+                return false;
+            }
             if (payload.getEstimatedEncodedSizeInBytes() > MAX_CONTRIBUTION_ENCODED_BYTES) {
                 // a contribution too large to fetch contributes nothing, so its group still completes
                 payload = payload.toUnrestricted();

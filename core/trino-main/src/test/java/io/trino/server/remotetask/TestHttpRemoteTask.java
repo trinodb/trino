@@ -1961,6 +1961,8 @@ public class TestHttpRemoteTask
                     dynamicFilterDomains.map(VersionedDynamicFilterDomains::getVersion).orElse(INITIAL_DYNAMIC_FILTERS_VERSION),
                     initialTaskStatus.queuedPartitionedSplitsWeight(),
                     initialTaskStatus.runningPartitionedSplitsWeight(),
+                    0,
+                    0,
                     ImmutableSet.of());
         }
 

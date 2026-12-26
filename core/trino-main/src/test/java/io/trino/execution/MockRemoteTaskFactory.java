@@ -319,6 +319,8 @@ public class MockRemoteTaskFactory
                     INITIAL_DYNAMIC_FILTERS_VERSION,
                     queuedSplitsInfo.getWeightSum(),
                     combinedSplitsInfo.getWeightSum() - queuedSplitsInfo.getWeightSum(),
+                    0,
+                    0,
                     ImmutableSet.of());
         }
 

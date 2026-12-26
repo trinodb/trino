@@ -1365,7 +1365,9 @@ public final class V2QueryScheduler
                     // a task added after the stage started gets the dynamic filters the others already have
                     ImmutableMap.copyOf(stage.sentFilters),
                     session.getExchangeEncryptionKey(),
-                    false);
+                    false,
+                    Optional.empty(),
+                    0);
             channel.send(new CreateTaskCommand(taskId, nextSequence++, splitWeightTarget, request));
             created = true;
             stage.changed = true;

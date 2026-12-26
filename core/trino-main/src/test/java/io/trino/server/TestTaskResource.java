@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import com.google.inject.Key;
+import com.google.inject.TypeLiteral;
 import io.airlift.http.client.HeaderName;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.HttpClientConfig;
@@ -31,6 +32,7 @@ import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.slice.Slice;
 import io.opentelemetry.api.trace.Span;
+import io.trino.Session;
 import io.trino.cost.StatsAndCosts;
 import io.trino.execution.SqlTask;
 import io.trino.execution.StageId;
@@ -41,7 +43,9 @@ import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.operator.ForExchange;
 import io.trino.operator.RetryPolicy;
+import io.trino.operator.TaskRuntimeConstraintManager;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.spi.QueryId;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
@@ -50,6 +54,16 @@ import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.RemoteSourceNode;
+import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
+import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
+import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import io.trino.util.Failures;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -65,8 +79,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.net.MediaType.JSON_UTF_8;
 import static io.airlift.http.client.HeaderNames.ACCEPT_ENCODING;
 import static io.airlift.http.client.HeaderNames.CONTENT_ENCODING;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
@@ -97,10 +113,16 @@ import static io.trino.server.InternalHeaders.TRINO_EXCHANGE_STREAM_VERSION_HEAD
 import static io.trino.server.InternalHeaders.TRINO_MAX_SIZE_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_PAGE_TOKEN_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_RUNTIME_CONSTRAINT_SEQUENCE_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_TASK_INSTANCE_ID_HEADER;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_FAILED;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
+import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -215,6 +237,117 @@ final class TestTaskResource
 
         assertThat(getTaskStatus(taskId, Optional.empty()).getStatusCode()).isEqualTo(OK.code());
         assertThat(sqlTask.lastHeartbeat()).isAfter(heartbeatBeforeResultsRead);
+    }
+
+    @Test
+    void testRuntimeConstraintTransport()
+    {
+        QueryId queryId = new QueryId("runtime_constraint_transport");
+        TaskId taskId = new TaskId(new StageId(queryId, 1), 0, 0);
+        Session session = testSessionBuilder()
+                .setQueryId(queryId)
+                .build();
+        // a task that waits for its remote source, so it stays running
+        Symbol key = new Symbol(BIGINT, "key");
+        PlanFragment fragment = new PlanFragment(
+                new PlanFragmentId("1"),
+                new RemoteSourceNode(new PlanNodeId("source"), new PlanFragmentId("2"), ImmutableList.of(key), Optional.empty(), REPARTITION, RetryPolicy.NONE),
+                ImmutableSet.of(key),
+                FIXED_HASH_DISTRIBUTION,
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(key)), ImmutableList.of(key))
+                        .withBucketToPartition(Optional.of(new int[] {0, 1})),
+                OptionalInt.empty(),
+                StatsAndCosts.empty(),
+                ImmutableList.of(),
+                ImmutableMap.of());
+        OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED)
+                .withBuffer(new OutputBufferId(0), 0)
+                .withBuffer(new OutputBufferId(1), 1)
+                .withNoMoreBufferIds();
+        JsonCodec<TaskUpdateRequest> codec = server.getInstance(Key.get(new TypeLiteral<JsonCodec<TaskUpdateRequest>>() {}));
+
+        try {
+            assertThat(updateTask(taskId, codec.toJsonBytes(taskUpdateRequest(session, Optional.of(fragment), outputBuffers, Optional.empty()))).getStatusCode())
+                    .isEqualTo(OK.code());
+            TaskRuntimeConstraintManager manager = server.getTaskManager().getQueryContext(queryId).getTaskContextByTaskId(taskId).getRuntimeConstraintManager();
+            RuntimeConstraintId constraintId = new RuntimeConstraintId("join");
+            manager.registerConsumer(constraintId);
+
+            // the task applies the coordinator's snapshot of a constraint it consumes, and acknowledges it
+            RuntimeConstraintUpdateBatch updates = new RuntimeConstraintUpdateBatch(
+                    RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                    1,
+                    manager.getGeneration(),
+                    ImmutableList.of(RuntimeConstraintSnapshotReference.terminal(RuntimeConstraintSnapshot.terminal(constraintId, manager.getGeneration(), 1, DISABLED))));
+            assertThat(updateTask(taskId, codec.toJsonBytes(taskUpdateRequest(session, Optional.empty(), outputBuffers, Optional.of(updates)))).getStatusCode())
+                    .isEqualTo(OK.code());
+            assertThat(manager.getUpdateAcknowledgement()).isEqualTo(1);
+            assertThat(manager.getSnapshot(constraintId).orElseThrow().state()).isEqualTo(DISABLED);
+
+            // the coordinator fetches a contribution, and its next fetch acknowledges it
+            SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
+            builder.insert(new long[] {11}, 1);
+            PartitionedBloomPayload contribution = PartitionedBloomPayload.ofPartition(2, ImmutableList.of(BIGINT), 0, builder.build());
+            assertThat(manager.addContribution(new ProducerGroupId("join"), new ProducerBindingId("join"), contribution, OptionalLong.empty())).isTrue();
+            RuntimeConstraintContributionBatch batch = getRuntimeConstraintContributions(taskId, 0);
+            assertThat(batch.sequence()).isEqualTo(1);
+            assertThat(batch.contributions()).singleElement().satisfies(fetched -> assertThat(fetched.payload()).isEqualTo(contribution));
+            // a fetch meant for another instance of the node acknowledges nothing
+            long retainedBytes = manager.getRetainedBytes();
+            Request misaddressed = prepareTaskGet(taskId, "runtimeconstraints")
+                    .setHeader(TRINO_RUNTIME_CONSTRAINT_SEQUENCE_HEADER, "1")
+                    .setHeader(TRINO_NODE_INSTANCE_ID_HEADER, "other-" + server.getCurrentNode().getInstanceId())
+                    .build();
+            assertThat(httpClient.execute(misaddressed, createStatusResponseHandler()).getStatusCode()).isEqualTo(PRECONDITION_FAILED.code());
+            assertThat(manager.getRetainedBytes()).isEqualTo(retainedBytes);
+            assertThat(getRuntimeConstraintContributions(taskId, 1).contributions()).isEmpty();
+            assertThat(manager.getRetainedBytes()).isZero();
+        }
+        finally {
+            server.getTaskManager().cancelTask(taskId);
+        }
+    }
+
+    private static TaskUpdateRequest taskUpdateRequest(
+            Session session,
+            Optional<PlanFragment> fragment,
+            OutputBuffers outputBuffers,
+            Optional<RuntimeConstraintUpdateBatch> updates)
+    {
+        return new TaskUpdateRequest(
+                session.toSessionRepresentation(),
+                ImmutableMap.of(),
+                Span.getInvalid(),
+                fragment,
+                ImmutableMap.of(),
+                ImmutableList.of(),
+                outputBuffers,
+                ImmutableMap.of(),
+                Optional.empty(),
+                false,
+                updates,
+                0);
+    }
+
+    private StatusResponse updateTask(TaskId taskId, byte[] taskUpdateRequest)
+    {
+        Request request = preparePost()
+                .setUri(uriBuilderFrom(server.getBaseUrl()).appendPath("/v1/task").appendPath(taskId.toString()).build())
+                .setHeader(CONTENT_TYPE, JSON_UTF_8.toString())
+                .setBodyGenerator(createStaticBodyGenerator(taskUpdateRequest))
+                .build();
+        return httpClient.execute(request, createStatusResponseHandler());
+    }
+
+    private RuntimeConstraintContributionBatch getRuntimeConstraintContributions(TaskId taskId, long acknowledgedSequence)
+    {
+        Request request = prepareTaskGet(taskId, "runtimeconstraints")
+                .setHeader(TRINO_RUNTIME_CONSTRAINT_SEQUENCE_HEADER, String.valueOf(acknowledgedSequence))
+                .build();
+        JsonCodec<RuntimeConstraintContributionBatch> codec = server.getInstance(Key.get(JsonCodecFactory.class)).jsonCodec(RuntimeConstraintContributionBatch.class);
+        return httpClient.execute(request, createJsonResponseHandler(codec));
     }
 
     @Test
@@ -337,6 +470,8 @@ final class TestTaskResource
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                Optional.empty(),
+                0,
                 false);
     }
 
