@@ -198,6 +198,19 @@ public class TestDistributedFaultTolerantEngineOnlyQueries
                 "VALUES (15000, 139210)");
     }
 
+    @Test
+    public void testAdaptiveJoinReorderingWithProbePartitionedInAnotherKeyOrder()
+    {
+        assertQuery(
+                adaptiveJoinReorderingSession(),
+                """
+                SELECT count(*), sum(a.line_count), sum(length(l.comment))
+                FROM (SELECT suppkey, partkey, count(*) line_count FROM lineitem GROUP BY suppkey, partkey) a
+                JOIN lineitem l ON a.partkey = l.partkey AND a.suppkey = l.suppkey
+                """,
+                "VALUES (60175, 511733, 1598371)");
+    }
+
     private Session adaptiveJoinReorderingSession()
     {
         return Session.builder(getSession())
