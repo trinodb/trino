@@ -121,6 +121,7 @@ import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_ROW_LEVEL_DELET
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_ROW_LEVEL_UPDATE;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_ROW_TYPE;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_TOPN_PUSHDOWN;
+import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_TOPN_PUSHDOWN_WITH_CHAR;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_TOPN_PUSHDOWN_WITH_VARCHAR;
 import static io.trino.testing.TestingConnectorBehavior.SUPPORTS_UPDATE;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -1160,6 +1161,7 @@ public abstract class BaseJdbcConnectorTest
 
         // topN over varchar/char columns should only be pushed down if the remote systems's sort order matches Trino
         boolean expectTopNPushdown = hasBehavior(SUPPORTS_TOPN_PUSHDOWN_WITH_VARCHAR);
+        boolean expectCharTopNPushdown = hasBehavior(SUPPORTS_TOPN_PUSHDOWN_WITH_CHAR);
         PlanMatchPattern topNOverTableScan = project(node(TopNNode.class, anyTree(node(TableScanNode.class))));
 
         try (TestTable testTable = newTrinoTable(
@@ -1183,19 +1185,19 @@ public abstract class BaseJdbcConnectorTest
             assertConditionallyOrderedPushedDown(
                     getSession(),
                     "SELECT a_bigint FROM " + testTable.getName() + " ORDER BY a_char ASC LIMIT 2",
-                    expectTopNPushdown,
+                    expectCharTopNPushdown,
                     topNOverTableScan);
             assertConditionallyOrderedPushedDown(
                     getSession(),
                     "SELECT a_bigint FROM " + testTable.getName() + " ORDER BY a_char DESC LIMIT 2",
-                    expectTopNPushdown,
+                    expectCharTopNPushdown,
                     topNOverTableScan);
 
             // multiple sort columns with at-least one case-sensitive column
             assertConditionallyOrderedPushedDown(
                     getSession(),
                     "SELECT a_bigint FROM " + testTable.getName() + " ORDER BY a_bigint, a_char LIMIT 2",
-                    expectTopNPushdown,
+                    expectCharTopNPushdown,
                     topNOverTableScan);
             assertConditionallyOrderedPushedDown(
                     getSession(),
