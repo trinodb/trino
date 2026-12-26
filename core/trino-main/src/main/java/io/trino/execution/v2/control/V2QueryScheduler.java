@@ -1366,6 +1366,7 @@ public final class V2QueryScheduler
                     ImmutableMap.copyOf(stage.sentFilters),
                     session.getExchangeEncryptionKey(),
                     false,
+                    ImmutableList.of(),
                     Optional.empty(),
                     0);
             channel.send(new CreateTaskCommand(taskId, nextSequence++, splitWeightTarget, request));

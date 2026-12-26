@@ -376,6 +376,7 @@ public abstract class BaseTestSqlTaskManager
                     PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                     ImmutableMap.of(),
                     false,
+                    ImmutableList.of(),
                     Optional.empty(),
                     0,
                     false);
@@ -395,6 +396,7 @@ public abstract class BaseTestSqlTaskManager
                     PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                     ImmutableMap.of(),
                     false,
+                    ImmutableList.of(),
                     Optional.empty(),
                     0,
                     false);
@@ -445,6 +447,7 @@ public abstract class BaseTestSqlTaskManager
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -469,6 +472,7 @@ public abstract class BaseTestSqlTaskManager
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);

@@ -476,6 +476,7 @@ public class TestV2ControlPlane
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0);
         CreateTaskCommand create = new CreateTaskCommand(taskId, 1, SplitWeight.standard().getRawValue(), request);

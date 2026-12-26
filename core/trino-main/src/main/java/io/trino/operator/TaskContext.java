@@ -42,6 +42,7 @@ import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import jakarta.annotation.Nullable;
 
 import java.time.Instant;
@@ -600,6 +601,20 @@ public class TaskContext
             return;
         }
         getRuntimeConstraintManagerIfCreated().ifPresent(manager -> manager.acknowledgeContributions(acknowledgedSequence));
+    }
+
+    public void addRuntimeConstraintWiringRequests(List<RuntimeConstraintRequest> requests)
+    {
+        if (!requests.isEmpty()) {
+            getRuntimeConstraintManager().addWiringRequests(requests);
+        }
+    }
+
+    public RuntimeConstraintWiringReport getRuntimeConstraintWiringReport()
+    {
+        return getRuntimeConstraintManagerIfCreated()
+                .map(TaskRuntimeConstraintManager::getWiringReport)
+                .orElse(RuntimeConstraintWiringReport.EMPTY);
     }
 
     public void addRuntimeConstraintUpdates(RuntimeConstraintUpdateBatch updates, RuntimeConstraintPayloadLoader payloadLoader)

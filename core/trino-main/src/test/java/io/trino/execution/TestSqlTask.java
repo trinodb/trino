@@ -46,6 +46,7 @@ import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.PipelineContext;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskContext;
 import io.trino.operator.TaskRuntimeConstraintManager;
 import io.trino.plugin.base.metrics.LongCount;
@@ -55,6 +56,7 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
 import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
@@ -205,6 +207,7 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -225,6 +228,7 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -252,6 +256,7 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -295,7 +300,7 @@ public class TestSqlTask
     {
         SqlTask sqlTask = createInitialTask();
         OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withNoMoreBufferIds();
-        sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), false, Optional.empty(), 0, false);
+        sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), false, ImmutableList.of(), Optional.empty(), 0, false);
         TaskContext taskContext = sqlTask.getTaskContext().orElseThrow();
         // a task creates no manager until it exchanges a runtime constraint
         assertThat(taskContext.getRuntimeConstraintManagerIfCreated()).isEmpty();
@@ -311,7 +316,10 @@ public class TestSqlTask
                 1,
                 manager.getGeneration(),
                 ImmutableList.of(RuntimeConstraintSnapshotReference.finalSnapshot(constraintId, manager.getGeneration(), 1, URI.create("http://coordinator/v1/runtimeconstraint/query/constraint/1"), 1024)));
-        TaskInfo taskInfo = sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), false, Optional.of(updates), 0, false);
+        // the task's output consumes no constraint, so it rejects the coordinator's request, and reports that it did
+        RuntimeConstraintRequest request = RuntimeConstraintRequest.bloomFilter(new PlanNodeId("join"), ImmutableList.of(0));
+        TaskInfo taskInfo = sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), false, ImmutableList.of(request), Optional.of(updates), 0, false);
+        assertThat(taskInfo.runtimeConstraintWiringReport().rejectedOutputRequests()).containsExactly(request);
         assertThat(taskInfo.taskStatus().runtimeConstraintUpdateAcknowledgement()).isEqualTo(1);
         assertThat(manager.getSnapshot(constraintId).orElseThrow().state()).isEqualTo(FINAL);
 
@@ -329,6 +337,7 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -365,6 +374,7 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -457,6 +467,7 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -569,6 +580,7 @@ public class TestSqlTask
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -603,6 +615,7 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -644,6 +657,7 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);
@@ -789,6 +803,7 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 true);
@@ -820,6 +835,7 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 true);
@@ -866,6 +882,7 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 true);
@@ -912,6 +929,7 @@ public class TestSqlTask
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 true);
@@ -969,6 +987,7 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);

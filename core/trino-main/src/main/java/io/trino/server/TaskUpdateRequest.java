@@ -20,6 +20,7 @@ import io.opentelemetry.api.trace.Span;
 import io.trino.SessionRepresentation;
 import io.trino.execution.SplitAssignment;
 import io.trino.execution.buffer.OutputBuffers;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.PlanFragment;
@@ -49,6 +50,7 @@ public record TaskUpdateRequest(
         Map<DynamicFilterId, Domain> dynamicFilterDomains,
         Optional<Slice> exchangeEncryptionKey,
         boolean speculative,
+        List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
         Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
         long runtimeConstraintContributionAcknowledgement)
 {
@@ -63,6 +65,7 @@ public record TaskUpdateRequest(
         requireNonNull(outputIds, "outputIds is null");
         dynamicFilterDomains = ImmutableMap.copyOf(dynamicFilterDomains);
         requireNonNull(exchangeEncryptionKey, "exchangeEncryptionKey is null");
+        runtimeConstraintWiringRequests = ImmutableList.copyOf(runtimeConstraintWiringRequests);
         requireNonNull(runtimeConstraintUpdates, "runtimeConstraintUpdates is null");
         checkArgument(runtimeConstraintContributionAcknowledgement >= 0, "runtimeConstraintContributionAcknowledgement is negative");
     }
@@ -79,6 +82,7 @@ public record TaskUpdateRequest(
                 .add("dynamicFilterDomains", dynamicFilterDomains)
                 .add("exchangeEncryptionKey", exchangeEncryptionKey.map(_ -> "[REDACTED]"))
                 .add("speculative", speculative)
+                .add("runtimeConstraintWiringRequests", runtimeConstraintWiringRequests)
                 .add("runtimeConstraintUpdates", runtimeConstraintUpdates)
                 .add("runtimeConstraintContributionAcknowledgement", runtimeConstraintContributionAcknowledgement)
                 .toString();

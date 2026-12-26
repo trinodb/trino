@@ -61,6 +61,7 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.testing.TestingMetadata.TestingColumnHandle;
 
 import java.net.URI;
@@ -280,7 +281,8 @@ public class MockRemoteTaskFactory
                     ImmutableSet.of(),
                     taskContext.getTaskStats(),
                     Optional.empty(),
-                    true);
+                    true,
+                    RuntimeConstraintWiringReport.EMPTY);
         }
 
         @Override

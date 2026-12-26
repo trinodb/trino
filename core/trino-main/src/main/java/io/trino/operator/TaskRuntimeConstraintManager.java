@@ -13,6 +13,7 @@
  */
 package io.trino.operator;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -30,17 +31,22 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.addCallback;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
@@ -74,6 +80,13 @@ public final class TaskRuntimeConstraintManager
     private final Map<RuntimeConstraintId, List<CompletableFuture<RuntimeConstraintSnapshot>>> waiters = new HashMap<>();
     // the FINAL snapshots whose payloads the task is fetching, which their consumers still see as pending
     private final Map<RuntimeConstraintId, RuntimeConstraintSnapshotReference> pendingFetches = new HashMap<>();
+
+    // the wiring the task reports to the coordinator
+    private final Set<RuntimeConstraintWiringReport.Source> sources = new LinkedHashSet<>();
+    private final Set<RuntimeConstraintWiringReport.RemoteRequest> remoteRequests = new LinkedHashSet<>();
+    private final Set<RuntimeConstraintRequest> appliedOutputRequests = new LinkedHashSet<>();
+    private final Set<RuntimeConstraintRequest> rejectedOutputRequests = new LinkedHashSet<>();
+    private Predicate<RuntimeConstraintRequest> outputWiring;
 
     private long updateAcknowledgement;
     private long snapshotRetainedBytes;
@@ -137,6 +150,78 @@ public final class TaskRuntimeConstraintManager
                     ? RuntimeConstraintSnapshot.terminal(id, generation, 1, CLOSED)
                     : RuntimeConstraintSnapshot.pending(id, generation));
         }
+    }
+
+    /// Reports a source of the contributions the task makes, which the coordinator unions with those of the other
+    /// partitions of the task's stage.
+    public synchronized void registerSource(RuntimeConstraintWiringReport.Source source)
+    {
+        sources.add(requireNonNull(source, "source is null"));
+    }
+
+    /// Reports a request for a constraint on the rows a remote exchange of the task receives, which the coordinator sends
+    /// to the tasks producing them.
+    public synchronized void addRemoteRequest(RuntimeConstraintWiringReport.RemoteRequest remoteRequest)
+    {
+        remoteRequests.add(requireNonNull(remoteRequest, "remoteRequest is null"));
+    }
+
+    /// Makes the task's output the consumer of the requests the coordinator sends the task. It tells whether it applies a
+    /// request, and must register before the task, once planned, receives any.
+    public synchronized void registerOutputWiring(Predicate<RuntimeConstraintRequest> outputWiring)
+    {
+        checkState(this.outputWiring == null, "runtime constraint output wiring is already registered");
+        requireNonNull(outputWiring, "outputWiring is null");
+        // a finished task's output consumes no more requests
+        if (!consumerStateClosed) {
+            this.outputWiring = outputWiring;
+        }
+    }
+
+    @VisibleForTesting
+    synchronized boolean hasOutputWiring()
+    {
+        return outputWiring != null;
+    }
+
+    /// Hands the requests the coordinator sent to the task's output, which applies or rejects each one. The task rejects
+    /// every request when its output consumes none.
+    public void addWiringRequests(List<RuntimeConstraintRequest> requests)
+    {
+        requireNonNull(requests, "requests is null");
+        List<RuntimeConstraintRequest> added;
+        Predicate<RuntimeConstraintRequest> wiring;
+        synchronized (this) {
+            if (consumerStateClosed) {
+                return;
+            }
+            added = requests.stream()
+                    .filter(request -> !appliedOutputRequests.contains(request) && !rejectedOutputRequests.contains(request))
+                    .distinct()
+                    .collect(toImmutableList());
+            wiring = outputWiring;
+        }
+        for (RuntimeConstraintRequest request : added) {
+            // the output subscribes to the constraint, so it is called without holding the lock
+            boolean applied = wiring != null && wiring.test(request);
+            synchronized (this) {
+                if (applied) {
+                    appliedOutputRequests.add(request);
+                }
+                else {
+                    rejectedOutputRequests.add(request);
+                }
+            }
+        }
+    }
+
+    public synchronized RuntimeConstraintWiringReport getWiringReport()
+    {
+        return new RuntimeConstraintWiringReport(
+                ImmutableList.copyOf(sources),
+                ImmutableList.copyOf(remoteRequests),
+                ImmutableList.copyOf(appliedOutputRequests),
+                ImmutableList.copyOf(rejectedOutputRequests));
     }
 
     /// Completes with the constraint's snapshot once it is newer than `afterVersion` or terminal.
@@ -381,8 +466,8 @@ public final class TaskRuntimeConstraintManager
         updateMemoryReservation();
     }
 
-    /// Closes every consumed constraint and releases the snapshots, completing any waiter. Contributions stay until the
-    /// coordinator acknowledges them or the task is closed.
+    /// Closes every consumed constraint and releases the snapshots and the output wiring, completing any waiter.
+    /// Contributions stay until the coordinator acknowledges them or the task is closed.
     public void taskFinished()
     {
         List<CompletedWaiters> completedWaiters = new ArrayList<>();
@@ -391,6 +476,7 @@ public final class TaskRuntimeConstraintManager
                 return;
             }
             consumerStateClosed = true;
+            outputWiring = null;
             pendingFetches.clear();
             fetchReservedBytes = 0;
             for (Map.Entry<RuntimeConstraintId, RuntimeConstraintSnapshot> entry : snapshots.entrySet()) {

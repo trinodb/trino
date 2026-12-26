@@ -907,6 +907,7 @@ public final class HttpRemoteTask
                 dynamicFilterDomains.getDynamicFilterDomains(),
                 session.getExchangeEncryptionKey(),
                 speculative.get(),
+                ImmutableList.of(),
                 runtimeConstraintUpdates,
                 runtimeConstraintFetcher.map(RuntimeConstraintFetcher::getSequence).orElse(0L));
         byte[] taskUpdateRequestJson = taskUpdateRequestCodec.toJsonBytes(updateRequest);
