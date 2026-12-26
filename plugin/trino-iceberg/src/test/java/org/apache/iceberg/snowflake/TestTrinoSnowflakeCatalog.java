@@ -185,6 +185,13 @@ public class TestTrinoSnowflakeCatalog
                 SNOWFLAKE_TEST_DATABASE);
     }
 
+    // Iceberg's Snowflake client parses the metadata file when the catalog loads a table
+    @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
+    }
+
     @Test
     @Override
     public void testSupportsConcurrentMetadata()

@@ -21,6 +21,8 @@ import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoInputStream;
 import io.trino.filesystem.local.LocalFileSystemFactory;
 import io.trino.metastore.HiveMetastore;
+import io.trino.plugin.iceberg.IcebergConfig;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.fileio.ForwardingFileIo;
 import io.trino.plugin.iceberg.fileio.ForwardingInputFile;
 import org.apache.iceberg.PartitionSpec;
@@ -31,8 +33,11 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -61,8 +66,10 @@ public class TestAbstractIcebergTableOperations
     private static final String CONCURRENT_LOCATION = TABLE_LOCATION + "/metadata/00001-concurrent.metadata.json";
     private static final String LATER_LOCATION = TABLE_LOCATION + "/metadata/00002-later.metadata.json";
 
-    @Test
-    public void testS3ErrorReporting()
+    // The cache must not hide the error, as the cache loader throws it
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testS3ErrorReporting(boolean metadataCacheEnabled)
             throws IOException
     {
         Path tempDir = Files.createTempDirectory("test_s3_error_reporting");
@@ -77,8 +84,15 @@ public class TestAbstractIcebergTableOperations
                     @Override
                     public InputFile newInputFile(String path)
                     {
-                        // Mimic ForwardingInputFile.newStream() behavior when there's an S3 error.
-                        throw new UncheckedIOException(new IOException());
+                        return new ForwardingInputFile(fileSystemFactory.create(SESSION).newInputFile(Location.of(path)))
+                        {
+                            @Override
+                            public SeekableInputStream newStream()
+                            {
+                                // Mimic ForwardingInputFile.newStream() behavior when there's an S3 error.
+                                throw new UncheckedIOException(new IOException());
+                            }
+                        };
                     }
                 },
                 createPerTransactionCache(metastore, 1000),
@@ -87,7 +101,8 @@ public class TestAbstractIcebergTableOperations
                 "test-table",
                 Optional.of("test-owner"),
                 Optional.empty(),
-                ENCRYPTION_MANAGER_FACTORY)
+                ENCRYPTION_MANAGER_FACTORY,
+                new TableMetadataReader(new IcebergConfig().setMetadataCacheEnabled(metadataCacheEnabled)))
         {
             // Without this, we'd have to create a table that's never accessed anyway, because we're simulating S3 errors.
             @Override
@@ -129,7 +144,8 @@ public class TestAbstractIcebergTableOperations
                 "test-table",
                 Optional.of("test-owner"),
                 Optional.empty(),
-                ENCRYPTION_MANAGER_FACTORY)
+                ENCRYPTION_MANAGER_FACTORY,
+                TableMetadataReader.uncached())
         {
             @Override
             protected String getRefreshedLocation(boolean invalidateCaches)
@@ -292,7 +308,7 @@ public class TestAbstractIcebergTableOperations
 
         public TestingFileMetastoreTableOperations(FileIO fileIo, HiveMetastore metastore, String committedMetadataLocation)
         {
-            super(fileIo, createPerTransactionCache(metastore, 1000), SESSION, "test-database", "test-table", Optional.of("test-owner"), Optional.empty(), ENCRYPTION_MANAGER_FACTORY);
+            super(fileIo, createPerTransactionCache(metastore, 1000), SESSION, "test-database", "test-table", Optional.of("test-owner"), Optional.empty(), ENCRYPTION_MANAGER_FACTORY, TableMetadataReader.uncached());
             this.committedMetadataLocation = committedMetadataLocation;
         }
 

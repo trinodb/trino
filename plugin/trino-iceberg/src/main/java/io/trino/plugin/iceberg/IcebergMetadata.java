@@ -53,6 +53,7 @@ import io.trino.plugin.iceberg.aggregation.DataSketchStateSerializer;
 import io.trino.plugin.iceberg.aggregation.HllSketchStateSerializer;
 import io.trino.plugin.iceberg.aggregation.IcebergHllSketchForStats;
 import io.trino.plugin.iceberg.aggregation.IcebergThetaSketchForStats;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.delete.DeletionVectorWriter;
 import io.trino.plugin.iceberg.delete.DeletionVectorWriter.DeletionVectorInfo;
@@ -200,6 +201,7 @@ import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
@@ -407,6 +409,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.schemaFromMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.validateOrcBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.validateParquetBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.verifyExtraProperties;
+import static io.trino.plugin.iceberg.IcebergUtil.withPrivateMetadata;
 import static io.trino.plugin.iceberg.PartitionFieldPredicate.canEnforcePartitionRowDomain;
 import static io.trino.plugin.iceberg.PartitionFields.parsePartitionFields;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
@@ -593,10 +596,13 @@ public class IcebergMetadata
     private final Map<IcebergTableHandle, Set<IcebergColumnHandle>> preparedStatisticsColumns = new ConcurrentHashMap<>();
     // Aggregation pushdown is attempted by several optimizer passes, so keep each outcome, a refusal included
     private final Map<IcebergMetadataAggregation.EvaluationKey, Optional<List<List<Optional<String>>>>> aggregationPushdownCache = new ConcurrentHashMap<>();
+    // Tables with a private copy of the metadata, by the shared metadata they copy
+    private final Map<TableMetadata, Table> privateMetadataTables = new ConcurrentHashMap<>();
     private final IcebergTableCredentialsProvider tableCredentialsProvider;
     private final DeletionVectorWriter deletionVectorWriter;
     private final ConnectorExpressionEvaluator evaluator;
     private final NdvSketchAlgorithm ndvSketchAlgorithm;
+    private final TableMetadataReader tableMetadataReader;
 
     // Staged creation of a new table. The catalog may stage it remotely, so it is kept from beginCreateTable until
     // finishCreateTable commits it.
@@ -627,7 +633,8 @@ public class IcebergMetadata
             int materializedViewRefreshMaxSnapshotsToExpire,
             Duration materializedViewRefreshSnapshotRetentionPeriod,
             ConnectorExpressionEvaluator evaluator,
-            NdvSketchAlgorithm ndvSketchAlgorithm)
+            NdvSketchAlgorithm ndvSketchAlgorithm,
+            TableMetadataReader tableMetadataReader)
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
@@ -651,6 +658,7 @@ public class IcebergMetadata
         this.tableCredentialsProvider = new IcebergTableCredentialsProvider(catalog);
         this.evaluator = requireNonNull(evaluator, "evaluator is null");
         this.ndvSketchAlgorithm = requireNonNull(ndvSketchAlgorithm, "ndvSketchAlgorithm is null");
+        this.tableMetadataReader = requireNonNull(tableMetadataReader, "tableMetadataReader is null");
     }
 
     @Override
@@ -1077,7 +1085,7 @@ public class IcebergMetadata
             return new ConnectorTableProperties(TupleDomain.none(), Optional.empty(), Optional.empty(), ImmutableList.of());
         }
 
-        Table icebergTable = catalog.loadTable(session, table.getSchemaTableName());
+        Table icebergTable = getIcebergTable(session, table);
 
         // Extract identity partition fields that are present in all partition specs, for creating the discrete predicates.
         Set<Integer> partitionSourceIds = identityPartitionColumnsInAllSpecs(icebergTable);
@@ -2835,6 +2843,12 @@ public class IcebergMetadata
         catch (NotFoundException e) {
             throw new TrinoException(ICEBERG_INVALID_METADATA, e);
         }
+        finally {
+            if (cleanExpiredMetadata) {
+                // Finding the partition specs that the kept snapshots use loads their manifest lists into the shared metadata
+                tableMetadataReader.invalidate(schemaTableName);
+            }
+        }
     }
 
     private static void validateTableExecuteParameters(
@@ -3011,11 +3025,20 @@ public class IcebergMetadata
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        if (tableHandle instanceof CorruptedIcebergTableHandle corruptedTableHandle) {
-            catalog.dropCorruptedTable(session, corruptedTableHandle.schemaTableName());
+        SchemaTableName schemaTableName = tableHandle instanceof CorruptedIcebergTableHandle corruptedTableHandle
+                ? corruptedTableHandle.schemaTableName()
+                : ((IcebergTableHandle) tableHandle).getSchemaTableName();
+        try {
+            if (tableHandle instanceof CorruptedIcebergTableHandle) {
+                catalog.dropCorruptedTable(session, schemaTableName);
+            }
+            else {
+                catalog.dropTable(session, schemaTableName);
+            }
         }
-        else {
-            catalog.dropTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
+        finally {
+            // Also when deleting the files fails after the catalog dropped the table
+            tableMetadataReader.invalidate(schemaTableName);
         }
     }
 
@@ -4211,7 +4234,7 @@ public class IcebergMetadata
             remainingConstraint = TupleDomain.all();
         }
         else {
-            Table icebergTable = catalog.loadTable(session, table.getSchemaTableName());
+            Table icebergTable = getIcebergTable(session, table);
 
             Set<Integer> partitionSpecIds = getPartitionSpecIdsFromSnapshot(icebergTable, table.getSnapshotId());
 
@@ -4444,7 +4467,7 @@ public class IcebergMetadata
             return Optional.empty();
         }
         return IcebergMetadataAggregation.applyAggregation(
-                getIcebergTable(session, table.getSchemaTableName()),
+                getIcebergTable(session, table),
                 table,
                 aggregates,
                 assignments,
@@ -4487,7 +4510,7 @@ public class IcebergMetadata
                 cacheKey,
                 currentStatistics -> currentStatistics.getColumnStatistics().keySet().containsAll(statisticsColumns),
                 projectedColumns -> {
-                    Table icebergTable = catalog.loadTable(session, originalHandle.getSchemaTableName());
+                    Table icebergTable = getIcebergTable(session, originalHandle);
                     return tableStatisticsReader.getTableStatistics(
                             originalHandle,
                             projectedColumns,
@@ -4575,6 +4598,22 @@ public class IcebergMetadata
     Table getIcebergTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
         return catalog.loadTable(session, schemaTableName);
+    }
+
+    /**
+     * Returns the table for reading the snapshot of the handle. Shared metadata counts the manifest list of the
+     * current snapshot only, so reading another snapshot of it, as time travel does, uses a private copy, made once
+     * per transaction.
+     */
+    Table getIcebergTable(ConnectorSession session, IcebergTableHandle table)
+    {
+        BaseTable icebergTable = catalog.loadTable(session, table.getSchemaTableName());
+        OptionalLong snapshotId = table.getSnapshotId();
+        Snapshot currentSnapshot = icebergTable.currentSnapshot();
+        if (snapshotId.isEmpty() || (currentSnapshot != null && currentSnapshot.snapshotId() == snapshotId.orElseThrow())) {
+            return icebergTable;
+        }
+        return privateMetadataTables.computeIfAbsent(icebergTable.operations().current(), _ -> withPrivateMetadata(icebergTable));
     }
 
     @Override

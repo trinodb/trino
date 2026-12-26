@@ -49,6 +49,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
@@ -83,6 +84,7 @@ import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 public abstract class BaseTrinoCatalogTest
 {
@@ -97,6 +99,9 @@ public abstract class BaseTrinoCatalogTest
                     new ParquetWriterConfig())
                     .getSessionProperties())
             .build();
+
+    // Shared by every catalog instance that a test creates, as a connector shares it across transactions
+    protected final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
 
     protected abstract void createNamespaceWithProperties(TrinoCatalog catalog, String namespace, Map<String, String> properties);
 
@@ -232,6 +237,42 @@ public abstract class BaseTrinoCatalogTest
                 LOG.warn("Failed to clean up namespace: %s", namespace);
             }
         }
+    }
+
+    @Test
+    public void testTableMetadataSharedAcrossTransactions()
+            throws Exception
+    {
+        if (!supportsSharedTableMetadata()) {
+            abort("Parsed table metadata is not shared across transactions");
+        }
+        TrinoCatalog catalog = createTrinoCatalog(false);
+        String namespace = "test_shared_table_metadata_" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName(namespace, "table_name");
+        try (AutoCloseableCloser closer = AutoCloseableCloser.create()) {
+            catalog.createNamespace(SESSION, namespace, defaultNamespaceProperties(namespace), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+            closer.register(() -> catalog.dropNamespace(SESSION, namespace));
+            createTable(catalog, schemaTableName, closer);
+
+            // Each catalog instance serves one transaction. A catalog can wrap the shared copy, as the Nessie catalog
+            // does to add its commit, so compare a part that is parsed from the metadata file.
+            TableMetadata first = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
+            TableMetadata second = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
+            assertThat(second.schema()).isSameAs(first.schema());
+            // Scans of other snapshots copy the shared metadata rather than load their manifest lists into it
+            assertThat(((AbstractIcebergTableOperations) createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations()).isMetadataShared()).isTrue();
+
+            // A commit writes a new metadata file, which later transactions load instead of the shared copy
+            createTrinoCatalog(false).loadTable(SESSION, schemaTableName).newFastAppend().commit();
+            TableMetadata afterCommit = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
+            assertThat(afterCommit.metadataFileLocation()).isNotEqualTo(first.metadataFileLocation());
+            assertThat(afterCommit.snapshots()).hasSize(first.snapshots().size() + 1);
+        }
+    }
+
+    protected boolean supportsSharedTableMetadata()
+    {
+        return true;
     }
 
     @Test
@@ -626,7 +667,8 @@ public abstract class BaseTrinoCatalogTest
                 0,
                 ZERO,
                 ConnectorExpressionEvaluator.NO_OP,
-                NdvSketchAlgorithm.THETA);
+                NdvSketchAlgorithm.THETA,
+                tableMetadataReader);
     }
 
     protected ExtendedRelationType getViewType()

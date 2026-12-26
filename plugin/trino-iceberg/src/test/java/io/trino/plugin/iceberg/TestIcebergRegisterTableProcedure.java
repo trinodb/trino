@@ -20,6 +20,7 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInputStream;
 import io.trino.metastore.HiveMetastore;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.file.TestingIcebergFileMetastoreCatalogModule;
@@ -555,6 +556,72 @@ public class TestIcebergRegisterTableProcedure
     }
 
     @Test
+    void testUnregisterThenRegisterRewrittenMetadataFile()
+            throws IOException
+    {
+        String tableName = "test_unregister_then_register_rewritten_metadata_file_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES 2", 1);
+        String tableLocation = getTableLocation(tableName);
+        byte[] previousMetadata = readLatestMetadata(tableLocation);
+        assertUpdate("INSERT INTO " + tableName + " VALUES 3", 1);
+        Location latestMetadataLocation = Location.of(getLatestMetadataLocation(fileSystem, tableLocation));
+        // Caches a shared copy of the latest metadata file
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 3");
+
+        // Metadata file names repeat when a table with Hadoop-style names is recreated, so a location can get new content
+        assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
+        fileSystem.newOutputFile(latestMetadataLocation).createOrOverwrite(previousMetadata);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '" + tableName + "', '" + tableLocation + "', '" + latestMetadataLocation.fileName() + "')");
+
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 2");
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testDropThenRegisterRewrittenMetadataFile()
+            throws IOException
+    {
+        String tableName = "test_drop_then_register_rewritten_metadata_file_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        String tableLocation = getTableLocation(tableName);
+        byte[] previousMetadata = readLatestMetadata(tableLocation);
+        assertUpdate("INSERT INTO " + tableName + " VALUES 2", 1);
+        Location latestMetadataLocation = Location.of(getLatestMetadataLocation(fileSystem, tableLocation));
+        // Caches a shared copy of the latest metadata file
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 2");
+
+        assertUpdate("DROP TABLE " + tableName);
+        fileSystem.newOutputFile(latestMetadataLocation).createOrOverwrite(previousMetadata);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '" + tableName + "', '" + tableLocation + "', '" + latestMetadataLocation.fileName() + "')");
+
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 1");
+        assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
+    }
+
+    @Test
+    void testExternalDropThenRegisterRewrittenMetadataFile()
+            throws IOException
+    {
+        String tableName = "test_external_drop_then_register_rewritten_metadata_file_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT 1 a", 1);
+        String tableLocation = getTableLocation(tableName);
+        byte[] previousMetadata = readLatestMetadata(tableLocation);
+        assertUpdate("INSERT INTO " + tableName + " VALUES 2", 1);
+        Location latestMetadataLocation = Location.of(getLatestMetadataLocation(fileSystem, tableLocation));
+        // Caches a shared copy of the latest metadata file
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 2");
+
+        // A table dropped through another engine or catalog leaves its metadata in the cache
+        dropTableFromMetastore(tableName);
+        fileSystem.newOutputFile(latestMetadataLocation).createOrOverwrite(previousMetadata);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '" + tableName + "', '" + tableLocation + "', '" + latestMetadataLocation.fileName() + "')");
+
+        assertQuery("SELECT count(*) FROM \"" + tableName + "$snapshots\"", "VALUES 1");
+        assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
+    }
+
+    @Test
     void testRegisterTableAccessControl()
     {
         String tableName = "test_register_table_access_control_" + randomNameSuffix();
@@ -604,6 +671,14 @@ public class TestIcebergRegisterTableProcedure
             return location;
         }
         throw new IllegalStateException("Location not found in SHOW CREATE TABLE result");
+    }
+
+    private byte[] readLatestMetadata(String tableLocation)
+            throws IOException
+    {
+        try (TrinoInputStream input = fileSystem.newInputFile(Location.of(getLatestMetadataLocation(fileSystem, tableLocation))).newStream()) {
+            return input.readAllBytes();
+        }
     }
 
     private void dropTableFromMetastore(String tableName)

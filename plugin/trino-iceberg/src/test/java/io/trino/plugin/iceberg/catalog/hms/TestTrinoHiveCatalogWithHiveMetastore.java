@@ -189,13 +189,15 @@ public class TestTrinoHiveCatalogWithHiveMetastore
                             }
                         },
                         new IcebergHiveCatalogConfig(),
-                        ENCRYPTION_MANAGER_FACTORY),
+                        ENCRYPTION_MANAGER_FACTORY,
+                        tableMetadataReader),
                 useUniqueTableLocations,
                 false,
                 false,
                 hideMaterializedViewStorageTable,
                 directExecutor(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                tableMetadataReader);
     }
 
     @ParameterizedTest

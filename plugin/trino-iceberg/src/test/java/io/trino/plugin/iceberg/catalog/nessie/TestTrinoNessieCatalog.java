@@ -112,6 +112,12 @@ public class TestTrinoNessieCatalog
         return new NessieIcebergClient(nessieApi, icebergNessieCatalogConfig.getDefaultReferenceName(), null, ImmutableMap.of());
     }
 
+    @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
+    }
+
     @Test
     public void testDefaultLocation()
             throws IOException

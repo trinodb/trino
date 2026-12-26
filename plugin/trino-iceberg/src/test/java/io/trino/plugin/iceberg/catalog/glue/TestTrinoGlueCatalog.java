@@ -86,6 +86,12 @@ public class TestTrinoGlueCatalog
     }
 
     @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
+    }
+
+    @Override
     protected void createNamespaceWithProperties(TrinoCatalog catalog, String namespace, Map<String, String> properties)
     {
         try (GlueClient glueClient = floci.createGlueClient()) {

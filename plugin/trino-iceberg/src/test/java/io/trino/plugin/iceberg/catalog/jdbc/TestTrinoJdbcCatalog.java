@@ -84,6 +84,12 @@ final class TestTrinoJdbcCatalog
         return createTrinoJdbcCatalog(useUniqueTableLocations, warehouseLocation, server.getJdbcUrl(), jdbcCatalog);
     }
 
+    @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
+    }
+
     private static TrinoJdbcCatalog createTrinoJdbcCatalog(boolean useUniqueTableLocations, Path warehouseLocation, String jdbcUrl, JdbcCatalog jdbcCatalog)
     {
         IcebergJdbcClient jdbcClient = new IcebergJdbcClient(
