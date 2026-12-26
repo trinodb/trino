@@ -18,11 +18,13 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.cost.PlanNodeStatsEstimate;
+import io.trino.sql.planner.Partitioning.ArgumentBinding;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.iterative.rule.test.RuleAssert;
 import io.trino.sql.planner.iterative.rule.test.RuleTester;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
@@ -32,12 +34,14 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.equiJoinClause;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.remoteSource;
@@ -222,6 +226,70 @@ public class TestAdaptiveReorderPartitionedJoin
                             new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
                 })
                 .doesNotFire();
+    }
+
+    @Test
+    public void testReorderPartitionedJoinWithProbePartitionedInAnotherKeyOrder()
+    {
+        Symbol probeSymbol1 = new Symbol(BIGINT, "probeSymbol1");
+        Symbol probeSymbol2 = new Symbol(BIGINT, "probeSymbol2");
+        assertWithProbePartitionedOn(probeSymbol2, probeSymbol1)
+                .matches(
+                        join(INNER, builder -> builder
+                                .equiCriteria(ImmutableList.of(
+                                        equiJoinClause("buildSymbol1", "probeSymbol1"),
+                                        equiJoinClause("buildSymbol2", "probeSymbol2")))
+                                .distributionType(PARTITIONED)
+                                .left(remoteSource(
+                                        ImmutableList.of(new PlanFragmentId("2")),
+                                        ImmutableList.of("buildSymbol1", "buildSymbol2"),
+                                        REPARTITION))
+                                .right(exchange(
+                                        LOCAL,
+                                        REPARTITION,
+                                        ImmutableList.of(),
+                                        ImmutableSet.of("probeSymbol1", "probeSymbol2"),
+                                        aggregation(
+                                                ImmutableMap.of(),
+                                                FINAL,
+                                                exchange(
+                                                        LOCAL,
+                                                        REPARTITION,
+                                                        ImmutableList.of(),
+                                                        ImmutableSet.of("probeSymbol1", "probeSymbol2"),
+                                                        remoteSource(
+                                                                ImmutableList.of(new PlanFragmentId("1")),
+                                                                ImmutableList.of("probeSymbol1", "probeSymbol2"),
+                                                                REPARTITION))))
+                                        .with(ExchangeNode.class, exchange -> isPartitionedInOrder(exchange, probeSymbol1, probeSymbol2)))));
+    }
+
+    @Test
+    public void testReorderPartitionedJoinWithProbePartitionedInJoinKeyOrder()
+    {
+        assertWithProbePartitionedOn(new Symbol(BIGINT, "probeSymbol1"), new Symbol(BIGINT, "probeSymbol2"))
+                .matches(
+                        join(INNER, builder -> builder
+                                .equiCriteria(ImmutableList.of(
+                                        equiJoinClause("buildSymbol1", "probeSymbol1"),
+                                        equiJoinClause("buildSymbol2", "probeSymbol2")))
+                                .distributionType(PARTITIONED)
+                                .left(remoteSource(
+                                        ImmutableList.of(new PlanFragmentId("2")),
+                                        ImmutableList.of("buildSymbol1", "buildSymbol2"),
+                                        REPARTITION))
+                                .right(aggregation(
+                                        ImmutableMap.of(),
+                                        FINAL,
+                                        exchange(
+                                                LOCAL,
+                                                REPARTITION,
+                                                ImmutableList.of(),
+                                                ImmutableSet.of("probeSymbol1", "probeSymbol2"),
+                                                remoteSource(
+                                                        ImmutableList.of(new PlanFragmentId("1")),
+                                                        ImmutableList.of("probeSymbol1", "probeSymbol2"),
+                                                        REPARTITION))))));
     }
 
     @Test
@@ -527,6 +595,49 @@ public class TestAdaptiveReorderPartitionedJoin
                 .setSystemProperty("fault_tolerant_execution_adaptive_join_reordering_enabled", "true")
                 .build();
         return Optional.of(PlanTester.create(session));
+    }
+
+    private RuleAssert assertWithProbePartitionedOn(Symbol... probePartitioningColumns)
+    {
+        RuleTester ruleTester = tester();
+        return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
+                .setSystemProperty(RETRY_POLICY, TASK.name())
+                .overrideStats("buildRemoteSourceId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(20_000_000_000L)
+                        .build())
+                .overrideStats("probeAggregationId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(10_000_000_000L)
+                        .build())
+                .on(p -> {
+                    Symbol buildSymbol1 = p.symbol("buildSymbol1", BIGINT);
+                    Symbol buildSymbol2 = p.symbol("buildSymbol2", BIGINT);
+                    Symbol probeSymbol1 = p.symbol("probeSymbol1", BIGINT);
+                    Symbol probeSymbol2 = p.symbol("probeSymbol2", BIGINT);
+                    return p.join(
+                            INNER,
+                            p.aggregation(aggregationBuilder -> aggregationBuilder
+                                    .nodeId(new PlanNodeId("probeAggregationId"))
+                                    .step(FINAL)
+                                    .singleGroupingSet(probeSymbol2, probeSymbol1)
+                                    .source(localHashExchange(p, remoteSourceNode(p, "probeRemoteSourceId", "1", probeSymbol1, probeSymbol2), probePartitioningColumns))),
+                            localHashExchange(p, remoteSourceNode(p, "buildRemoteSourceId", "2", buildSymbol1, buildSymbol2), buildSymbol1, buildSymbol2),
+                            ImmutableList.of(
+                                    new JoinNode.EquiJoinClause(probeSymbol1, buildSymbol1),
+                                    new JoinNode.EquiJoinClause(probeSymbol2, buildSymbol2)),
+                            ImmutableList.of(),
+                            ImmutableList.of(),
+                            Optional.empty(),
+                            Optional.of(PARTITIONED),
+                            ImmutableMap.of());
+                });
+    }
+
+    private static boolean isPartitionedInOrder(ExchangeNode exchange, Symbol... partitioningColumns)
+    {
+        return exchange.getPartitioningScheme().getPartitioning().getArguments().stream()
+                .map(ArgumentBinding::getColumn)
+                .collect(toImmutableList())
+                .equals(ImmutableList.copyOf(partitioningColumns));
     }
 
     private static PlanNode localHashExchange(PlanBuilder p, PlanNode source, Symbol... partitioningColumns)

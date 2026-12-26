@@ -26,7 +26,6 @@ import io.trino.metadata.Metadata;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.iterative.Rule;
-import io.trino.sql.planner.optimizations.StreamPreferredProperties;
 import io.trino.sql.planner.optimizations.StreamPropertyDerivations.StreamProperties;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ExchangeNode;
@@ -48,7 +47,7 @@ import static io.trino.SystemSessionProperties.isFaultTolerantExecutionAdaptiveJ
 import static io.trino.cost.PlanNodeStatsEstimateMath.getFirstKnownOutputSizeInBytes;
 import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
-import static io.trino.sql.planner.optimizations.StreamPreferredProperties.partitionedOn;
+import static io.trino.sql.planner.optimizations.StreamPreferredProperties.exactlyPartitionedOn;
 import static io.trino.sql.planner.optimizations.StreamPropertyDerivations.deriveStreamPropertiesWithoutActualProperties;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.ChildReplacer.replaceChildren;
@@ -156,6 +155,13 @@ public class AdaptiveReorderPartitionedJoin
                 && exchangeNode.getPartitioningScheme().getPartitioning().getColumns().equals(rightSymbols);
     }
 
+    // The lookup source routes probe rows by the hash of all join keys in join order
+    private static boolean isExactlyPartitionedOnBuildSymbols(PlanNode buildSide, List<Symbol> buildSymbols, Metadata metadata, Context context)
+    {
+        StreamProperties buildProperties = deriveStreamPropertiesRecursively(buildSide, metadata, context.getLookup(), context.getSession());
+        return exactlyPartitionedOn(buildSymbols).isSatisfiedBy(buildProperties);
+    }
+
     // Operators above the join in the same fragment can rely on its output stream properties
     private static boolean hasOutputStreamGuarantees(JoinNode joinNode, Metadata metadata, Context context)
     {
@@ -181,15 +187,9 @@ public class AdaptiveReorderPartitionedJoin
 
         // Fix local exchange on build side
         PlanNode buildSide = flippedJoinNode.getRight();
-        StreamProperties rightProperties = deriveStreamPropertiesRecursively(
-                buildSide,
-                metadata,
-                context.getLookup(),
-                context.getSession());
         List<Symbol> buildSymbols = Lists.transform(flippedJoinNode.getCriteria(), JoinNode.EquiJoinClause::getRight);
-        StreamPreferredProperties expectedRightProperties = partitionedOn(buildSymbols);
         // Do not add local exchange if the partitioning properties are already satisfied
-        if (!expectedRightProperties.isSatisfiedBy(rightProperties)) {
+        if (!isExactlyPartitionedOnBuildSymbols(buildSide, buildSymbols, metadata, context)) {
             ProbeToBuildLocalExchangeRewriter probeToBuildLocalExchangeRewriter = new ProbeToBuildLocalExchangeRewriter(
                     buildSymbols,
                     context);
