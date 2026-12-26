@@ -20,12 +20,14 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInputStream;
+import io.trino.filesystem.TrinoOutputStream;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -92,12 +94,6 @@ public class TestLocalFileSystem
     }
 
     @Override
-    protected boolean supportsIncompleteWriteNoClobber()
-    {
-        return false;
-    }
-
-    @Override
     protected TrinoFileSystem getFileSystem()
     {
         return fileSystem;
@@ -139,6 +135,43 @@ public class TestLocalFileSystem
                 builder.add(iterator.next().location());
             }
             assertThat(builder.build()).containsExactlyInAnyOrder(file1, file2);
+        }
+    }
+
+    @Test
+    void testFailedWriteIsNotPublished()
+            throws IOException
+    {
+        Path path = tempDirectory.resolve("file");
+        Path tempPath = tempDirectory.resolve("file.tmp");
+        OutputStream stream = Files.newOutputStream(tempPath);
+        LocalOutputStream output = new LocalOutputStream(Location.of("local:///file"), tempPath, path, stream);
+        // Make the next write fail
+        stream.close();
+        assertThatThrownBy(() -> output.write(new byte[10_000])).isInstanceOf(IOException.class);
+        output.close();
+        assertThat(path).doesNotExist();
+        assertThat(tempPath).doesNotExist();
+    }
+
+    @Test
+    void testCreateDoesNotReplaceFileCreatedBeforeClose()
+            throws IOException
+    {
+        try (TempBlob tempBlob = randomBlobLocation("outputFile")) {
+            TrinoOutputStream output = tempBlob.outputFile().create();
+            output.write("late".getBytes(US_ASCII));
+            tempBlob.outputFile().createOrOverwrite("first".getBytes(US_ASCII));
+
+            assertThatThrownBy(output::close)
+                    .isInstanceOf(FileAlreadyExistsException.class)
+                    .hasMessageContaining(tempBlob.location().toString());
+            assertThat(tempBlob.read()).isEqualTo("first");
+
+            // The temporary file is removed
+            FileIterator iterator = getFileSystem().listFiles(getRootLocation());
+            assertThat(iterator.next().location()).isEqualTo(tempBlob.location());
+            assertThat(iterator.hasNext()).isFalse();
         }
     }
 
