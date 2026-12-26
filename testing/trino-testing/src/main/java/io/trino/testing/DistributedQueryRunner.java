@@ -35,6 +35,7 @@ import io.trino.connector.CoordinatorDynamicCatalogManager;
 import io.trino.cost.StatsCalculator;
 import io.trino.execution.FailureInjector.InjectedFailureType;
 import io.trino.execution.QueryManager;
+import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.metadata.SessionPropertyManager;
@@ -121,6 +122,7 @@ public final class DistributedQueryRunner
     private Function<Map<String, String>, TestingTrinoServer> createNewCoordinator;
     private Consumer<Map<String, String>> createNewWorker;
     private final InMemorySpanExporter spanExporter = InMemorySpanExporter.create();
+    private final Optional<V2DeclineRecorder> v2DeclineRecorder;
     private final List<TestingTrinoServer> servers = new CopyOnWriteArrayList<>();
     private final List<FunctionBundle> functionBundles = new CopyOnWriteArrayList<>(ImmutableList.of(CustomFunctionBundle.CUSTOM_FUNCTIONS));
     private final List<Plugin> plugins = new CopyOnWriteArrayList<>();
@@ -152,10 +154,14 @@ public final class DistributedQueryRunner
             Optional<List<SystemAccessControl>> systemAccessControls,
             List<EventListener> eventListeners,
             List<AutoCloseable> extraCloseables,
-            TestingTrinoClientFactory testingTrinoClientFactory)
+            TestingTrinoClientFactory testingTrinoClientFactory,
+            Optional<V2DeclineRecorder.Mode> v2Declines)
             throws Exception
     {
         requireNonNull(defaultSession, "defaultSession is null");
+        this.v2DeclineRecorder = v2Declines.map(mode -> new V2DeclineRecorder(
+                mode,
+                () -> getCoordinator().getInstance(Key.get(QueryManagerConfig.class)).getRetryPolicy().name()));
 
         long start = System.nanoTime();
         setupLogging();
@@ -263,13 +269,14 @@ public final class DistributedQueryRunner
                     .buildOrThrow();
         }
 
+        SpanProcessor spanProcessor = SimpleSpanProcessor.create(spanExporter);
         TestingTrinoServer server = createTestingTrinoServer(
                 coordinator,
                 extraProperties,
                 environment,
                 additionalModule,
                 baseDataDir,
-                SimpleSpanProcessor.create(spanExporter),
+                v2DeclineRecorder.map(recorder -> SpanProcessor.composite(spanProcessor, recorder)).orElse(spanProcessor),
                 systemAccessControlConfiguration,
                 systemAccessControls,
                 eventListeners,
@@ -621,6 +628,9 @@ public final class DistributedQueryRunner
             spansValid = concurrentQueries.incrementAndGet() == 1;
             try {
                 spanExporter.reset();
+                if (v2DeclineRecorder.isPresent()) {
+                    return v2DeclineRecorder.get().execute(session, sql, () -> trinoClient.execute(session, sql));
+                }
                 return trinoClient.execute(session, sql);
             }
             finally {
@@ -795,12 +805,14 @@ public final class DistributedQueryRunner
         private ImmutableList.Builder<AutoCloseable> extraCloseables = ImmutableList.builder();
         private TestingTrinoClientFactory testingTrinoClientFactory = TestingTrinoClient::new;
         private Optional<String> encoding = Optional.empty();
+        private final Optional<V2DeclineRecorder.Mode> v2Declines;
 
         protected Builder(Session defaultSession)
         {
             this.defaultSession = requireNonNull(defaultSession, "defaultSession is null");
             String tracingEnabled = requireNonNullElse(getenv("TESTS_TRACING_ENABLED"), "false");
             this.withTracing = parseBoolean(tracingEnabled) || tracingEnabled.equals("1");
+            this.v2Declines = V2DeclineRecorder.mode();
         }
 
         @CanIgnoreReturnValue
@@ -1018,6 +1030,10 @@ public final class DistributedQueryRunner
                 });
             }
 
+            if (v2Declines.isPresent()) {
+                extraProperties = V2DeclineRecorder.enableV2(extraProperties, coordinatorProperties);
+            }
+
             Optional<FactoryConfiguration> systemAccessControlConfiguration = this.systemAccessControlConfiguration;
             Optional<List<SystemAccessControl>> systemAccessControls = this.systemAccessControls;
             if (systemAccessControlConfiguration.isEmpty() && systemAccessControls.isEmpty()) {
@@ -1036,7 +1052,8 @@ public final class DistributedQueryRunner
                     systemAccessControls,
                     eventListeners,
                     extraCloseables.build(),
-                    testingTrinoClientFactory);
+                    testingTrinoClientFactory,
+                    v2Declines);
             extraCloseables = null;
 
             try {

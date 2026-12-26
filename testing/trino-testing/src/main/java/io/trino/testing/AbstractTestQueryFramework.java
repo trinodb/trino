@@ -115,7 +115,7 @@ public abstract class AbstractTestQueryFramework
         logging.setLevel("org.testcontainers", Level.WARN);
 
         afterClassCloser = AutoCloseableCloser.create();
-        queryRunner = afterClassCloser.register(createQueryRunner());
+        queryRunner = afterClassCloser.register(V2DeclineRecorder.callForSuite(getClass(), this::createQueryRunner));
         h2QueryRunner = afterClassCloser.register(new H2QueryRunner());
         queryAssertions = new io.trino.sql.query.QueryAssertions(queryRunner);
     }
