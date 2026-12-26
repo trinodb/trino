@@ -33,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.stream.Stream;
@@ -134,6 +135,23 @@ public class TestLocalFileSystem
                 builder.add(iterator.next().location());
             }
             assertThat(builder.build()).containsExactlyInAnyOrder(file1, file2);
+        }
+    }
+
+    @Test
+    void testListFilesKeepsLocationForm()
+            throws IOException
+    {
+        try (Closer closer = Closer.create()) {
+            createBlob(closer, "level0/file");
+
+            for (String prefix : List.of("local:///", "local:/", "file:///", "file:/")) {
+                for (String directory : List.of("", "level0", "level0/")) {
+                    FileIterator iterator = getFileSystem().listFiles(Location.of(prefix + directory));
+                    assertThat(iterator.next().location()).isEqualTo(Location.of(prefix + "level0/file"));
+                    assertThat(iterator.hasNext()).isFalse();
+                }
+            }
         }
     }
 
