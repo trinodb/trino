@@ -2330,16 +2330,18 @@ public class TestIcebergV2
     @Test
     void testMapValueSchemaChange()
     {
-        testMapValueSchemaChange("PARQUET", "map(array[1], array[NULL])");
-        testMapValueSchemaChange("ORC", "map(array[1], array[row(NULL)])");
-        testMapValueSchemaChange("AVRO", "map(array[1], array[row(NULL)])");
+        testMapValueSchemaChange("PARQUET", "map(array[1, 2], array[NULL, NULL])");
+        testMapValueSchemaChange("ORC", "map(array[1, 2], array[row(NULL), row(NULL)])");
+        testMapValueSchemaChange("AVRO", "map(array[1, 2], array[row(NULL), row(NULL)])");
     }
 
     private void testMapValueSchemaChange(String format, String expectedValue)
     {
         try (TestTable table = newTrinoTable(
                 "test_map_value_schema_change",
-                "WITH (format = '" + format + "') AS SELECT CAST(map(array[1], array[row(2)]) AS map(integer, row(field integer))) col")) {
+                "WITH (format = '" + format + "') AS SELECT CAST(map(array[1, 2], array[row(2), row(3)]) AS map(integer, row(field integer))) col")) {
+            // An empty map in its own data file is read as a batch with no map entries
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES map()", 1);
             Table icebergTable = loadTable(table.getName());
             icebergTable.updateSchema()
                     .addColumn("col.value", "new_field", Types.IntegerType.get())
@@ -2347,7 +2349,7 @@ public class TestIcebergV2
                     .commit();
             assertThat(query("SELECT * FROM " + table.getName()))
                     .as("Format: %s", format)
-                    .matches("SELECT CAST(" + expectedValue + " AS map(integer, row(new_field integer)))");
+                    .matches("VALUES CAST(" + expectedValue + " AS map(integer, row(new_field integer))), map()");
         }
     }
 

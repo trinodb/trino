@@ -330,6 +330,9 @@ public final class ParquetTypeUtils
                 return Optional.empty();
             }
             Optional<Field> keyField = constructField(mapType.getKeyType(), keyValueColumnIO.getChild(0), false);
+            if (keyField.isEmpty()) {
+                return Optional.empty();
+            }
             Optional<Field> valueField = constructField(mapType.getValueType(), keyValueColumnIO.getChild(1), false);
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(keyField, valueField)));
         }
@@ -358,6 +361,9 @@ public final class ParquetTypeUtils
                 return Optional.empty();
             }
             Optional<Field> field = constructField(arrayType.getElementType(), getArrayElementColumn(arrayType.getElementType(), groupColumnIO.getChild(0)), false);
+            if (field.isEmpty()) {
+                return Optional.empty();
+            }
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(field)));
         }
         PrimitiveColumnIO primitiveColumnIO = (PrimitiveColumnIO) columnIO;
