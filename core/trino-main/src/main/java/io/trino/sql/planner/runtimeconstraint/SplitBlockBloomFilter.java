@@ -27,7 +27,7 @@ import java.util.Objects;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.instanceSize;
-import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
 import static java.util.Objects.requireNonNull;
 
@@ -148,7 +148,13 @@ public final class SplitBlockBloomFilter
     @JsonIgnore
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + sizeOf(slab);
+        return retainedSizeOf(slabSizeInBytes());
+    }
+
+    /// The bytes a filter with a slab of `slabBytes` retains.
+    static long retainedSizeOf(int slabBytes)
+    {
+        return INSTANCE_SIZE + sizeOfLongArray(slabBytes / Long.BYTES);
     }
 
     /// An upper bound on the size of the filter's JSON form.
