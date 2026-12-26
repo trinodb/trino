@@ -703,6 +703,34 @@ public class TestLogicalPlanner
     }
 
     @Test
+    public void testJoinOnRightKeyOfEarlierJoinUsesLeftKey()
+    {
+        assertPlan(
+                """
+                SELECT orders.totalprice, supplier.suppkey
+                FROM orders
+                JOIN customer ON orders.totalprice = customer.acctbal
+                LEFT JOIN supplier ON customer.acctbal = supplier.acctbal
+                """,
+                noJoinReordering(),
+                anyTree(
+                        join(LEFT, builder -> builder
+                                .equiCriteria("ORDERS_PRICE", "SUPPLIER_BALANCE")
+                                .left(
+                                        join(INNER, inner -> inner
+                                                .equiCriteria("ORDERS_PRICE", "CUSTOMER_BALANCE")
+                                                .left(
+                                                        anyTree(
+                                                                tableScan("orders", ImmutableMap.of("ORDERS_PRICE", "totalprice"))))
+                                                .right(
+                                                        anyTree(
+                                                                tableScan("customer", ImmutableMap.of("CUSTOMER_BALANCE", "acctbal"))))))
+                                .right(
+                                        anyTree(
+                                                tableScan("supplier", ImmutableMap.of("SUPPLIER_BALANCE", "acctbal")))))));
+    }
+
+    @Test
     public void testInequalityPredicatePushdownWithOuterJoin()
     {
         assertPlan(

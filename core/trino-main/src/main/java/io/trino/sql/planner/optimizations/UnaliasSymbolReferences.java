@@ -111,6 +111,7 @@ import static io.trino.sql.planner.optimizations.SymbolMapper.symbolMapper;
 import static io.trino.sql.planner.optimizations.SymbolMapper.symbolReallocator;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.SimplePlanRewriter.rewriteWith;
+import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -167,6 +168,8 @@ public class UnaliasSymbolReferences
     {
         private final Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider;
         private final Map<DynamicFilterId, DynamicFilterId> dynamicFilterIdMap = new HashMap<>();
+        // right key to left key of earlier inner joins that kept both keys
+        private final Map<Symbol, Symbol> equalKeys = new HashMap<>();
 
         public Visitor(Function<Map<Symbol, Symbol>, SymbolMapper> mapperProvider)
         {
@@ -850,6 +853,8 @@ public class UnaliasSymbolReferences
                     .addAll(context.getCorrelationMapping().values())
                     .build();
             boolean ambiguousSymbolsPresent = !Sets.intersection(newlyAssignedSymbols, Sets.difference(symbolsInSourceMapping, symbolsInCorrelationMapping)).isEmpty();
+            // a reassigned symbol no longer holds the join key it was recorded for
+            equalKeys.entrySet().removeIf(entry -> newlyAssignedSymbols.contains(entry.getKey()) || newlyAssignedSymbols.contains(entry.getValue()));
 
             Map<Symbol, Symbol> mapping = new HashMap<>(rewrittenSource.getMappings());
             SymbolMapper mapper = symbolMapper(mapping);
@@ -1073,7 +1078,9 @@ public class UnaliasSymbolReferences
 
             ImmutableList.Builder<JoinNode.EquiJoinClause> builder = ImmutableList.builder();
             for (JoinNode.EquiJoinClause clause : node.getCriteria()) {
-                builder.add(new JoinNode.EquiJoinClause(mapper.map(clause.getLeft()), mapper.map(clause.getRight())));
+                builder.add(new JoinNode.EquiJoinClause(
+                        comparedKey(mapper.map(clause.getLeft()), rewrittenLeft.getRoot()),
+                        comparedKey(mapper.map(clause.getRight()), rewrittenRight.getRoot())));
             }
             List<JoinNode.EquiJoinClause> newCriteria = builder.build();
 
@@ -1083,7 +1090,7 @@ public class UnaliasSymbolReferences
             Map<Symbol, DynamicFilterId> canonicalDynamicFilters = new HashMap<>();
             ImmutableMap.Builder<DynamicFilterId, Symbol> filtersBuilder = ImmutableMap.builder();
             for (Entry<DynamicFilterId, Symbol> entry : node.getDynamicFilters().entrySet()) {
-                Symbol canonical = mapper.map(entry.getValue());
+                Symbol canonical = comparedKey(mapper.map(entry.getValue()), rewrittenRight.getRoot());
                 DynamicFilterId canonicalDynamicFilterId = canonicalDynamicFilters.putIfAbsent(canonical, entry.getKey());
                 if (canonicalDynamicFilterId == null) {
                     filtersBuilder.put(entry.getKey(), canonical);
@@ -1097,11 +1104,20 @@ public class UnaliasSymbolReferences
             // derive new mappings from inner join equi criteria
             Map<Symbol, Symbol> newMapping = new HashMap<>();
             if (node.getType() == INNER) {
-                newCriteria
+                for (JoinNode.EquiJoinClause clause : newCriteria) {
+                    if (equalValuesAreIndistinguishable(clause.getRight().type())) {
                         // Map right equi-condition symbol to left symbol. This helps to
                         // reuse join node partitioning better as partitioning properties are
                         // only derived from probe side symbols
-                        .forEach(clause -> newMapping.put(clause.getRight(), clause.getLeft()));
+                        newMapping.put(clause.getRight(), clause.getLeft());
+                    }
+                    else {
+                        // Equal values of some types can still be told apart, as 0.0 and -0.0 can,
+                        // so keep the right symbol for such types. A join compares its keys, so a
+                        // later join on such a right key can use the left key
+                        equalKeys.put(clause.getRight(), clause.getLeft());
+                    }
+                }
             }
 
             Map<Symbol, Symbol> outputMapping = new HashMap<>();
@@ -1133,6 +1149,16 @@ public class UnaliasSymbolReferences
                             newDynamicFilters,
                             node.getReorderJoinStatsAndCost()),
                     outputMapping);
+        }
+
+        private Symbol comparedKey(Symbol key, PlanNode source)
+        {
+            // the left key of an earlier inner join that equals this key, when the source outputs it
+            Symbol equalKey = equalKeys.getOrDefault(key, key);
+            if (source.getOutputSymbols().contains(equalKey)) {
+                return equalKey;
+            }
+            return key;
         }
 
         @Override

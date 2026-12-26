@@ -1174,9 +1174,9 @@ class RelationPlanner
            produces:
 
             - project
-                    coalesce(l.k1, r.k1)
+                    coalesce(l.k1, r.k1), or l.k1 for an inner or left join
                     ...,
-                    coalesce(l.kn, r.kn)
+                    coalesce(l.kn, r.kn), or l.kn for an inner or left join
                     l.v1,
                     ...,
                     l.vn,
@@ -1246,16 +1246,22 @@ class RelationPlanner
                 Optional.empty());
 
         // Add a projection to produce the outputs of the columns in the USING clause,
-        // which are defined as coalesce(l.k, r.k)
+        // which are defined as coalesce(l.k, r.k), or l.k for an inner or left join
         Assignments.Builder assignments = Assignments.builder();
 
         ImmutableList.Builder<Symbol> outputs = ImmutableList.builder();
         for (Identifier column : joinColumns) {
             Symbol output = symbolAllocator.newSymbol(column.getValue(), analysis.getType(column));
             outputs.add(output);
-            assignments.put(output, new Coalesce(
-                    leftJoinColumns.get(column).toSymbolReference(),
-                    rightJoinColumns.get(column).toSymbolReference()));
+            if (join.getType() == JoinType.INNER || join.getType() == JoinType.LEFT) {
+                // a null left key matches nothing, so the coalesce is the left key
+                assignments.put(output, leftJoinColumns.get(column).toSymbolReference());
+            }
+            else {
+                assignments.put(output, new Coalesce(
+                        leftJoinColumns.get(column).toSymbolReference(),
+                        rightJoinColumns.get(column).toSymbolReference()));
+            }
         }
 
         for (int field : joinAnalysis.getOtherLeftFields()) {

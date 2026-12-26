@@ -31,12 +31,14 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
@@ -48,6 +50,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.semiJoin;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.SemiJoinDynamicFilterProducer.dynamicFilter;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.JoinType.LEFT;
 
 public class TestPredicatePushdown
         extends AbstractPredicatePushdownTest
@@ -116,6 +119,88 @@ public class TestPredicatePushdown
                                                         filter(
                                                                 comparison(EQUAL, new Constant(createVarcharType(5), Slices.utf8Slice("x")), new Cast(new Reference(createVarcharType(5), "u_v"), createVarcharType(5))),
                                                                 tableScan("nation", ImmutableMap.of("u_k", "nationkey", "u_v", "name")))))))));
+    }
+
+    @Test
+    public void testFilterOnUsingColumnReachesBothSides()
+    {
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .build();
+        assertPlan(
+                """
+                SELECT 1
+                FROM (SELECT totalprice k FROM orders) JOIN (SELECT acctbal k FROM customer) USING (k)
+                WHERE k > 5e0
+                """,
+                session,
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria("left_key", "right_key")
+                                .addDynamicFilter("filter", "right_key")
+                                .left(
+                                        filter(
+                                                comparison(GREATER_THAN, new Reference(DOUBLE, "left_key"), new Constant(DOUBLE, 5.0)),
+                                                dynamicFilters -> dynamicFilters.addConsumer(consumer -> consumer.alias("filter").expression(DOUBLE, "left_key")),
+                                                tableScan("orders", ImmutableMap.of("left_key", "totalprice"))))
+                                .right(
+                                        anyTree(
+                                                filter(
+                                                        comparison(GREATER_THAN, new Reference(DOUBLE, "right_key"), new Constant(DOUBLE, 5.0)),
+                                                        tableScan("customer", ImmutableMap.of("right_key", "acctbal"))))))));
+    }
+
+    @Test
+    public void testFilterOnLeftJoinUsingColumnReachesBothSides()
+    {
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .build();
+        assertPlan(
+                """
+                SELECT 1
+                FROM (SELECT totalprice k FROM orders) LEFT JOIN (SELECT acctbal k FROM customer) USING (k)
+                WHERE k > 5e0
+                """,
+                session,
+                anyTree(
+                        join(LEFT, builder -> builder
+                                .equiCriteria("left_key", "right_key")
+                                .left(
+                                        filter(
+                                                comparison(GREATER_THAN, new Reference(DOUBLE, "left_key"), new Constant(DOUBLE, 5.0)),
+                                                tableScan("orders", ImmutableMap.of("left_key", "totalprice"))))
+                                .right(
+                                        anyTree(
+                                                filter(
+                                                        comparison(GREATER_THAN, new Reference(DOUBLE, "right_key"), new Constant(DOUBLE, 5.0)),
+                                                        tableScan("customer", ImmutableMap.of("right_key", "acctbal"))))))));
+    }
+
+    @Test
+    public void testFilterOnOuterJoinUsingColumnTurnedInner()
+    {
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "NONE")
+                .build();
+        assertPlan(
+                """
+                SELECT 1
+                FROM (SELECT totalprice k, orderkey FROM orders) RIGHT JOIN (SELECT acctbal k FROM customer) USING (k)
+                WHERE k > 5e0 AND orderkey > 0
+                """,
+                session,
+                anyTree(
+                        join(INNER, builder -> builder
+                                .equiCriteria("left_key", "right_key")
+                                .left(
+                                        anyTree(
+                                                tableScan("orders", ImmutableMap.of("left_key", "totalprice"))))
+                                .right(
+                                        anyTree(
+                                                filter(
+                                                        comparison(GREATER_THAN, new Reference(DOUBLE, "right_key"), new Constant(DOUBLE, 5.0)),
+                                                        tableScan("customer", ImmutableMap.of("right_key", "acctbal"))))))));
     }
 
     @Test
