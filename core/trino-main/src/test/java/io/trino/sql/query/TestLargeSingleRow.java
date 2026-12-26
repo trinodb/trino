@@ -18,7 +18,8 @@ import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.function.Consumer;
 
@@ -61,10 +62,12 @@ final class TestLargeSingleRow
                 ORDER BY huge_comment LIMIT 1
             """;
 
-    @Test
-    void testLargeRowThroughExchange()
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testLargeRowThroughExchange(boolean localBypassEnabled)
     {
-        try (QueryAssertions assertions = new QueryAssertions(createQueryRunner(_ -> {}))) {
+        try (QueryAssertions assertions = new QueryAssertions(createQueryRunner(builder ->
+                builder.addProperty("exchange.local-bypass-enabled", Boolean.toString(localBypassEnabled))))) {
             assertThat(assertions.query(LARGE_ROW_QUERY))
                     .result()
                     .rowCount()
@@ -72,11 +75,13 @@ final class TestLargeSingleRow
         }
     }
 
-    @Test
-    void testLargeRowExceedsExchangeResponseLimit()
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testLargeRowExceedsExchangeResponseLimit(boolean localBypassEnabled)
     {
-        try (QueryAssertions assertions = new QueryAssertions(createQueryRunner(builder ->
-                builder.addProperty("exchange.http-client.max-response-content-length", "1MB")))) {
+        try (QueryAssertions assertions = new QueryAssertions(createQueryRunner(builder -> builder
+                .addProperty("exchange.local-bypass-enabled", Boolean.toString(localBypassEnabled))
+                .addProperty("exchange.http-client.max-response-content-length", "1MB")))) {
             assertThat(assertions.query(LARGE_ROW_QUERY))
                     .failure()
                     .hasErrorCode(PAGE_TOO_LARGE);

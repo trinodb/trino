@@ -13,19 +13,39 @@
  */
 package io.trino.client.direct;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.inject.Key;
 import io.trino.Session;
+import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
+import io.trino.dispatcher.DispatchQuery;
+import io.trino.exchange.ExchangeInput;
 import io.trino.exchange.ExchangeManagerRegistry;
+import io.trino.execution.QueryExecution.QueryOutputInfo;
 import io.trino.execution.QueryInfo;
+import io.trino.execution.QueryManager;
 import io.trino.execution.QueryManagerConfig;
+import io.trino.execution.QueryState;
+import io.trino.execution.TaskId;
+import io.trino.memory.ClusterMemoryManager;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangePlugin;
 import io.trino.plugin.memory.MemoryPlugin;
 import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.server.SessionContext;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.spi.Page;
+import io.trino.spi.QueryId;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.ConnectorSplit;
+import io.trino.spi.connector.ConnectorSplitSource;
+import io.trino.spi.connector.DynamicFilterSnapshot;
+import io.trino.spi.type.Type;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryFailedException;
 import io.trino.testing.StandaloneQueryRunner;
@@ -39,18 +59,37 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
+import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.DIRECT_TRINO_CLIENT_FAULT_TOLERANT_EXECUTION_ENABLED;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
+import static io.trino.connector.MockConnector.MockConnectorSplit.MOCK_CONNECTOR_SPLIT;
+import static io.trino.execution.QueryState.FINISHED;
+import static io.trino.execution.QueryState.RUNNING;
 import static io.trino.operator.RetryPolicy.NONE;
 import static io.trino.operator.RetryPolicy.QUERY;
 import static io.trino.operator.RetryPolicy.TASK;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.nio.file.Files.createTempDirectory;
+import static java.util.concurrent.Executors.newSingleThreadExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -297,6 +336,182 @@ public class TestDirectTrinoClient
         QueryInfo queryInfo = coordinator.getQueryManager().getFullQueryInfo(result.queryId());
         assertThat(queryInfo.getSession().getSystemProperties())
                 .containsEntry(RETRY_POLICY, NONE.name());
+    }
+
+    @Test
+    @Timeout(30)
+    public void testStateTransitionWhileBlockedDoesNotLosePageWakeup()
+            throws Exception
+    {
+        CompletableFuture<List<ConnectorSplit>> firstSplitBatch = new CompletableFuture<>();
+        CompletableFuture<List<ConnectorSplit>> finishSplitSource = new CompletableFuture<>();
+        AtomicInteger splitBatchCalls = new AtomicInteger();
+
+        SettableFuture<QueryState> firstStateChange = SettableFuture.create();
+        SettableFuture<QueryState> secondStateChange = SettableFuture.create();
+        CountDownLatch inputsForwarded = new CountDownLatch(1);
+        CountDownLatch firstBlocked = new CountDownLatch(1);
+        CountDownLatch secondBlocked = new CountDownLatch(1);
+        CountDownLatch reblockedAfterStateChange = new CountDownLatch(1);
+        AtomicBoolean exchangeInitialized = new AtomicBoolean();
+        AtomicInteger postInitStateChangeCalls = new AtomicInteger();
+
+        try (StandaloneQueryRunner runner = new StandaloneQueryRunner(
+                TEST_SESSION,
+                builder -> builder.overrideProperties(ImmutableMap.of("query.min-schedule-split-batch-size", "1")));
+                ExecutorService executor = newSingleThreadExecutor()) {
+            runner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.builder()
+                    .withGetColumns(_ -> ImmutableList.of(new ColumnMetadata("col", BIGINT)))
+                    .withData(_ -> ImmutableList.of(ImmutableList.of(42L)))
+                    .withSplitSources(_ -> Optional.of(new ConnectorSplitSource()
+                    {
+                        @Override
+                        public CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
+                        {
+                            return switch (splitBatchCalls.incrementAndGet()) {
+                                case 1 -> firstSplitBatch;
+                                default -> finishSplitSource;
+                            };
+                        }
+
+                        @Override
+                        public boolean isFinished()
+                        {
+                            return splitBatchCalls.get() >= 2 && finishSplitSource.isDone();
+                        }
+
+                        @Override
+                        public void close() {}
+                    }))
+                    .build()));
+            runner.createCatalog("gated", "mock");
+
+            TestingTrinoServer coordinator = runner.getCoordinator();
+            QueryManager delegateQueryManager = coordinator.getQueryManager();
+            Object outputInfoLock = new Object();
+            QueryManager interceptingQueryManager = new QueryManager(
+                    coordinator.getInstance(Key.get(ClusterMemoryManager.class)),
+                    noopTracer(),
+                    new QueryManagerConfig())
+            {
+                @Override
+                public void setOutputInfoListener(QueryId queryId, Consumer<QueryOutputInfo> listener)
+                {
+                    delegateQueryManager.setOutputInfoListener(queryId, outputInfo -> {
+                        synchronized (outputInfoLock) {
+                            Queue<ExchangeInput> drained = new ArrayDeque<>();
+                            outputInfo.drainInputs(drained::add);
+                            if (!drained.isEmpty()) {
+                                exchangeInitialized.set(true);
+                            }
+                            listener.accept(new QueryOutputInfo(outputInfo.getColumnNames(), outputInfo.getColumnTypes(), drained, outputInfo.isNoMoreInputs()));
+                            if (exchangeInitialized.get()) {
+                                inputsForwarded.countDown();
+                            }
+                        }
+                    });
+                }
+
+                @Override
+                public QueryState getQueryState(QueryId queryId)
+                {
+                    return delegateQueryManager.getQueryState(queryId);
+                }
+
+                @Override
+                public ListenableFuture<QueryState> getStateChange(QueryId queryId, QueryState currentState)
+                {
+                    if (exchangeInitialized.get()) {
+                        return switch (postInitStateChangeCalls.incrementAndGet()) {
+                            case 1 -> {
+                                firstBlocked.countDown();
+                                yield firstStateChange;
+                            }
+                            case 2 -> {
+                                secondBlocked.countDown();
+                                yield secondStateChange;
+                            }
+                            case 3 -> {
+                                reblockedAfterStateChange.countDown();
+                                yield delegateQueryManager.getStateChange(queryId, currentState);
+                            }
+                            default -> delegateQueryManager.getStateChange(queryId, currentState);
+                        };
+                    }
+                    return delegateQueryManager.getStateChange(queryId, currentState);
+                }
+
+                @Override
+                public void outputTaskFailed(TaskId taskId, Throwable failure)
+                {
+                    delegateQueryManager.outputTaskFailed(taskId, failure);
+                }
+
+                @Override
+                public void resultsConsumed(QueryId queryId)
+                {
+                    delegateQueryManager.resultsConsumed(queryId);
+                }
+            };
+
+            try {
+                DirectTrinoClient directClient = new DirectTrinoClient(
+                        coordinator.getDispatchManager(),
+                        interceptingQueryManager,
+                        coordinator.getInstance(Key.get(QueryManagerConfig.class)),
+                        coordinator.getInstance(Key.get(DirectExchangeClientSupplier.class)),
+                        coordinator.getInstance(Key.get(ExchangeManagerRegistry.class)),
+                        coordinator.getInstance(Key.get(BlockEncodingSerde.class)));
+
+                Session session = Session.builder(TEST_SESSION)
+                        .setSystemProperty(RETRY_POLICY, NONE.name())
+                        .build();
+
+                List<Long> values = new ArrayList<>();
+                Future<DispatchQuery> queryFuture = executor.submit(() -> directClient.execute(
+                        SessionContext.fromSession(session),
+                        "SELECT col FROM gated.default.single_page LIMIT 10",
+                        new DirectTrinoClient.QueryResultsListener()
+                        {
+                            @Override
+                            public void setOutputColumns(List<String> columnNames, List<Type> columnTypes) {}
+
+                            @Override
+                            public void consumeOutputPage(Page page)
+                            {
+                                for (int position = 0; position < page.getPositionCount(); position++) {
+                                    values.add(BIGINT.getLong(page.getBlock(0), position));
+                                }
+                                // Only let the producer finish after DirectTrinoClient actually woke up and consumed this page
+                                finishSplitSource.complete(ImmutableList.of());
+                            }
+                        }));
+
+                // Wait until the output inputs have been forwarded so LazyExchangeDataSource is initialized;
+                // the first state transition advances past initializationFuture if needed, and the second
+                // is guaranteed to fire while DirectTrinoClient is blocked on StreamingDirectExchangeBuffer.
+                assertThat(firstBlocked.await(10, SECONDS)).isTrue();
+                assertThat(inputsForwarded.await(10, SECONDS)).isTrue();
+                firstStateChange.set(RUNNING);
+                assertThat(secondBlocked.await(10, SECONDS)).isTrue();
+                secondStateChange.set(RUNNING);
+                assertThat(reblockedAfterStateChange.await(10, SECONDS)).isTrue();
+
+                // Deliver a single page while the producer stays open waiting for consumeOutputPage.
+                firstSplitBatch.complete(ImmutableList.of(MOCK_CONNECTOR_SPLIT));
+
+                DispatchQuery dispatchQuery = queryFuture.get(10, SECONDS);
+                assertThat(dispatchQuery.getState()).isEqualTo(FINISHED);
+                assertThat(values).containsExactly(42L);
+            }
+            finally {
+                firstStateChange.set(RUNNING);
+                secondStateChange.set(RUNNING);
+                firstSplitBatch.complete(ImmutableList.of());
+                finishSplitSource.complete(ImmutableList.of());
+                interceptingQueryManager.stop();
+            }
+        }
     }
 
     private Session taskRetrySession()

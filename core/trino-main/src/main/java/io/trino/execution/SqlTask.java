@@ -649,14 +649,12 @@ public class SqlTask
         outputBuffer.acknowledge(bufferId, sequenceId);
     }
 
-    public TaskInfo destroyTaskResults(PipelinedOutputBuffers.OutputBufferId bufferId)
+    public void destroyTaskResults(PipelinedOutputBuffers.OutputBufferId bufferId)
     {
         requireNonNull(bufferId, "bufferId is null");
 
         log.debug("Aborting task %s output %s", taskId, bufferId);
         outputBuffer.destroy(bufferId);
-
-        return getTaskInfo();
     }
 
     public TaskInfo failed(Throwable cause)

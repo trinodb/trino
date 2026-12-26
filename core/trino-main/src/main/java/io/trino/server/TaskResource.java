@@ -101,7 +101,7 @@ public class TaskResource
     private static final Logger log = Logger.get(TaskResource.class);
 
     private static final Duration ADDITIONAL_WAIT_TIME = new Duration(5, SECONDS);
-    private static final Duration DEFAULT_MAX_WAIT_TIME = new Duration(2, SECONDS);
+    public static final Duration DEFAULT_MAX_WAIT_TIME = new Duration(2, SECONDS);
 
     private final String nodeInstanceId;
     private final StartupStatus startupStatus;
@@ -566,7 +566,7 @@ public class TaskResource
         return uriInfo.getQueryParameters().containsKey("summarize");
     }
 
-    private static Duration randomizeWaitTime(Duration waitTime)
+    public static Duration randomizeWaitTime(Duration waitTime)
     {
         // Randomize in [T/2, T], so wait is not near zero and the client-supplied max wait time is respected
         long halfWaitMillis = waitTime.toMillis() / 2;

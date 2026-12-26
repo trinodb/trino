@@ -1157,7 +1157,7 @@ public class TestDirectExchangeClient
         assertThat(exchangeClient.getRunningClients()).hasSize(2);
     }
 
-    private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, HttpPageBufferClient.ClientCallback callback)
+    private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, PageBufferClient.ClientCallback callback)
     {
         return new HttpPageBufferClient(
                 "localhost",
@@ -1226,21 +1226,21 @@ public class TestDirectExchangeClient
     }
 
     private static class MockClientCallback
-            implements HttpPageBufferClient.ClientCallback
+            implements PageBufferClient.ClientCallback
     {
         @Override
-        public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+        public boolean addPages(PageBufferClient client, List<Slice> pages)
         {
             return false;
         }
 
         @Override
-        public void requestComplete(HttpPageBufferClient client) {}
+        public void requestComplete(PageBufferClient client) {}
 
         @Override
-        public void clientFinished(HttpPageBufferClient client) {}
+        public void clientFinished(PageBufferClient client) {}
 
         @Override
-        public void clientFailed(HttpPageBufferClient client, Throwable cause) {}
+        public void clientFailed(PageBufferClient client, Throwable cause) {}
     }
 }
