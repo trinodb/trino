@@ -45,6 +45,7 @@ import io.trino.execution.FailureInjector;
 import io.trino.execution.LocationFactory;
 import io.trino.execution.MemoryRevokingScheduler;
 import io.trino.execution.NoOpFailureInjector;
+import io.trino.execution.NodeResourceController;
 import io.trino.execution.QueryIdGenerator;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.SqlTaskManager;
@@ -309,6 +310,10 @@ public class ServerMainModule
                     .to(TimeSharingTaskExecutor.class)
                     .in(Scopes.SINGLETON);
             binder.bind(TimeSharingTaskExecutor.class).in(Scopes.SINGLETON);
+        }
+
+        if (taskManagerConfig.isV2ExecutionEnabled()) {
+            binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
         }
 
         if (retryPolicy == TASK) {

@@ -22,20 +22,26 @@ import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStateMachine;
+import io.trino.execution.v2.memory.DynamicQueryBudget;
+import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
+import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.TaskContext;
+import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
@@ -80,6 +86,12 @@ public class QueryContext
 
     private final MemoryPool memoryPool;
     private final long guaranteedMemory;
+    private final MaintenanceHeadroom maintenanceHeadroom;
+
+    @Nullable
+    private volatile DynamicQueryBudget dynamicQueryBudget;
+    @GuardedBy("this")
+    private boolean elasticV2Budget;
 
     @GuardedBy("this")
     private long spillUsed;
@@ -104,7 +116,8 @@ public class QueryContext
                 yieldScanner,
                 timeoutExecutor,
                 maxSpill,
-                spillSpaceTracker);
+                spillSpaceTracker,
+                MaintenanceHeadroom.NONE);
     }
 
     public QueryContext(
@@ -119,6 +132,57 @@ public class QueryContext
             DataSize maxSpill,
             SpillSpaceTracker spillSpaceTracker)
     {
+        this(queryId,
+                maxUserMemory,
+                memoryPool,
+                guaranteedMemory,
+                gcMonitor,
+                notificationExecutor,
+                yieldScanner,
+                timeoutExecutor,
+                maxSpill,
+                spillSpaceTracker,
+                MaintenanceHeadroom.NONE);
+    }
+
+    public QueryContext(
+            QueryId queryId,
+            DataSize maxUserMemory,
+            MemoryPool memoryPool,
+            GcMonitor gcMonitor,
+            Executor notificationExecutor,
+            DriverYieldScanner yieldScanner,
+            ScheduledExecutorService timeoutExecutor,
+            DataSize maxSpill,
+            SpillSpaceTracker spillSpaceTracker,
+            MaintenanceHeadroom maintenanceHeadroom)
+    {
+        this(queryId,
+                maxUserMemory,
+                memoryPool,
+                GUARANTEED_MEMORY,
+                gcMonitor,
+                notificationExecutor,
+                yieldScanner,
+                timeoutExecutor,
+                maxSpill,
+                spillSpaceTracker,
+                maintenanceHeadroom);
+    }
+
+    private QueryContext(
+            QueryId queryId,
+            DataSize maxUserMemory,
+            MemoryPool memoryPool,
+            long guaranteedMemory,
+            GcMonitor gcMonitor,
+            Executor notificationExecutor,
+            DriverYieldScanner yieldScanner,
+            ScheduledExecutorService timeoutExecutor,
+            DataSize maxSpill,
+            SpillSpaceTracker spillSpaceTracker,
+            MaintenanceHeadroom maintenanceHeadroom)
+    {
         this.queryId = requireNonNull(queryId, "queryId is null");
         this.maxUserMemory = maxUserMemory.toBytes();
         this.memoryPool = requireNonNull(memoryPool, "memoryPool is null");
@@ -129,6 +193,7 @@ public class QueryContext
         this.maxSpill = maxSpill.toBytes();
         this.spillSpaceTracker = requireNonNull(spillSpaceTracker, "spillSpaceTracker is null");
         this.guaranteedMemory = guaranteedMemory;
+        this.maintenanceHeadroom = requireNonNull(maintenanceHeadroom, "maintenanceHeadroom is null");
     }
 
     public boolean isMemoryLimitsInitialized()
@@ -137,18 +202,29 @@ public class QueryContext
     }
 
     // TODO: This method should be removed, and the correct limit set in the constructor. However, due to the way QueryContext is constructed the memory limit is not known in advance
-    public synchronized void initializeMemoryLimits(boolean resourceOverCommit, long maxUserMemory)
+    public void initializeMemoryLimits(boolean resourceOverCommit, long maxUserMemory)
     {
         checkArgument(maxUserMemory >= 0, "maxUserMemory must be >= 0, found: %s", maxUserMemory);
-        if (resourceOverCommit) {
-            // Allow the query to use the entire pool. This way the worker will kill the query, if it uses the entire local memory pool.
-            // The coordinator will kill the query if the cluster runs out of memory.
-            this.maxUserMemory = memoryPool.getMaxBytes();
+        DynamicQueryBudget budget;
+        long effectiveLimit;
+        boolean skipBudgetInit;
+        synchronized (this) {
+            if (resourceOverCommit || elasticV2Budget) {
+                // Allow the query to use the entire pool. This way the worker will kill the query, if it uses the entire local memory pool.
+                // The coordinator will kill the query if the cluster runs out of memory.
+                effectiveLimit = memoryPool.getMaxBytes();
+            }
+            else {
+                effectiveLimit = maxUserMemory;
+            }
+            this.maxUserMemory = effectiveLimit;
+            skipBudgetInit = memoryLimitsInitialized || elasticV2Budget;
+            memoryLimitsInitialized = true;
+            budget = this.dynamicQueryBudget;
         }
-        else {
-            this.maxUserMemory = maxUserMemory;
+        if (budget != null && !skipBudgetInit) {
+            budget.initializeLimits(effectiveLimit, effectiveLimit);
         }
-        memoryLimitsInitialized = true;
     }
 
     @VisibleForTesting
@@ -233,9 +309,112 @@ public class QueryContext
         return memoryPool;
     }
 
+    public Optional<DynamicQueryBudget> getDynamicQueryBudget()
+    {
+        return Optional.ofNullable(dynamicQueryBudget);
+    }
+
+    public MaintenanceHeadroom getMaintenanceHeadroom()
+    {
+        return maintenanceHeadroom;
+    }
+
     public long getUserMemoryReservation()
     {
         return memoryPool.getQueryMemoryReservation(queryId);
+    }
+
+    public TaskContext addV2TaskContext(
+            TaskStateMachine taskStateMachine,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            Session session,
+            Runnable notifyStatusChanged,
+            boolean perOperatorCpuTimerEnabled,
+            boolean cpuTimerEnabled,
+            BudgetMode budgetMode)
+    {
+        return addV2TaskContext(
+                taskStateMachine,
+                tableCredentials,
+                session,
+                notifyStatusChanged,
+                perOperatorCpuTimerEnabled,
+                cpuTimerEnabled,
+                budgetMode,
+                false);
+    }
+
+    public TaskContext addV2TaskContext(
+            TaskStateMachine taskStateMachine,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            Session session,
+            Runnable notifyStatusChanged,
+            boolean perOperatorCpuTimerEnabled,
+            boolean cpuTimerEnabled,
+            BudgetMode budgetMode,
+            boolean elasticBudget)
+    {
+        TaskId taskId = taskStateMachine.getTaskId();
+        DynamicQueryBudget budget = getOrCreateDynamicQueryBudget(budgetMode, elasticBudget);
+        UncheckedCloseable failureHook = budget.registerTaskFailureHook(taskStateMachine::failed);
+        taskStateMachine.addStateChangeListener(state -> {
+            if (state.isTerminatingOrDone()) {
+                failureHook.close();
+            }
+        });
+        if (taskStateMachine.getState().isTerminatingOrDone()) {
+            failureHook.close();
+        }
+
+        AggregatedMemoryContext taskUserMemory = newRootAggregatedMemoryContext(
+                new QueryMemoryReservationHandler(
+                        (tag, delta) -> budget.reserveOrWait(taskId, tag, delta),
+                        (tag, delta) -> budget.tryReserve(taskId, tag, delta)),
+                0L);
+        AggregatedMemoryContext taskRevocableMemory = newRootAggregatedMemoryContext(
+                new QueryMemoryReservationHandler(
+                        (_, delta) -> updateRevocableMemory(taskId, delta),
+                        (_, _) -> tryReserveMemoryNotSupported()),
+                0L);
+        MemoryTrackingContext taskMemoryContext = new MemoryTrackingContext(taskUserMemory, taskRevocableMemory);
+
+        TaskContext taskContext = createTaskContext(
+                this,
+                taskStateMachine,
+                tableCredentials,
+                gcMonitor,
+                notificationExecutor,
+                yieldScanner,
+                timeoutExecutor,
+                session,
+                taskMemoryContext,
+                notifyStatusChanged,
+                perOperatorCpuTimerEnabled,
+                cpuTimerEnabled);
+        taskContexts.put(taskId, taskContext);
+        return taskContext;
+    }
+
+    private synchronized DynamicQueryBudget getOrCreateDynamicQueryBudget(BudgetMode mode, boolean elasticBudget)
+    {
+        requireNonNull(mode, "mode is null");
+        DynamicQueryBudget budget = dynamicQueryBudget;
+        if (budget == null) {
+            // ELASTIC raises limits to the pool only for spillable budgets; FAIL_AT_BUDGET cannot shrink.
+            boolean effectiveElastic = elasticBudget && mode == BudgetMode.SPILL_AT_BUDGET;
+            long initialLimit;
+            if (effectiveElastic) {
+                initialLimit = memoryPool.getMaxBytes();
+                maxUserMemory = initialLimit;
+                elasticV2Budget = true;
+            }
+            else {
+                initialLimit = maxUserMemory;
+            }
+            budget = new DynamicQueryBudget(queryId, memoryPool, initialLimit, initialLimit, mode);
+            dynamicQueryBudget = budget;
+        }
+        return budget;
     }
 
     public TaskContext addTaskContext(
@@ -334,12 +513,11 @@ public class QueryContext
     private void enforceUserMemoryLimit(long allocated, long delta, long maxMemory)
     {
         if (allocated + delta > maxMemory) {
-            throw exceededLocalUserMemoryLimit(succinctBytes(maxMemory), getAdditionalFailureInfo(allocated, delta));
+            throw exceededLocalUserMemoryLimit(succinctBytes(maxMemory), getAdditionalFailureInfo(memoryPool, queryId, allocated, delta));
         }
     }
 
-    @GuardedBy("this")
-    private String getAdditionalFailureInfo(long allocated, long delta)
+    public static String getAdditionalFailureInfo(MemoryPool memoryPool, QueryId queryId, long allocated, long delta)
     {
         Map<String, Long> queryAllocations = memoryPool.getTaggedMemoryAllocations(queryId);
 

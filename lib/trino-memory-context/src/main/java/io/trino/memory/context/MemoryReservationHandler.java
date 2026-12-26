@@ -28,4 +28,10 @@ public interface MemoryReservationHandler
      * @return true if reservation is successful, false otherwise.
      */
     boolean tryReserveMemory(String allocationTag, long delta);
+
+    /**
+     * Waits until the memory reserved so far can be granted, if the handler supports waiting.
+     * Called without holding a memory context lock.
+     */
+    default void waitForMemory() {}
 }

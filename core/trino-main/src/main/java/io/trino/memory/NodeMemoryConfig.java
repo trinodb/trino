@@ -20,6 +20,10 @@ import io.airlift.units.DataSize;
 import io.trino.plugin.base.configuration.HeapSizeParser;
 import jakarta.validation.constraints.NotNull;
 
+import java.util.Optional;
+
+import static java.util.Objects.requireNonNull;
+
 // This is separate from MemoryManagerConfig because it's difficult to test the default value of maxQueryMemoryPerNode
 @DefunctConfig({
         "deprecated.legacy-system-pool-enabled",
@@ -30,8 +34,16 @@ import jakarta.validation.constraints.NotNull;
 })
 public class NodeMemoryConfig
 {
+    public enum V2PressureAction
+    {
+        EVACUATE,
+        KILL,
+    }
+
     private DataSize maxQueryMemoryPerNode = HeapSizeParser.DEFAULT.parse("30%");
     private DataSize heapHeadroom = HeapSizeParser.DEFAULT.parse("30%");
+    private Optional<DataSize> maintenanceHeadroom = Optional.empty();
+    private V2PressureAction v2PressureAction = V2PressureAction.EVACUATE;
 
     @NotNull
     public DataSize getMaxQueryMemoryPerNode()
@@ -57,6 +69,34 @@ public class NodeMemoryConfig
     public NodeMemoryConfig setHeapHeadroom(String heapHeadroom)
     {
         this.heapHeadroom = HeapSizeParser.DEFAULT.parse(heapHeadroom);
+        return this;
+    }
+
+    @NotNull
+    public Optional<DataSize> getMaintenanceHeadroom()
+    {
+        return maintenanceHeadroom;
+    }
+
+    @Config("experimental.v2-maintenance-headroom")
+    @ConfigDescription("Memory carved out of the node memory pool for V2 spill writes, compaction and run merges. Ignored when experimental.v2-execution-enabled is false. When unset and spill paths are configured, the smallest of 256MB, 10% of the pool and the pool minus query.max-memory-per-node is carved instead")
+    public NodeMemoryConfig setMaintenanceHeadroom(DataSize maintenanceHeadroom)
+    {
+        this.maintenanceHeadroom = Optional.ofNullable(maintenanceHeadroom);
+        return this;
+    }
+
+    @NotNull
+    public V2PressureAction getV2PressureAction()
+    {
+        return v2PressureAction;
+    }
+
+    @Config("experimental.v2-pressure-action")
+    @ConfigDescription("Action taken on V2 queries under worker memory pool pressure: EVACUATE shrinks victim budgets to spill; KILL fails the largest victim when the pool is exhausted")
+    public NodeMemoryConfig setV2PressureAction(V2PressureAction v2PressureAction)
+    {
+        this.v2PressureAction = requireNonNull(v2PressureAction, "v2PressureAction is null");
         return this;
     }
 }
