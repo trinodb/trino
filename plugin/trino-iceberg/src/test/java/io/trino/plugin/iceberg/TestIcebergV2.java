@@ -486,12 +486,12 @@ public class TestIcebergV2
             String hiveTableName = "test_hive_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
             String icebergTableName = "test_iceberg_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
             try {
-                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
-                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 2)", 1);
+                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, b integer, nested ROW(x integer, y integer), m MAP(varchar, ROW(z integer))) WITH (format = '" + formatName + "')");
+                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 2, ROW(10, 20), MAP(ARRAY['k1', 'k2'], ARRAY[ROW(30), ROW(40)]))", 1);
 
                 TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
 
-                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
+                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, b integer, nested ROW(x integer, y integer), m MAP(varchar, ROW(z integer))) WITH (format = '" + formatName + "')");
                 Table icebergTable = loadTable(icebergTableName);
                 icebergTable.newAppend()
                         .appendFile(DataFiles.builder(icebergTable.spec())
@@ -502,15 +502,72 @@ public class TestIcebergV2
                                 .build())
                         .commit();
                 icebergTable.updateProperties()
-                        .set(DEFAULT_NAME_MAPPING, "[{\"field-id\": 1, \"names\": [\"a\"]}, {\"field-id\": 2, \"names\": [\"c\"]}]")
+                        .set(DEFAULT_NAME_MAPPING,
+                                """
+                                [
+                                  {"field-id": 1, "names": ["a"]},
+                                  {"field-id": 2, "names": ["c"]},
+                                  {"field-id": 3, "names": ["nested"], "fields": [
+                                    {"field-id": 5, "names": ["x"]}]},
+                                  {"field-id": 4, "names": ["m"], "fields": [
+                                    {"field-id": 7, "names": ["key"]}]}
+                                ]""")
                         .commit();
 
-                assertQuery("SELECT a, b FROM " + icebergTableName, "VALUES (1, CAST(NULL AS integer))");
+                // The file fields b, nested.y, and m.value have no ID because the mapping does not list them, so they read as missing.
+                // Parquet reads a struct with no fields in the file as NULL, like testMapValueSchemaChange.
+                // TODO https://github.com/trinodb/trino/issues/15822 Read a non-null struct with no fields in the file as ROW(NULL) instead of NULL, as ORC and Avro do
+                String expectedMap = fileFormat == PARQUET ? "MAP(ARRAY['k1', 'k2'], ARRAY[NULL, NULL])" : "MAP(ARRAY['k1', 'k2'], ARRAY[ROW(NULL), ROW(NULL)])";
+                assertThat(query("SELECT a, b, nested, m FROM " + icebergTableName))
+                        .matches("SELECT 1, CAST(NULL AS integer), CAST(ROW(10, NULL) AS ROW(x integer, y integer)), CAST(" + expectedMap + " AS MAP(varchar, ROW(z integer)))");
             }
             finally {
                 assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
                 assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
             }
+        }
+    }
+
+    @Test
+    public void testMigratedOrcMapKeyWithPartialNameMapping()
+    {
+        String hiveTableName = "test_hive_map_key_mapping_" + randomNameSuffix();
+        String icebergTableName = "test_iceberg_map_key_mapping_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (s ROW(id integer, m MAP(ROW(k integer), varchar))) WITH (format = 'ORC')");
+            assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " SELECT ROW(1, MAP(ARRAY[ROW(1), ROW(2)], ARRAY['x', 'y']))", 1);
+
+            TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+            assertUpdate("CREATE TABLE " + icebergTableName + " (s ROW(id integer, m MAP(ROW(k integer), varchar))) WITH (format = 'ORC')");
+            Table icebergTable = loadTable(icebergTableName);
+            icebergTable.newAppend()
+                    .appendFile(DataFiles.builder(icebergTable.spec())
+                            .withPath(dataFile.path())
+                            .withFileSizeInBytes(dataFile.fileSize())
+                            .withRecordCount(1)
+                            .withFormat(ORC)
+                            .build())
+                    .commit();
+            icebergTable.updateProperties()
+                    .set(DEFAULT_NAME_MAPPING,
+                            """
+                            [
+                              {"field-id": 1, "names": ["s"], "fields": [
+                                {"field-id": 2, "names": ["id"]},
+                                {"field-id": 3, "names": ["m"], "fields": [
+                                  {"field-id": 4, "names": ["key"]},
+                                  {"field-id": 5, "names": ["value"]}]}]}
+                            ]""")
+                    .commit();
+
+            // The map key field s.m.key.k has no ID because the mapping does not list it, and a map key cannot be read as missing
+            assertQuery("SELECT s.id FROM " + icebergTableName, "VALUES 1");
+            assertQueryFails("SELECT s.m FROM " + icebergTableName, "Map key of column s in file .* has fields without an Iceberg field ID.*");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+            assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
         }
     }
 
