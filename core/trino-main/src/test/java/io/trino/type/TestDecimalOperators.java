@@ -13,6 +13,7 @@
  */
 package io.trino.type;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -665,6 +666,11 @@ public class TestDecimalOperators
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "DECIMAL '1'", "DECIMAL '.12345678901234567890123456789012345678'")::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
 
+        // unscaled quotient is between 2^127 and 2^128
+        assertDivideOverflowsAllSigns("999.9", "0.00000000000000000000000000000316");
+        // unscaled quotient rounds up to 2^128
+        assertDivideOverflowsAllSigns("91876239068653385135111144006577417093", "270000");
+
         // division by zero tests
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "DECIMAL '1'", "DECIMAL '0'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);
@@ -680,6 +686,17 @@ public class TestDecimalOperators
 
         assertThat(assertions.operator(DIVIDE, "CAST(1000 AS DECIMAL(38,8))", "CAST(25 AS DECIMAL(38,8))"))
                 .isEqualTo(decimal("40.000000", createDecimalType(38, 6)));
+    }
+
+    private void assertDivideOverflowsAllSigns(String dividend, String divisor)
+    {
+        for (String dividendSign : ImmutableList.of("", "-")) {
+            for (String divisorSign : ImmutableList.of("", "-")) {
+                assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "DECIMAL '%s%s'".formatted(dividendSign, dividend), "DECIMAL '%s%s'".formatted(divisorSign, divisor))::evaluate)
+                        .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                        .hasMessage("Decimal overflow");
+            }
+        }
     }
 
     @Test
