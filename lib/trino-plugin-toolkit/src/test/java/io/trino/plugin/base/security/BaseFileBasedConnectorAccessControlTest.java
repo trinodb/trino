@@ -973,6 +973,40 @@ public abstract class BaseFileBasedConnectorAccessControlTest
         accessControl.checkCanShowTables(ALICE, "alice-schema");
     }
 
+    @Test
+    public void testShowCreateTableWithSelect()
+            throws Exception
+    {
+        ConnectorAccessControl accessControl = createAccessControl(
+                getResourcePath("show-create-table.json"),
+                ImmutableMap.of("security.show-create-table-with-select.enabled", "true"));
+
+        // OWNERSHIP is sufficient, with or without SELECT
+        accessControl.checkCanShowCreateTable(ADMIN, new SchemaTableName("test", "any"));
+        accessControl.checkCanShowCreateTable(ALICE, new SchemaTableName("test", "owned"));
+
+        accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "select"));
+        accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "grant_select"));
+        accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "masked_column"));
+
+        assertDenied(() -> accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "restricted_column")));
+        assertDenied(() -> accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "insert")));
+        assertDenied(() -> accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "no_privileges")));
+        assertDenied(() -> accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "no_matching_rule")));
+    }
+
+    @Test
+    public void testShowCreateTableWithSelectDisabled()
+            throws Exception
+    {
+        ConnectorAccessControl accessControl = createAccessControl("show-create-table.json");
+
+        accessControl.checkCanShowCreateTable(ADMIN, new SchemaTableName("test", "any"));
+        accessControl.checkCanShowCreateTable(ALICE, new SchemaTableName("test", "owned"));
+        assertDenied(() -> accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "select")));
+        assertDenied(() -> accessControl.checkCanShowCreateTable(BOB, new SchemaTableName("test", "grant_select")));
+    }
+
     protected ConnectorAccessControl createAccessControl(Map<String, String> configProperties)
     {
         Bootstrap bootstrap = new Bootstrap(binder -> binder.bind(CatalogName.class).toInstance(new CatalogName("test_catalog")), new FileBasedAccessControlModule());

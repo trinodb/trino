@@ -71,15 +71,15 @@ public class FileBasedSystemAccessControlModule
             return ForwardingSystemAccessControl.of(memoizeWithExpiration(
                     () -> {
                         log.info("Refreshing system access control from %s", config.getConfigFile());
-                        return create(lifeCycleManager, rulesProvider.get());
+                        return create(lifeCycleManager, rulesProvider.get(), config.isShowCreateTableWithSelectEnabled());
                     },
                     refreshPeriod.toMillis(),
                     MILLISECONDS));
         }
-        return create(lifeCycleManager, rulesProvider.get());
+        return create(lifeCycleManager, rulesProvider.get(), config.isShowCreateTableWithSelectEnabled());
     }
 
-    private SystemAccessControl create(LifeCycleManager lifeCycleManager, FileBasedSystemAccessControlRules rules)
+    private SystemAccessControl create(LifeCycleManager lifeCycleManager, FileBasedSystemAccessControlRules rules, boolean showCreateTableWithSelectEnabled)
     {
         List<CatalogAccessControlRule> catalogAccessControlRules;
         if (rules.getCatalogRules().isPresent()) {
@@ -114,6 +114,7 @@ public class FileBasedSystemAccessControlModule
                 .setCatalogSessionPropertyRules(rules.getCatalogSessionPropertyRules().orElse(ImmutableList.of(CatalogSessionPropertyAccessControlRule.ALLOW_ALL)))
                 .setFunctionRules(rules.getFunctionRules().orElse(ImmutableList.of(CatalogFunctionAccessControlRule.ALLOW_BUILTIN)))
                 .setProcedureRules(rules.getProcedureRules().orElse(ImmutableList.of(CatalogProcedureAccessControlRule.ALLOW_BUILTIN)))
+                .setShowCreateTableWithSelectEnabled(showCreateTableWithSelectEnabled)
                 .build();
     }
 
