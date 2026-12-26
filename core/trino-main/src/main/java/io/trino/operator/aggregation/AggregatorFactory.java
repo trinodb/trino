@@ -20,9 +20,11 @@ import io.trino.sql.planner.plan.AggregationNode.Step;
 
 import java.util.List;
 import java.util.OptionalInt;
+import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.util.MoreLists.mappedCopy;
 import static java.util.Objects.requireNonNull;
 
 public class AggregatorFactory
@@ -56,6 +58,19 @@ public class AggregatorFactory
         this.lambdaProviders = ImmutableList.copyOf(requireNonNull(lambdaProviders, "lambdaProviders is null"));
 
         checkArgument(step.isInputRaw() || inputChannels.size() == 1, "expected 1 input channel for intermediate aggregation");
+    }
+
+    public AggregatorFactory mapInputChannels(IntUnaryOperator mapping)
+    {
+        return new AggregatorFactory(
+                accumulatorFactory,
+                step,
+                intermediateType,
+                finalType,
+                mappedCopy(inputChannels, mapping::applyAsInt),
+                maskChannel.isPresent() ? OptionalInt.of(mapping.applyAsInt(maskChannel.orElseThrow())) : OptionalInt.empty(),
+                spillable,
+                lambdaProviders);
     }
 
     public Type getOutputType()

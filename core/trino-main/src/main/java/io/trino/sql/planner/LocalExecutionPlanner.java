@@ -303,6 +303,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -3935,136 +3936,29 @@ public class LocalExecutionPlanner
                 Aggregation aggregation,
                 Step step)
         {
-            List<Integer> argumentChannels = new ArrayList<>();
-            for (Expression argument : aggregation.getArguments()) {
-                if (!(argument instanceof Lambda)) {
-                    Symbol argumentSymbol = Symbol.from(argument);
-                    argumentChannels.add(source.getLayout().get(argumentSymbol));
-                }
-            }
-
-            ResolvedFunction resolvedFunction = aggregation.getResolvedFunction();
-            AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(aggregation.getResolvedFunction());
-            AccumulatorFactory accumulatorFactory = uncheckedCacheGet(
-                    accumulatorFactoryCache,
-                    new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
-                    () -> generateAccumulatorFactory(
-                            resolvedFunction.signature(),
-                            aggregationImplementation,
-                            resolvedFunction.functionNullability(),
-                            specializeAggregationLoops));
-
-            if (aggregation.isDistinct()) {
-                accumulatorFactory = new DistinctAccumulatorFactory(
-                        accumulatorFactory,
-                        argumentChannels.stream()
-                                .map(channel -> source.getTypes().get(channel))
-                                .collect(toImmutableList()),
-                        hashStrategyCompiler,
-                        session);
-            }
-
-            if (aggregation.getOrderingScheme().isPresent()) {
-                List<Integer> inputArgumentChannels = range(0, argumentChannels.size())
-                        .boxed()
-                        .collect(toImmutableList());
-
-                OrderingScheme orderingScheme = aggregation.getOrderingScheme().get();
-                List<Symbol> sortKeys = orderingScheme.orderBy();
-
-                List<SortOrder> sortOrders = sortKeys.stream()
-                        .map(orderingScheme::ordering)
-                        .collect(toImmutableList());
-
-                List<Integer> inputOrderByChannels = new ArrayList<>();
-                for (int orderByChannel : getChannelsForSymbols(sortKeys, source.getLayout())) {
-                    int inputChannel = argumentChannels.indexOf(orderByChannel);
-                    if (inputChannel < 0) {
-                        inputChannel = argumentChannels.size();
-                        argumentChannels.add(orderByChannel);
-                    }
-                    inputOrderByChannels.add(inputChannel);
-                }
-
-                accumulatorFactory = new OrderedAccumulatorFactory(
-                        accumulatorFactory,
-                        argumentChannels.stream()
-                                .map(channel -> source.getTypes().get(channel))
-                                .collect(toImmutableList()),
-                        inputArgumentChannels,
-                        inputOrderByChannels,
-                        sortOrders,
-                        pagesIndexFactory,
-                        isFlatSortBufferEnabled(session),
-                        flatSortCodecCompiler);
-            }
-
-            List<Type> intermediateTypes = aggregationImplementation.getAccumulatorStateDescriptors().stream()
-                    .map(stateDescriptor -> stateDescriptor.getSerializer().getSerializedType())
-                    .collect(toImmutableList());
-            Type intermediateType = (intermediateTypes.size() == 1) ? getOnlyElement(intermediateTypes) : RowType.anonymous(intermediateTypes);
-            Type finalType = resolvedFunction.signature().getReturnType();
-
-            OptionalInt maskChannel = aggregation.getMask().stream()
-                    .mapToInt(value -> source.getLayout().get(value))
-                    .findAny();
-
-            List<Lambda> lambdas = aggregation.getArguments().stream()
-                    .filter(Lambda.class::isInstance)
-                    .map(Lambda.class::cast)
-                    .collect(toImmutableList());
-            List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
-                    .filter(FunctionType.class::isInstance)
-                    .map(FunctionType.class::cast)
-                    .collect(toImmutableList());
-            List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
-
-            return new AggregatorFactory(
-                    accumulatorFactory,
+            return LocalExecutionPlanner.buildAggregatorFactory(
+                    source.getLayout(),
+                    source.getTypes(),
+                    aggregation,
                     step,
-                    intermediateType,
-                    finalType,
-                    argumentChannels,
-                    maskChannel,
-                    !aggregation.isDistinct() && aggregation.getOrderingScheme().isEmpty(),
-                    lambdaProviders);
+                    plannerContext,
+                    session,
+                    hashStrategyCompiler,
+                    pagesIndexFactory,
+                    flatSortCodecCompiler,
+                    (resolvedFunction, aggregationImplementation) -> uncheckedCacheGet(
+                            accumulatorFactoryCache,
+                            new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
+                            () -> generateAccumulatorFactory(
+                                    resolvedFunction.signature(),
+                                    aggregationImplementation,
+                                    resolvedFunction.functionNullability(),
+                                    specializeAggregationLoops)));
         }
 
         private List<Supplier<Object>> makeLambdaProviders(List<Lambda> lambdas, List<Class<?>> lambdaInterfaces, List<FunctionType> functionTypes)
         {
-            List<Supplier<Object>> lambdaProviders = new ArrayList<>();
-            if (!lambdas.isEmpty()) {
-                verify(lambdas.size() == functionTypes.size());
-                verify(lambdas.size() == lambdaInterfaces.size());
-
-                for (int i = 0; i < lambdas.size(); i++) {
-                    Lambda lambdaExpression = lambdas.get(i);
-                    FunctionType functionType = functionTypes.get(i);
-
-                    // To compile lambda, LambdaDefinitionExpression needs to be generated from LambdaExpression,
-                    // which requires the types of all sub-expressions.
-                    //
-                    // In project and filter expression compilation, ExpressionAnalyzer.getExpressionTypesFromInput
-                    // is used to generate the types of all sub-expressions. (see visitScanFilterAndProject and visitFilter)
-                    //
-                    // This does not work here since the function call representation in final aggregation node
-                    // is currently a hack: it takes intermediate type as input, and may not be a valid
-                    // function call in Trino.
-                    //
-                    // TODO: Once the final aggregation function call representation is fixed,
-                    // the same mechanism in project and filter expression should be used here.
-                    verify(lambdaExpression.arguments().size() == functionType.getArgumentTypes().size());
-
-                    Class<? extends Supplier<Object>> lambdaProviderClass = compileLambdaProvider(lambdaExpression, plannerContext.getFunctionManager(), metadata, plannerContext.getTypeManager(), getCharVarcharCoercion(session), lambdaInterfaces.get(i));
-                    try {
-                        lambdaProviders.add(lambdaProviderClass.getConstructor(ConnectorSession.class).newInstance(session.toConnectorSession()));
-                    }
-                    catch (ReflectiveOperationException e) {
-                        throw new RuntimeException(e);
-                    }
-                }
-            }
-            return lambdaProviders;
+            return LocalExecutionPlanner.makeLambdaProviders(plannerContext, session, lambdas, lambdaInterfaces, functionTypes);
         }
 
         private PhysicalOperation planGlobalAggregation(AggregationNode node, PhysicalOperation source, LocalExecutionPlanContext context)
@@ -4284,6 +4178,148 @@ public class LocalExecutionPlanner
         verify(page.getChannelCount() == 1, "Expected a single output channel when spooling");
         verify(page.getBlock(0) instanceof RowBlock, "Expected a RowBlock for spooling metadata");
         return page;
+    }
+
+    public static AggregatorFactory buildAggregatorFactory(
+            Map<Symbol, Integer> inputLayout,
+            List<Type> inputTypes,
+            Aggregation aggregation,
+            Step step,
+            PlannerContext plannerContext,
+            Session session,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            PagesIndex.Factory pagesIndexFactory,
+            FlatSortCodecCompiler flatSortCodecCompiler,
+            BiFunction<ResolvedFunction, AggregationImplementation, AccumulatorFactory> accumulatorFactoryProvider)
+    {
+        List<Integer> argumentChannels = new ArrayList<>();
+        for (Expression argument : aggregation.getArguments()) {
+            if (!(argument instanceof Lambda)) {
+                Symbol argumentSymbol = Symbol.from(argument);
+                argumentChannels.add(inputLayout.get(argumentSymbol));
+            }
+        }
+
+        ResolvedFunction resolvedFunction = aggregation.getResolvedFunction();
+        AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(aggregation.getResolvedFunction());
+        AccumulatorFactory accumulatorFactory = accumulatorFactoryProvider.apply(resolvedFunction, aggregationImplementation);
+
+        if (aggregation.isDistinct()) {
+            accumulatorFactory = new DistinctAccumulatorFactory(
+                    accumulatorFactory,
+                    argumentChannels.stream()
+                            .map(inputTypes::get)
+                            .collect(toImmutableList()),
+                    hashStrategyCompiler,
+                    session);
+        }
+
+        if (aggregation.getOrderingScheme().isPresent()) {
+            List<Integer> inputArgumentChannels = range(0, argumentChannels.size())
+                    .boxed()
+                    .collect(toImmutableList());
+
+            OrderingScheme orderingScheme = aggregation.getOrderingScheme().get();
+            List<Symbol> sortKeys = orderingScheme.orderBy();
+
+            List<SortOrder> sortOrders = sortKeys.stream()
+                    .map(orderingScheme::ordering)
+                    .collect(toImmutableList());
+
+            List<Integer> inputOrderByChannels = new ArrayList<>();
+            for (int orderByChannel : getChannelsForSymbols(sortKeys, inputLayout)) {
+                int inputChannel = argumentChannels.indexOf(orderByChannel);
+                if (inputChannel < 0) {
+                    inputChannel = argumentChannels.size();
+                    argumentChannels.add(orderByChannel);
+                }
+                inputOrderByChannels.add(inputChannel);
+            }
+
+            accumulatorFactory = new OrderedAccumulatorFactory(
+                    accumulatorFactory,
+                    argumentChannels.stream()
+                            .map(inputTypes::get)
+                            .collect(toImmutableList()),
+                    inputArgumentChannels,
+                    inputOrderByChannels,
+                    sortOrders,
+                    pagesIndexFactory,
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
+        }
+
+        List<Type> intermediateTypes = aggregationImplementation.getAccumulatorStateDescriptors().stream()
+                .map(stateDescriptor -> stateDescriptor.getSerializer().getSerializedType())
+                .collect(toImmutableList());
+        Type intermediateType = (intermediateTypes.size() == 1) ? getOnlyElement(intermediateTypes) : RowType.anonymous(intermediateTypes);
+        Type finalType = resolvedFunction.signature().getReturnType();
+
+        OptionalInt maskChannel = aggregation.getMask().stream()
+                .mapToInt(inputLayout::get)
+                .findAny();
+
+        List<Lambda> lambdas = aggregation.getArguments().stream()
+                .filter(Lambda.class::isInstance)
+                .map(Lambda.class::cast)
+                .collect(toImmutableList());
+        List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
+                .filter(FunctionType.class::isInstance)
+                .map(FunctionType.class::cast)
+                .collect(toImmutableList());
+        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
+
+        return new AggregatorFactory(
+                accumulatorFactory,
+                step,
+                intermediateType,
+                finalType,
+                argumentChannels,
+                maskChannel,
+                !aggregation.isDistinct() && aggregation.getOrderingScheme().isEmpty(),
+                lambdaProviders);
+    }
+
+    public static List<Supplier<Object>> makeLambdaProviders(
+            PlannerContext plannerContext,
+            Session session,
+            List<Lambda> lambdas,
+            List<Class<?>> lambdaInterfaces,
+            List<FunctionType> functionTypes)
+    {
+        List<Supplier<Object>> lambdaProviders = new ArrayList<>();
+        if (!lambdas.isEmpty()) {
+            verify(lambdas.size() == functionTypes.size());
+            verify(lambdas.size() == lambdaInterfaces.size());
+
+            for (int i = 0; i < lambdas.size(); i++) {
+                Lambda lambdaExpression = lambdas.get(i);
+                FunctionType functionType = functionTypes.get(i);
+
+                // To compile lambda, LambdaDefinitionExpression needs to be generated from LambdaExpression,
+                // which requires the types of all sub-expressions.
+                //
+                // In project and filter expression compilation, ExpressionAnalyzer.getExpressionTypesFromInput
+                // is used to generate the types of all sub-expressions. (see visitScanFilterAndProject and visitFilter)
+                //
+                // This does not work here since the function call representation in final aggregation node
+                // is currently a hack: it takes intermediate type as input, and may not be a valid
+                // function call in Trino.
+                //
+                // TODO: Once the final aggregation function call representation is fixed,
+                // the same mechanism in project and filter expression should be used here.
+                verify(lambdaExpression.arguments().size() == functionType.getArgumentTypes().size());
+
+                Class<? extends Supplier<Object>> lambdaProviderClass = compileLambdaProvider(lambdaExpression, plannerContext.getFunctionManager(), plannerContext.getMetadata(), plannerContext.getTypeManager(), getCharVarcharCoercion(session), lambdaInterfaces.get(i));
+                try {
+                    lambdaProviders.add(lambdaProviderClass.getConstructor(ConnectorSession.class).newInstance(session.toConnectorSession()));
+                }
+                catch (ReflectiveOperationException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }
+        return lambdaProviders;
     }
 
     private static List<Integer> getChannelsForSymbols(List<Symbol> symbols, Map<Symbol, Integer> layout)
