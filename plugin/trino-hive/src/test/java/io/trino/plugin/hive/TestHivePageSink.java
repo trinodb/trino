@@ -297,6 +297,7 @@ public class TestHivePageSink
                 .createMergeSink(transaction, getHiveSession(config), new HiveMergeTableHandle(tableHandle, insertHandle), Optional.empty(), TESTING_PAGE_SINK_ID, MemoryContext.NO_LIMIT);
 
         int bucket = computeBucketValue(0, 0);
+        // bucket + 1 is the same bucket written by another statement
         mergeSink.storeMergedRows(createDeletePage(createLongsBlock(6L, 3L, 6L), createIntsBlock(bucket, bucket, bucket), createLongsBlock(1L, 5L, 0L)));
         mergeSink.storeMergedRows(createDeletePage(createLongsBlock(3L, 6L), createIntsBlock(bucket + 1, bucket), createLongsBlock(2L, 9L)));
         assertThat(countTemporarySortFiles(fileSystemFactory, location)).isEqualTo(expectedTemporaryFiles);
@@ -312,8 +313,8 @@ public class TestHivePageSink
             int delete = DELETE.getOperationNumber();
             assertThat(materializeSourceDataStream(pageSource, acidTypes))
                     .containsExactlyElementsOf(MaterializedResult.resultBuilder(acidTypes)
-                            .row(delete, 3L, bucket + 1, 2L, writeId, null)
                             .row(delete, 3L, bucket, 5L, writeId, null)
+                            .row(delete, 3L, bucket + 1, 2L, writeId, null)
                             .row(delete, 6L, bucket, 0L, writeId, null)
                             .row(delete, 6L, bucket, 1L, writeId, null)
                             .row(delete, 6L, bucket, 9L, writeId, null)
