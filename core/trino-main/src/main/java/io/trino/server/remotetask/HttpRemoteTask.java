@@ -62,9 +62,11 @@ import io.trino.execution.buffer.SpoolingOutputStats;
 import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
 import io.trino.operator.RetryPolicy;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskStats;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.FailTaskRequest;
+import io.trino.server.RuntimeConstraintService;
 import io.trino.server.TaskUpdateRequest;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
@@ -82,6 +84,7 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.tracing.TrinoAttributes;
 
 import java.net.URI;
@@ -97,6 +100,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
@@ -113,6 +117,7 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
@@ -181,6 +186,14 @@ public final class HttpRemoteTask
     private final Optional<RuntimeConstraintFetcher> runtimeConstraintFetcher;
     private final Optional<RuntimeConstraintBatchCollector<RuntimeConstraintId, RuntimeConstraintSnapshotReference>> outboundRuntimeConstraints;
     private final RuntimeConstraintPayloadStore runtimeConstraintPayloadStore;
+    private final Optional<RuntimeConstraintService> runtimeConstraintService;
+    // The requests for the task's output that the task did not yet report applying or rejecting. Other tasks' updates add
+    // them through the broker, so they have their own lock, and a task never holds its lock while calling the service.
+    @GuardedBy("pendingRuntimeConstraintWiringRequests")
+    private final Set<RuntimeConstraintRequest> pendingRuntimeConstraintWiringRequests = new LinkedHashSet<>();
+    private final Set<RuntimeConstraintId> subscribedRuntimeConstraints = ConcurrentHashMap.newKeySet();
+    // every task update repeats the wiring report, so only a changed report is applied
+    private final AtomicReference<RuntimeConstraintWiringReport> appliedRuntimeConstraintWiringReport = new AtomicReference<>(RuntimeConstraintWiringReport.EMPTY);
 
     private final DynamicFiltersCollector outboundDynamicFiltersCollector;
     // The version of dynamic filters that has been successfully sent to the worker
@@ -270,7 +283,7 @@ public final class HttpRemoteTask
             RemoteTaskStats stats,
             DynamicFilterService dynamicFilterService,
             Set<DynamicFilterId> outboundDynamicFilterIds,
-            Optional<RuntimeConstraintContributionSink> runtimeConstraintContributionSink,
+            Optional<RuntimeConstraintService> runtimeConstraintService,
             RuntimeConstraintPayloadStore runtimeConstraintPayloadStore,
             Optional<DataSize> estimatedMemory)
     {
@@ -290,7 +303,7 @@ public final class HttpRemoteTask
         requireNonNull(partitionedSplitCountTracker, "partitionedSplitCountTracker is null");
         requireNonNull(stats, "stats is null");
         requireNonNull(outboundDynamicFilterIds, "outboundDynamicFilterIds is null");
-        requireNonNull(runtimeConstraintContributionSink, "runtimeConstraintContributionSink is null");
+        requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
         requireNonNull(runtimeConstraintPayloadStore, "runtimeConstraintPayloadStore is null");
         requireNonNull(estimatedMemory, "estimatedMemory is null");
 
@@ -380,7 +393,8 @@ public final class HttpRemoteTask
                     errorScheduledExecutor,
                     stats,
                     dynamicFilterService);
-            this.runtimeConstraintFetcher = runtimeConstraintContributionSink.map(contributionSink -> new RuntimeConstraintFetcher(
+            this.runtimeConstraintService = runtimeConstraintService;
+            this.runtimeConstraintFetcher = runtimeConstraintService.map(service -> new RuntimeConstraintFetcher(
                     taskId,
                     location,
                     nodeInstance,
@@ -392,7 +406,7 @@ public final class HttpRemoteTask
                     maxErrorDuration,
                     errorScheduledExecutor,
                     stats,
-                    contributionSink,
+                    service,
                     this::triggerUpdate));
 
             this.taskStatusFetcher = new ContinuousTaskStatusFetcher(
@@ -457,10 +471,21 @@ public final class HttpRemoteTask
                     outboundDynamicFiltersCollector::updateDomains);
 
             // only a query without retries exchanges runtime constraints, so it has one generation
-            this.outboundRuntimeConstraints = runtimeConstraintContributionSink.map(_ -> new RuntimeConstraintBatchCollector<>(
+            this.outboundRuntimeConstraints = runtimeConstraintService.map(_ -> new RuntimeConstraintBatchCollector<>(
                     0,
                     RuntimeConstraintSnapshotReference::constraintId));
             this.runtimeConstraintPayloadStore = runtimeConstraintPayloadStore;
+            runtimeConstraintService.ifPresent(service -> {
+                // the task receives the requests for its output known so far in the request that creates it
+                service.registerTaskRuntimeConstraintWiring(taskId, planFragment.getId(), this::addRuntimeConstraintWiringRequests);
+                taskInfoFetcher.addFinalTaskInfoListener(taskInfo -> {
+                    addRuntimeConstraintWiring(service, taskInfo.runtimeConstraintWiringReport());
+                    service.taskRuntimeConstraintWiringFinished(taskId, planFragment.getId());
+                    if (taskInfo.taskStatus().state() == FINISHED) {
+                        service.taskRuntimeConstraintContributionsFinished(taskId, taskInfo.taskStatus().runtimeConstraintContributionsSequence());
+                    }
+                });
+            });
 
             partitionedSplitCountTracker.setPartitionedSplits(getPartitionedSplitsInfo());
             updateSplitQueueSpace();
@@ -729,6 +754,50 @@ public final class HttpRemoteTask
         }
     }
 
+    private void addRuntimeConstraintWiringRequests(List<RuntimeConstraintRequest> requests)
+    {
+        boolean changed;
+        synchronized (pendingRuntimeConstraintWiringRequests) {
+            changed = !getTaskStatus().state().isDone() && pendingRuntimeConstraintWiringRequests.addAll(requests);
+        }
+        if (changed) {
+            triggerUpdate();
+        }
+    }
+
+    private void processRuntimeConstraintWiring(TaskInfo taskInfo)
+    {
+        runtimeConstraintService.ifPresent(service -> {
+            RuntimeConstraintWiringReport report = taskInfo.runtimeConstraintWiringReport();
+            addRuntimeConstraintWiring(service, report);
+            synchronized (pendingRuntimeConstraintWiringRequests) {
+                pendingRuntimeConstraintWiringRequests.removeAll(report.appliedOutputRequests());
+                pendingRuntimeConstraintWiringRequests.removeAll(report.rejectedOutputRequests());
+            }
+            subscribeRuntimeConstraints(service, report.appliedOutputRequests().stream()
+                    .map(RuntimeConstraintRequest::constraintId)
+                    .collect(toImmutableSet()));
+        });
+    }
+
+    private void addRuntimeConstraintWiring(RuntimeConstraintService service, RuntimeConstraintWiringReport report)
+    {
+        if (!report.equals(appliedRuntimeConstraintWiringReport.getAndSet(report))) {
+            service.addTaskRuntimeConstraintWiring(taskId, planFragment.getId(), report);
+        }
+    }
+
+    /// Sends the task the snapshot of each constraint once it is terminal.
+    private void subscribeRuntimeConstraints(RuntimeConstraintService service, Set<RuntimeConstraintId> constraintIds)
+    {
+        Set<RuntimeConstraintId> added = constraintIds.stream()
+                .filter(subscribedRuntimeConstraints::add)
+                .collect(toImmutableSet());
+        if (!added.isEmpty()) {
+            service.registerRuntimeConstraintConsumer(taskId, added, this::addRuntimeConstraintSnapshots);
+        }
+    }
+
     private RuntimeConstraintSnapshotReference toReference(RuntimeConstraintSnapshot snapshot)
     {
         if (snapshot.state() != FINAL) {
@@ -895,6 +964,11 @@ public final class HttpRemoteTask
                         outboundRuntimeConstraints.orElseThrow().getGeneration(),
                         batch.values()));
 
+        List<RuntimeConstraintRequest> runtimeConstraintWiringRequests;
+        synchronized (pendingRuntimeConstraintWiringRequests) {
+            runtimeConstraintWiringRequests = ImmutableList.copyOf(pendingRuntimeConstraintWiringRequests);
+        }
+
         Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
         TaskUpdateRequest updateRequest = new TaskUpdateRequest(
                 sessionRepresentation,
@@ -907,7 +981,7 @@ public final class HttpRemoteTask
                 dynamicFilterDomains.getDynamicFilterDomains(),
                 session.getExchangeEncryptionKey(),
                 speculative.get(),
-                ImmutableList.of(),
+                runtimeConstraintWiringRequests,
                 runtimeConstraintUpdates,
                 runtimeConstraintFetcher.map(RuntimeConstraintFetcher::getSequence).orElse(0L));
         byte[] taskUpdateRequestJson = taskUpdateRequestCodec.toJsonBytes(updateRequest);
@@ -1091,6 +1165,9 @@ public final class HttpRemoteTask
         // clear pending outbound dynamic filters and runtime constraints to free memory
         outboundDynamicFiltersCollector.acknowledge(Long.MAX_VALUE);
         outboundRuntimeConstraints.ifPresent(outbound -> outbound.acknowledge(Long.MAX_VALUE));
+        synchronized (pendingRuntimeConstraintWiringRequests) {
+            pendingRuntimeConstraintWiringRequests.clear();
+        }
         if (taskState == FINISHED) {
             // Restart in case failRemotely stopped the fetcher before learning the worker had already finished
             dynamicFiltersFetcher.start();
@@ -1556,6 +1633,7 @@ public final class HttpRemoteTask
                 nodeInstance.taskUpdateSucceeded();
                 updateErrorTracker.requestSucceeded();
                 taskStatusFetcher.recordRemoteTaskStatus(value.taskStatus());
+                processRuntimeConstraintWiring(value);
                 processTaskUpdate(value, splitAssignments);
                 if (pendingRequestsCounter.addAndGet(-currentPendingRequestsCounter) > 0) {
                     // schedule an update because triggerUpdate was called in the meantime

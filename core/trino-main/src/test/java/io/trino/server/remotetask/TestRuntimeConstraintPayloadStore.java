@@ -19,6 +19,7 @@ import io.trino.execution.BaseTestSqlTaskManager.MockLocationFactory;
 import io.trino.spi.QueryId;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
 import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
@@ -32,6 +33,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 final class TestRuntimeConstraintPayloadStore
 {
     private static final RuntimeConstraintId CONSTRAINT_ID = new RuntimeConstraintId("join");
+    private static final RuntimeConstraintId OTHER_CONSTRAINT_ID = new RuntimeConstraintId("other");
 
     @Test
     void testPayloadIsEncodedOnceAndReleasedWithItsQuery()
@@ -42,7 +44,8 @@ final class TestRuntimeConstraintPayloadStore
         SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
         builder.insert(new long[] {13}, 1);
         PartitionedBloomPayload payload = PartitionedBloomPayload.ofPartition(2, ImmutableList.of(BIGINT), 0, builder.build());
-        RuntimeConstraintSnapshot snapshot = RuntimeConstraintSnapshot.finalSnapshot(CONSTRAINT_ID, 0, 1, payload);
+        RuntimeConstraintPayload published = RuntimeConstraintPayloadStore.publishedForm(payload);
+        RuntimeConstraintSnapshot snapshot = RuntimeConstraintSnapshot.finalSnapshot(CONSTRAINT_ID, 0, 1, published);
 
         // a query that never registered holds nothing, so its tasks receive the snapshot disabled
         assertThat(store.publish(query, snapshot)).isEmpty();
@@ -56,8 +59,12 @@ final class TestRuntimeConstraintPayloadStore
         assertThat(reference.payloadSizeInBytes()).isEqualTo(encoded.length());
         assertThat(PartitionedBloomPayload.decode(encoded, TESTING_TYPE_MANAGER)).isEqualTo(payload);
         assertThat(store.getRetainedSizeInBytes(query)).isEqualTo(encoded.getRetainedSize());
+        // the constraints of one source share the published buffer, which the store counts once
+        assertThat(store.publish(query, RuntimeConstraintSnapshot.finalSnapshot(OTHER_CONSTRAINT_ID, 0, 1, published))).isPresent();
+        assertThat(store.getPayload(query, OTHER_CONSTRAINT_ID, 1)).containsSame(encoded);
+        assertThat(store.getRetainedSizeInBytes(query)).isEqualTo(encoded.getRetainedSize());
         // the version from another generation lets every row pass rather than fail the task
-        assertThat(store.publish(query, RuntimeConstraintSnapshot.finalSnapshot(CONSTRAINT_ID, 1, 1, payload))).isEmpty();
+        assertThat(store.publish(query, RuntimeConstraintSnapshot.finalSnapshot(CONSTRAINT_ID, 1, 1, published))).isEmpty();
         assertThat(store.publish(other, snapshot)).isPresent();
         assertThat(store.getRetainedSizeInBytes()).isEqualTo(2 * encoded.getRetainedSize());
 

@@ -24,6 +24,7 @@ import io.airlift.units.MaxDataSize;
 import io.airlift.units.MaxRatio;
 import io.airlift.units.MinDuration;
 import io.airlift.units.Ratio;
+import io.trino.plugin.base.configuration.HeapSizeParser;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
@@ -90,7 +91,10 @@ public class DynamicFilterConfig
     private DynamicFilterWaitPolicy waitPolicy = DynamicFilterWaitPolicy.FIXED;
     private Duration maxWait = new Duration(60, SECONDS);
     private Duration blockingMaxWait = new Duration(10, SECONDS);
+    private boolean bloomFilterEnabled;
     private DataSize bloomFilterMaxSize = DataSize.of(16, MEGABYTE);
+    private DataSize bloomFilterMaxTotalSizePerQuery = DataSize.of(64, MEGABYTE);
+    private DataSize bloomFilterMaxTotalSizePerCoordinator = HeapSizeParser.DEFAULT.parse("5%");
 
     public boolean isEnableDynamicFiltering()
     {
@@ -301,6 +305,20 @@ public class DynamicFilterConfig
         return this;
     }
 
+    public boolean isBloomFilterEnabled()
+    {
+        return bloomFilterEnabled;
+    }
+
+    @ConfigHidden
+    @Config("dynamic-filtering.bloom-filter.enabled")
+    @ConfigDescription("Filter the probe side of partitioned joins before it is shuffled, with a Bloom filter of each join task's build keys")
+    public DynamicFilterConfig setBloomFilterEnabled(boolean bloomFilterEnabled)
+    {
+        this.bloomFilterEnabled = bloomFilterEnabled;
+        return this;
+    }
+
     // a task fetches the filters through the exchange client, which reads at most 64 MB, with 1 MB left for their header
     @NotNull
     @MaxDataSize("63MB")
@@ -315,6 +333,36 @@ public class DynamicFilterConfig
     public DynamicFilterConfig setBloomFilterMaxSize(DataSize bloomFilterMaxSize)
     {
         this.bloomFilterMaxSize = bloomFilterMaxSize;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getBloomFilterMaxTotalSizePerQuery()
+    {
+        return bloomFilterMaxTotalSizePerQuery;
+    }
+
+    @ConfigHidden
+    @Config("dynamic-filtering.bloom-filter.max-total-size-per-query")
+    @ConfigDescription("Maximum total size of the Bloom filters of one query that the coordinator holds")
+    public DynamicFilterConfig setBloomFilterMaxTotalSizePerQuery(DataSize bloomFilterMaxTotalSizePerQuery)
+    {
+        this.bloomFilterMaxTotalSizePerQuery = bloomFilterMaxTotalSizePerQuery;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getBloomFilterMaxTotalSizePerCoordinator()
+    {
+        return bloomFilterMaxTotalSizePerCoordinator;
+    }
+
+    @ConfigHidden
+    @Config("dynamic-filtering.bloom-filter.max-total-size-per-coordinator")
+    @ConfigDescription("Maximum total size of the Bloom filters of all queries that the coordinator holds, as a size or a percentage of the heap")
+    public DynamicFilterConfig setBloomFilterMaxTotalSizePerCoordinator(String bloomFilterMaxTotalSizePerCoordinator)
+    {
+        this.bloomFilterMaxTotalSizePerCoordinator = HeapSizeParser.DEFAULT.parse(bloomFilterMaxTotalSizePerCoordinator);
         return this;
     }
 

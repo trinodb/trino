@@ -351,6 +351,9 @@ public class CoordinatorModule
         newExporter(binder).export(RuntimeConstraintPayloadStore.class).withGeneratedName();
         jaxrsBinder(binder).bind(RuntimeConstraintPayloadResource.class);
 
+        // runtime constraint service
+        binder.bind(RuntimeConstraintService.class).in(Scopes.SINGLETON);
+
         // language functions
         binder.bind(LanguageFunctionManager.class).in(Scopes.SINGLETON);
         binder.bind(InitializeLanguageFunctionManager.class).asEagerSingleton();

@@ -20,15 +20,20 @@ import com.google.inject.Inject;
 import io.airlift.slice.Slice;
 import io.trino.execution.LocationFactory;
 import io.trino.spi.QueryId;
+import io.trino.sql.planner.runtimeconstraint.EncodedPartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPayload;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
 import org.weakref.jmx.Managed;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -40,9 +45,9 @@ import static java.util.Objects.requireNonNull;
 /// The binary payloads of the FINAL runtime constraint snapshots the coordinator sends to tasks, which the tasks fetch
 /// rather than receive in their task updates.
 ///
-/// A snapshot's payload is encoded once, into one immutable buffer that every task consuming the snapshot fetches, and the
-/// store counts every byte it holds. It holds payloads only for a registered query, and releases all of them when the query
-/// is removed, so a task fetching one afterwards finds it gone.
+/// The coordinator encodes a union once, as it publishes it, into one immutable buffer that every task consuming any of the
+/// union's snapshots fetches, and the store counts each buffer it holds once. It holds payloads only for a registered query,
+/// and releases all of them when the query is removed, so a task fetching one afterwards finds it gone.
 @ThreadSafe
 public class RuntimeConstraintPayloadStore
 {
@@ -71,9 +76,9 @@ public class RuntimeConstraintPayloadStore
         }
     }
 
-    /// Returns the reference from which tasks fetch the payload of a FINAL snapshot, encoding the payload the first time the
-    /// store sees the snapshot. Returns empty when the query is not registered, the payload has no binary form, or the store
-    /// holds the snapshot's version from another generation, so the caller sends the snapshot disabled instead.
+    /// Returns the reference from which tasks fetch the payload of a FINAL snapshot. Returns empty when the query is not
+    /// registered, the payload has no binary form, or the store holds the snapshot's version from another generation, so
+    /// the caller sends the snapshot disabled instead.
     public Optional<RuntimeConstraintSnapshotReference> publish(QueryId queryId, RuntimeConstraintSnapshot snapshot)
     {
         requireNonNull(queryId, "queryId is null");
@@ -90,6 +95,16 @@ public class RuntimeConstraintPayloadStore
     {
         return Optional.ofNullable(queries.get(requireNonNull(queryId, "queryId is null")))
                 .flatMap(payloads -> payloads.getPayload(new PayloadKey(constraintId, version)));
+    }
+
+    /// The form in which the coordinator holds a payload it publishes: the binary form of a Bloom filter, which the store
+    /// serves as it is. Any other payload has no binary form, so the store serves none of its snapshots.
+    public static RuntimeConstraintPayload publishedForm(RuntimeConstraintPayload payload)
+    {
+        if (payload instanceof PartitionedBloomPayload bloom) {
+            return new EncodedPartitionedBloomPayload(bloom.encode());
+        }
+        return payload;
     }
 
     @VisibleForTesting
@@ -128,6 +143,9 @@ public class RuntimeConstraintPayloadStore
         private final QueryId queryId;
         @GuardedBy("this")
         private final Map<PayloadKey, EncodedPayload> payloads = new HashMap<>();
+        // the published payloads the snapshots share, each counted once
+        @GuardedBy("this")
+        private final Set<EncodedPartitionedBloomPayload> published = Collections.newSetFromMap(new IdentityHashMap<>());
         @GuardedBy("this")
         private long retainedSizeInBytes;
         @GuardedBy("this")
@@ -146,10 +164,10 @@ public class RuntimeConstraintPayloadStore
             PayloadKey key = new PayloadKey(snapshot.constraintId(), snapshot.version());
             EncodedPayload payload = payloads.get(key);
             if (payload == null) {
-                if (!(snapshot.payload().orElseThrow() instanceof PartitionedBloomPayload bloom)) {
+                if (!(snapshot.payload().orElseThrow() instanceof EncodedPartitionedBloomPayload bloom)) {
                     return Optional.empty();
                 }
-                Slice encoded = bloom.encode();
+                Slice encoded = bloom.encoded();
                 RuntimeConstraintSnapshotReference reference = RuntimeConstraintSnapshotReference.finalSnapshot(
                         snapshot.constraintId(),
                         snapshot.generation(),
@@ -158,8 +176,10 @@ public class RuntimeConstraintPayloadStore
                         encoded.length());
                 payload = new EncodedPayload(reference, encoded);
                 payloads.put(key, payload);
-                retainedSizeInBytes += encoded.getRetainedSize();
-                totalRetainedSizeInBytes.addAndGet(encoded.getRetainedSize());
+                if (published.add(bloom)) {
+                    retainedSizeInBytes += encoded.getRetainedSize();
+                    totalRetainedSizeInBytes.addAndGet(encoded.getRetainedSize());
+                }
             }
             if (payload.reference().generation() != snapshot.generation()) {
                 // a query without retries has one generation, but a conflict lets every row pass rather than fail the task
@@ -182,6 +202,7 @@ public class RuntimeConstraintPayloadStore
         {
             released = true;
             payloads.clear();
+            published.clear();
             totalRetainedSizeInBytes.addAndGet(-retainedSizeInBytes);
             retainedSizeInBytes = 0;
         }

@@ -20,7 +20,7 @@ import static com.google.common.math.LongMath.saturatedMultiply;
 
 /// The value of a runtime constraint: what a producer task contributes for its partition, and what the coordinator
 /// combines the contributions into and sends to the tasks that consume it. Each kind is one subtype, named in the JSON
-/// transport encoding.
+/// transport encoding. The form in which the coordinator publishes a union travels only as binary, never as JSON.
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "type")
 @JsonSubTypes(@JsonSubTypes.Type(value = PartitionedBloomPayload.class, name = "partitioned_bloom"))
 public interface RuntimeConstraintPayload

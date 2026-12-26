@@ -149,6 +149,7 @@ public final class SystemSessionProperties
     public static final String COMPLEX_EXPRESSION_PUSHDOWN = "complex_expression_pushdown";
     public static final String PREDICATE_PUSHDOWN_USE_TABLE_PROPERTIES = "predicate_pushdown_use_table_properties";
     public static final String ENABLE_DYNAMIC_FILTERING = "enable_dynamic_filtering";
+    public static final String ENABLE_BLOOM_DYNAMIC_FILTERING = "enable_bloom_dynamic_filtering";
     public static final String ENABLE_DYNAMIC_ROW_FILTERING = "enable_dynamic_row_filtering";
     public static final String DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD = "dynamic_row_filtering_selectivity_threshold";
     public static final String DYNAMIC_FILTERING_WAIT_POLICY = "dynamic_filtering_wait_policy";
@@ -721,6 +722,11 @@ public final class SystemSessionProperties
                         "Enable dynamic filtering",
                         dynamicFilterConfig.isEnableDynamicFiltering(),
                         false),
+                booleanProperty(
+                        ENABLE_BLOOM_DYNAMIC_FILTERING,
+                        "Filter the probe side of partitioned joins before it is shuffled, with a Bloom filter of each join task's build keys",
+                        dynamicFilterConfig.isBloomFilterEnabled(),
+                        true),
                 booleanProperty(
                         ENABLE_DYNAMIC_ROW_FILTERING,
                         "Enable fine-grained filtering of rows in the scan operator using dynamic filters",
@@ -1744,6 +1750,11 @@ public final class SystemSessionProperties
     public static boolean isEnableDynamicFiltering(Session session)
     {
         return session.getSystemProperty(ENABLE_DYNAMIC_FILTERING, Boolean.class);
+    }
+
+    public static boolean isEnableBloomDynamicFiltering(Session session)
+    {
+        return session.getSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, Boolean.class);
     }
 
     public static boolean isEnableDynamicRowFiltering(Session session)
