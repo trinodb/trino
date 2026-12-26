@@ -27,10 +27,11 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.block.Bitmap.checkBitRange;
 import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBitmapAndAppendUnset;
-import static io.trino.spi.block.Bitmap.set;
+import static io.trino.spi.block.Bitmap.copyBitmapPositions;
 import static io.trino.spi.block.BlockUtil.checkArrayRange;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.checkValidRegion;
+import static io.trino.spi.block.ShreddedVariantNode.reportBlockParts;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static java.util.Objects.requireNonNull;
 
@@ -44,12 +45,27 @@ public final class VariantBlock
     @Nullable
     private final long[] valueIsValid;
     /**
-     * Metadata and value blocks have the same position count as this variant block. The field value of a null variant must be null.
+     * Metadata and value blocks have the same position count as this variant block. The value of a null variant must be null. The
+     * metadata of a null variant is never read, and may be non-null because a metadata column can be shared by all rows.
      */
     private final Block metadata;
+    /**
+     * Null when this block is shredded. The values are then held by the shredded root, and startOffset is always zero.
+     */
+    @Nullable
     private final Block values;
+    @Nullable
+    private final VariantShreddingSchema shreddingSchema;
+    @Nullable
+    private final ShreddedVariantNode shreddedRoot;
 
     private final VariantMetadataCache metadataCache;
+
+    /**
+     * Unshredded copy of a shredded block, created when one of the accessors for the binary form is first used.
+     */
+    @Nullable
+    private volatile VariantBlock unshredded;
 
     private volatile long sizeInBytes = -1;
     private volatile long retainedSizeInBytes = -1;
@@ -59,29 +75,61 @@ public final class VariantBlock
      */
     public static VariantBlock create(int positionCount, Block metadata, Block values, Optional<long[]> valueIsValidOptional)
     {
-        // verify that field values for null variants are null
+        // verify that values for null variants are null
         if (valueIsValidOptional.isPresent()) {
             long[] valueIsValid = valueIsValidOptional.get();
             checkBitRange(valueIsValid, 0, positionCount);
-            verifyPositionsAreNull(metadata, valueIsValid, positionCount, "Metadata");
-            verifyPositionsAreNull(values, valueIsValid, positionCount, "Values");
+            for (int position = 0; position < positionCount; position++) {
+                if (!Bitmap.isSet(valueIsValid, 0, position) && !values.isNull(position)) {
+                    throw new IllegalArgumentException("Values for null variant must be null: position %d".formatted(position));
+                }
+            }
         }
 
         return createInternal(0, positionCount, valueIsValidOptional.orElse(null), metadata, values);
     }
 
-    private static void verifyPositionsAreNull(Block block, long[] valueIsValid, int positionCount, String name)
+    /// Creates a variant block from the columns of a Parquet shredded variant.
+    ///
+    /// The metadata is the column stored with the values. It is ignored where the variant is null.
+    ///
+    /// @throws IllegalArgumentException if the columns do not match the schema or break the shredding specification
+    public static VariantBlock createShredded(
+            int positionCount,
+            Block metadata,
+            VariantShreddingSchema shreddingSchema,
+            ShreddedVariantNode shreddedRoot,
+            Optional<long[]> valueIsValidOptional)
     {
-        for (int position = 0; position < positionCount; position++) {
-            if (!Bitmap.isSet(valueIsValid, 0, position) && !block.isNull(position)) {
-                throw new IllegalArgumentException("%s for null variant must be null: position %d".formatted(name, position));
+        if (shreddingSchema instanceof VariantShreddingSchema.UntypedSchema) {
+            throw new IllegalArgumentException("The root of a shredded variant must have typed values");
+        }
+        VariantBlock block = createShreddedInternal(positionCount, valueIsValidOptional.orElse(null), metadata, shreddingSchema, shreddedRoot);
+        if (metadata.mayHaveNull()) {
+            for (int position = 0; position < positionCount; position++) {
+                if (metadata.isNull(position) && !block.isNull(position)) {
+                    throw new IllegalArgumentException("Metadata for non-null variant must not be null: position %d".formatted(position));
+                }
             }
         }
+        shreddedRoot.validate(shreddingSchema, block.valueIsValid);
+        return block;
     }
 
     static VariantBlock createInternal(int startOffset, int positionCount, @Nullable long[] valueIsValid, Block metadata, Block values)
     {
         return new VariantBlock(startOffset, positionCount, valueIsValid, metadata, values, null);
+    }
+
+    /// Creates a shredded block without checking the null positions, or that the nodes match the schema.
+    static VariantBlock createShreddedInternal(
+            int positionCount,
+            @Nullable long[] valueIsValid,
+            Block metadata,
+            VariantShreddingSchema shreddingSchema,
+            ShreddedVariantNode shreddedRoot)
+    {
+        return new VariantBlock(positionCount, valueIsValid, metadata, shreddingSchema, shreddedRoot);
     }
 
     private VariantBlock(
@@ -116,11 +164,112 @@ public final class VariantBlock
         this.valueIsValid = positionCount == 0 ? null : valueIsValid;
         this.metadata = metadata;
         this.values = values;
+        this.shreddingSchema = null;
+        this.shreddedRoot = null;
         this.metadataCache = metadataCache != null ? metadataCache : new VariantMetadataCache(metadata);
+    }
+
+    private VariantBlock(
+            int positionCount,
+            @Nullable long[] valueIsValid,
+            Block metadata,
+            VariantShreddingSchema shreddingSchema,
+            ShreddedVariantNode shreddedRoot)
+    {
+        if (positionCount < 0) {
+            throw new IllegalArgumentException("positionCount is negative");
+        }
+
+        checkBitRange(valueIsValid, 0, positionCount);
+
+        requireNonNull(metadata, "metadata is null");
+        requireNonNull(shreddingSchema, "shreddingSchema is null");
+        requireNonNull(shreddedRoot, "shreddedRoot is null");
+        if (metadata.getPositionCount() != positionCount || shreddedRoot.getPositionCount() != positionCount) {
+            throw new IllegalArgumentException("metadata and shredded root must have the same position count as the block");
+        }
+
+        this.startOffset = 0;
+        this.positionCount = positionCount;
+        this.valueIsValid = positionCount == 0 ? null : valueIsValid;
+        this.metadata = metadata;
+        this.values = null;
+        this.shreddingSchema = shreddingSchema;
+        this.shreddedRoot = shreddedRoot;
+        this.metadataCache = new VariantMetadataCache(metadata);
+    }
+
+    /// Returns whether the values are held in the typed columns of [#getShreddedRoot()].
+    ///
+    /// All other methods work on a shredded block. However, the methods that expose the binary metadata and values
+    /// convert the whole block to binary form the first time one of them is used, so code that handles shredded blocks
+    /// should use [#getVariant(int)] or read the typed columns instead.
+    public boolean isShredded()
+    {
+        return shreddedRoot != null;
+    }
+
+    /// Returns the schema of [#getShreddedRoot()], or null if this block is not shredded.
+    @Nullable
+    public VariantShreddingSchema getShreddingSchema()
+    {
+        return shreddingSchema;
+    }
+
+    /// Returns the typed columns of this block, or null if this block is not shredded.
+    @Nullable
+    public ShreddedVariantNode getShreddedRoot()
+    {
+        return shreddedRoot;
+    }
+
+    /// Returns the metadata that the untyped values of [#getShreddedRoot()] refer to, or null if this block is not shredded.
+    ///
+    /// This can differ from [#getMetadata()], which adds field names that are missing from the stored metadata.
+    @Nullable
+    public Block getShreddedMetadata()
+    {
+        return isShredded() ? metadata : null;
+    }
+
+    /// Returns a field of the shredded object at the position, or empty if the object does not have the field. Only the
+    /// requested field is converted to binary form.
+    ///
+    /// @throws IllegalStateException if the position is null
+    /// @throws IllegalArgumentException if the position does not hold a shredded object
+    public Optional<Variant> getShreddedObjectField(int position, Slice fieldName)
+    {
+        requireNonNull(fieldName, "fieldName is null");
+        checkValidPosition(position, positionCount);
+        if (isNull(position)) {
+            throw new IllegalStateException("Position is null");
+        }
+        if (!(shreddedRoot instanceof ShreddedVariantNode.ObjectNode objectNode) || !objectNode.hasTypedValue(position)) {
+            throw new IllegalArgumentException("Position %d is not a shredded object".formatted(position));
+        }
+        return ShreddedVariantReconstructor.reconstructField(metadataCache, (VariantShreddingSchema.ObjectSchema) shreddingSchema, objectNode, position, fieldName);
+    }
+
+    private VariantBlock unshredded()
+    {
+        VariantBlock unshredded = this.unshredded;
+        if (unshredded != null) {
+            return unshredded;
+        }
+        // Callers combine the results of several accessors, so all of them must see the same copy
+        synchronized (this) {
+            if (this.unshredded == null) {
+                this.unshredded = ShreddedVariantReconstructor.reconstructAll(positionCount, valueIsValid, metadata, metadataCache, shreddingSchema, shreddedRoot);
+            }
+            return this.unshredded;
+        }
     }
 
     public Block getMetadata()
     {
+        if (isShredded()) {
+            return unshredded().getMetadata();
+        }
         if ((startOffset == 0) && (metadata.getPositionCount() == positionCount)) {
             return metadata;
         }
@@ -129,6 +278,9 @@ public final class VariantBlock
 
     public Block getValues()
     {
+        if (isShredded()) {
+            return unshredded().getValues();
+        }
         if ((startOffset == 0) && (values.getPositionCount() == positionCount)) {
             return values;
         }
@@ -141,6 +293,9 @@ public final class VariantBlock
     /// To look up a position of this block, add [#getRawOffset()] to it.
     public Header.BasicType getBasicType(int rawPosition)
     {
+        if (isShredded()) {
+            return unshredded().getBasicType(rawPosition);
+        }
         VariableWidthBlock variableWidthBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
         int valuePosition = values.getUnderlyingValuePosition(rawPosition);
 
@@ -154,12 +309,18 @@ public final class VariantBlock
     /// Use [#getValueOffset(int)] and [#getValueLength(int)] to locate a specific block position within this slice.
     public Slice getRawValueSlice()
     {
+        if (isShredded()) {
+            return unshredded().getRawValueSlice();
+        }
         return ((VariableWidthBlock) values.getUnderlyingValueBlock()).getRawSlice();
     }
 
     /// Returns the byte offset in [#getRawValueSlice()] of the variant value at {@code position}.
     public int getValueOffset(int position)
     {
+        if (isShredded()) {
+            return unshredded().getValueOffset(position);
+        }
         checkValidPosition(position, positionCount);
         VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
         return valueBlock.getRawSliceOffset(values.getUnderlyingValuePosition(startOffset + position));
@@ -168,6 +329,9 @@ public final class VariantBlock
     /// Returns the byte length in [#getRawValueSlice()] of the variant value at {@code position}.
     public int getValueLength(int position)
     {
+        if (isShredded()) {
+            return unshredded().getValueLength(position);
+        }
         checkValidPosition(position, positionCount);
         VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
         return valueBlock.getSliceLength(values.getUnderlyingValuePosition(startOffset + position));
@@ -178,12 +342,18 @@ public final class VariantBlock
     /// Use [#getMetadataOffset(int)] and [#getMetadataLength(int)] to locate a specific block position within this slice.
     public Slice getRawMetadataSlice()
     {
+        if (isShredded()) {
+            return unshredded().getRawMetadataSlice();
+        }
         return ((VariableWidthBlock) metadata.getUnderlyingValueBlock()).getRawSlice();
     }
 
     /// Returns the byte offset in [#getRawMetadataSlice()] of the variant metadata at {@code position}.
     public int getMetadataOffset(int position)
     {
+        if (isShredded()) {
+            return unshredded().getMetadataOffset(position);
+        }
         checkValidPosition(position, positionCount);
         VariableWidthBlock metadataBlock = (VariableWidthBlock) metadata.getUnderlyingValueBlock();
         return metadataBlock.getRawSliceOffset(metadata.getUnderlyingValuePosition(startOffset + position));
@@ -192,6 +362,9 @@ public final class VariantBlock
     /// Returns the byte length in [#getRawMetadataSlice()] of the variant metadata at {@code position}.
     public int getMetadataLength(int position)
     {
+        if (isShredded()) {
+            return unshredded().getMetadataLength(position);
+        }
         checkValidPosition(position, positionCount);
         VariableWidthBlock metadataBlock = (VariableWidthBlock) metadata.getUnderlyingValueBlock();
         return metadataBlock.getSliceLength(metadata.getUnderlyingValuePosition(startOffset + position));
@@ -202,6 +375,9 @@ public final class VariantBlock
     /// Returns [Metadata#EMPTY_METADATA] for non-container values without parsing the metadata column.
     public Metadata getMetadata(int position)
     {
+        if (isShredded()) {
+            return unshredded().getMetadata(position);
+        }
         checkValidPosition(position, positionCount);
         int rawPosition = startOffset + position;
         VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
@@ -224,11 +400,17 @@ public final class VariantBlock
 
     public Block getRawMetadata()
     {
+        if (isShredded()) {
+            return unshredded().getRawMetadata();
+        }
         return metadata;
     }
 
     public Block getRawValues()
     {
+        if (isShredded()) {
+            return unshredded().getRawValues();
+        }
         return values;
     }
 
@@ -284,15 +466,47 @@ public final class VariantBlock
         if (retainedSizeInBytes < 0) {
             retainedSizeInBytes = INSTANCE_SIZE + sizeOf(valueIsValid);
             retainedSizeInBytes += metadata.getRetainedSizeInBytes();
-            retainedSizeInBytes += values.getRetainedSizeInBytes();
+            if (isShredded()) {
+                retainedSizeInBytes += shreddedRoot.getRetainedSizeInBytes();
+            }
+            else {
+                retainedSizeInBytes += values.getRetainedSizeInBytes();
+            }
             this.retainedSizeInBytes = retainedSizeInBytes;
         }
-        return retainedSizeInBytes + metadataCache.getRetainedSizeInBytes();
+        return retainedSizeInBytes + metadataCache.getRetainedSizeInBytes() + unshreddedRetainedSizeInBytes();
+    }
+
+    /// Returns the size of the unshredded copy, without the parts it shares with this block.
+    private long unshreddedRetainedSizeInBytes()
+    {
+        VariantBlock unshredded = this.unshredded;
+        if (unshredded == null) {
+            return 0;
+        }
+        long size = unshredded.getRetainedSizeInBytes() - sizeOf(valueIsValid);
+        if (unshredded.metadata == metadata) {
+            size -= metadata.getRetainedSizeInBytes();
+        }
+        return size;
     }
 
     @Override
     public void retainedBytesForEachPart(ObjLongConsumer<Object> consumer)
     {
+        if (isShredded()) {
+            // The blocks of a shredded region are views created for that region, so report the parts they share instead
+            reportBlockParts(metadata, consumer);
+            shreddedRoot.retainedBytesForEachPart(consumer);
+            if (valueIsValid != null) {
+                consumer.accept(valueIsValid, sizeOf(valueIsValid));
+            }
+            consumer.accept(metadataCache, metadataCache.getRetainedSizeInBytes());
+            // The unshredded copy can appear after this block was first counted. A new part would then be released
+            // without having been added, so its size is charged to this block.
+            consumer.accept(this, INSTANCE_SIZE + shreddedRoot.getInstanceSizeInBytes() + unshreddedRetainedSizeInBytes());
+            return;
+        }
         consumer.accept(metadata, metadata.getRetainedSizeInBytes());
         consumer.accept(values, values.getRetainedSizeInBytes());
         if (valueIsValid != null) {
@@ -311,6 +525,14 @@ public final class VariantBlock
     @Override
     public VariantBlock copyWithAppendedNull()
     {
+        if (isShredded()) {
+            return createShreddedInternal(
+                    positionCount + 1,
+                    copyBitmapAndAppendUnset(valueIsValid, 0, positionCount),
+                    metadata.copyWithAppendedNull(),
+                    shreddingSchema,
+                    shreddedRoot.copyWithAppendedNull());
+        }
         long[] newValueIsValid = compactBitmap(copyBitmapAndAppendUnset(valueIsValid, startOffset, positionCount), startOffset, positionCount + 1);
         Block newMetadata = getMetadata().copyWithAppendedNull();
         Block newValues = getValues().copyWithAppendedNull();
@@ -321,23 +543,21 @@ public final class VariantBlock
     public VariantBlock copyPositions(int[] positions, int offset, int length)
     {
         checkArrayRange(positions, offset, length);
+        if (isShredded()) {
+            // The metadata has the position count of this block, so copying it first verifies the positions
+            Block newMetadata = metadata.copyPositions(positions, offset, length);
+            return createShreddedInternal(
+                    length,
+                    copyBitmapPositions(valueIsValid, 0, positions, offset, length),
+                    newMetadata,
+                    shreddingSchema,
+                    shreddedRoot.copyPositions(positions, offset, length));
+        }
 
         Block newMetadata = copyBlockPositions(positions, offset, length, metadata, startOffset, positionCount);
         Block newValues = copyBlockPositions(positions, offset, length, values, startOffset, positionCount);
 
-        long[] newValueIsValid = null;
-        if (valueIsValid != null) {
-            newValueIsValid = new long[Bitmap.wordsForBits(length)];
-            for (int i = 0; i < length; i++) {
-                if (Bitmap.isSet(valueIsValid, startOffset, positions[offset + i])) {
-                    set(newValueIsValid, 0, i);
-                }
-            }
-            if (!Bitmap.hasUnsetBit(newValueIsValid, 0, length)) {
-                newValueIsValid = null;
-            }
-        }
-
+        long[] newValueIsValid = copyBitmapPositions(valueIsValid, startOffset, positions, offset, length);
         return new VariantBlock(0, length, newValueIsValid, newMetadata, newValues, null);
     }
 
@@ -355,6 +575,17 @@ public final class VariantBlock
     public VariantBlock getRegion(int positionOffset, int length)
     {
         checkValidRegion(positionCount, positionOffset, length);
+        if (isShredded()) {
+            if (length == positionCount) {
+                return this;
+            }
+            return createShreddedInternal(
+                    length,
+                    compactBitmap(valueIsValid, positionOffset, length),
+                    metadata.getRegion(positionOffset, length),
+                    shreddingSchema,
+                    shreddedRoot.getRegion(positionOffset, length));
+        }
 
         return new VariantBlock(startOffset + positionOffset, length, valueIsValid, metadata, values, metadataCache);
     }
@@ -366,6 +597,9 @@ public final class VariantBlock
 
         long regionSizeInBytes = Byte.BYTES * (long) length;
         regionSizeInBytes += metadata.getRegionSizeInBytes(startOffset + position, length);
+        if (isShredded()) {
+            return regionSizeInBytes + shreddedRoot.getRegionSizeInBytes(position, length);
+        }
         regionSizeInBytes += values.getRegionSizeInBytes(startOffset + position, length);
         return regionSizeInBytes;
     }
@@ -374,6 +608,15 @@ public final class VariantBlock
     public VariantBlock copyRegion(int positionOffset, int length)
     {
         checkValidRegion(positionCount, positionOffset, length);
+        if (isShredded()) {
+            Block newMetadata = metadata.copyRegion(positionOffset, length);
+            ShreddedVariantNode newShreddedRoot = shreddedRoot.copyRegion(positionOffset, length);
+            long[] newValueIsValid = compactBitmap(valueIsValid, positionOffset, length);
+            if (newValueIsValid == valueIsValid && newMetadata == metadata && newShreddedRoot == shreddedRoot) {
+                return this;
+            }
+            return createShreddedInternal(length, newValueIsValid, newMetadata, shreddingSchema, newShreddedRoot);
+        }
 
         Block newMetadata = metadata.copyRegion(startOffset + positionOffset, length);
         Block newValues = values.copyRegion(startOffset + positionOffset, length);
@@ -391,6 +634,9 @@ public final class VariantBlock
         if (isNull(position)) {
             throw new IllegalStateException("Position is null");
         }
+        if (isShredded()) {
+            return ShreddedVariantReconstructor.reconstruct(metadataCache, shreddingSchema, shreddedRoot, position);
+        }
         int rawPosition = startOffset + position;
         VariableWidthBlock valueBlock = (VariableWidthBlock) values.getUnderlyingValueBlock();
         int valuePosition = values.getUnderlyingValuePosition(rawPosition);
@@ -406,6 +652,9 @@ public final class VariantBlock
     public VariantBlock getSingleValueBlock(int position)
     {
         checkValidPosition(position, positionCount);
+        if (isShredded()) {
+            return copyRegion(position, 1);
+        }
 
         Block newMetadata = metadata.getSingleValueBlock(startOffset + position);
         Block newValues = values.getSingleValueBlock(startOffset + position);
@@ -422,6 +671,9 @@ public final class VariantBlock
             return 0;
         }
 
+        if (isShredded()) {
+            return metadata.getEstimatedDataSizeForStats(position) + shreddedRoot.getEstimatedDataSizeForStats(position);
+        }
         return metadata.getEstimatedDataSizeForStats(startOffset + position) +
                 values.getEstimatedDataSizeForStats(startOffset + position);
     }

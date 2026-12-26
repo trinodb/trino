@@ -52,6 +52,10 @@ public final class VariantFunctions
             @BlockPosition @SqlType(value = StandardTypes.VARIANT, nativeContainerType = Variant.class) VariantBlock block,
             @BlockIndex int position)
     {
+        if (block.isShredded()) {
+            // A typed value is never null, and any other value is already in binary form
+            return !block.getShreddedRoot().hasTypedValue(position) && block.getVariant(position).isNull();
+        }
         int valueOffset = block.getValueOffset(position);
         if (block.getValueLength(position) < 1) {
             throw new IndexOutOfBoundsException("Empty variant value");

@@ -22,10 +22,15 @@ import io.trino.metadata.FunctionManager;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.scalar.annotations.ScalarFromAnnotationsParser;
+import io.trino.spi.TrinoException;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.block.VariantBlock;
 import io.trino.spi.block.VariantBlockBuilder;
+import io.trino.spi.block.VariantShreddingSchema;
+import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.function.InvocationConvention.InvocationArgumentConvention;
 import io.trino.spi.function.InvocationConvention.InvocationReturnConvention;
 import io.trino.spi.function.OperatorType;
@@ -41,12 +46,20 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
 import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.ShreddedVariantTesting.FIELD_NAMES;
+import static io.trino.block.ShreddedVariantTesting.assertNotConverted;
+import static io.trino.block.ShreddedVariantTesting.randomShreddingSchema;
+import static io.trino.block.ShreddedVariantTesting.randomVariant;
+import static io.trino.block.ShreddedVariantTesting.shred;
 import static io.trino.metadata.OperatorNameUtil.mangleOperatorName;
 import static io.trino.operator.AnnotationEngineAssertions.assertHasNativeChoice;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
@@ -258,6 +271,65 @@ final class TestVariantBlockPositionOverloads
     }
 
     @Test
+    void testShreddedVariantMatchesUnshredded()
+            throws Throwable
+    {
+        List<MethodHandle> unaryFunctions = Stream.concat(
+                        Stream.of(resolveFunction("variant_is_null", List.of(VARIANT), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL)),
+                        Stream.of(BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, REAL, DOUBLE, VARCHAR, VARBINARY, DATE, UuidType.UUID, JSON, TIME_MICROS, TIMESTAMP_MICROS, TIMESTAMP_NANOS, TIMESTAMP_TZ_MILLIS, TIMESTAMP_TZ_MICROS)
+                                .map(type -> resolveCast(VARIANT, type, VALUE_BLOCK_POSITION_NOT_NULL)))
+                .toList();
+        MethodHandle arraySubscript = resolveOperator(SUBSCRIPT, List.of(VARIANT, BIGINT), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
+        MethodHandle objectSubscript = resolveOperator(SUBSCRIPT, List.of(VARIANT, VARCHAR), NULLABLE_RETURN, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
+
+        for (int seed = 0; seed < 20; seed++) {
+            Random random = new Random(seed);
+            VariantShreddingSchema schema = randomShreddingSchema(random, 2);
+            List<Variant> values = Stream.generate(() -> randomVariant(random, schema)).limit(20).toList();
+            VariantBlock shredded = shred(values, schema, random.nextInt(4) != 0);
+            VariantBlockBuilder builder = new VariantBlockBuilder(null, values.size());
+            values.forEach(builder::writeEntry);
+            VariantBlock unshredded = builder.buildValueBlock();
+
+            for (int position = 0; position < values.size(); position++) {
+                for (MethodHandle function : unaryFunctions) {
+                    assertSameOutcome(seed, function, shredded, unshredded, position);
+                }
+                for (long index = 0; index <= 4; index++) {
+                    assertSameOutcome(seed, arraySubscript, shredded, unshredded, position, index);
+                }
+                for (Slice name : FIELD_NAMES) {
+                    assertSameOutcome(seed, objectSubscript, shredded, unshredded, position, name);
+                }
+                assertSameOutcome(seed, objectSubscript, shredded, unshredded, position, utf8Slice("missing"));
+            }
+            assertNotConverted(shredded);
+        }
+    }
+
+    private static void assertSameOutcome(int seed, MethodHandle function, VariantBlock shredded, VariantBlock unshredded, int position, Object... arguments)
+            throws Throwable
+    {
+        assertThat(invokeForOutcome(function, shredded, position, arguments))
+                .as("seed %s, function %s, position %s, value %s, arguments %s", seed, function, position, unshredded.getVariant(position), Arrays.toString(arguments))
+                .isEqualTo(invokeForOutcome(function, unshredded, position, arguments));
+    }
+
+    /// Returns the result of the function, or the error code and message if it fails
+    private static Object invokeForOutcome(MethodHandle function, VariantBlock block, int position, Object... arguments)
+            throws Throwable
+    {
+        try {
+            Object result = function.invokeWithArguments(ImmutableList.builder().add(block, position).add(arguments).build());
+            // Variant equality ignores differences such as the width of integers, and NaN is not equal to itself
+            return result instanceof Variant variant ? Optional.ofNullable(variant.toObject()) : result;
+        }
+        catch (TrinoException e) {
+            return e.getErrorCode() + ": " + e.getMessage();
+        }
+    }
+
+    @Test
     void testMalformedVariantCannotReadPastRowBound()
             throws Throwable
     {
@@ -279,78 +351,7 @@ final class TestVariantBlockPositionOverloads
         }).isInstanceOf(IndexOutOfBoundsException.class);
         assertThat((Slice) castToVarchar.invokeExact((ValueBlock) truncatedStringBlock, 1)).isEqualTo(utf8Slice("xy"));
 
-        // Truncated containers, empty row, and truncated unsupported-type casts
-        Slice truncatedArray = Slices.wrappedBuffer(Header.arrayHeader(1, false));
-        Slice truncatedObject = Slices.wrappedBuffer(Header.objectHeader(1, 1, false));
-        Slice truncatedDate = Slices.wrappedBuffer(Header.primitiveHeader(Header.PrimitiveType.DATE));
-        Slice truncatedCountArray = Slices.wrappedBuffer(Header.arrayHeader(1, false), (byte) 1);
-        Slice truncatedEmptyObject = Slices.wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 0);
-        Slice validSibling = Variant.ofString("sibling_row_bytes").data();
-
-        // Array with 2 elements where element 0 claims a 6-byte short string inside a 4-byte slot
-        Slice elementOverrunningSlot = Slices.wrappedBuffer(
-                Header.arrayHeader(1, false),
-                (byte) 2,
-                (byte) 0,
-                (byte) 4,
-                (byte) 7,
-                Header.shortStringHeader(6),
-                (byte) 'a',
-                (byte) 'b',
-                (byte) 'c',
-                Header.shortStringHeader(2),
-                (byte) 'x',
-                (byte) 'y');
-
-        // Array whose totalValuesSize (2) fits the row, so valueSize passes, while middle offset (50) exceeds row end
-        Slice arrayMidOffsetPastRow = Slices.wrappedBuffer(
-                Header.arrayHeader(1, false),
-                (byte) 2,
-                (byte) 0,
-                (byte) 50,
-                (byte) 2,
-                Header.shortStringHeader(0),
-                Header.shortStringHeader(0));
-
-        // Non-empty object with real metadata whose totalValuesSize (10) exceeds the row payload (1 byte)
-        Slice singleFieldMetadata = Metadata.of(List.of(utf8Slice("a"))).toSlice();
-        Slice objectTruncatedValues = Slices.wrappedBuffer(
-                Header.objectHeader(1, 1, false),
-                (byte) 1,
-                (byte) 0,
-                (byte) 0,
-                (byte) 10,
-                Header.shortStringHeader(0));
-
-        List<Slice> malformedRows = List.of(
-                Slices.EMPTY_SLICE,
-                truncatedArray,
-                truncatedObject,
-                truncatedDate,
-                elementOverrunningSlot,
-                truncatedCountArray,
-                truncatedEmptyObject,
-                arrayMidOffsetPastRow,
-                objectTruncatedValues,
-                validSibling);
-        List<Slice> metadataRows = List.of(
-                EMPTY_METADATA_SLICE,
-                EMPTY_METADATA_SLICE,
-                EMPTY_METADATA_SLICE,
-                EMPTY_METADATA_SLICE,
-                EMPTY_METADATA_SLICE,
-                EMPTY_METADATA_SLICE,
-                EMPTY_METADATA_SLICE,
-                EMPTY_METADATA_SLICE,
-                singleFieldMetadata,
-                EMPTY_METADATA_SLICE);
-        VariableWidthBlockBuilder metadataBuilder = new VariableWidthBlockBuilder(null, malformedRows.size(), 64);
-        VariableWidthBlockBuilder valuesBuilder = new VariableWidthBlockBuilder(null, malformedRows.size(), 128);
-        for (int i = 0; i < malformedRows.size(); i++) {
-            metadataBuilder.writeEntry(metadataRows.get(i));
-            valuesBuilder.writeEntry(malformedRows.get(i));
-        }
-        VariantBlock block = VariantBlock.create(malformedRows.size(), metadataBuilder.buildValueBlock(), valuesBuilder.buildValueBlock(), Optional.empty());
+        VariantBlock block = createMalformedRows();
 
         int emptyRow = 0;
         int truncatedArrayRow = 1;
@@ -434,6 +435,147 @@ final class TestVariantBlockPositionOverloads
         assertThatThrownBy(() -> {
             Slice _ = (Slice) castToVarcharPlain.invokeExact(overrunElement);
         }).isInstanceOf(IndexOutOfBoundsException.class);
+    }
+
+    @Test
+    void testShreddedMalformedVariantFailsLikeUnshredded()
+            throws Throwable
+    {
+        MethodHandle castToVarchar = resolveCast(VARIANT, VARCHAR, VALUE_BLOCK_POSITION_NOT_NULL);
+        MethodHandle castToBoolean = resolveCast(VARIANT, BOOLEAN, VALUE_BLOCK_POSITION_NOT_NULL);
+        MethodHandle castToJson = resolveCast(VARIANT, JSON, VALUE_BLOCK_POSITION_NOT_NULL);
+        MethodHandle isNull = resolveFunction("variant_is_null", List.of(VARIANT), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL);
+        MethodHandle arraySubscript = resolveOperator(SUBSCRIPT, List.of(VARIANT, BIGINT), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
+        MethodHandle objectSubscript = resolveOperator(SUBSCRIPT, List.of(VARIANT, VARCHAR), NULLABLE_RETURN, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
+
+        // No row is an integer, so all of them are stored in binary form
+        VariantBlock unshredded = createMalformedRows();
+        int positionCount = unshredded.getPositionCount();
+        VariantBlock shredded = VariantBlock.createShredded(
+                positionCount,
+                unshredded.getMetadata(),
+                new PrimitiveSchema(INTEGER, true),
+                new PrimitiveNode(unshredded.getValues(), RunLengthEncodedBlock.create(INTEGER, null, positionCount)),
+                Optional.empty());
+        for (int position = 0; position < positionCount; position++) {
+            for (MethodHandle function : List.of(castToVarchar, castToBoolean, castToJson, isNull)) {
+                assertSameFailure(function, shredded, unshredded, position);
+            }
+            for (long index : new long[] {0, 1, 5}) {
+                assertSameFailure(arraySubscript, shredded, unshredded, position, index);
+            }
+            for (String name : List.of("a", "b")) {
+                assertSameFailure(objectSubscript, shredded, unshredded, position, utf8Slice(name));
+            }
+        }
+    }
+
+    private static VariantBlock createMalformedRows()
+    {
+        // Truncated containers, empty row, and truncated unsupported-type casts
+        Slice truncatedArray = Slices.wrappedBuffer(Header.arrayHeader(1, false));
+        Slice truncatedObject = Slices.wrappedBuffer(Header.objectHeader(1, 1, false));
+        Slice truncatedDate = Slices.wrappedBuffer(Header.primitiveHeader(Header.PrimitiveType.DATE));
+        Slice truncatedCountArray = Slices.wrappedBuffer(Header.arrayHeader(1, false), (byte) 1);
+        Slice truncatedEmptyObject = Slices.wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 0);
+        Slice validSibling = Variant.ofString("sibling_row_bytes").data();
+
+        // Array with 2 elements where element 0 claims a 6-byte short string inside a 4-byte slot
+        Slice elementOverrunningSlot = Slices.wrappedBuffer(
+                Header.arrayHeader(1, false),
+                (byte) 2,
+                (byte) 0,
+                (byte) 4,
+                (byte) 7,
+                Header.shortStringHeader(6),
+                (byte) 'a',
+                (byte) 'b',
+                (byte) 'c',
+                Header.shortStringHeader(2),
+                (byte) 'x',
+                (byte) 'y');
+
+        // Array whose totalValuesSize (2) fits the row, so valueSize passes, while middle offset (50) exceeds row end
+        Slice arrayMidOffsetPastRow = Slices.wrappedBuffer(
+                Header.arrayHeader(1, false),
+                (byte) 2,
+                (byte) 0,
+                (byte) 50,
+                (byte) 2,
+                Header.shortStringHeader(0),
+                Header.shortStringHeader(0));
+
+        // Non-empty object with real metadata whose totalValuesSize (10) exceeds the row payload (1 byte)
+        Slice singleFieldMetadata = Metadata.of(List.of(utf8Slice("a"))).toSlice();
+        Slice objectTruncatedValues = Slices.wrappedBuffer(
+                Header.objectHeader(1, 1, false),
+                (byte) 1,
+                (byte) 0,
+                (byte) 0,
+                (byte) 10,
+                Header.shortStringHeader(0));
+
+        // Array ["x", "y"] whose elements are intact, while totalValuesSize (100) exceeds the row payload
+        Slice arrayTotalPastRow = Slices.wrappedBuffer(
+                Header.arrayHeader(1, false),
+                (byte) 2,
+                (byte) 0,
+                (byte) 2,
+                (byte) 100,
+                Header.shortStringHeader(1),
+                (byte) 'x',
+                Header.shortStringHeader(1),
+                (byte) 'y');
+
+        List<Slice> malformedRows = List.of(
+                Slices.EMPTY_SLICE,
+                truncatedArray,
+                truncatedObject,
+                truncatedDate,
+                elementOverrunningSlot,
+                truncatedCountArray,
+                truncatedEmptyObject,
+                arrayMidOffsetPastRow,
+                objectTruncatedValues,
+                arrayTotalPastRow,
+                validSibling);
+        List<Slice> metadataRows = List.of(
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
+                singleFieldMetadata,
+                EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE);
+        VariableWidthBlockBuilder metadataBuilder = new VariableWidthBlockBuilder(null, malformedRows.size(), 64);
+        VariableWidthBlockBuilder valuesBuilder = new VariableWidthBlockBuilder(null, malformedRows.size(), 128);
+        for (int i = 0; i < malformedRows.size(); i++) {
+            metadataBuilder.writeEntry(metadataRows.get(i));
+            valuesBuilder.writeEntry(malformedRows.get(i));
+        }
+        return VariantBlock.create(malformedRows.size(), metadataBuilder.buildValueBlock(), valuesBuilder.buildValueBlock(), Optional.empty());
+    }
+
+    private static void assertSameFailure(MethodHandle function, VariantBlock shredded, VariantBlock unshredded, int position, Object... arguments)
+            throws Throwable
+    {
+        Object expected;
+        try {
+            expected = invokeForOutcome(function, unshredded, position, arguments);
+        }
+        catch (IndexOutOfBoundsException e) {
+            assertThatThrownBy(() -> invokeForOutcome(function, shredded, position, arguments))
+                    .as("function %s, position %s, arguments %s", function, position, Arrays.toString(arguments))
+                    .isInstanceOf(IndexOutOfBoundsException.class);
+            return;
+        }
+        assertThat(invokeForOutcome(function, shredded, position, arguments))
+                .as("function %s, position %s, arguments %s", function, position, Arrays.toString(arguments))
+                .isEqualTo(expected);
     }
 
     private static void assertCastMatchesPlain(VariantBlock block, int position, Type targetType)
