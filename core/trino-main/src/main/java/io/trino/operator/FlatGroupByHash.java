@@ -51,6 +51,9 @@ public class FlatGroupByHash
 
     private final boolean processDictionary;
 
+    // null when the keys have other types, after findDenseSlots has dropped it, or once the output is being released
+    private DenseCombinationLookup denseLookup;
+
     // Group ids of the last input dictionaries. Which one is used is fixed for the hash: the first for a single key with
     // processDictionary, otherwise the second.
     private DictionaryLookBack dictionaryLookBack;
@@ -85,6 +88,7 @@ public class FlatGroupByHash
         this.currentBlockBuilders = new BlockBuilder[totalChannels];
 
         this.processDictionary = processDictionary && hashTypes.size() == 1;
+        this.denseLookup = DenseCombinationLookup.isSupported(hashTypes) ? new DenseCombinationLookup(totalChannels) : null;
     }
 
     public FlatGroupByHash(FlatGroupByHash other)
@@ -93,6 +97,7 @@ public class FlatGroupByHash
         this.hashGenerator = other.hashGenerator;
         groupByChannelCount = other.groupByChannelCount;
         processDictionary = other.processDictionary;
+        denseLookup = other.denseLookup == null ? null : other.denseLookup.copy();
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
         dictionaryCombinationLookBack = other.dictionaryCombinationLookBack == null ? null : other.dictionaryCombinationLookBack.copy();
         currentPageSizeInBytes = other.currentPageSizeInBytes;
@@ -125,6 +130,7 @@ public class FlatGroupByHash
                 INSTANCE_SIZE,
                 flatHash.getEstimatedSize(),
                 currentPageSizeInBytes,
+                denseLookup == null ? 0 : denseLookup.getRetainedSizeInBytes(),
                 sizeOf(currentHashes),
                 sizeOf(currentCombinationIds),
                 getDictionaryLookBackSizeInBytes());
@@ -151,6 +157,7 @@ public class FlatGroupByHash
     @Override
     public void startReleasingOutput()
     {
+        denseLookup = null;
         currentHashes = null;
         currentCombinationIds = null;
         dictionaryLookBack = null;
@@ -246,6 +253,33 @@ public class FlatGroupByHash
     boolean hasProbedInBatches()
     {
         return flatHash.hasProbedInBatches();
+    }
+
+    /**
+     * The number of slots in the dense lookup, or zero when there is none.
+     */
+    @VisibleForTesting
+    int getDenseSlotCount()
+    {
+        return denseLookup == null ? 0 : denseLookup.getSlotCount();
+    }
+
+    /**
+     * Returns whether the dense lookup can find the groups of the batch. Otherwise, the hash table has to. The lookup is dropped
+     * when it is of no use for later batches either.
+     */
+    private boolean findDenseSlots(Block[] blocks, int offset, int length)
+    {
+        if (denseLookup == null) {
+            return false;
+        }
+        if (denseLookup.findSlots(flatHash, blocks, offset, length)) {
+            return true;
+        }
+        if (denseLookup.isExhausted()) {
+            denseLookup = null;
+        }
+        return false;
     }
 
     private Block[] getBlocksFromPage(Page page)
@@ -372,15 +406,20 @@ public class FlatGroupByHash
 
             int remainingPositions = positionCount - lastPosition;
 
-            long[] hashes = getHashesBufferArray();
             while (remainingPositions != 0) {
-                int batchSize = min(remainingPositions, hashes.length);
+                int batchSize = min(remainingPositions, BATCH_SIZE);
                 if (!flatHash.ensureAvailableCapacity(batchSize)) {
                     return false;
                 }
 
-                hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
-                flatHash.putIfAbsent(blocks, lastPosition, batchSize, hashes);
+                if (findDenseSlots(blocks, lastPosition, batchSize)) {
+                    denseLookup.addGroups(flatHash, blocks, lastPosition, batchSize);
+                }
+                else {
+                    long[] hashes = getHashesBufferArray();
+                    hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
+                    flatHash.putIfAbsent(blocks, lastPosition, batchSize, hashes);
+                }
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;
@@ -558,15 +597,20 @@ public class FlatGroupByHash
 
             int remainingPositions = positionCount - lastPosition;
 
-            long[] hashes = getHashesBufferArray();
             while (remainingPositions != 0) {
-                int batchSize = min(remainingPositions, hashes.length);
+                int batchSize = min(remainingPositions, BATCH_SIZE);
                 if (!flatHash.ensureAvailableCapacity(batchSize)) {
                     return false;
                 }
 
-                hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
-                flatHash.putIfAbsent(blocks, lastPosition, batchSize, hashes, groupIds);
+                if (findDenseSlots(blocks, lastPosition, batchSize)) {
+                    denseLookup.getGroupIds(flatHash, blocks, lastPosition, batchSize, groupIds);
+                }
+                else {
+                    long[] hashes = getHashesBufferArray();
+                    hashGenerator.hashBlocksBatched(blocks, hashes, lastPosition, batchSize);
+                    flatHash.putIfAbsent(blocks, lastPosition, batchSize, hashes, groupIds);
+                }
 
                 lastPosition += batchSize;
                 remainingPositions -= batchSize;
