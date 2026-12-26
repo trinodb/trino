@@ -22,6 +22,7 @@ import io.trino.plugin.iceberg.CommitTaskData;
 import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.containers.NessieContainer;
 import io.trino.spi.NodeVersion;
@@ -131,6 +132,12 @@ public class TestTrinoNessieCatalog
                 useUniqueTableLocations);
     }
 
+    @Override
+    protected boolean supportsSharedTableMetadata()
+    {
+        return false;
+    }
+
     @Test
     public void testDefaultLocation()
             throws IOException
@@ -234,7 +241,8 @@ public class TestTrinoNessieCatalog
                     newDirectExecutorService(),
                     0,
                     ZERO,
-                    ConnectorExpressionEvaluator.NO_OP);
+                    ConnectorExpressionEvaluator.NO_OP,
+                    TableMetadataReader.uncached());
             assertThat(icebergMetadata.schemaExists(SESSION, namespace)).as("icebergMetadata.schemaExists(namespace)")
                     .isTrue();
             assertThat(icebergMetadata.schemaExists(SESSION, schema)).as("icebergMetadata.schemaExists(schema)")

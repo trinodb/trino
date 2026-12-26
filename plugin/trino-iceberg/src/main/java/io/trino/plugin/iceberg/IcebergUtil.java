@@ -77,9 +77,11 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.exceptions.AlreadyExistsException;
@@ -1505,5 +1507,17 @@ public final class IcebergUtil
         catch (NotFoundException | UncheckedIOException | IllegalArgumentException | IllegalStateException e) {
             throw new TrinoException(ICEBERG_INVALID_METADATA, "Error accessing manifest file for table %s".formatted(icebergTable.name()), e);
         }
+    }
+
+    /**
+     * Returns the table with its own copy of the metadata, for scans that load the manifest lists of snapshots
+     * other than the current one, which would otherwise stay in the metadata that queries share.
+     */
+    public static Table withPrivateMetadata(Table icebergTable)
+    {
+        BaseTable table = (BaseTable) icebergTable;
+        TableMetadata metadata = table.operations().current();
+        TableMetadata copy = TableMetadataParser.fromJson(metadata.metadataFileLocation(), TableMetadataParser.toJson(metadata));
+        return new BaseTable(new StaticTableOperations(copy, table.io()), table.name(), table.reporter());
     }
 }

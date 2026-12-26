@@ -1,0 +1,214 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.plugin.iceberg.catalog;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
+import com.google.common.cache.Cache;
+import com.google.common.io.CountingInputStream;
+import com.google.common.util.concurrent.UncheckedExecutionException;
+import com.google.inject.Inject;
+import io.trino.cache.CacheStatsMBean;
+import io.trino.cache.EvictableCacheBuilder;
+import io.trino.plugin.base.configuration.HeapSizeParser;
+import io.trino.plugin.iceberg.IcebergConfig;
+import io.trino.spi.connector.SchemaTableName;
+import jakarta.annotation.PreDestroy;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableMetadataParser.Codec;
+import org.apache.iceberg.exceptions.RuntimeIOException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.util.JsonUtil;
+import org.weakref.jmx.Managed;
+import org.weakref.jmx.Nested;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.zip.GZIPInputStream;
+
+import static com.google.common.base.Throwables.throwIfUnchecked;
+import static io.trino.cache.CacheUtils.invalidateAllIf;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+import static java.util.Objects.requireNonNull;
+import static org.apache.iceberg.SnapshotSummary.CREATED_MANIFESTS_COUNT;
+import static org.apache.iceberg.SnapshotSummary.KEPT_MANIFESTS_COUNT;
+
+/**
+ * Reads table metadata files of a catalog. Unless {@code iceberg.metadata-cache.enabled} is false, queries that
+ * read the same metadata file of a table share one parsed copy. The copies are kept in a cache that all catalogs
+ * of this plugin share, so its memory budget is per plugin rather than per catalog.
+ */
+public final class TableMetadataReader
+{
+    private static final long SHARED_CACHE_MAX_SIZE = HeapSizeParser.DEFAULT.parse("5%").toBytes();
+    // Like fs.memory-cache.ttl, bounds how long a metadata file rewritten in place can be served from the cache
+    private static final Duration EXPIRE_AFTER_WRITE = Duration.ofHours(1);
+    // A version that new queries no longer read, such as one replaced by a commit, does not stay cached
+    private static final Duration EXPIRE_AFTER_ACCESS = Duration.ofMinutes(5);
+
+    // Parsed metadata keeps about twice the size of its JSON. Once a query plans the table, the current schema
+    // also keeps about 300 bytes for each field in the indexes it builds on first use, and the current snapshot
+    // about 540 bytes for each manifest in its manifest list.
+    private static final long RETAINED_BYTES_PER_JSON_BYTE = 2;
+    private static final long INDEXED_FIELD_RETAINED_BYTES = 300;
+    private static final long MANIFEST_RETAINED_BYTES = 540;
+
+    private static final Cache<CacheKey, CachedMetadata> SHARED_CACHE = createCache(SHARED_CACHE_MAX_SIZE, Ticker.systemTicker());
+
+    private final Optional<Cache<CacheKey, CachedMetadata>> cache;
+
+    @Inject
+    public TableMetadataReader(IcebergConfig config)
+    {
+        this(config.isMetadataCacheEnabled() ? Optional.of(SHARED_CACHE) : Optional.empty());
+    }
+
+    @VisibleForTesting
+    TableMetadataReader(long maxRetainedBytes, Ticker ticker)
+    {
+        this(Optional.of(createCache(maxRetainedBytes, ticker)));
+    }
+
+    private TableMetadataReader(Optional<Cache<CacheKey, CachedMetadata>> cache)
+    {
+        this.cache = requireNonNull(cache, "cache is null");
+    }
+
+    public static TableMetadataReader uncached()
+    {
+        return new TableMetadataReader(Optional.empty());
+    }
+
+    public TableMetadata read(SchemaTableName table, FileIO fileIo, String metadataLocation)
+    {
+        if (cache.isEmpty()) {
+            return TableMetadataParser.read(fileIo, metadataLocation);
+        }
+        try {
+            return uncheckedCacheGet(cache.get(), new CacheKey(this, table, metadataLocation), () -> load(fileIo, metadataLocation)).metadata();
+        }
+        catch (UncheckedExecutionException e) {
+            throwIfUnchecked(e.getCause());
+            throw e;
+        }
+    }
+
+    /**
+     * Drops the metadata cached for the table, as a dropped or unregistered table can later be registered again
+     * with different content at a metadata location it used before.
+     */
+    public void invalidate(SchemaTableName table)
+    {
+        cache.ifPresent(cache -> invalidateAllIf(cache, key -> key.reader() == this && key.table().equals(table)));
+    }
+
+    // Frees the budget that the catalog used, when it shuts down, such as on DROP CATALOG
+    @PreDestroy
+    public void invalidateAll()
+    {
+        cache.ifPresent(cache -> invalidateAllIf(cache, key -> key.reader() == this));
+    }
+
+    @Managed
+    @Nested
+    public CacheStatsMBean getCacheStats()
+    {
+        return new CacheStatsMBean(SHARED_CACHE);
+    }
+
+    private static Cache<CacheKey, CachedMetadata> createCache(long maxRetainedBytes, Ticker ticker)
+    {
+        return EvictableCacheBuilder.newBuilder()
+                .ticker(ticker)
+                .maximumWeight(maxRetainedBytes)
+                .<CacheKey, CachedMetadata>weigher((_, cached) -> cached.estimatedRetainedBytes())
+                // Guava splits the weight across segments, and keeps no entry heavier than one segment's share
+                .concurrencyLevel(1)
+                .expireAfterWrite(EXPIRE_AFTER_WRITE)
+                .expireAfterAccess(EXPIRE_AFTER_ACCESS)
+                .recordStats()
+                .build();
+    }
+
+    // Parses the file like TableMetadataParser.read, and counts the bytes of its JSON, which the file can compress.
+    // The weigher runs under the cache lock, so the weight is computed here.
+    private static CachedMetadata load(FileIO fileIo, String metadataLocation)
+    {
+        boolean compressed = Codec.fromFileName(metadataLocation) == Codec.GZIP;
+        InputFile file = fileIo.newInputFile(metadataLocation);
+        try (InputStream stream = file.newStream();
+                CountingInputStream json = new CountingInputStream(compressed ? new GZIPInputStream(stream) : stream)) {
+            TableMetadata metadata = TableMetadataParser.fromJson(file, JsonUtil.mapper().readValue(json, JsonNode.class));
+            return new CachedMetadata(metadata, estimatedRetainedBytes(metadata, json.getCount()));
+        }
+        catch (IOException e) {
+            throw new RuntimeIOException(e, "Failed to read file: %s", file.location());
+        }
+    }
+
+    @VisibleForTesting
+    static int estimatedRetainedBytes(TableMetadata metadata, long jsonLength)
+    {
+        long bytes = RETAINED_BYTES_PER_JSON_BYTE * jsonLength + INDEXED_FIELD_RETAINED_BYTES * metadata.schema().highestFieldId();
+        Snapshot currentSnapshot = metadata.currentSnapshot();
+        if (currentSnapshot != null && currentSnapshot.summary() != null) {
+            // The Iceberg Java library writes these counts. Without them, the manifest list is not counted.
+            Map<String, String> summary = currentSnapshot.summary();
+            bytes += MANIFEST_RETAINED_BYTES * (parseCount(summary.get(CREATED_MANIFESTS_COUNT)) + parseCount(summary.get(KEPT_MANIFESTS_COUNT)));
+        }
+        return (int) min(Integer.MAX_VALUE, bytes);
+    }
+
+    // Counts that are missing, invalid or negative add nothing, so that they cannot make the weight negative
+    private static long parseCount(String value)
+    {
+        if (value == null) {
+            return 0;
+        }
+        try {
+            return max(0, Integer.parseInt(value));
+        }
+        catch (NumberFormatException _) {
+            return 0;
+        }
+    }
+
+    // The reader identifies the catalog, since catalogs can resolve the same location to different file systems
+    private record CacheKey(TableMetadataReader reader, SchemaTableName table, String metadataLocation)
+    {
+        private CacheKey
+        {
+            requireNonNull(reader, "reader is null");
+            requireNonNull(table, "table is null");
+            requireNonNull(metadataLocation, "metadataLocation is null");
+        }
+    }
+
+    private record CachedMetadata(TableMetadata metadata, int estimatedRetainedBytes)
+    {
+        private CachedMetadata
+        {
+            requireNonNull(metadata, "metadata is null");
+        }
+    }
+}
