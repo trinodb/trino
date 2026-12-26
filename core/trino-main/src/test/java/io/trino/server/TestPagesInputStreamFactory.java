@@ -24,6 +24,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.List;
 
+import static io.trino.execution.buffer.PagesSerdeUtil.NO_CHECKSUM;
 import static io.trino.execution.buffer.PagesSerdeUtil.calculateChecksum;
 import static io.trino.server.PagesInputStreamFactory.SERIALIZED_PAGES_MAGIC;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,11 +40,33 @@ public class TestPagesInputStreamFactory
                 Slices.wrappedBuffer(new byte[] {1, 2, 3, 4}));
 
         TestingOutputStream stream = new TestingOutputStream();
-        new PagesInputStreamFactory(new FeaturesConfig()).write(stream, pages);
+        new PagesInputStreamFactory(new FeaturesConfig(), new InternalCommunicationConfig()).write(stream, pages);
 
         DynamicSliceOutput expected = new DynamicSliceOutput(64);
         expected.writeInt(SERIALIZED_PAGES_MAGIC);
         expected.writeLong(calculateChecksum(pages));
+        expected.writeInt(pages.size());
+        pages.forEach(expected::writeBytes);
+
+        assertThat(stream.toByteArray()).isEqualTo(expected.slice().getBytes());
+        assertThat(stream.flushCount()).isEqualTo(1);
+        assertThat(stream.closed()).isTrue();
+    }
+
+    @Test
+    public void testSkipChecksumWhenInternalHttpsRequired()
+            throws IOException
+    {
+        List<Slice> pages = ImmutableList.of(
+                Slices.utf8Slice("first page"),
+                Slices.wrappedBuffer(new byte[] {1, 2, 3, 4}));
+
+        TestingOutputStream stream = new TestingOutputStream();
+        new PagesInputStreamFactory(new FeaturesConfig(), new InternalCommunicationConfig().setHttpsRequired(true)).write(stream, pages);
+
+        DynamicSliceOutput expected = new DynamicSliceOutput(64);
+        expected.writeInt(SERIALIZED_PAGES_MAGIC);
+        expected.writeLong(NO_CHECKSUM);
         expected.writeInt(pages.size());
         pages.forEach(expected::writeBytes);
 

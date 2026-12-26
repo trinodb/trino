@@ -394,12 +394,12 @@ public final class HttpPageBufferClient
 
                 List<Slice> pages;
                 boolean pagesAccepted;
+                boolean shouldAcknowledge = false;
                 try {
                     if (result.isTaskFailed()) {
                         throw new TrinoException(REMOTE_TASK_FAILED, format("Remote task failed: %s", remoteTaskId));
                     }
 
-                    boolean shouldAcknowledge = false;
                     synchronized (HttpPageBufferClient.this) {
                         if (taskInstanceId == null) {
                             taskInstanceId = result.getTaskInstanceId();
@@ -422,31 +422,6 @@ public final class HttpPageBufferClient
                         else {
                             pages = ImmutableList.of();
                         }
-                    }
-
-                    if (shouldAcknowledge && acknowledgePages) {
-                        // Acknowledge token without handling the response.
-                        // The next request will also make sure the token is acknowledged.
-                        // This is to fast release the pages on the buffer side.
-                        URI uri = HttpUriBuilder.uriBuilderFrom(location).appendPath(String.valueOf(result.getNextToken())).appendPath("acknowledge").build();
-                        httpClient.executeAsync(prepareGet().setHeader(TRINO_NODE_INSTANCE_ID_HEADER, requestNodeInstanceId).setUri(uri).build(), new ResponseHandler<Void, RuntimeException>()
-                        {
-                            @Override
-                            public Void handleException(Request request, Exception exception)
-                            {
-                                log.debug(exception, "Acknowledge request failed: %s", uri);
-                                return null;
-                            }
-
-                            @Override
-                            public Void handle(Request request, Response response)
-                            {
-                                if (familyForStatusCode(response.getStatusCode()) != HttpStatus.Family.SUCCESSFUL) {
-                                    log.debug("Unexpected acknowledge response code: %s", response.getStatusCode());
-                                }
-                                return null;
-                            }
-                        });
                     }
 
                     // add pages:
@@ -478,6 +453,7 @@ public final class HttpPageBufferClient
                 long responseSize = pages.stream().mapToLong(Slice::length).sum();
                 requestSucceeded(responseSize);
 
+                long scheduledBeforeRelease;
                 synchronized (HttpPageBufferClient.this) {
                     // client is complete, acknowledge it by sending it a delete in the next request
                     if (result.isClientComplete()) {
@@ -486,9 +462,24 @@ public final class HttpPageBufferClient
                     if (future == resultFuture) {
                         future = null;
                     }
+                    scheduledBeforeRelease = requestsScheduled.get();
                     lastUpdate = Instant.now();
                 }
                 clientCallback.requestComplete(HttpPageBufferClient.this);
+
+                if (shouldAcknowledge && acknowledgePages) {
+                    boolean sendAcknowledge;
+                    synchronized (HttpPageBufferClient.this) {
+                        // Only send an explicit acknowledge if no follow-up request (next GET or DELETE)
+                        // was scheduled once this request completed and the client has not been closed.
+                        // When a follow-up request is already scheduled, it will acknowledge the same token
+                        // on the server without needing an extra HTTP request.
+                        sendAcknowledge = !closed && requestsScheduled.get() == scheduledBeforeRelease;
+                    }
+                    if (sendAcknowledge) {
+                        sendAcknowledge(result.getNextToken(), requestNodeInstanceId);
+                    }
+                }
             }
 
             @Override
@@ -534,6 +525,33 @@ public final class HttpPageBufferClient
                 handleFailure(t, resultFuture);
             }
         }, pageBufferClientCallbackExecutor);
+    }
+
+    private void sendAcknowledge(long nextToken, String requestNodeInstanceId)
+    {
+        // Acknowledge token without handling the response.
+        // The next request will also make sure the token is acknowledged.
+        // This is to fast release the pages on the buffer side when no immediate
+        // follow-up request is scheduled.
+        URI uri = HttpUriBuilder.uriBuilderFrom(location).appendPath(String.valueOf(nextToken)).appendPath("acknowledge").build();
+        httpClient.executeAsync(prepareGet().setHeader(TRINO_NODE_INSTANCE_ID_HEADER, requestNodeInstanceId).setUri(uri).build(), new ResponseHandler<Void, RuntimeException>()
+        {
+            @Override
+            public Void handleException(Request request, Exception exception)
+            {
+                log.debug(exception, "Acknowledge request failed: %s", uri);
+                return null;
+            }
+
+            @Override
+            public Void handle(Request request, Response response)
+            {
+                if (familyForStatusCode(response.getStatusCode()) != HttpStatus.Family.SUCCESSFUL) {
+                    log.debug("Unexpected acknowledge response code: %s", response.getStatusCode());
+                }
+                return null;
+            }
+        });
     }
 
     @VisibleForTesting

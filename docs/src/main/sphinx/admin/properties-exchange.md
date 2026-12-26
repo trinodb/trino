@@ -55,7 +55,10 @@ Configure the resulting behavior of data integrity issues. By default,
 `ABORT` causes queries to be aborted when data integrity issues are
 detected as part of the built-in verification. Setting the property to
 `NONE` disables the verification. `RETRY` causes the data exchange to be
-repeated when integrity issues are detected.
+repeated when integrity issues are detected. When
+`internal-communication.https.required` is enabled, exchange checksum
+verification is skipped automatically because TLS already provides
+transport-level integrity verification.
 
 ## `exchange.max-buffer-size`
 

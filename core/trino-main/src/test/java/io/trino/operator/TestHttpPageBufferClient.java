@@ -49,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -859,6 +860,150 @@ public class TestHttpPageBufferClient
         assertThat(callback.getFinishedBuffers()).isEqualTo(0);
         assertThat(callback.getFailedBuffers()).isEqualTo(1);
         assertThat(callback.getFailure()).isEqualTo(expectedException);
+    }
+
+    @Test
+    public void testElideAcknowledgeWhenNextRequestScheduledImmediately()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(10, MEGABYTE);
+        MockExchangeRequestProcessor delegate = new MockExchangeRequestProcessor(maxResponseSize);
+        List<String> requestPaths = Collections.synchronizedList(new ArrayList<>());
+        TestingHttpClient.Processor recordingProcessor = request -> {
+            requestPaths.add(request.getMethod() + " " + request.getUri().getPath());
+            return delegate.handle(request);
+        };
+
+        URI location = URI.create("http://localhost:8080");
+        delegate.addPage(location, new Page(10));
+        delegate.addPage(location, new Page(20));
+        delegate.setComplete(location);
+
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicInteger totalPages = new AtomicInteger();
+        ClientCallback callback = new ClientCallback()
+        {
+            @Override
+            public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+            {
+                totalPages.addAndGet(pages.size());
+                return true;
+            }
+
+            @Override
+            public void requestComplete(HttpPageBufferClient client)
+            {
+                client.scheduleRequest();
+            }
+
+            @Override
+            public void clientFinished(HttpPageBufferClient client)
+            {
+                finished.countDown();
+            }
+
+            @Override
+            public void clientFailed(HttpPageBufferClient client, Throwable cause)
+            {
+                throw new AssertionError("Unexpected failure", cause);
+            }
+        };
+
+        HttpPageBufferClient client = new HttpPageBufferClient(
+                "localhost",
+                new TestingHttpClient(recordingProcessor, scheduler),
+                DataIntegrityVerification.ABORT,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                new Duration(1, MINUTES),
+                true,
+                TASK_ID,
+                location,
+                "node-instance",
+                callback,
+                scheduler,
+                pageBufferClientCallbackExecutor);
+
+        client.scheduleRequest();
+        assertThat(finished.await(10, SECONDS)).isTrue();
+        assertThat(totalPages.get()).isEqualTo(2);
+        assertThat(requestPaths)
+                .noneMatch(path -> path.endsWith("/acknowledge"))
+                .containsExactly("GET /0", "GET /2", "DELETE ");
+    }
+
+    @Test
+    public void testSendAcknowledgeWhenNotImmediatelyRescheduled()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(10, MEGABYTE);
+        MockExchangeRequestProcessor delegate = new MockExchangeRequestProcessor(maxResponseSize);
+        List<String> requestPaths = Collections.synchronizedList(new ArrayList<>());
+        CountDownLatch acknowledgeReceived = new CountDownLatch(1);
+        TestingHttpClient.Processor recordingProcessor = request -> {
+            String path = request.getUri().getPath();
+            requestPaths.add(request.getMethod() + " " + path);
+            if (path.endsWith("/acknowledge")) {
+                acknowledgeReceived.countDown();
+                return new TestingResponse(NO_CONTENT, ImmutableListMultimap.of(), new byte[0]);
+            }
+            return delegate.handle(request);
+        };
+
+        URI location = URI.create("http://localhost:8080");
+        delegate.addPage(location, new Page(10));
+
+        CountDownLatch requestCompleted = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        ClientCallback callback = new ClientCallback()
+        {
+            @Override
+            public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+            {
+                return true;
+            }
+
+            @Override
+            public void requestComplete(HttpPageBufferClient client)
+            {
+                requestCompleted.countDown();
+            }
+
+            @Override
+            public void clientFinished(HttpPageBufferClient client)
+            {
+                finished.countDown();
+            }
+
+            @Override
+            public void clientFailed(HttpPageBufferClient client, Throwable cause)
+            {
+                throw new AssertionError("Unexpected failure", cause);
+            }
+        };
+
+        HttpPageBufferClient client = new HttpPageBufferClient(
+                "localhost",
+                new TestingHttpClient(recordingProcessor, scheduler),
+                DataIntegrityVerification.ABORT,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                new Duration(1, MINUTES),
+                true,
+                TASK_ID,
+                location,
+                "node-instance",
+                callback,
+                scheduler,
+                pageBufferClientCallbackExecutor);
+
+        client.scheduleRequest();
+        assertThat(requestCompleted.await(10, SECONDS)).isTrue();
+        assertThat(acknowledgeReceived.await(10, SECONDS)).isTrue();
+        assertThat(requestPaths).contains("GET /1/acknowledge");
+
+        client.close();
+        assertThat(finished.await(10, SECONDS)).isTrue();
     }
 
     private static void assertStatus(

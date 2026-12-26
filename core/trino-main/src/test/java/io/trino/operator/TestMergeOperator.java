@@ -36,6 +36,7 @@ import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.metadata.Split;
+import io.trino.server.InternalCommunicationConfig;
 import io.trino.spi.Page;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
@@ -105,6 +106,7 @@ public class TestMergeOperator
         exchangeClientFactory = new DirectExchangeClientFactory(
                 new NodeInfo("test"),
                 new FeaturesConfig(),
+                new InternalCommunicationConfig(),
                 new DirectExchangeClientConfig(),
                 httpClient,
                 new HttpClientConfig(),
