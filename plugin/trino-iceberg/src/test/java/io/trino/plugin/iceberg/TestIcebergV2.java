@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Streams;
 import io.airlift.concurrent.MoreFutures;
 import io.trino.Session;
 import io.trino.filesystem.FileEntry;
@@ -67,13 +68,14 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.InternalWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionKeyMetadata;
-import org.apache.iceberg.formats.FileWriterBuilder;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFile;
@@ -302,18 +304,7 @@ public class TestIcebergV2
 
             String dataFilePath = (String) computeActual("SELECT file_path FROM \"" + tableName + "$files\" LIMIT 1").getOnlyValue();
 
-            FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
-
-            EncryptedOutputFile encryptedFile = encryptedOutput(fileIo.newOutputFile("local:///delete_file_" + UUID.randomUUID()), EncryptionKeyMetadata.EMPTY);
-            FileWriterBuilder<PositionDeleteWriter<Object>, ?> writerBuilder = positionDeleteWriteBuilder(FileFormat.PARQUET, encryptedFile);
-            PositionDeleteWriter<Object> writer = writerBuilder.spec(PartitionSpec.unpartitioned()).build();
-            PositionDelete<Object> record = PositionDelete.create().set(dataFilePath, 0L);
-
-            try (Closeable ignored = writer) {
-                writer.write(record);
-            }
-
-            icebergTable.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+            writePositionDeletes(icebergTable, PARQUET, dataFilePath, 0L);
             assertQuery("SELECT count(*) FROM " + tableName, "VALUES 24");
         }
     }
@@ -334,18 +325,7 @@ public class TestIcebergV2
 
                 String dataFilePath = (String) computeScalar("SELECT file_path FROM \"" + tableName + "$files\"");
 
-                FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
-                EncryptedOutputFile encryptedFile = encryptedOutput(
-                        fileIo.newOutputFile("local:///delete_file_" + UUID.randomUUID() + "." + deleteFormat.name().toLowerCase(ENGLISH)),
-                        EncryptionKeyMetadata.EMPTY);
-                FileWriterBuilder<PositionDeleteWriter<Object>, ?> writerBuilder = positionDeleteWriteBuilder(deleteFormat, encryptedFile);
-                PositionDeleteWriter<Object> writer = writerBuilder.spec(PartitionSpec.unpartitioned()).build();
-                try (Closeable ignored = writer) {
-                    writer.write(PositionDelete.create().set(dataFilePath, 0L));
-                    writer.write(PositionDelete.create().set(dataFilePath, 2L));
-                }
-
-                icebergTable.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+                writePositionDeletes(icebergTable, deleteFormat, dataFilePath, 0L, 2L);
                 assertThat(query("SELECT id, name FROM " + tableName))
                         .matches("VALUES (2, VARCHAR 'b'), (4, VARCHAR 'd')");
             }
@@ -531,6 +511,41 @@ public class TestIcebergV2
                 assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
                 assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
             }
+        }
+    }
+
+    @Test
+    public void testPositionDeleteOnMigratedAvroFileWithPosColumn()
+            throws Exception
+    {
+        // The file has a column named _pos, the name Iceberg gives the row position, and the reader matches the fields of a file without field IDs by name
+        String hiveTableName = "test_hive_avro_pos_column_" + randomNameSuffix();
+        String icebergTableName = "test_iceberg_avro_pos_column_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, _pos bigint) WITH (format = 'AVRO')");
+            assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 100), (2, 101), (3, 102)", 3);
+            TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+            assertUpdate("CREATE TABLE " + icebergTableName + " (a integer) WITH (format = 'AVRO')");
+            Table icebergTable = loadTable(icebergTableName);
+            assertThat(icebergTable.properties()).doesNotContainKey(DEFAULT_NAME_MAPPING);
+            icebergTable.newAppend()
+                    .appendFile(DataFiles.builder(icebergTable.spec())
+                            .withPath(dataFile.path())
+                            .withFileSizeInBytes(dataFile.fileSize())
+                            .withRecordCount(3)
+                            .withFormat(AVRO)
+                            .build())
+                    .commit();
+
+            writePositionDeletes(icebergTable, PARQUET, dataFile.path(), 1L);
+
+            // Without field IDs or a name mapping the data columns read as NULL, so only the row count shows which rows remain
+            assertQuery("SELECT count(*) FROM " + icebergTableName, "VALUES 2");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+            assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
         }
     }
 
@@ -1545,6 +1560,48 @@ public class TestIcebergV2
         assertThat(initialSnapshotId).isEqualTo(parentSnapshotId);
         assertThat(query("SELECT * FROM " + tableName)).returnsEmptyResult();
         assertThat(this.loadTable(tableName).newScan().planFiles()).hasSize(1);
+    }
+
+    @Test
+    public void testDeleteFromAvroFileWithMultipleSplits()
+            throws Exception
+    {
+        // A column renamed to _pos, the name Iceberg gives the row position, has that name in the table but not in the file
+        try (TestTable table = newTrinoTable("test_delete_avro_multiple_splits_", "WITH (format = 'AVRO') AS SELECT *, custkey AS custkey_copy FROM tpch.tiny.orders WITH NO DATA")) {
+            String tableName = table.getName();
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "INSERT INTO " + tableName + " SELECT *, custkey FROM tpch.tiny.orders", "SELECT count(*) FROM orders");
+            assertUpdate("ALTER TABLE " + tableName + " RENAME COLUMN custkey_copy TO _pos");
+
+            MaterializedRow dataFile = getOnlyElement(computeActual("SELECT file_path, file_size_in_bytes FROM \"" + tableName + "$files\"").getMaterializedRows());
+            String dataFilePath = (String) dataFile.getField(0);
+            Session smallSplitSession = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "max_split_size", "100kB")
+                    .build();
+            // At least five splits read the file
+            assertThat((long) dataFile.getField(1)).isGreaterThan(4 * 100 * 1024);
+
+            // Another engine deletes rows by their position in the file, which Iceberg's own reader gives
+            Table icebergTable = loadTable(tableName);
+            List<Long> orderKeysByPosition;
+            try (CloseableIterable<Record> records = IcebergGenerics.read(icebergTable).select("orderkey").build()) {
+                orderKeysByPosition = Streams.stream(records)
+                        .map(record -> (Long) record.getField("orderkey"))
+                        .collect(toImmutableList());
+            }
+            int middlePosition = orderKeysByPosition.size() / 2;
+            int lastPosition = orderKeysByPosition.size() - 1;
+
+            writePositionDeletes(icebergTable, PARQUET, dataFilePath, middlePosition, lastPosition);
+
+            String remainingOrders = "orderkey NOT IN (%s, %s)".formatted(orderKeysByPosition.get(middlePosition), orderKeysByPosition.get(lastPosition));
+            assertQuery(smallSplitSession, "SELECT * FROM " + tableName, "SELECT *, custkey FROM orders WHERE " + remainingOrders);
+
+            assertUpdate(smallSplitSession, "DELETE FROM " + tableName + " WHERE custkey <= 100", "SELECT count(*) FROM orders WHERE custkey <= 100 AND " + remainingOrders);
+            assertQuery(smallSplitSession, "SELECT * FROM " + tableName, "SELECT *, custkey FROM orders WHERE custkey > 100 AND " + remainingOrders);
+        }
     }
 
     @Test
@@ -2827,6 +2884,20 @@ public class TestIcebergV2
             throws Exception
     {
         writeEqualityDeleteForTableWithSchema(icebergTable, fileSystemFactory, partitionSpec, partitionData, deleteRowSchema, equalityDeleteFieldIds, overwriteValues);
+    }
+
+    private void writePositionDeletes(Table icebergTable, FileFormat deleteFormat, String dataFilePath, long... positions)
+            throws IOException
+    {
+        FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
+        EncryptedOutputFile encryptedFile = encryptedOutput(fileIo.newOutputFile(deleteFormat.addExtension("local:///delete_file_" + UUID.randomUUID())), EncryptionKeyMetadata.EMPTY);
+        PositionDeleteWriter<Object> writer = positionDeleteWriteBuilder(deleteFormat, encryptedFile).spec(PartitionSpec.unpartitioned()).build();
+        try (Closeable ignored = writer) {
+            for (long position : positions) {
+                writer.write(PositionDelete.create().set(dataFilePath, position));
+            }
+        }
+        icebergTable.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
     }
 
     private Table updateTableToV2(String tableName)
