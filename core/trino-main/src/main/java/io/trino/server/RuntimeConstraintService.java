@@ -14,6 +14,7 @@
 package io.trino.server;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
@@ -126,6 +127,15 @@ public class RuntimeConstraintService
         query(taskId).ifPresent(query -> query.hub().taskContributionsFinished(taskId, sequence));
     }
 
+    /// The constraints that earlier tasks of the fragment reported their output applied. Every task of a fragment has the
+    /// same output, so a new task can receive them before its own report.
+    public Set<RuntimeConstraintId> findAppliedRuntimeConstraints(TaskId taskId, PlanFragmentId fragmentId)
+    {
+        return query(taskId)
+                .map(query -> query.broker().findAppliedConstraints(fragmentId))
+                .orElse(ImmutableSet.of());
+    }
+
     /// Sends the task every request for its fragment's output, now and as other tasks report them.
     public void registerTaskRuntimeConstraintWiring(TaskId taskId, PlanFragmentId fragmentId, Consumer<List<RuntimeConstraintRequest>> consumer)
     {
@@ -137,8 +147,8 @@ public class RuntimeConstraintService
         query(taskId).ifPresent(query -> query.broker().unregister(taskId, fragmentId));
     }
 
-    /// Applies a task's wiring report: registers its sources, and sends its remote requests to the tasks of the fragments
-    /// producing their rows.
+    /// Applies a task's wiring report: registers its sources, sends its remote requests to the tasks of the fragments
+    /// producing their rows, and records the requests its output applied.
     public void addTaskRuntimeConstraintWiring(TaskId taskId, PlanFragmentId fragmentId, RuntimeConstraintWiringReport report)
     {
         requireNonNull(report, "report is null");
@@ -146,6 +156,7 @@ public class RuntimeConstraintService
             for (RuntimeConstraintWiringReport.Source source : report.sources()) {
                 query.hub().registerSource(taskId, source);
             }
+            query.broker().recordApplied(fragmentId, report.appliedOutputRequests());
             for (RuntimeConstraintWiringReport.RemoteRequest remoteRequest : report.remoteRequests()) {
                 for (PlanFragmentId sourceFragmentId : remoteRequest.sourceFragmentIds()) {
                     query.broker().add(sourceFragmentId, remoteRequest.request());
@@ -197,13 +208,16 @@ public class RuntimeConstraintService
         }
     }
 
-    /// Remembers the requests for each fragment's output, and sends them to every task of the fragment.
+    /// Remembers the requests for each fragment's output, sends them to every task of the fragment, and remembers which
+    /// constraints the fragment's output applied.
     private static final class RuntimeConstraintWiringBroker
     {
         @GuardedBy("this")
         private final Map<PlanFragmentId, Set<RuntimeConstraintRequest>> requests = new HashMap<>();
         @GuardedBy("this")
         private final Map<PlanFragmentId, Map<TaskId, Consumer<List<RuntimeConstraintRequest>>>> consumers = new HashMap<>();
+        @GuardedBy("this")
+        private final Map<PlanFragmentId, Set<RuntimeConstraintId>> appliedConstraints = new HashMap<>();
 
         public void add(PlanFragmentId fragmentId, RuntimeConstraintRequest request)
         {
@@ -237,6 +251,18 @@ public class RuntimeConstraintService
             if (fragmentConsumers != null) {
                 fragmentConsumers.remove(taskId);
             }
+        }
+
+        public synchronized void recordApplied(PlanFragmentId fragmentId, List<RuntimeConstraintRequest> appliedRequests)
+        {
+            for (RuntimeConstraintRequest request : appliedRequests) {
+                appliedConstraints.computeIfAbsent(fragmentId, _ -> new HashSet<>()).add(request.constraintId());
+            }
+        }
+
+        public synchronized Set<RuntimeConstraintId> findAppliedConstraints(PlanFragmentId fragmentId)
+        {
+            return ImmutableSet.copyOf(appliedConstraints.getOrDefault(fragmentId, Set.of()));
         }
     }
 }

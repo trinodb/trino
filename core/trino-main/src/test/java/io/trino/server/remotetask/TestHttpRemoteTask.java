@@ -1303,7 +1303,28 @@ public class TestHttpRemoteTask
                 .singleElement()
                 .satisfies(updates -> assertThat(updates.snapshots()).containsExactly(reference)));
 
+        // a task of the fragment created later receives both the request and the snapshot in the request creating it,
+        // before it reports anything
+        TestingTaskResource secondResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        HttpRemoteTaskFactory secondFactory = createHttpRemoteTaskFactory(
+                secondResource,
+                createDynamicFilterService(),
+                new QueryManagerConfig(),
+                TASK_MANAGER_CONFIG,
+                new RemoteTaskStats(),
+                Optional.empty(),
+                service,
+                payloadStore);
+        HttpRemoteTask second = createRemoteTask(secondFactory, ImmutableSet.of(), session, new TaskId(new StageId(session.getQueryId(), 1), 1, 0));
+        secondResource.setInitialTaskInfo(second.getTaskInfo());
+        second.start();
+        assertEventually(new Duration(10, SECONDS), () -> assertThat(secondResource.getTaskUpdateRequests()).first().satisfies(update -> {
+            assertThat(update.runtimeConstraintWiringRequests()).containsExactly(request);
+            assertThat(update.runtimeConstraintUpdates().orElseThrow().snapshots()).containsExactly(reference);
+        }));
+
         firstFactory.stop();
+        secondFactory.stop();
     }
 
     @Test

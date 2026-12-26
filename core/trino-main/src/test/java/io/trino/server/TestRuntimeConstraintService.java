@@ -101,6 +101,7 @@ final class TestRuntimeConstraintService
         List<RuntimeConstraintSnapshot> snapshots = new CopyOnWriteArrayList<>();
         service.registerTaskRuntimeConstraintWiring(unregisteredTask, new PlanFragmentId("1"), requests::addAll);
         service.addTaskRuntimeConstraintWiring(unregisteredTask, new PlanFragmentId("1"), report);
+        assertThat(service.findAppliedRuntimeConstraints(unregisteredTask, new PlanFragmentId("1"))).isEmpty();
         service.registerRuntimeConstraintConsumer(unregisteredTask, ImmutableSet.of(request.constraintId()), snapshots::addAll);
         assertThat(snapshots).singleElement().satisfies(snapshot -> assertThat(snapshot.state()).isEqualTo(CLOSED));
         service.stageCannotScheduleMoreTasks(unregisteredTask.stageId(), 1);
@@ -110,6 +111,7 @@ final class TestRuntimeConstraintService
         service.registerQuery(session);
         TaskId task = new TaskId(new StageId(session.getQueryId(), 1), 0, 0);
         service.addTaskRuntimeConstraintWiring(task, new PlanFragmentId("1"), report);
+        assertThat(service.findAppliedRuntimeConstraints(task, unknownFragment)).isEmpty();
         service.registerTaskRuntimeConstraintWiring(new TaskId(new StageId(session.getQueryId(), 99), 0, 0), unknownFragment, requests::addAll);
         assertThat(requests).containsExactly(request);
         service.stageCannotScheduleMoreTasks(new StageId(session.getQueryId(), 98), 1);

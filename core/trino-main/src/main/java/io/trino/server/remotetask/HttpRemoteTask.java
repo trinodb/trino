@@ -476,8 +476,12 @@ public final class HttpRemoteTask
                     RuntimeConstraintSnapshotReference::constraintId));
             this.runtimeConstraintPayloadStore = runtimeConstraintPayloadStore;
             runtimeConstraintService.ifPresent(service -> {
-                // the task receives the requests for its output known so far in the request that creates it
+                // The task receives the requests for its output, and the snapshots of the constraints that earlier tasks of
+                // its fragment applied, in the request that creates it. Every such constraint is requested before an earlier
+                // task applies it, so registering after the lookup gives the task its request too.
+                Set<RuntimeConstraintId> appliedConstraints = service.findAppliedRuntimeConstraints(taskId, planFragment.getId());
                 service.registerTaskRuntimeConstraintWiring(taskId, planFragment.getId(), this::addRuntimeConstraintWiringRequests);
+                subscribeRuntimeConstraints(service, appliedConstraints);
                 taskInfoFetcher.addFinalTaskInfoListener(taskInfo -> {
                     addRuntimeConstraintWiring(service, taskInfo.runtimeConstraintWiringReport());
                     service.taskRuntimeConstraintWiringFinished(taskId, planFragment.getId());
