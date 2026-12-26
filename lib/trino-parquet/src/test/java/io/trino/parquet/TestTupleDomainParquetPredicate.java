@@ -30,7 +30,9 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.TimeZoneKey;
 import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import org.apache.parquet.bytes.BytesUtils;
@@ -90,16 +92,20 @@ import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.LongTimestampWithTimeZone.fromEpochMillisAndFraction;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TimeType.TIME_MICROS;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
@@ -113,6 +119,8 @@ import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static java.lang.Float.NaN;
 import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.temporal.ChronoField.MICRO_OF_SECOND;
@@ -835,6 +843,124 @@ public class TestTupleDomainParquetPredicate
         long expectedMaxDomainValue = expectedMinDomainValue + 50 * MICROSECONDS_PER_MILLISECOND;
         assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(laterMinValue, laterMaxValue), ID, newYork))
                 .isEqualTo(create(ValueSet.ofRanges(range(timestampType, expectedMinDomainValue, true, expectedMaxDomainValue, true)), false));
+    }
+
+    @Test
+    public void testTimestampWithTimeZoneInt64()
+            throws ParquetCorruptionException
+    {
+        LocalDateTime baseTime = LocalDateTime.of(1970, 1, 19, 10, 28, 52, 123456789);
+        for (TimeUnit timeUnit : List.of(TimeUnit.MILLIS, TimeUnit.MICROS, TimeUnit.NANOS)) {
+            for (int precision : List.of(3, 6, 9, 12)) {
+                // the stored value is an instant, whether or not it is marked as adjusted to UTC
+                testTimestampWithTimeZoneInt64(timeUnit, precision, true, baseTime);
+                testTimestampWithTimeZoneInt64(timeUnit, precision, false, baseTime);
+            }
+        }
+    }
+
+    private void testTimestampWithTimeZoneInt64(TimeUnit timeUnit, int precision, boolean adjustedToUtc, LocalDateTime baseTime)
+            throws ParquetCorruptionException
+    {
+        int unitPrecision = switch (timeUnit) {
+            case MILLIS -> 3;
+            case MICROS -> 6;
+            case NANOS -> 9;
+        };
+
+        PrimitiveType type = Types.required(INT64)
+                .as(LogicalTypeAnnotation.timestampType(adjustedToUtc, timeUnit))
+                .named("TimestampColumn");
+        ColumnDescriptor columnDescriptor = new ColumnDescriptor(new String[] {}, type, 0, 0);
+        TimestampWithTimeZoneType timestampType = createTimestampWithTimeZoneType(precision);
+        assertThat(getDomain(columnDescriptor, timestampType, 0, null, ID, UTC)).isEqualTo(all(timestampType));
+
+        long minValue = toEpochWithPrecision(baseTime, unitPrecision);
+        long maxValue = toEpochWithPrecision(baseTime.plus(Duration.ofMillis(50)), unitPrecision);
+        Object expectedMin = timestampWithTimeZone(precision, minValue, unitPrecision);
+        Object expectedMax = timestampWithTimeZone(precision, maxValue, unitPrecision);
+        assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(minValue, minValue), ID, UTC))
+                .isEqualTo(singleValue(timestampType, expectedMin));
+        assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(minValue, maxValue), ID, UTC))
+                .isEqualTo(create(ValueSet.ofRanges(range(timestampType, expectedMin, true, expectedMax, true)), false));
+    }
+
+    @Test
+    public void testTimestampWithTimeZoneInt64IgnoresConfiguredTimeZone()
+            throws ParquetCorruptionException
+    {
+        PrimitiveType type = Types.required(INT64)
+                .as(LogicalTypeAnnotation.timestampType(true, TimeUnit.MICROS))
+                .named("TimestampColumn");
+        ColumnDescriptor columnDescriptor = new ColumnDescriptor(new String[] {}, type, 0, 0);
+        TimestampWithTimeZoneType timestampType = createTimestampWithTimeZoneType(6);
+
+        // the UTC instant of the America/New_York fall-back, which makes local time go backwards
+        LocalDateTime transition = LocalDateTime.of(2024, 11, 3, 6, 0);
+        long minValue = toEpochWithPrecision(transition.minusMinutes(30), 6);
+        long maxValue = toEpochWithPrecision(transition.plusMinutes(30), 6);
+        Domain expected = create(ValueSet.ofRanges(range(
+                timestampType,
+                timestampWithTimeZone(6, minValue, 6),
+                true,
+                timestampWithTimeZone(6, maxValue, 6),
+                true)), false);
+        assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(minValue, maxValue), ID, DateTimeZone.forID("America/New_York"))).isEqualTo(expected);
+        assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(minValue, maxValue), ID, DateTimeZone.forID("Asia/Singapore"))).isEqualTo(expected);
+    }
+
+    @Test
+    public void testTimestampWithTimeZoneInt64WithoutTimestampAnnotationIsUnbounded()
+            throws ParquetCorruptionException
+    {
+        PrimitiveType type = Types.required(INT64).named("TimestampColumn");
+        ColumnDescriptor columnDescriptor = new ColumnDescriptor(new String[] {}, type, 0, 0);
+        TimestampWithTimeZoneType timestampType = createTimestampWithTimeZoneType(6);
+        assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(1, 2), ID, UTC))
+                .isEqualTo(create(ValueSet.all(timestampType), false));
+    }
+
+    @Test
+    public void testTimestampWithTimeZoneMatchesWithStatistics()
+            throws ParquetCorruptionException
+    {
+        PrimitiveType type = Types.required(INT64)
+                .as(LogicalTypeAnnotation.timestampType(true, TimeUnit.MICROS))
+                .named("TimestampColumn");
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {}, type, 0, 0);
+        TimestampWithTimeZoneType timestampType = createTimestampWithTimeZoneType(6);
+
+        // values are compared as instants, so the zone of the predicate value does not matter
+        long start = toEpochWithPrecision(LocalDateTime.of(2024, 1, 1, 0, 0), 6);
+        long end = start + 1_000_000;
+        TimeZoneKey singapore = TimeZoneKey.getTimeZoneKey("Asia/Singapore");
+        TupleDomain<ColumnDescriptor> effectivePredicate = withColumnDomains(ImmutableMap.of(
+                column, create(ValueSet.ofRanges(range(
+                        timestampType,
+                        fromEpochMillisAndFraction(floorDiv(start, MICROSECONDS_PER_MILLISECOND), 0, singapore),
+                        true,
+                        fromEpochMillisAndFraction(floorDiv(end, MICROSECONDS_PER_MILLISECOND), 0, singapore),
+                        true)), false)));
+        TupleDomainParquetPredicate parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(column), UTC);
+
+        assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, longColumnStats(start - 2_000_000, start - 1)), ID)).isEmpty();
+        assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, longColumnStats(end + 1, end + 2_000_000)), ID)).isEmpty();
+        assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, longColumnStats(start - 1, start)), ID).isPresent()).isTrue();
+        assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, longColumnStats(start + 10, start + 20)), ID).isPresent()).isTrue();
+    }
+
+    private static Object timestampWithTimeZone(int precision, long epochInUnit, int unitPrecision)
+    {
+        long epochNanos = epochInUnit * LongMath.pow(10, 9 - unitPrecision);
+        if (precision < 9) {
+            long scale = LongMath.pow(10, 9 - precision);
+            epochNanos = LongMath.divide(epochNanos, scale, RoundingMode.HALF_UP) * scale;
+        }
+        long epochMillis = floorDiv(epochNanos, 1_000_000);
+        if (precision <= 3) {
+            return packDateTimeWithZone(epochMillis, UTC_KEY);
+        }
+        return fromEpochMillisAndFraction(epochMillis, toIntExact(floorMod(epochNanos, 1_000_000) * 1_000L), UTC_KEY);
     }
 
     private static long toEpochWithPrecision(LocalDateTime time, int precision)
