@@ -15,11 +15,15 @@ package io.trino.client.uri;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.net.URI;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
 
@@ -42,6 +46,7 @@ import static io.trino.client.uri.PropertyName.SSL_VERIFICATION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@Isolated("Changes the default locale")
 public class TestTrinoUri
 {
     @Test
@@ -496,6 +501,21 @@ public class TestTrinoUri
 
         TrinoUri secureUri = createTrinoUri("trino://localhost?SSL=true");
         assertThat(secureUri.getHttpUri()).isEqualTo(URI.create("https://localhost:443"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"en-US", "ar-EG", "fa-IR"})
+    public void testHttpUriIsLocaleIndependent(String languageTag)
+    {
+        Locale original = Locale.getDefault(Locale.Category.FORMAT);
+        try {
+            Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag(languageTag));
+            TrinoUri uri = createTrinoUri("trino://localhost:8080");
+            assertThat(uri.getHttpUri()).isEqualTo(URI.create("http://localhost:8080"));
+        }
+        finally {
+            Locale.setDefault(Locale.Category.FORMAT, original);
+        }
     }
 
     @Test
