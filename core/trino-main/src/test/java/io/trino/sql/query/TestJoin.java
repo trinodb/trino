@@ -194,6 +194,36 @@ public class TestJoin
     }
 
     @Test
+    public void testSelectDistinguishableEqualJoinKeys()
+    {
+        // The keys match, but each side must keep its own value
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(t, x) AS (VALUES (TIMESTAMP '2020-01-01 00:00:00 UTC', 1), (TIMESTAMP '2021-01-01 00:00:00 UTC', 2)),
+                    b(t, y) AS (VALUES (TIMESTAMP '2020-01-01 01:00:00 +01:00', 10), (TIMESTAMP '2021-01-01 00:00:00 UTC', 20))
+                SELECT CAST(a.t AS varchar), CAST(b.t AS varchar) FROM a JOIN b ON a.t = b.t WHERE a.x = 1
+                """))
+                .matches("VALUES (VARCHAR '2020-01-01 00:00:00 UTC', VARCHAR '2020-01-01 01:00:00 +01:00')");
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(k, x) AS (VALUES (DOUBLE '0.0', 1), (DOUBLE '5.0', 2)),
+                    b(k, y) AS (VALUES (DOUBLE '-0.0', 10), (DOUBLE '5.0', 20))
+                SELECT a.x FROM a JOIN b ON a.k = b.k WHERE 1 / b.k < 0
+                """))
+                .matches("VALUES 1");
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(j, x) AS (VALUES (JSON '{"a":1,"b":2}', 1), (JSON '0', 2)),
+                    b(j, y) AS (VALUES (JSON '{"b":2,"a":1}', 10), (JSON '0', 20))
+                SELECT json_format(a.j), json_format(b.j) FROM a JOIN b ON a.j = b.j WHERE a.x = 1
+                """))
+                .matches("VALUES (VARCHAR '{\"a\":1,\"b\":2}', VARCHAR '{\"b\":2,\"a\":1}')");
+    }
+
+    @Test
     public void testJoinWithComplexCriteria()
     {
         // Test for https://github.com/trinodb/trino/issues/13145
