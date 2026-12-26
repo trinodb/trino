@@ -917,7 +917,8 @@ public class LocalExecutionPlanner
                     createExchangePagesSerdeFactory(plannerContext.getBlockEncodingSerde(), session),
                     node.getRetryPolicy(),
                     exchangeManagerRegistry,
-                    outputTypes);
+                    outputTypes,
+                    ImmutableList.of());
 
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }

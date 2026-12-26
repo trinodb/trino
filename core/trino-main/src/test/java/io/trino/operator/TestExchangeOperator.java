@@ -352,7 +352,8 @@ public class TestExchangeOperator
                 SERDE_FACTORY,
                 RetryPolicy.NONE,
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
-                TYPES);
+                TYPES,
+                ImmutableList.of());
 
         PipelineContext pipelineContext = createTaskContext(scheduler, scheduledExecutor, TEST_SESSION).addPipelineContext(0, true, true, false);
 

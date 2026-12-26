@@ -28,10 +28,14 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.WorkProcessorOperatorAdapter.createAdapterOperatorFactory;
 import static io.trino.operator.project.MergePages.mergePages;
@@ -88,11 +92,35 @@ public class FilterAndProjectOperator
             int minOutputPageRowCount,
             OptionalLong downstreamLimit)
     {
+        return createOperatorFactory(
+                operatorId,
+                planNodeId,
+                processor,
+                types,
+                types.stream().map(_ -> OptionalInt.empty()).collect(toImmutableList()),
+                minOutputPageSize,
+                minOutputPageRowCount,
+                downstreamLimit);
+    }
+
+    /// `inputChannels` gives, for each output channel that is a plain reference to an input channel, that input channel,
+    /// through which runtime constraint requests on the output reach the operator's input.
+    public static OperatorFactory createOperatorFactory(
+            int operatorId,
+            PlanNodeId planNodeId,
+            Supplier<PageProcessor> processor,
+            List<Type> types,
+            List<OptionalInt> inputChannels,
+            DataSize minOutputPageSize,
+            int minOutputPageRowCount,
+            OptionalLong downstreamLimit)
+    {
         return createAdapterOperatorFactory(new Factory(
                 operatorId,
                 planNodeId,
                 processor,
                 types,
+                inputChannels,
                 minOutputPageSize,
                 minOutputPageRowCount,
                 downstreamLimit));
@@ -105,6 +133,7 @@ public class FilterAndProjectOperator
         private final PlanNodeId planNodeId;
         private final Supplier<PageProcessor> processor;
         private final List<Type> types;
+        private final List<OptionalInt> inputChannels;
         private final DataSize minOutputPageSize;
         private final int minOutputPageRowCount;
         private final OptionalLong downstreamLimit;
@@ -115,6 +144,7 @@ public class FilterAndProjectOperator
                 PlanNodeId planNodeId,
                 Supplier<PageProcessor> processor,
                 List<Type> types,
+                List<OptionalInt> inputChannels,
                 DataSize minOutputPageSize,
                 int minOutputPageRowCount,
                 OptionalLong downstreamLimit)
@@ -123,6 +153,8 @@ public class FilterAndProjectOperator
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.processor = requireNonNull(processor, "processor is null");
             this.types = ImmutableList.copyOf(requireNonNull(types, "types is null"));
+            this.inputChannels = ImmutableList.copyOf(requireNonNull(inputChannels, "inputChannels is null"));
+            checkArgument(inputChannels.size() == types.size(), "inputChannels and types have different sizes");
             this.minOutputPageSize = requireNonNull(minOutputPageSize, "minOutputPageSize is null");
             this.minOutputPageRowCount = minOutputPageRowCount;
             this.downstreamLimit = requireNonNull(downstreamLimit, "downstreamLimit is null");
@@ -140,6 +172,18 @@ public class FilterAndProjectOperator
                     minOutputPageSize,
                     minOutputPageRowCount,
                     downstreamLimit);
+        }
+
+        @Override
+        public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+        {
+            // a filter only drops rows, so a lane maps through a plain reference, which keeps its value and type; a tuple
+            // maps as a unit, so one computed lane stops the whole request
+            if (!request.channelsMatch(channel -> channel < inputChannels.size() && inputChannels.get(channel).isPresent())) {
+                context.stop(getOperatorType(), request);
+                return;
+            }
+            input.accept(request.mapChannels(channel -> inputChannels.get(channel).orElseThrow()));
         }
 
         @Override
@@ -169,7 +213,7 @@ public class FilterAndProjectOperator
         @Override
         public WorkProcessorOperatorFactory duplicate()
         {
-            return new Factory(operatorId, planNodeId, processor, types, minOutputPageSize, minOutputPageRowCount, downstreamLimit);
+            return new Factory(operatorId, planNodeId, processor, types, inputChannels, minOutputPageSize, minOutputPageRowCount, downstreamLimit);
         }
     }
 }

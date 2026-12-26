@@ -219,7 +219,8 @@ public class TestSpoolingExchangeDataSource
                 createTestingPagesSerdeFactory(),
                 RetryPolicy.TASK,
                 exchangeManagerRegistry,
-                ImmutableList.of(VARCHAR));
+                ImmutableList.of(VARCHAR),
+                ImmutableList.of());
 
         try (ScheduledExecutorService scheduledExecutor = newSingleThreadScheduledExecutor()) {
             PipelineContext pipelineContext = createTaskContext(directExecutor(), scheduledExecutor, TEST_SESSION).addPipelineContext(0, true, true, false);
