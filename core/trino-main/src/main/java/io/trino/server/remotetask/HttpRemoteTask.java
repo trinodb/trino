@@ -74,6 +74,14 @@ import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintBatchCollector;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintBatchCollector.Batch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import io.trino.tracing.TrinoAttributes;
 
 import java.net.URI;
@@ -133,6 +141,8 @@ import static io.trino.spi.HostAddress.fromUri;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_ERROR;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_MISMATCH;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
 import static io.trino.util.Failures.REMOTE_TASK_MISMATCH_ERROR;
 import static io.trino.util.Failures.toFailure;
 import static java.lang.Math.addExact;
@@ -146,6 +156,7 @@ public final class HttpRemoteTask
         implements RemoteTask
 {
     private static final Logger log = Logger.get(HttpRemoteTask.class);
+    private static final int MAX_RUNTIME_CONSTRAINTS_PER_UPDATE = 128;
 
     private final TaskId taskId;
 
@@ -166,6 +177,10 @@ public final class HttpRemoteTask
     private final TaskInfoFetcher taskInfoFetcher;
     private final ContinuousTaskStatusFetcher taskStatusFetcher;
     private final DynamicFiltersFetcher dynamicFiltersFetcher;
+    // present only when the task's query exchanges runtime constraints
+    private final Optional<RuntimeConstraintFetcher> runtimeConstraintFetcher;
+    private final Optional<RuntimeConstraintBatchCollector<RuntimeConstraintId, RuntimeConstraintSnapshotReference>> outboundRuntimeConstraints;
+    private final RuntimeConstraintPayloadStore runtimeConstraintPayloadStore;
 
     private final DynamicFiltersCollector outboundDynamicFiltersCollector;
     // The version of dynamic filters that has been successfully sent to the worker
@@ -246,6 +261,7 @@ public final class HttpRemoteTask
             boolean summarizeTaskInfo,
             JsonCodec<TaskStatus> taskStatusCodec,
             JsonCodec<VersionedDynamicFilterDomains> dynamicFilterDomainsCodec,
+            JsonCodec<RuntimeConstraintContributionBatch> runtimeConstraintContributionsCodec,
             JsonCodec<TaskInfo> taskInfoCodec,
             JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec,
             JsonCodec<FailTaskRequest> failTaskRequestCodec,
@@ -254,6 +270,8 @@ public final class HttpRemoteTask
             RemoteTaskStats stats,
             DynamicFilterService dynamicFilterService,
             Set<DynamicFilterId> outboundDynamicFilterIds,
+            Optional<RuntimeConstraintContributionSink> runtimeConstraintContributionSink,
+            RuntimeConstraintPayloadStore runtimeConstraintPayloadStore,
             Optional<DataSize> estimatedMemory)
     {
         requireNonNull(session, "session is null");
@@ -272,6 +290,8 @@ public final class HttpRemoteTask
         requireNonNull(partitionedSplitCountTracker, "partitionedSplitCountTracker is null");
         requireNonNull(stats, "stats is null");
         requireNonNull(outboundDynamicFilterIds, "outboundDynamicFilterIds is null");
+        requireNonNull(runtimeConstraintContributionSink, "runtimeConstraintContributionSink is null");
+        requireNonNull(runtimeConstraintPayloadStore, "runtimeConstraintPayloadStore is null");
         requireNonNull(estimatedMemory, "estimatedMemory is null");
 
         try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
@@ -360,6 +380,20 @@ public final class HttpRemoteTask
                     errorScheduledExecutor,
                     stats,
                     dynamicFilterService);
+            this.runtimeConstraintFetcher = runtimeConstraintContributionSink.map(contributionSink -> new RuntimeConstraintFetcher(
+                    taskId,
+                    location,
+                    nodeInstance,
+                    taskStatusRefreshMaxWait,
+                    runtimeConstraintContributionsCodec,
+                    executor,
+                    httpClient,
+                    () -> createSpanBuilder("task-runtime-constraints", span),
+                    maxErrorDuration,
+                    errorScheduledExecutor,
+                    stats,
+                    contributionSink,
+                    this::triggerUpdate));
 
             this.taskStatusFetcher = new ContinuousTaskStatusFetcher(
                     this::fatalUnacknowledgedFailure,
@@ -396,6 +430,7 @@ public final class HttpRemoteTask
                     Ticker.systemTicker());
 
             taskStatusFetcher.addStateChangeListener(newStatus -> {
+                runtimeConstraintFetcher.ifPresent(fetcher -> fetcher.updateSequenceAndFetchIfNecessary(newStatus.runtimeConstraintContributionsSequence()));
                 TaskState state = newStatus.state();
                 // cleanup when done or partially cleanup when terminating begins
                 if (state.isTerminatingOrDone()) {
@@ -420,6 +455,12 @@ public final class HttpRemoteTask
                     taskId.attemptId(),
                     outboundDynamicFilterIds,
                     outboundDynamicFiltersCollector::updateDomains);
+
+            // only a query without retries exchanges runtime constraints, so it has one generation
+            this.outboundRuntimeConstraints = runtimeConstraintContributionSink.map(_ -> new RuntimeConstraintBatchCollector<>(
+                    0,
+                    RuntimeConstraintSnapshotReference::constraintId));
+            this.runtimeConstraintPayloadStore = runtimeConstraintPayloadStore;
 
             partitionedSplitCountTracker.setPartitionedSplits(getPartitionedSplitsInfo());
             updateSplitQueueSpace();
@@ -470,6 +511,7 @@ public final class HttpRemoteTask
                 triggerUpdate();
 
                 dynamicFiltersFetcher.start();
+                runtimeConstraintFetcher.ifPresent(RuntimeConstraintFetcher::start);
                 taskStatusFetcher.start();
                 taskInfoFetcher.start();
             }
@@ -665,6 +707,39 @@ public final class HttpRemoteTask
         return dynamicFiltersFetcher;
     }
 
+    @VisibleForTesting
+    Optional<RuntimeConstraintFetcher> getRuntimeConstraintFetcher()
+    {
+        return runtimeConstraintFetcher;
+    }
+
+    /// Sends the snapshots of runtime constraints the task consumes, replacing any not yet sent for the same constraint.
+    /// The task fetches the payload of a final snapshot from the coordinator, so the update carries only a reference.
+    @VisibleForTesting
+    void addRuntimeConstraintSnapshots(List<RuntimeConstraintSnapshot> snapshots)
+    {
+        RuntimeConstraintBatchCollector<RuntimeConstraintId, RuntimeConstraintSnapshotReference> outbound = outboundRuntimeConstraints
+                .orElseThrow(() -> new IllegalStateException("task does not exchange runtime constraints: " + taskId));
+        boolean changed = false;
+        for (RuntimeConstraintSnapshot snapshot : snapshots) {
+            changed |= outbound.update(toReference(snapshot), 0);
+        }
+        if (changed) {
+            triggerUpdate();
+        }
+    }
+
+    private RuntimeConstraintSnapshotReference toReference(RuntimeConstraintSnapshot snapshot)
+    {
+        if (snapshot.state() != FINAL) {
+            return RuntimeConstraintSnapshotReference.terminal(snapshot);
+        }
+        // a payload the coordinator cannot serve lets every row pass
+        return runtimeConstraintPayloadStore.publish(session.getQueryId(), snapshot)
+                .orElseGet(() -> RuntimeConstraintSnapshotReference.terminal(
+                        RuntimeConstraintSnapshot.terminal(snapshot.constraintId(), snapshot.generation(), snapshot.version(), DISABLED)));
+    }
+
     private synchronized void updateSplitQueueSpace()
     {
         // Must check whether the unacknowledged split count threshold is reached even without listeners registered yet
@@ -808,6 +883,17 @@ public final class HttpRemoteTask
         int currentSplitBatchSize = splitBatchSize.get();
         List<SplitAssignment> splitAssignments = getSplitAssignments(currentSplitBatchSize);
         VersionedDynamicFilterDomains dynamicFilterDomains = outboundDynamicFiltersCollector.acknowledgeAndGetNewDomains(sentDynamicFiltersVersion.get());
+        Optional<Batch<RuntimeConstraintSnapshotReference>> runtimeConstraintBatch = outboundRuntimeConstraints.map(outbound -> {
+            outbound.acknowledge(taskStatus.runtimeConstraintUpdateAcknowledgement());
+            return outbound.getPendingBatch(Long.MAX_VALUE, MAX_RUNTIME_CONSTRAINTS_PER_UPDATE);
+        });
+        Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates = runtimeConstraintBatch
+                .filter(batch -> !batch.values().isEmpty())
+                .map(batch -> new RuntimeConstraintUpdateBatch(
+                        RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
+                        batch.sequence(),
+                        outboundRuntimeConstraints.orElseThrow().getGeneration(),
+                        batch.values()));
 
         Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
         TaskUpdateRequest updateRequest = new TaskUpdateRequest(
@@ -821,8 +907,8 @@ public final class HttpRemoteTask
                 dynamicFilterDomains.getDynamicFilterDomains(),
                 session.getExchangeEncryptionKey(),
                 speculative.get(),
-                Optional.empty(),
-                0);
+                runtimeConstraintUpdates,
+                runtimeConstraintFetcher.map(RuntimeConstraintFetcher::getSequence).orElse(0L));
         byte[] taskUpdateRequestJson = taskUpdateRequestCodec.toJsonBytes(updateRequest);
 
         // try to adjust batch size to meet expected request size
@@ -861,7 +947,12 @@ public final class HttpRemoteTask
         Futures.addCallback(
                 future,
                 new SimpleHttpResponseHandler<>(
-                        new UpdateResponseHandler(splitAssignments, dynamicFilterDomains.getVersion(), System.nanoTime(), currentPendingRequestsCounter),
+                        new UpdateResponseHandler(
+                                splitAssignments,
+                                dynamicFilterDomains.getVersion(),
+                                runtimeConstraintBatch.map(Batch::hasMore).orElse(false),
+                                System.nanoTime(),
+                                currentPendingRequestsCounter),
                         request.getUri(),
                         mismatch -> nodeInstance.redirectTaskUpdate(mismatch.actualNodeInstanceId()),
                         stats),
@@ -952,6 +1043,7 @@ public final class HttpRemoteTask
     {
         cancelCurrentUpdateRequest();
         dynamicFiltersFetcher.stop();
+        runtimeConstraintFetcher.ifPresent(RuntimeConstraintFetcher::stop);
         if (!state.isTerminatingOrDone()) {
             taskStatusFetcher.stop();
             taskInfoFetcher.stop();
@@ -995,14 +1087,18 @@ public final class HttpRemoteTask
             whenSplitQueueHasSpace.complete(null, executor);
         }
 
-        // clear pending outbound dynamic filters to free memory
+        // clear pending outbound dynamic filters and runtime constraints to free memory
         outboundDynamicFiltersCollector.acknowledge(Long.MAX_VALUE);
+        outboundRuntimeConstraints.ifPresent(outbound -> outbound.acknowledge(Long.MAX_VALUE));
         if (taskState == FINISHED) {
             // Restart in case failRemotely stopped the fetcher before learning the worker had already finished
             dynamicFiltersFetcher.start();
+            runtimeConstraintFetcher.ifPresent(RuntimeConstraintFetcher::start);
         }
         else {
             dynamicFiltersFetcher.stop();
+            // nothing reads the contributions of a task that did not finish, and the worker releases them itself
+            runtimeConstraintFetcher.ifPresent(RuntimeConstraintFetcher::stop);
         }
 
         if (taskState.isDone()) {
@@ -1381,6 +1477,7 @@ public final class HttpRemoteTask
                 if (!taskStatus.state().isDone()) {
                     cancelCurrentUpdateRequest();
                     dynamicFiltersFetcher.stop();
+                    runtimeConstraintFetcher.ifPresent(RuntimeConstraintFetcher::stop);
                     taskStatusFetcher.stop();
                     startTerminationTimer();
                     // Record and force the task into a failed state immediately without waiting for the task to respond. A final cleanup
@@ -1426,13 +1523,20 @@ public final class HttpRemoteTask
     {
         private final List<SplitAssignment> splitAssignments;
         private final long currentRequestDynamicFiltersVersion;
+        private final boolean runtimeConstraintsRemaining;
         private final long currentRequestStartNanos;
         private final int currentPendingRequestsCounter;
 
-        private UpdateResponseHandler(List<SplitAssignment> splitAssignments, long currentRequestDynamicFiltersVersion, long currentRequestStartNanos, int currentPendingRequestsCounter)
+        private UpdateResponseHandler(
+                List<SplitAssignment> splitAssignments,
+                long currentRequestDynamicFiltersVersion,
+                boolean runtimeConstraintsRemaining,
+                long currentRequestStartNanos,
+                int currentPendingRequestsCounter)
         {
             this.splitAssignments = ImmutableList.copyOf(requireNonNull(splitAssignments, "splitAssignments is null"));
             this.currentRequestDynamicFiltersVersion = currentRequestDynamicFiltersVersion;
+            this.runtimeConstraintsRemaining = runtimeConstraintsRemaining;
             this.currentRequestStartNanos = currentRequestStartNanos;
             this.currentPendingRequestsCounter = currentPendingRequestsCounter;
         }
@@ -1444,6 +1548,7 @@ public final class HttpRemoteTask
                 sentDynamicFiltersVersion.set(currentRequestDynamicFiltersVersion);
                 // Remove dynamic filters which were successfully sent to free up memory
                 outboundDynamicFiltersCollector.acknowledge(currentRequestDynamicFiltersVersion);
+                outboundRuntimeConstraints.ifPresent(outbound -> outbound.acknowledge(value.taskStatus().runtimeConstraintUpdateAcknowledgement()));
                 sendPlan.set(value.needsPlan());
                 currentRequest.set(null);
                 updateStats();
@@ -1454,6 +1559,10 @@ public final class HttpRemoteTask
                 if (pendingRequestsCounter.addAndGet(-currentPendingRequestsCounter) > 0) {
                     // schedule an update because triggerUpdate was called in the meantime
                     scheduleUpdate();
+                }
+                else if (runtimeConstraintsRemaining) {
+                    // send the snapshots that did not fit this request
+                    triggerUpdate();
                 }
             }
         }

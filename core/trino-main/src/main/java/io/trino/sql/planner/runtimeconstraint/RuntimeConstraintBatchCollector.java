@@ -76,6 +76,11 @@ public final class RuntimeConstraintBatchCollector<K, V>
         });
     }
 
+    public synchronized Batch<V> getPendingBatch(long maxRetainedBytes, int maxValues)
+    {
+        return pendingBatch(maxRetainedBytes, maxValues, SequencedValue::retainedBytes);
+    }
+
     /// Returns the oldest pending values whose total `size` is at most `maxSize`, or the oldest value alone when it is
     /// larger.
     public synchronized Batch<V> getPendingBatch(long maxSize, int maxValues, ToLongFunction<V> size)
@@ -105,7 +110,7 @@ public final class RuntimeConstraintBatchCollector<K, V>
             batchSequence = value.sequence();
             batchSize++;
         }
-        return new Batch<>(batchSequence, batch.build());
+        return new Batch<>(batchSequence, batch.build(), batchSize < values.size());
     }
 
     public synchronized long getSequence()
@@ -125,7 +130,7 @@ public final class RuntimeConstraintBatchCollector<K, V>
 
     private record SequencedValue<V>(long sequence, V value, long retainedBytes) {}
 
-    public record Batch<V>(long sequence, List<V> values)
+    public record Batch<V>(long sequence, List<V> values, boolean hasMore)
     {
         public Batch
         {
