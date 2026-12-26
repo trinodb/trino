@@ -25,6 +25,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.gen.JoinCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
 import java.util.Optional;
 import java.util.concurrent.Future;
@@ -99,6 +100,8 @@ public class SetBuilderOperator
         private boolean closed;
         private final JoinCompiler joinCompiler;
         private final TypeOperators typeOperators;
+        private final Optional<BloomFilterBuildSource> bloomFilterSource;
+        private int operatorCount;
 
         public SetBuilderOperatorFactory(
                 int operatorId,
@@ -109,6 +112,21 @@ public class SetBuilderOperator
                 JoinCompiler joinCompiler,
                 TypeOperators typeOperators)
         {
+            this(operatorId, planNodeId, setSupplierManager, setChannel, expectedPositions, joinCompiler, typeOperators, Optional.empty());
+        }
+
+        /// With a `bloomFilterSource` the build also contributes the Bloom filter of its keys for the probe side's
+        /// partitioner.
+        public SetBuilderOperatorFactory(
+                int operatorId,
+                PlanNodeId planNodeId,
+                JoinBridgeManager<SetSupplier> setSupplierManager,
+                int setChannel,
+                int expectedPositions,
+                JoinCompiler joinCompiler,
+                TypeOperators typeOperators,
+                Optional<BloomFilterBuildSource> bloomFilterSource)
+        {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             checkArgument(setChannel >= 0, "setChannel is negative");
@@ -117,6 +135,7 @@ public class SetBuilderOperator
             this.expectedPositions = expectedPositions;
             this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
             this.typeOperators = requireNonNull(typeOperators, "blockTypeOperators is null");
+            this.bloomFilterSource = requireNonNull(bloomFilterSource, "bloomFilterSource is null");
         }
 
         @Override
@@ -125,18 +144,30 @@ public class SetBuilderOperator
             checkState(!closed, "Factory is already closed");
             OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, SetBuilderOperator.class.getSimpleName());
             SetSupplier setSupplier = setSupplierManager.getJoinBridge();
-            return new SetBuilderOperator(operatorContext, setSupplier, setChannel, expectedPositions, joinCompiler, typeOperators);
+            operatorCount++;
+            BloomFilterBuildSource.Collector bloomFilterCollector = bloomFilterSource
+                    .map(source -> source.createCollector(operatorContext))
+                    .orElse(null);
+            return new SetBuilderOperator(operatorContext, setSupplier, setChannel, typeOperators, bloomFilterCollector);
         }
 
         @Override
         public void noMoreOperators()
         {
             closed = true;
+            bloomFilterSource.ifPresent(source -> source.noMoreCollectors(operatorCount));
+        }
+
+        @Override
+        public void completeRuntimeConstraintWiring(RuntimeConstraintWiringContext context)
+        {
+            bloomFilterSource.ifPresent(source -> source.completeWiring(context));
         }
 
         @Override
         public OperatorFactory duplicate()
         {
+            checkState(bloomFilterSource.isEmpty(), "a set build with a Bloom filter cannot be duplicated");
             return new SetBuilderOperatorFactory(operatorId, planNodeId, setSupplierManager, setChannel, expectedPositions, joinCompiler, typeOperators);
         }
     }
@@ -146,6 +177,8 @@ public class SetBuilderOperator
     private final int setChannel;
 
     private final ChannelSetBuilder channelSetBuilder;
+    @Nullable
+    private final BloomFilterBuildSource.Collector bloomFilterCollector;
 
     // Initially, probeDoneWithSet is not present.
     // Once finish is called, probeDoneWithSet will be set to a future that completes when the set is no longer needed by the probe side.
@@ -153,13 +186,12 @@ public class SetBuilderOperator
     // Until then, the operator keeps the memory reservation for the set.
     private Optional<ListenableFuture<Void>> probeDoneWithSet = Optional.empty();
 
-    public SetBuilderOperator(
+    private SetBuilderOperator(
             OperatorContext operatorContext,
             SetSupplier setSupplier,
             int setChannel,
-            int expectedPositions,
-            JoinCompiler joinCompiler,
-            TypeOperators typeOperators)
+            TypeOperators typeOperators,
+            @Nullable BloomFilterBuildSource.Collector bloomFilterCollector)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
         this.setSupplier = requireNonNull(setSupplier, "setSupplier is null");
@@ -171,6 +203,7 @@ public class SetBuilderOperator
                 setSupplier.getType(),
                 requireNonNull(typeOperators, "typeOperators is null"),
                 operatorContext.localUserMemoryContext());
+        this.bloomFilterCollector = bloomFilterCollector;
     }
 
     @Override
@@ -184,6 +217,9 @@ public class SetBuilderOperator
     {
         if (probeDoneWithSet.isPresent()) {
             return;
+        }
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.finish();
         }
 
         ChannelSet channelSet = channelSetBuilder.build();
@@ -216,6 +252,9 @@ public class SetBuilderOperator
     {
         requireNonNull(page, "page is null");
         checkState(probeDoneWithSet.isEmpty(), "Operator is already finishing");
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.addInput(page);
+        }
 
         channelSetBuilder.addAll(page.getBlock(setChannel));
     }
@@ -224,5 +263,13 @@ public class SetBuilderOperator
     public Page getOutput()
     {
         return null;
+    }
+
+    @Override
+    public void close()
+    {
+        if (bloomFilterCollector != null) {
+            bloomFilterCollector.close();
+        }
     }
 }

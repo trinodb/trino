@@ -98,10 +98,12 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
+import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.execution.ParameterExtractor.bindParameters;
 import static io.trino.execution.QueryState.FAILED;
 import static io.trino.execution.QueryState.PLANNING;
+import static io.trino.operator.join.JoinUtils.hasBloomFilterJoin;
 import static io.trino.spi.StandardErrorCode.STACK_OVERFLOW;
 import static io.trino.sql.planner.sanity.PlanSanityChecker.DISTRIBUTED_PLAN_SANITY_CHECKER;
 import static io.trino.tracing.ScopedSpan.scopedSpan;
@@ -272,13 +274,20 @@ public class SqlQueryExecution
                 () -> dynamicFilterService.getDynamicFilteringStats(stateMachine.getQueryId()));
     }
 
-    private synchronized void registerRuntimeConstraintQuery()
+    private synchronized void registerRuntimeConstraintQuery(PlanRoot plan)
     {
         if (isDone()) {
             // query has finished or was cancelled asynchronously
             return;
         }
-        runtimeConstraintService.registerQuery(getSession());
+        // The service registers only queries that use Bloom filters without retries. Check the session first, so other
+        // queries skip the plan scan; a query with no join that drops its unmatched probe rows has no filter to exchange.
+        Session session = getSession();
+        if (!isEnableDynamicFiltering(session) || !isEnableBloomDynamicFiltering(session) || getRetryPolicy(session) != RetryPolicy.NONE ||
+                plan.getRoot().getAllFragments().stream().noneMatch(fragment -> hasBloomFilterJoin(fragment.getRoot()))) {
+            return;
+        }
+        runtimeConstraintService.registerQuery(session);
     }
 
     private synchronized void unregisterRuntimeConstraintQuery()
@@ -500,7 +509,7 @@ public class SqlQueryExecution
                     // Query should be registered before dynamic filter suppliers are requested in distribution planning.
                     registerDynamicFilteringQuery(plan);
                     // the query's tasks exchange runtime constraints only when it is registered before they are created
-                    registerRuntimeConstraintQuery();
+                    registerRuntimeConstraintQuery(plan);
                     planDistribution(plan, tableStatsProvider);
                 }
                 finally {

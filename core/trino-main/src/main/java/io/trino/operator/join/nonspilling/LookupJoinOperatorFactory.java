@@ -18,6 +18,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.JoinOperatorType;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessorOperator;
 import io.trino.operator.WorkProcessorOperatorFactory;
@@ -53,9 +54,11 @@ public class LookupJoinOperatorFactory
     private final JoinProbeFactory joinProbeFactory;
     private final Optional<OperatorFactory> outerOperatorFactory;
     private final JoinBridgeManager<? extends PartitionedLookupSourceFactory> joinBridgeManager;
+    private final Optional<RuntimeConstraintRequest> bloomFilterRequest;
 
     private boolean closed;
 
+    /// With a `bloomFilterRequest` the join requests the Bloom filter of its build keys for the partitioner of its probe side.
     public LookupJoinOperatorFactory(
             int operatorId,
             PlanNodeId planNodeId,
@@ -65,7 +68,8 @@ public class LookupJoinOperatorFactory
             List<Type> buildOutputTypes,
             JoinOperatorType joinOperatorType,
             boolean finishOnEmptyBuild,
-            JoinProbeFactory joinProbeFactory)
+            JoinProbeFactory joinProbeFactory,
+            Optional<RuntimeConstraintRequest> bloomFilterRequest)
     {
         this.operatorId = operatorId;
         this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -76,6 +80,7 @@ public class LookupJoinOperatorFactory
         this.waitForBuild = joinOperatorType.isWaitForBuild();
         this.finishOnEmptyBuild = finishOnEmptyBuild;
         this.joinProbeFactory = requireNonNull(joinProbeFactory, "joinProbeFactory is null");
+        this.bloomFilterRequest = requireNonNull(bloomFilterRequest, "bloomFilterRequest is null");
 
         this.joinBridgeManager = lookupSourceFactoryManager;
         joinBridgeManager.incrementProbeFactoryCount();
@@ -109,6 +114,7 @@ public class LookupJoinOperatorFactory
         joinProbeFactory = other.joinProbeFactory;
         outerOperatorFactory = other.outerOperatorFactory;
         joinBridgeManager = other.joinBridgeManager;
+        bloomFilterRequest = other.bloomFilterRequest;
 
         closed = false;
         joinBridgeManager.incrementProbeFactoryCount();
@@ -157,6 +163,12 @@ public class LookupJoinOperatorFactory
                 operatorContext,
                 sourcePages,
                 sourcePagesFinished);
+    }
+
+    @Override
+    public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+    {
+        return bloomFilterRequest.map(ImmutableList::of).orElseGet(ImmutableList::of);
     }
 
     @Override

@@ -230,7 +230,7 @@ class TestRuntimeConstraintPipelineInitialization
                 () -> {});
     }
 
-    private static OperatorFactory exchange(PlanFragmentId sourceFragmentId)
+    static OperatorFactory exchange(PlanFragmentId sourceFragmentId)
     {
         return new ExchangeOperatorFactory(
                 0,
@@ -276,12 +276,12 @@ class TestRuntimeConstraintPipelineInitialization
                 () -> 0L);
     }
 
-    private static final class OriginFactory
+    static final class OriginFactory
             extends TestingOperatorFactory
     {
         private final RuntimeConstraintRequest request;
 
-        private OriginFactory(RuntimeConstraintRequest request)
+        OriginFactory(RuntimeConstraintRequest request)
         {
             this.request = request;
         }
@@ -348,7 +348,7 @@ class TestRuntimeConstraintPipelineInitialization
         }
     }
 
-    private abstract static class TestingOperatorFactory
+    abstract static class TestingOperatorFactory
             implements OperatorFactory
     {
         @Override
