@@ -755,7 +755,8 @@ public class TestTaskInfoFetcher
                 0,
                 0,
                 0,
-                ImmutableSet.of());
+                ImmutableSet.of(),
+                Optional.empty());
 
         return new TaskInfo(
                 status,

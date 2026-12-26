@@ -1210,7 +1210,7 @@ final class TestV2LocalExecutionPlanner
     {
         var output = new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, hashKeys), partial.getOutputSymbols());
         return fragment(partial, output, PLAN_FRAGMENT.getPartitioning(), ImmutableList.of(TABLE_SCAN_NODE_ID))
-                .withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty());
+                .withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty(), false);
     }
 
     private static AggregationNode groupingSetsFinal(AggregationNode partial)
@@ -1562,7 +1562,7 @@ final class TestV2LocalExecutionPlanner
         var swapped = ImmutableList.<Symbol>builder().addAll(keys).add(second, first).build();
         var wrongOutput = new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, keys), swapped);
         var producer = fragment(partial, wrongOutput, PLAN_FRAGMENT.getPartitioning(), ImmutableList.of(TABLE_SCAN_NODE_ID))
-                .withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty());
+                .withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty(), false);
         assertThat(V2LocalExecutionPlanner.usesFastAggregationPath(TEST_SESSION, producer, partial)).isFalse();
 
         var wrongInputs = new ExchangeNode(exchange.getId(), REPARTITION, LOCAL, exchange.getPartitioningScheme(), exchange.getSources(), ImmutableList.of(swapped), Optional.empty());
@@ -6861,7 +6861,7 @@ final class TestV2LocalExecutionPlanner
                 ImmutableMap.of());
         var output = new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(warehouse)), join.getOutputSymbols());
         var fragment = fragment(join, output, FIXED_HASH_DISTRIBUTION, ImmutableList.of())
-                .withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty());
+                .withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty(), false);
         try (var executor = newSingleThreadScheduledExecutor()) {
             var task = v2TaskContext(executor, executor, session);
             var buffer = outputBuffer(task);
@@ -10119,7 +10119,7 @@ final class TestV2LocalExecutionPlanner
         var scheme = new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(SYMBOL)), output.getOutputSymbols());
         var coordinator = fragment(output, scheme);
         assertThat(prepare(session, coordinator)).isEqualTo(new Declined("Missing output bucket mapping"));
-        var mapped = coordinator.withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty());
+        var mapped = coordinator.withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty(), false);
         try (var executor = newSingleThreadScheduledExecutor()) {
             var task = v2TaskContext(executor, executor, session);
             var buffer = outputBuffer(task);
@@ -10485,12 +10485,12 @@ final class TestV2LocalExecutionPlanner
         var scheme = new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(FIRST)), ImmutableList.of(SECOND, FIRST, SECOND));
         var fragment = fragment(values, scheme);
         assertThat(prepare(TEST_SESSION, fragment)).isEqualTo(new Declined("Missing output bucket mapping"));
-        assertThat(prepare(TEST_SESSION, fragment.withOutputPartitioning(Optional.empty(), OptionalInt.of(2)))).isEqualTo(new Declined("Missing output bucket mapping"));
+        assertThat(prepare(TEST_SESSION, fragment.withOutputPartitioning(Optional.empty(), OptionalInt.of(2), false))).isEqualTo(new Declined("Missing output bucket mapping"));
         assertThat(prepare(TEST_SESSION, fragment(values, new PartitioningScheme(Partitioning.create(SOURCE_DISTRIBUTION, ImmutableList.of()), values.getOutputSymbols()))))
                 .isEqualTo(new Declined("Unsupported output partitioning: SOURCE"));
-        var mapped = fragment.withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty());
+        var mapped = fragment.withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty(), false);
         assertThat(prepare(TEST_SESSION, mapped)).isInstanceOf(Prepared.class);
-        assertThat(prepare(TEST_SESSION, fragment.withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.of(2)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(TEST_SESSION, fragment.withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.of(2), false))).isInstanceOf(Prepared.class);
         try (var executor = newSingleThreadScheduledExecutor()) {
             TaskContext task = v2TaskContext(executor, executor, TEST_SESSION);
             PartitionedOutputBuffer buffer = outputBuffer(task);

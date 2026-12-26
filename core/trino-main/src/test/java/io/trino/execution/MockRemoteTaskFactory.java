@@ -330,7 +330,8 @@ public class MockRemoteTaskFactory
                     combinedSplitsInfo.getWeightSum() - queuedSplitsInfo.getWeightSum(),
                     0,
                     0,
-                    abandonedRemoteSources);
+                    abandonedRemoteSources,
+                    Optional.empty());
         }
 
         /**
@@ -454,6 +455,12 @@ public class MockRemoteTaskFactory
         public void setOutputBuffers(OutputBuffers outputBuffers)
         {
             outputBuffer.setOutputBuffers(outputBuffers);
+        }
+
+        @Override
+        public void setSaltedKeys(SaltedKeys saltedKeys)
+        {
+            // ignore
         }
 
         @Override

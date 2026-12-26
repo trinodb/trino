@@ -279,7 +279,8 @@ public class TestingRemoteTaskFactory
                     0,
                     0,
                     0,
-                    ImmutableSet.of());
+                    ImmutableSet.of(),
+                    Optional.empty());
         }
 
         @Override
@@ -324,6 +325,12 @@ public class TestingRemoteTaskFactory
         public synchronized void setOutputBuffers(OutputBuffers outputBuffers)
         {
             this.outputBuffers = outputBuffers;
+        }
+
+        @Override
+        public void setSaltedKeys(SaltedKeys saltedKeys)
+        {
+            // ignore
         }
 
         @Override

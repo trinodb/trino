@@ -1362,6 +1362,7 @@ public final class V2QueryScheduler
                     stage.outputBuffers,
                     // a task added after the stage started gets the dynamic filters the others already have
                     ImmutableMap.copyOf(stage.sentFilters),
+                    Optional.empty(),
                     session.getExchangeEncryptionKey(),
                     false,
                     ImmutableList.of(),

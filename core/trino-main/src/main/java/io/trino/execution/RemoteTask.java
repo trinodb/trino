@@ -43,6 +43,11 @@ public interface RemoteTask
 
     void setOutputBuffers(OutputBuffers outputBuffers);
 
+    /**
+     * Sends the keys the task is to salt. Only a higher version replaces the current keys, so calls can be repeated or arrive out of order.
+     */
+    void setSaltedKeys(SaltedKeys saltedKeys);
+
     void setSpeculative(boolean speculative);
 
     /**

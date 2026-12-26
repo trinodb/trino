@@ -198,6 +198,7 @@ public class TaskResource
                 taskUpdateRequest.splitAssignments(),
                 taskUpdateRequest.outputIds(),
                 taskUpdateRequest.dynamicFilterDomains(),
+                taskUpdateRequest.saltedKeys(),
                 taskUpdateRequest.speculative(),
                 taskUpdateRequest.runtimeConstraintWiringRequests(),
                 taskUpdateRequest.runtimeConstraintUpdates(),

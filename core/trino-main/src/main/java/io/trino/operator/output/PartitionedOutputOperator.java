@@ -51,6 +51,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
@@ -72,6 +73,7 @@ public class PartitionedOutputOperator
         private final AggregatedMemoryContext memoryContext;
         private final int pagePartitionerPoolSize;
         private final Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer;
+        private final Optional<SaltingPartitionFunction.Factory> saltingPartitionFunctionFactory;
         private final NullSafeHashCompiler hashCompiler;
 
         public PartitionedOutputFactory(
@@ -87,6 +89,7 @@ public class PartitionedOutputOperator
                 AggregatedMemoryContext memoryContext,
                 int pagePartitionerPoolSize,
                 Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer,
+                Optional<SaltingPartitionFunction.Factory> saltingPartitionFunctionFactory,
                 NullSafeHashCompiler hashCompiler)
         {
             this.partitionFunction = requireNonNull(partitionFunction, "partitionFunction is null");
@@ -101,6 +104,7 @@ public class PartitionedOutputOperator
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.pagePartitionerPoolSize = pagePartitionerPoolSize;
             this.skewedPartitionRebalancer = requireNonNull(skewedPartitionRebalancer, "skewedPartitionRebalancer is null");
+            this.saltingPartitionFunctionFactory = requireNonNull(saltingPartitionFunctionFactory, "saltingPartitionFunctionFactory is null");
             this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         }
 
@@ -130,6 +134,7 @@ public class PartitionedOutputOperator
                     memoryContext,
                     pagePartitionerPoolSize,
                     skewedPartitionRebalancer,
+                    saltingPartitionFunctionFactory,
                     hashCompiler);
         }
     }
@@ -154,6 +159,7 @@ public class PartitionedOutputOperator
         private final AggregatedMemoryContext memoryContext;
         private final int pagePartitionerPoolSize;
         private final Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer;
+        private final Optional<SaltingPartitionFunction.Factory> saltingPartitionFunctionFactory;
         private final NullSafeHashCompiler hashCompiler;
         private final PeakTrackingMemoryContext pagePartitionersMemoryContext;
         private final Supplier<PartitionedOutputInfo> infoSupplier;
@@ -178,6 +184,7 @@ public class PartitionedOutputOperator
                 AggregatedMemoryContext memoryContext,
                 int pagePartitionerPoolSize,
                 Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer,
+                Optional<SaltingPartitionFunction.Factory> saltingPartitionFunctionFactory,
                 NullSafeHashCompiler hashCompiler)
         {
             this.operatorId = operatorId;
@@ -197,6 +204,8 @@ public class PartitionedOutputOperator
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.pagePartitionerPoolSize = pagePartitionerPoolSize;
             this.skewedPartitionRebalancer = requireNonNull(skewedPartitionRebalancer, "skewedPartitionRebalancer is null");
+            this.saltingPartitionFunctionFactory = requireNonNull(saltingPartitionFunctionFactory, "saltingPartitionFunctionFactory is null");
+            checkArgument(skewedPartitionRebalancer.isEmpty() || saltingPartitionFunctionFactory.isEmpty(), "Output keys cannot be salted when skewed partitions are rebalanced");
             this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
             this.bloomFilter = new PartitionedOutputBloomFilter(
                     sourceTypes,
@@ -206,6 +215,7 @@ public class PartitionedOutputOperator
                     replicatesAnyRow,
                     nullChannel,
                     skewedPartitionRebalancer.isPresent(),
+                    saltingPartitionFunctionFactory.isPresent(),
                     hashCompiler);
             this.pagePartitionersMemoryContext = new PeakTrackingMemoryContext(memoryContext);
             this.infoSupplier = createInfoSupplier(outputBuffer, pagePartitionersMemoryContext);
@@ -219,6 +229,9 @@ public class PartitionedOutputOperator
                             // Partition flattened Rle and Dictionary blocks since if they are scaled then we want to
                             // round-robin the entire block to increase the writing parallelism across tasks/workers.
                             partitionProcessRleAndDictionaryBlocks = false;
+                        }
+                        else if (saltingPartitionFunctionFactory.isPresent()) {
+                            function = saltingPartitionFunctionFactory.get().create(partitionFunction);
                         }
                         return new PagePartitioner(
                                 function,
@@ -303,6 +316,7 @@ public class PartitionedOutputOperator
                     memoryContext,
                     pagePartitionerPoolSize,
                     skewedPartitionRebalancer,
+                    saltingPartitionFunctionFactory,
                     hashCompiler);
         }
     }

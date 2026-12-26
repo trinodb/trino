@@ -603,6 +603,7 @@ public class PipelinedQueryScheduler
                         OptionalInt.empty(),
                         bucketToPartitionForStagesConsumedByCoordinator.get(stage.getFragment().getId()).bucketToPartition(),
                         OptionalInt.empty(),
+                        false,
                         0);
                 stageExecutions.add(stageExecution);
                 taskLifecycleListener = stageExecution.getTaskLifecycleListener();
@@ -989,6 +990,7 @@ public class PipelinedQueryScheduler
                         getInputPartitionCount(fragment, queryStateMachine.getSession(), partitioningCache),
                         bucketToPartition.bucketToPartition(),
                         skewedBucketCount,
+                        false,
                         attempt);
                 stageExecutions.put(stage.getStageId(), stageExecution);
             }

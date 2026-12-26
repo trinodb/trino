@@ -141,6 +141,7 @@ import io.trino.operator.output.OutputPartitionFunction;
 import io.trino.operator.output.PartitionArguments;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputFactory;
 import io.trino.operator.output.PositionsAppenderFactory;
+import io.trino.operator.output.SaltingPartitionFunction;
 import io.trino.operator.output.TaskOutputOperator.TaskOutputFactory;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
@@ -554,6 +555,7 @@ public class LocalExecutionPlanner
             OptionalInt partitionCount,
             PartitioningScheme partitioningScheme,
             OptionalInt outputSkewedBucketCount,
+            boolean sampleOutputKeys,
             List<PlanNodeId> partitionedSourceOrder,
             OutputBuffer outputBuffer)
     {
@@ -574,6 +576,14 @@ public class LocalExecutionPlanner
                 partitioningScheme,
                 outputSkewedBucketCount,
                 partitionArguments.types());
+        Optional<SaltingPartitionFunction.Factory> saltingPartitionFunctionFactory = Optional.empty();
+        if (sampleOutputKeys) {
+            saltingPartitionFunctionFactory = Optional.of(new SaltingPartitionFunction.Factory(
+                    partitionArguments.types(),
+                    blockTypeOperators,
+                    plannerContext.getBlockEncodingSerde(),
+                    taskContext.getHotKeyTracker()));
+        }
         Optional<Slice> exchangeEncryptionKey = ExchangeEncryptionKey.keyFor(taskContext.getSession(), outputBuffer);
 
         return plan(
@@ -595,6 +605,7 @@ public class LocalExecutionPlanner
                         taskContext.newAggregateMemoryContext(),
                         getPagePartitioningBufferPoolSize(taskContext.getSession()),
                         outputPartitionFunction.rebalancer(),
+                        saltingPartitionFunctionFactory,
                         hashCompiler));
     }
 

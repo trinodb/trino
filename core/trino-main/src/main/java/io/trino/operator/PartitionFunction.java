@@ -27,6 +27,16 @@ public interface PartitionFunction
     int getPartition(Page page, int position);
 
     /**
+     * Returns the partition for a run of {@code length} rows that all have the arguments at {@code position}.
+     *
+     * @param page the arguments to bucketing function in order (no extra columns)
+     */
+    default int getRunPartition(Page page, int position, int length)
+    {
+        return getPartition(page, position);
+    }
+
+    /**
      * @param page the arguments to bucketing function in order (no extra columns)
      * @param partitions the array of length at least {@code length} to hold the partitioning result.
      *         Value at index {@code i} should hold the partition for position {@code positionOffset + i}.

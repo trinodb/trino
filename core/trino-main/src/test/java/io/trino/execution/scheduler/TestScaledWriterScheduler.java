@@ -264,7 +264,8 @@ public class TestScaledWriterScheduler
                 1,
                 0,
                 0,
-                ImmutableSet.of());
+                ImmutableSet.of(),
+                Optional.empty());
     }
 
     private static class TestingStageExecution

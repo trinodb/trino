@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.opentelemetry.api.trace.Span;
 import io.trino.SessionRepresentation;
+import io.trino.execution.SaltedKeys;
 import io.trino.execution.SplitAssignment;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.operator.RuntimeConstraintRequest;
@@ -48,6 +49,7 @@ public record TaskUpdateRequest(
         List<SplitAssignment> splitAssignments,
         OutputBuffers outputIds,
         Map<DynamicFilterId, Domain> dynamicFilterDomains,
+        Optional<SaltedKeys> saltedKeys,
         Optional<Slice> exchangeEncryptionKey,
         boolean speculative,
         List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
@@ -64,6 +66,7 @@ public record TaskUpdateRequest(
         splitAssignments = ImmutableList.copyOf(splitAssignments);
         requireNonNull(outputIds, "outputIds is null");
         dynamicFilterDomains = ImmutableMap.copyOf(dynamicFilterDomains);
+        requireNonNull(saltedKeys, "saltedKeys is null");
         requireNonNull(exchangeEncryptionKey, "exchangeEncryptionKey is null");
         runtimeConstraintWiringRequests = ImmutableList.copyOf(runtimeConstraintWiringRequests);
         requireNonNull(runtimeConstraintUpdates, "runtimeConstraintUpdates is null");
@@ -80,6 +83,7 @@ public record TaskUpdateRequest(
                 .add("splitAssignments", splitAssignments)
                 .add("outputIds", outputIds)
                 .add("dynamicFilterDomains", dynamicFilterDomains)
+                .add("saltedKeysVersion", saltedKeys.map(SaltedKeys::version))
                 .add("exchangeEncryptionKey", exchangeEncryptionKey.map(_ -> "[REDACTED]"))
                 .add("speculative", speculative)
                 .add("runtimeConstraintWiringRequests", runtimeConstraintWiringRequests)

@@ -678,6 +678,7 @@ public class SqlTaskManager
             List<SplitAssignment> splitAssignments,
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
+            Optional<SaltedKeys> saltedKeys,
             boolean speculative,
             List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
             Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
@@ -685,7 +686,7 @@ public class SqlTaskManager
             boolean summarize)
     {
         try {
-            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize)).call();
+            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, saltedKeys, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize)).call();
         }
         catch (Exception e) {
             throwIfUnchecked(e);
@@ -703,6 +704,7 @@ public class SqlTaskManager
             List<SplitAssignment> splitAssignments,
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
+            Optional<SaltedKeys> saltedKeys,
             boolean speculative,
             List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
             Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
@@ -715,6 +717,7 @@ public class SqlTaskManager
         requireNonNull(fragment, "fragment is null");
         requireNonNull(splitAssignments, "splitAssignments is null");
         requireNonNull(outputBuffers, "outputBuffers is null");
+        requireNonNull(saltedKeys, "saltedKeys is null");
 
         checkState(!v2Tasks.containsKey(taskId), "Task %s runs on the V2 control plane", taskId);
         SqlTask sqlTask = tasks.getUnchecked(taskId);
@@ -732,7 +735,7 @@ public class SqlTaskManager
                 });
 
         sqlTask.recordHeartbeat();
-        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize);
+        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, saltedKeys, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize);
     }
 
     private void initializeMemoryLimits(Session session, QueryContext queryContext)

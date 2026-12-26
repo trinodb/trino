@@ -475,6 +475,7 @@ public class TestV2ControlPlane
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
                 Optional.empty(),
+                Optional.empty(),
                 false,
                 ImmutableList.of(),
                 Optional.empty(),

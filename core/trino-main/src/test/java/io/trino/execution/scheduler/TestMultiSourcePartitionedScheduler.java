@@ -643,6 +643,7 @@ public class TestMultiSourcePartitionedScheduler
                 OptionalInt.empty(),
                 new int[] {0},
                 OptionalInt.empty(),
+                false,
                 0);
     }
 

@@ -256,11 +256,12 @@ public class SqlTask
                         if (!taskHolder.isFinished()) {
                             runtimeConstraintManager = taskHolder.getRuntimeConstraintManager();
                             TaskHolder newHolder = new TaskHolder(
-                                    createTaskInfo(taskHolder, false),
+                                    withoutOutputSkew(createTaskInfo(taskHolder, false)),
                                     taskHolder.getIoTotals(),
                                     taskHolder.getDynamicFilterDomains(),
                                     taskHolder.getAbandonedRemoteSources(),
-                                    runtimeConstraintManager);
+                                    runtimeConstraintManager,
+                                    taskHolder.getOutputSkew());
                             checkState(taskHolderReference.compareAndSet(taskHolder, newHolder), "unsynchronized concurrent task holder update");
                             finished = true;
                         }
@@ -370,7 +371,7 @@ public class SqlTask
     public TaskInfo getTaskInfo(boolean summarize)
     {
         try (SetThreadName _ = new SetThreadName("Task-" + taskId)) {
-            return createTaskInfo(taskHolderReference.get(), summarize);
+            return withoutOutputSkew(createTaskInfo(taskHolderReference.get(), summarize));
         }
     }
 
@@ -526,7 +527,8 @@ public class SqlTask
                 runningPartitionedSplitsWeight,
                 runtimeConstraintContributionsSequence,
                 runtimeConstraintUpdateAcknowledgement,
-                taskHolder.getAbandonedRemoteSources());
+                taskHolder.getAbandonedRemoteSources(),
+                taskHolder.getOutputSkew());
     }
 
     private TaskStats getTaskStats(TaskHolder taskHolder, boolean summarizeRunning)
@@ -590,6 +592,12 @@ public class SqlTask
         return RuntimeConstraintWiringReport.EMPTY;
     }
 
+    // Task info is shown to users, and the hot keys are values of the user's data
+    private static TaskInfo withoutOutputSkew(TaskInfo taskInfo)
+    {
+        return taskInfo.withTaskStatus(taskInfo.taskStatus().withoutOutputSkew());
+    }
+
     public synchronized ListenableFuture<TaskStatus> getTaskStatus(long callersCurrentVersion)
     {
         if (callersCurrentVersion < taskStatusVersion.get() || taskHolderReference.get().isFinished()) {
@@ -627,6 +635,7 @@ public class SqlTask
             List<SplitAssignment> splitAssignments,
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
+            Optional<SaltedKeys> saltedKeys,
             boolean speculative,
             List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
             Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
@@ -658,6 +667,7 @@ public class SqlTask
             if (taskExecution != null) {
                 TaskContext taskContext = taskExecution.getTaskContext();
                 taskContext.addDynamicFilter(dynamicFilterDomains);
+                saltedKeys.ifPresent(taskContext.getHotKeyTracker()::setSaltedKeys);
                 // the output applies the requests before it receives the snapshots of their constraints
                 taskContext.addRuntimeConstraintWiringRequests(runtimeConstraintWiringRequests);
                 runtimeConstraintUpdates.ifPresent(updates -> taskContext.addRuntimeConstraintUpdates(updates, runtimeConstraintPayloadLoader));
@@ -676,7 +686,8 @@ public class SqlTask
             return failed(e, summarize);
         }
 
-        return getTaskInfo(summarize);
+        // Only the coordinator sees this response, and it takes the hot keys from it
+        return createTaskInfo(taskHolderReference.get(), summarize);
     }
 
     @Nullable
@@ -826,6 +837,7 @@ public class SqlTask
         private final Set<PlanNodeId> finalAbandonedRemoteSources;
         // the finished task's manager, which keeps its contributions until the coordinator fetches them
         private final TaskRuntimeConstraintManager finalRuntimeConstraintManager;
+        private final Optional<OutputSkewReport> finalOutputSkew;
 
         private TaskHolder()
         {
@@ -835,6 +847,7 @@ public class SqlTask
             this.finalDynamicFilterDomains = null;
             this.finalAbandonedRemoteSources = null;
             this.finalRuntimeConstraintManager = null;
+            this.finalOutputSkew = Optional.empty();
         }
 
         private TaskHolder(SqlTaskExecution taskExecution)
@@ -845,6 +858,7 @@ public class SqlTask
             this.finalDynamicFilterDomains = null;
             this.finalAbandonedRemoteSources = null;
             this.finalRuntimeConstraintManager = null;
+            this.finalOutputSkew = Optional.empty();
         }
 
         private TaskHolder(
@@ -852,7 +866,8 @@ public class SqlTask
                 SqlTaskIoTotals finalIoTotals,
                 VersionedDynamicFilterDomains finalDynamicFilterDomains,
                 Set<PlanNodeId> finalAbandonedRemoteSources,
-                @Nullable TaskRuntimeConstraintManager finalRuntimeConstraintManager)
+                @Nullable TaskRuntimeConstraintManager finalRuntimeConstraintManager,
+                Optional<OutputSkewReport> finalOutputSkew)
         {
             this.taskExecution = null;
             this.finalTaskInfo = requireNonNull(finalTaskInfo, "finalTaskInfo is null");
@@ -860,6 +875,15 @@ public class SqlTask
             this.finalDynamicFilterDomains = requireNonNull(finalDynamicFilterDomains, "finalDynamicFilterDomains is null");
             this.finalAbandonedRemoteSources = ImmutableSet.copyOf(finalAbandonedRemoteSources);
             this.finalRuntimeConstraintManager = finalRuntimeConstraintManager;
+            this.finalOutputSkew = requireNonNull(finalOutputSkew, "finalOutputSkew is null");
+        }
+
+        public Optional<OutputSkewReport> getOutputSkew()
+        {
+            if (taskExecution == null) {
+                return finalOutputSkew;
+            }
+            return taskExecution.getTaskContext().getHotKeyTracker().getReport();
         }
 
         public Set<PlanNodeId> getAbandonedRemoteSources()

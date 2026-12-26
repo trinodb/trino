@@ -480,6 +480,7 @@ public class BenchmarkPartitionedOutputOperator
                     newSimpleAggregatedMemoryContext(),
                     0,
                     Optional.empty(),
+                    Optional.empty(),
                     new NullSafeHashCompiler(new TypeOperators()));
             return (PartitionedOutputOperator) operatorFactory
                     .createOutputOperator(0, new PlanNodeId("plan-node-0"), types, Function.identity(), serdeFactory)

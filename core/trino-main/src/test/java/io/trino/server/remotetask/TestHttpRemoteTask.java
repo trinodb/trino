@@ -25,11 +25,13 @@ import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.Provides;
 import io.airlift.bootstrap.Bootstrap;
+import io.airlift.http.client.HttpStatus;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.jaxrs.JaxRsJsonMapper;
 import io.airlift.jaxrs.testing.JaxrsTestingHttpProcessor;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonModule;
+import io.airlift.slice.Slice;
 import io.airlift.tracing.SpanSerialization.SpanDeserializer;
 import io.airlift.tracing.SpanSerialization.SpanSerializer;
 import io.airlift.units.Duration;
@@ -45,6 +47,8 @@ import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.NodeTaskMap;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.RemoteTask;
+import io.trino.execution.SaltedKeys;
+import io.trino.execution.SaltedKeys.SaltedKey;
 import io.trino.execution.ScheduledSplit;
 import io.trino.execution.SplitAssignment;
 import io.trino.execution.StageId;
@@ -66,6 +70,8 @@ import io.trino.server.DynamicFilterService;
 import io.trino.server.FailTaskRequest;
 import io.trino.server.HttpRemoteTaskFactory;
 import io.trino.server.RuntimeConstraintService;
+import io.trino.server.SliceSerialization.SliceDeserializer;
+import io.trino.server.SliceSerialization.SliceSerializer;
 import io.trino.server.TaskUpdateRequest;
 import io.trino.simd.BlockEncodingSimdSupport;
 import io.trino.spi.ErrorCode;
@@ -125,6 +131,8 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.EOFException;
 import java.net.ConnectException;
@@ -147,11 +155,17 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
+import static com.google.common.base.Throwables.getStackTraceAsString;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.net.MediaType.JSON_UTF_8;
+import static com.google.common.net.MediaType.PLAIN_TEXT_UTF_8;
 import static com.google.inject.Scopes.SINGLETON;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.http.client.HttpStatus.INTERNAL_SERVER_ERROR;
+import static io.airlift.http.client.testing.TestingResponse.mockResponse;
 import static io.airlift.json.JsonBinder.jsonBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
@@ -1251,6 +1265,107 @@ public class TestHttpRemoteTask
 
     @Test
     @Timeout(30)
+    public void testSaltedKeys()
+            throws Exception
+    {
+        SaltedKeys first = saltedKeys(1, 0, 1);
+        SaltedKeys third = saltedKeys(3, 0, 1, 2);
+        SaltedKeys fourth = saltedKeys(4, 0, 2);
+        TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+        // keys known when the task starts are part of its first update
+        remoteTask.setSaltedKeys(first);
+        remoteTask.start();
+        assertEventually(
+                new Duration(10, SECONDS),
+                () -> assertThat(testingTaskResource.getSaltedKeysFromCoordinator()).containsExactly(first));
+        assertThat(testingTaskResource.getCreateOrUpdateCounter()).isEqualTo(1L);
+
+        // acknowledged keys are not repeated
+        addSplit(remoteTask, testingTaskResource, 1);
+        assertThat(testingTaskResource.getSaltedKeysFromCoordinator()).containsExactly(first);
+
+        // new keys are sent even though there were no further splits scheduled
+        remoteTask.setSaltedKeys(third);
+        assertEventually(
+                new Duration(10, SECONDS),
+                () -> assertThat(testingTaskResource.getSaltedKeysFromCoordinator()).containsExactly(first, third));
+
+        // an older version is ignored
+        remoteTask.setSaltedKeys(saltedKeys(2, 0));
+        addSplit(remoteTask, testingTaskResource, 2);
+        assertThat(testingTaskResource.getSaltedKeysFromCoordinator()).containsExactly(first, third);
+
+        // keys are sent again when the response to their update was lost
+        poll(() -> remoteTask.getUnacknowledgedPartitionedSplitCount() == 0);
+        testingTaskResource.loseTaskUpdateResponse();
+        remoteTask.setSaltedKeys(fourth);
+        assertEventually(
+                new Duration(10, SECONDS),
+                () -> assertThat(testingTaskResource.getSaltedKeysFromCoordinator()).containsExactly(first, third, fourth, fourth));
+
+        httpRemoteTaskFactory.stop();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            // A status is fetched, and the response to a task update holds a task info
+            "GET,  OK,                    true",
+            "POST, OK,                    true",
+            // A worker that cannot read the update quotes it
+            "POST, BAD_REQUEST,           false",
+            "POST, INTERNAL_SERVER_ERROR, true",
+    })
+    @Timeout(30)
+    public void testFailureDoesNotQuoteTaskResponse(String method, HttpStatus status, boolean json)
+            throws Exception
+    {
+        // The hot keys in a status are user data
+        String key = "c2VjcmV0";
+        assertThat(taskFailure(request -> request.getMethod().equals(method)
+                ? mockResponse(status, json ? JSON_UTF_8 : PLAIN_TEXT_UTF_8, "{\"outputSkew\": \"%s\"}".formatted(key))
+                : null))
+                .doesNotContain(key)
+                .contains("status code " + status.code());
+    }
+
+    @Test
+    @Timeout(30)
+    public void testFailureHasWorkerMessage()
+            throws Exception
+    {
+        assertThat(taskFailure(_ -> mockResponse(INTERNAL_SERVER_ERROR, PLAIN_TEXT_UTF_8, "Error loading catalogs on worker")))
+                .contains("but was 500", "Error loading catalogs on worker");
+    }
+
+    // The failure of a task whose worker sends these responses
+    private String taskFailure(TestingHttpClient.Processor replacedResponse)
+            throws Exception
+    {
+        TestingTaskResource testingTaskResource = new TestingTaskResource(new AtomicLong(System.nanoTime()), FailureScenario.NO_FAILURE);
+        testingTaskResource.setReplacedResponse(replacedResponse);
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+        remoteTask.start();
+        poll(() -> !remoteTask.getTaskStatus().failures().isEmpty());
+        String failure = getStackTraceAsString(getOnlyElement(remoteTask.getTaskStatus().failures()).toException());
+        assertThat(failure).contains(remoteTask.getTaskStatus().self().toString());
+        httpRemoteTaskFactory.stop();
+        return failure;
+    }
+
+    private static SaltedKeys saltedKeys(long version, Integer... targetPartitions)
+    {
+        return new SaltedKeys(version, ImmutableList.of(new SaltedKey(utf8Slice("key"), 0, ImmutableList.copyOf(targetPartitions))));
+    }
+
+    @Test
+    @Timeout(30)
     public void testRuntimeConstraintWiring()
             throws Exception
     {
@@ -1650,6 +1765,8 @@ public class TestHttpRemoteTask
                         jsonCodecBinder(binder).bindJsonCodec(RuntimeConstraintContributionBatch.class);
                         jsonBinder(binder).addSerializerBinding(Block.class).to(BlockJsonSerde.Serializer.class);
                         jsonBinder(binder).addDeserializerBinding(Block.class).to(BlockJsonSerde.Deserializer.class);
+                        jsonBinder(binder).addSerializerBinding(Slice.class).to(SliceSerializer.class);
+                        jsonBinder(binder).addDeserializerBinding(Slice.class).to(SliceDeserializer.class);
                         jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
                         jsonCodecBinder(binder).bindJsonCodec(TaskUpdateRequest.class);
                         jsonCodecBinder(binder).bindJsonCodec(FailTaskRequest.class);
@@ -1695,6 +1812,10 @@ public class TestHttpRemoteTask
                                 }
                             }
                             var response = jaxrsTestingHttpProcessor.handle(request);
+                            var replacedResponse = testingTaskResource.getReplacedResponse().handle(request);
+                            if (replacedResponse != null) {
+                                return replacedResponse;
+                            }
                             if (request.getMethod().equals("POST") && !isFailRequest && testingTaskResource.takeTaskUpdateResponseLost()) {
                                 throw new EOFException("Connection closed before the response was received");
                             }
@@ -1812,9 +1933,12 @@ public class TestHttpRemoteTask
         private final List<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates = new ArrayList<>();
         private long runtimeConstraintContributionAcknowledgement;
         private RuntimeConstraintWiringReport runtimeConstraintWiringReport = RuntimeConstraintWiringReport.EMPTY;
+        private final List<SaltedKeys> saltedKeysFromCoordinator = new ArrayList<>();
 
         private boolean nodeRestarted;
         private boolean taskUpdateResponseLost;
+        // Returns null for a request that keeps its response
+        private TestingHttpClient.Processor replacedResponse = _ -> null;
         private int connectFailures;
         private int deleteFailures;
         private int failFailures;
@@ -1885,6 +2009,7 @@ public class TestHttpRemoteTask
             }
             taskUpdateRequest.runtimeConstraintUpdates().ifPresent(runtimeConstraintUpdates::add);
             runtimeConstraintContributionAcknowledgement = taskUpdateRequest.runtimeConstraintContributionAcknowledgement();
+            taskUpdateRequest.saltedKeys().ifPresent(saltedKeysFromCoordinator::add);
             createOrUpdateCounter++;
             lastActivityNanos.set(System.nanoTime());
             if (failureScenario == FailureScenario.NODE_RESTARTED_BEFORE_FIRST_RESPONSE && !nodeRestarted) {
@@ -1980,6 +2105,21 @@ public class TestHttpRemoteTask
         public synchronized List<TaskUpdateRequest> getTaskUpdateRequests()
         {
             return ImmutableList.copyOf(taskUpdateRequests);
+        }
+
+        public synchronized void setReplacedResponse(TestingHttpClient.Processor replacedResponse)
+        {
+            this.replacedResponse = replacedResponse;
+        }
+
+        public synchronized TestingHttpClient.Processor getReplacedResponse()
+        {
+            return replacedResponse;
+        }
+
+        public synchronized void loseTaskUpdateResponse()
+        {
+            taskUpdateResponseLost = true;
         }
 
         public synchronized boolean takeTaskUpdateResponseLost()
@@ -2194,6 +2334,11 @@ public class TestHttpRemoteTask
             return latestDynamicFilterFromCoordinator;
         }
 
+        public synchronized List<SaltedKeys> getSaltedKeysFromCoordinator()
+        {
+            return ImmutableList.copyOf(saltedKeysFromCoordinator);
+        }
+
         public synchronized long getStatusFetchCounter()
         {
             return statusFetchCounter;
@@ -2300,7 +2445,8 @@ public class TestHttpRemoteTask
                     initialTaskStatus.runningPartitionedSplitsWeight(),
                     runtimeConstraintContributions.map(RuntimeConstraintContributionBatch::sequence).orElse(0L),
                     runtimeConstraintUpdates.isEmpty() ? 0 : runtimeConstraintUpdates.getLast().sequence(),
-                    ImmutableSet.of());
+                    ImmutableSet.of(),
+                    Optional.empty());
         }
 
         private record DynamicFiltersFetchRequest(

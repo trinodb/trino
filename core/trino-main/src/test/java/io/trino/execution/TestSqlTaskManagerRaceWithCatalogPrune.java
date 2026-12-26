@@ -234,6 +234,7 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                         ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
                         PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                         ImmutableMap.of(),
+                        Optional.empty(),
                         false,
                         ImmutableList.of(),
                         Optional.empty(),

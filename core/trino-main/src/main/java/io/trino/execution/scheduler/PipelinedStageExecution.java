@@ -123,6 +123,7 @@ public class PipelinedStageExecution
     private final OptionalInt partitionCount;
     private final int[] bucketToPartition;
     private final OptionalInt skewedBucketCount;
+    private final boolean sampleOutputKeys;
     private final ListMultimap<PlanFragmentId, RemoteSourceNode> exchangeSources;
     private final ExchangeConsumers exchangeConsumers;
     private final int attempt;
@@ -152,9 +153,10 @@ public class PipelinedStageExecution
             OptionalInt partitionCount,
             int[] bucketToPartition,
             OptionalInt skewedBucketCount,
+            boolean sampleOutputKeys,
             int attempt)
     {
-        return createPipelinedStageExecution(stage, outputBufferManagers, ExchangeConsumers.EMPTY, taskLifecycleListener, nodeManager, executor, partitionCount, bucketToPartition, skewedBucketCount, attempt);
+        return createPipelinedStageExecution(stage, outputBufferManagers, ExchangeConsumers.EMPTY, taskLifecycleListener, nodeManager, executor, partitionCount, bucketToPartition, skewedBucketCount, sampleOutputKeys, attempt);
     }
 
     static PipelinedStageExecution createPipelinedStageExecution(
@@ -167,6 +169,7 @@ public class PipelinedStageExecution
             OptionalInt partitionCount,
             int[] bucketToPartition,
             OptionalInt skewedBucketCount,
+            boolean sampleOutputKeys,
             int attempt)
     {
         PipelinedStageStateMachine stateMachine = new PipelinedStageStateMachine(stage.getStageId(), executor);
@@ -185,6 +188,7 @@ public class PipelinedStageExecution
                 partitionCount,
                 bucketToPartition,
                 skewedBucketCount,
+                sampleOutputKeys,
                 exchangeSources.build(),
                 exchangeConsumers,
                 attempt);
@@ -201,6 +205,7 @@ public class PipelinedStageExecution
             OptionalInt partitionCount,
             int[] bucketToPartition,
             OptionalInt skewedBucketCount,
+            boolean sampleOutputKeys,
             ListMultimap<PlanFragmentId, RemoteSourceNode> exchangeSources,
             ExchangeConsumers exchangeConsumers,
             int attempt)
@@ -213,6 +218,7 @@ public class PipelinedStageExecution
         this.partitionCount = requireNonNull(partitionCount, "partitionCount is null");
         this.bucketToPartition = requireNonNull(bucketToPartition, "bucketToPartition is null");
         this.skewedBucketCount = requireNonNull(skewedBucketCount, "skewedBucketCount is null");
+        this.sampleOutputKeys = sampleOutputKeys;
         this.exchangeSources = ImmutableListMultimap.copyOf(requireNonNull(exchangeSources, "exchangeSources is null"));
         this.exchangeConsumers = requireNonNull(exchangeConsumers, "exchangeConsumers is null");
         this.attempt = attempt;
@@ -340,6 +346,7 @@ public class PipelinedStageExecution
                 partitionCount,
                 Optional.of(bucketToPartition),
                 skewedBucketCount,
+                sampleOutputKeys,
                 outputBuffers,
                 initialSplits,
                 ImmutableSet.of(),

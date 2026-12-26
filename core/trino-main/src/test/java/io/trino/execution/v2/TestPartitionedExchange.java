@@ -65,6 +65,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ValuesNode;
+import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
@@ -98,6 +99,7 @@ import static io.trino.execution.buffer.BufferState.NO_MORE_BUFFERS;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.execution.v2.V2DriverHarness.v2TaskContext;
+import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.ExchangeOperator.REMOTE_CATALOG_HANDLE;
 import static io.trino.operator.RetryPolicy.NONE;
 import static io.trino.server.InternalHeaders.TRINO_BUFFER_COMPLETE_HEADER;
@@ -259,6 +261,8 @@ public class TestPartitionedExchange
         var types = new TypeOperators();
         var endpoints = new TaskOutputEndpoints(
                 new PartitionFunctionProvider(new NullSafeHashCompiler(types), CatalogServiceProvider.fail()),
+                new BlockTypeOperators(types),
+                TESTING_BLOCK_ENCODING_SERDE,
                 new TaskManagerConfig().setMaxPagePartitioningBufferSize(ONE_BYTE));
         return submit(producer, ValuesSource.createOperatorFactory(0, id, input), endpoints.sink(1, producer, fragment, identity(), ImmutableList.of(0), SERDE, output));
     }

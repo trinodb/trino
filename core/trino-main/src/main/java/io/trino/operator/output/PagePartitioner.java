@@ -466,6 +466,9 @@ public class PagePartitioner
 
     Metrics prepareForRelease(OutputRecorder outputRecorder)
     {
+        if (partitionFunction instanceof SaltingPartitionFunction saltingPartitionFunction) {
+            saltingPartitionFunction.flush();
+        }
         long bufferedSizeInBytes = 0;
         long outputSizeInBytes = 0;
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
@@ -619,7 +622,7 @@ public class PagePartitioner
             }
             // extract rle page to prevent JIT profile pollution
             Page rlePage = extractRlePage(partitionFunctionArgs);
-            int targetPartition = partitionFunction.getPartition(rlePage, 0);
+            int targetPartition = partitionFunction.getRunPartition(rlePage, 0, page.getPositionCount());
             return appendOrEnqueueSingleTargetPage(page, targetPartition, replicateFirstRow);
         }
 
