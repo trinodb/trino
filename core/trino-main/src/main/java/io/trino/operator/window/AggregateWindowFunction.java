@@ -27,6 +27,8 @@ import static java.util.Objects.requireNonNull;
 public class AggregateWindowFunction
         implements WindowFunction
 {
+    private static final int MEMORY_UPDATE_POSITIONS = 8192;
+
     private final Supplier<WindowAccumulator> accumulatorFactory;
     private final boolean hasRemoveInput;
     private final WindowSegmentTree segmentTree;
@@ -35,6 +37,8 @@ public class AggregateWindowFunction
     private WindowAccumulator accumulator;
     private int currentStart;
     private int currentEnd;
+    private Runnable memoryUpdater = () -> {};
+    private int positionsSinceMemoryUpdate;
 
     // When a hole is applied to a removable accumulator (see processRow), the accumulator holds the
     // contiguous [currentStart, currentEnd] with these positions removed (the EXCLUDE hole), except for
@@ -61,6 +65,21 @@ public class AggregateWindowFunction
         this.accumulatorFactory = requireNonNull(accumulatorFactory, "accumulatorFactory is null");
         this.hasRemoveInput = hasRemoveInput;
         segmentTree = new WindowSegmentTree(accumulatorFactory);
+    }
+
+    public void setMemoryUpdater(Runnable memoryUpdater)
+    {
+        this.memoryUpdater = requireNonNull(memoryUpdater, "memoryUpdater is null");
+    }
+
+    public long getEstimatedSize()
+    {
+        return accumulator == null ? 0 : accumulator.getEstimatedSize();
+    }
+
+    public void release()
+    {
+        resetAccumulator();
     }
 
     @Override
@@ -258,7 +277,16 @@ public class AggregateWindowFunction
 
     private void accumulate(int start, int end)
     {
-        accumulator.addInput(windowIndex, start, end);
+        while (start <= end) {
+            int chunkEnd = start + min(end - start, MEMORY_UPDATE_POSITIONS - positionsSinceMemoryUpdate - 1);
+            accumulator.addInput(windowIndex, start, chunkEnd);
+            positionsSinceMemoryUpdate += chunkEnd - start + 1;
+            if (positionsSinceMemoryUpdate == MEMORY_UPDATE_POSITIONS) {
+                positionsSinceMemoryUpdate = 0;
+                memoryUpdater.run();
+            }
+            start = chunkEnd + 1;
+        }
     }
 
     private boolean remove(int start, int end)
