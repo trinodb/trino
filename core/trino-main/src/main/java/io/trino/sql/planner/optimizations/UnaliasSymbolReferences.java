@@ -111,6 +111,7 @@ import static io.trino.sql.planner.optimizations.SymbolMapper.symbolMapper;
 import static io.trino.sql.planner.optimizations.SymbolMapper.symbolReallocator;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.SimplePlanRewriter.rewriteWith;
+import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -1097,10 +1098,13 @@ public class UnaliasSymbolReferences
             // derive new mappings from inner join equi criteria
             Map<Symbol, Symbol> newMapping = new HashMap<>();
             if (node.getType() == INNER) {
-                newCriteria
-                        // Map right equi-condition symbol to left symbol. This helps to
-                        // reuse join node partitioning better as partitioning properties are
-                        // only derived from probe side symbols
+                // Map right equi-condition symbol to left symbol. This helps to
+                // reuse join node partitioning better as partitioning properties are
+                // only derived from probe side symbols
+                newCriteria.stream()
+                        // Equal values of some types can still be told apart, as 0.0 and -0.0 can,
+                        // so keep the right symbol for such types
+                        .filter(clause -> equalValuesAreIndistinguishable(clause.getRight().type()))
                         .forEach(clause -> newMapping.put(clause.getRight(), clause.getLeft()));
             }
 

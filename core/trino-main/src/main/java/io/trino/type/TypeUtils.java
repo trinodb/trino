@@ -18,6 +18,7 @@ import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.SmallintType;
+import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TimeType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TinyintType;
@@ -42,5 +43,25 @@ public final class TypeUtils
                 type instanceof DateType ||
                 (type instanceof TimestampType timestampType && timestampType.getPrecision() == 6) ||
                 (type instanceof DecimalType decimalType && decimalType.isShort());
+    }
+
+    /**
+     * Whether values of the type that compare equal are also indistinguishable. They are not for
+     * {@code real} and {@code double} (0.0 and -0.0), types with a time zone (one instant in two
+     * zones), {@code json} and {@code variant} (member order, number form), {@code map} (entry
+     * order), and types containing these.
+     */
+    public static boolean equalValuesAreIndistinguishable(Type type)
+    {
+        return switch (type.getBaseName()) {
+            case StandardTypes.REAL,
+                 StandardTypes.DOUBLE,
+                 StandardTypes.TIMESTAMP_WITH_TIME_ZONE,
+                 StandardTypes.TIME_WITH_TIME_ZONE,
+                 StandardTypes.JSON,
+                 StandardTypes.VARIANT,
+                 StandardTypes.MAP -> false;
+            default -> type.getTypeParameters().stream().allMatch(TypeUtils::equalValuesAreIndistinguishable);
+        };
     }
 }
