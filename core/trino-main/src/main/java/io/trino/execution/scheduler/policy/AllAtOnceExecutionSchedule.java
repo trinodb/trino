@@ -15,7 +15,6 @@ package io.trino.execution.scheduler.policy;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Ordering;
 import io.trino.execution.scheduler.StageExecution;
 import io.trino.sql.planner.PlanFragment;
@@ -108,7 +107,7 @@ public class AllAtOnceExecutionSchedule
             extends PlanVisitor<Void, Void>
     {
         private final Map<PlanFragmentId, PlanFragment> fragments;
-        private final ImmutableSet.Builder<PlanFragmentId> schedulerOrder = ImmutableSet.builder();
+        private final Set<PlanFragmentId> schedulerOrder = new LinkedHashSet<>();
 
         public Visitor(Collection<PlanFragment> fragments)
         {
@@ -118,11 +117,15 @@ public class AllAtOnceExecutionSchedule
 
         public List<PlanFragmentId> getSchedulerOrder()
         {
-            return ImmutableList.copyOf(schedulerOrder.build());
+            return ImmutableList.copyOf(schedulerOrder);
         }
 
         public void processFragment(PlanFragmentId planFragmentId)
         {
+            // A fragment with several consumers is reached on several paths. After the first visit, everything below it has its place.
+            if (schedulerOrder.contains(planFragmentId)) {
+                return;
+            }
             PlanFragment planFragment = fragments.get(planFragmentId);
             checkArgument(planFragment != null, "Fragment not found: %s", planFragmentId);
 
