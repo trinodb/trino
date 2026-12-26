@@ -47,6 +47,7 @@ public final class NumberOperators
 {
     private NumberOperators() {}
 
+    // fallible
     @ScalarOperator(ADD)
     @SqlType(StandardTypes.NUMBER)
     public static TrinoNumber add(@SqlType(StandardTypes.NUMBER) TrinoNumber left, @SqlType(StandardTypes.NUMBER) TrinoNumber right)
@@ -65,11 +66,12 @@ public final class NumberOperators
             };
             case BigDecimalValue(BigDecimal leftValue) -> switch (right.toBigDecimal()) {
                 case NotANumber(), Infinity(boolean _) -> right;
-                case BigDecimalValue(BigDecimal rightValue) -> TrinoNumber.from(leftValue.add(rightValue));
+                case BigDecimalValue(BigDecimal rightValue) -> toTrinoNumber(leftValue.add(rightValue));
             };
         };
     }
 
+    // fallible
     @ScalarOperator(SUBTRACT)
     @SqlType(StandardTypes.NUMBER)
     public static TrinoNumber subtract(@SqlType(StandardTypes.NUMBER) TrinoNumber left, @SqlType(StandardTypes.NUMBER) TrinoNumber right)
@@ -89,11 +91,12 @@ public final class NumberOperators
             case BigDecimalValue(BigDecimal leftValue) -> switch (right.toBigDecimal()) {
                 case NotANumber() -> right;
                 case Infinity(boolean rightNegative) -> TrinoNumber.from(new Infinity(!rightNegative));
-                case BigDecimalValue(BigDecimal rightValue) -> TrinoNumber.from(leftValue.subtract(rightValue));
+                case BigDecimalValue(BigDecimal rightValue) -> toTrinoNumber(leftValue.subtract(rightValue));
             };
         };
     }
 
+    // fallible
     @ScalarOperator(MULTIPLY)
     @SqlType(StandardTypes.NUMBER)
     public static TrinoNumber multiply(@SqlType(StandardTypes.NUMBER) TrinoNumber left, @SqlType(StandardTypes.NUMBER) TrinoNumber right)
@@ -108,7 +111,7 @@ public final class NumberOperators
             case BigDecimalValue(BigDecimal leftValue) -> switch (right.toBigDecimal()) {
                 case NotANumber() -> right;
                 case Infinity(boolean rightNegative) -> multiplyInfinityAndFinite(rightNegative, leftValue);
-                case BigDecimalValue(BigDecimal rightValue) -> TrinoNumber.from(leftValue.multiply(rightValue));
+                case BigDecimalValue(BigDecimal rightValue) -> toTrinoNumber(leftValue.multiply(rightValue));
             };
         };
     }
@@ -148,7 +151,7 @@ public final class NumberOperators
                     // Modeled after decimal division, see DecimalOperators.decimalDivideOperator
                     int resultScale = Math.max(dividendValue.scale() + divisorValue.precision() + 1, 6);
                     try {
-                        yield TrinoNumber.from(dividendValue.divide(divisorValue, resultScale, RoundingMode.HALF_UP));
+                        yield toTrinoNumber(dividendValue.divide(divisorValue, resultScale, RoundingMode.HALF_UP));
                     }
                     catch (ArithmeticException e) {
                         throw new TrinoException(DIVISION_BY_ZERO, "Division by zero", e);
@@ -171,7 +174,7 @@ public final class NumberOperators
                 case Infinity(boolean _) -> dividend;
                 case BigDecimalValue(BigDecimal divisorValue) -> {
                     try {
-                        yield TrinoNumber.from(dividendValue.remainder(divisorValue));
+                        yield toTrinoNumber(dividendValue.remainder(divisorValue));
                     }
                     catch (ArithmeticException e) {
                         throw new TrinoException(DIVISION_BY_ZERO, "Division by zero", e);
@@ -190,6 +193,16 @@ public final class NumberOperators
             case Infinity(boolean negative) -> TrinoNumber.from(new Infinity(!negative));
             case BigDecimalValue(BigDecimal bigDecimal) -> TrinoNumber.from(bigDecimal.negate());
         };
+    }
+
+    private static TrinoNumber toTrinoNumber(BigDecimal value)
+    {
+        try {
+            return TrinoNumber.from(value);
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "NUMBER value out of range", e);
+        }
     }
 
     // fallible

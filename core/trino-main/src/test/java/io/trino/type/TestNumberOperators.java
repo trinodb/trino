@@ -1628,6 +1628,35 @@ public class TestNumberOperators
     }
 
     @Test
+    void testArithmeticResultOutOfRange()
+    {
+        assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1e16380'", "NUMBER '1e-10'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1e-16383'", "NUMBER '3'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(ADD, "NUMBER '5e16384'", "NUMBER '5e16384'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(SUBTRACT, "NUMBER '-5e16384'", "NUMBER '5e16384'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(MULTIPLY, "NUMBER '1e16380'", "NUMBER '1e10'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        // remainder 10e16384 is stored as 1e16385, which is past the limit
+        assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '25e16384'", "NUMBER '15e16384'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+    }
+
+    @Test
     void testNegation()
     {
         assertThat(assertions.operator(NEGATION, "NUMBER '1'"))
