@@ -32,6 +32,7 @@ public class FileBasedAccessControlConfig
     private String configFile;
     private Duration refreshPeriod;
     private String jsonPointer = "";
+    private boolean showCreateTableWithSelectEnabled;
 
     @NotNull
     public String getConfigFile()
@@ -70,6 +71,19 @@ public class FileBasedAccessControlConfig
     public FileBasedAccessControlConfig setJsonPointer(String jsonPointer)
     {
         this.jsonPointer = jsonPointer;
+        return this;
+    }
+
+    public boolean isShowCreateTableWithSelectEnabled()
+    {
+        return showCreateTableWithSelectEnabled;
+    }
+
+    @Config("security.show-create-table-with-select.enabled")
+    @ConfigDescription("Allow SHOW CREATE for tables, views, and materialized views to users who can select from all columns")
+    public FileBasedAccessControlConfig setShowCreateTableWithSelectEnabled(boolean showCreateTableWithSelectEnabled)
+    {
+        this.showCreateTableWithSelectEnabled = showCreateTableWithSelectEnabled;
         return this;
     }
 

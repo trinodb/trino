@@ -79,6 +79,11 @@ public class CatalogTableAccessControlRule
         return tableAccessControlRule.canSelectColumns(columnNames);
     }
 
+    public boolean canSelectAllColumns()
+    {
+        return tableAccessControlRule.canSelectAllColumns();
+    }
+
     public Set<String> getDeniedColumns(Set<String> columnNames)
     {
         return tableAccessControlRule.getDeniedColumns(columnNames);

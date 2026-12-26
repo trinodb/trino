@@ -96,6 +96,11 @@ public class TableAccessControlRule
         return (privileges.contains(SELECT) || privileges.contains(GRANT_SELECT)) && restrictedColumns.stream().noneMatch(columnNames::contains);
     }
 
+    public boolean canSelectAllColumns()
+    {
+        return (privileges.contains(SELECT) || privileges.contains(GRANT_SELECT)) && restrictedColumns.isEmpty();
+    }
+
     public Set<String> getDeniedColumns(Set<String> columnNames)
     {
         if (!privileges.contains(SELECT) && !privileges.contains(GRANT_SELECT)) {

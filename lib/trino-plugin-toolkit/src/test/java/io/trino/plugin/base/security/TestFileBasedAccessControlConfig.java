@@ -43,7 +43,8 @@ public class TestFileBasedAccessControlConfig
         assertRecordedDefaults(recordDefaults(FileBasedAccessControlConfig.class)
                 .setConfigFile(null)
                 .setJsonPointer("")
-                .setRefreshPeriod(null));
+                .setRefreshPeriod(null)
+                .setShowCreateTableWithSelectEnabled(false));
     }
 
     @Test
@@ -56,12 +57,14 @@ public class TestFileBasedAccessControlConfig
                 .put(SECURITY_CONFIG_FILE, securityConfigFile.toString())
                 .put("security.json-pointer", "/a/b")
                 .put(SECURITY_REFRESH_PERIOD, "1s")
+                .put("security.show-create-table-with-select.enabled", "true")
                 .buildOrThrow();
 
         FileBasedAccessControlConfig expected = new FileBasedAccessControlConfig()
                 .setConfigFile(securityConfigFile.toString())
                 .setJsonPointer("/a/b")
-                .setRefreshPeriod(new Duration(1, TimeUnit.SECONDS));
+                .setRefreshPeriod(new Duration(1, TimeUnit.SECONDS))
+                .setShowCreateTableWithSelectEnabled(true);
 
         assertFullMapping(properties, expected);
     }
@@ -73,12 +76,14 @@ public class TestFileBasedAccessControlConfig
                 .put(SECURITY_CONFIG_FILE, "http://test:1234/example")
                 .put("security.json-pointer", "/data")
                 .put(SECURITY_REFRESH_PERIOD, "1s")
+                .put("security.show-create-table-with-select.enabled", "true")
                 .buildOrThrow();
 
         FileBasedAccessControlConfig expected = new FileBasedAccessControlConfig()
                 .setConfigFile("http://test:1234/example")
                 .setJsonPointer("/data")
-                .setRefreshPeriod(new Duration(1, TimeUnit.SECONDS));
+                .setRefreshPeriod(new Duration(1, TimeUnit.SECONDS))
+                .setShowCreateTableWithSelectEnabled(true);
 
         assertFullMapping(properties, expected);
     }

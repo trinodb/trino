@@ -20,7 +20,6 @@ import com.google.inject.Injector;
 import io.airlift.bootstrap.Bootstrap;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.trino.plugin.base.security.CatalogAccessControlRule.AccessMode;
-import io.trino.plugin.base.security.TableAccessControlRule.TablePrivilege;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.CatalogSchemaName;
@@ -150,6 +149,7 @@ public class FileBasedSystemAccessControl
     private final List<CatalogProcedureAccessControlRule> procedureRules;
     private final Set<AnyCatalogPermissionsRule> anyCatalogPermissionsRules;
     private final Set<AnyCatalogSchemaPermissionsRule> anyCatalogSchemaPermissionsRules;
+    private final boolean showCreateTableWithSelectEnabled;
 
     private FileBasedSystemAccessControl(
             LifeCycleManager lifeCycleManager,
@@ -164,7 +164,8 @@ public class FileBasedSystemAccessControl
             List<SessionPropertyAccessControlRule> sessionPropertyRules,
             List<CatalogSessionPropertyAccessControlRule> catalogSessionPropertyRules,
             List<CatalogFunctionAccessControlRule> functionRules,
-            List<CatalogProcedureAccessControlRule> procedureRules)
+            List<CatalogProcedureAccessControlRule> procedureRules,
+            boolean showCreateTableWithSelectEnabled)
     {
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
         this.catalogRules = catalogRules;
@@ -179,6 +180,7 @@ public class FileBasedSystemAccessControl
         this.catalogSessionPropertyRules = catalogSessionPropertyRules;
         this.functionRules = functionRules;
         this.procedureRules = procedureRules;
+        this.showCreateTableWithSelectEnabled = showCreateTableWithSelectEnabled;
 
         ImmutableSet.Builder<AnyCatalogPermissionsRule> anyCatalogPermissionsRules = ImmutableSet.builder();
         schemaRules.stream()
@@ -478,9 +480,14 @@ public class FileBasedSystemAccessControl
     @Override
     public void checkCanShowCreateTable(SystemSecurityContext context, CatalogSchemaTableName table)
     {
-        if (!checkTablePermission(context, table, OWNERSHIP)) {
-            denyShowCreateTable(table.toString());
+        if (checkTablePermission(context, table, OWNERSHIP)) {
+            return;
         }
+        // SHOW CREATE does not filter columns, so the user must be able to select from all of them
+        if (showCreateTableWithSelectEnabled && checkTableRule(context, table, READ_ONLY, CatalogTableAccessControlRule::canSelectAllColumns)) {
+            return;
+        }
+        denyShowCreateTable(table.toString());
     }
 
     @Override
@@ -1272,20 +1279,20 @@ public class FileBasedSystemAccessControl
 
     private boolean checkAnyTablePermission(SystemSecurityContext context, CatalogSchemaTableName table)
     {
-        return checkTablePermission(context, table, READ_ONLY, privileges -> !privileges.isEmpty());
+        return checkTableRule(context, table, READ_ONLY, rule -> !rule.getPrivileges().isEmpty());
     }
 
     private boolean checkTablePermission(SystemSecurityContext context, CatalogSchemaTableName table, TableAccessControlRule.TablePrivilege requiredPrivilege)
     {
         AccessMode requiredCatalogAccess = requiredPrivilege == SELECT || requiredPrivilege == GRANT_SELECT ? READ_ONLY : ALL;
-        return checkTablePermission(context, table, requiredCatalogAccess, privileges -> privileges.contains(requiredPrivilege));
+        return checkTableRule(context, table, requiredCatalogAccess, rule -> rule.getPrivileges().contains(requiredPrivilege));
     }
 
-    private boolean checkTablePermission(
+    private boolean checkTableRule(
             SystemSecurityContext context,
             CatalogSchemaTableName table,
             AccessMode requiredCatalogAccess,
-            Predicate<Set<TablePrivilege>> checkPrivileges)
+            Predicate<CatalogTableAccessControlRule> checkRule)
     {
         if (!canAccessCatalog(context, table.getCatalogName(), requiredCatalogAccess)) {
             return false;
@@ -1298,7 +1305,7 @@ public class FileBasedSystemAccessControl
         Identity identity = context.getIdentity();
         for (CatalogTableAccessControlRule rule : tableRules) {
             if (rule.matches(identity.getUser(), identity.getEnabledRoles(), identity.getGroups(), table)) {
-                return checkPrivileges.test(rule.getPrivileges());
+                return checkRule.test(rule);
             }
         }
         return false;
@@ -1361,6 +1368,7 @@ public class FileBasedSystemAccessControl
         private List<CatalogSessionPropertyAccessControlRule> catalogSessionPropertyRules = ImmutableList.of(CatalogSessionPropertyAccessControlRule.ALLOW_ALL);
         private List<CatalogFunctionAccessControlRule> functionRules = ImmutableList.of(CatalogFunctionAccessControlRule.ALLOW_BUILTIN);
         private List<CatalogProcedureAccessControlRule> procedureRules = ImmutableList.of(CatalogProcedureAccessControlRule.ALLOW_BUILTIN);
+        private boolean showCreateTableWithSelectEnabled;
 
         public Builder setLifeCycleManager(LifeCycleManager lifeCycleManager)
         {
@@ -1440,6 +1448,12 @@ public class FileBasedSystemAccessControl
             return this;
         }
 
+        public Builder setShowCreateTableWithSelectEnabled(boolean showCreateTableWithSelectEnabled)
+        {
+            this.showCreateTableWithSelectEnabled = showCreateTableWithSelectEnabled;
+            return this;
+        }
+
         public FileBasedSystemAccessControl build()
         {
             return new FileBasedSystemAccessControl(
@@ -1455,7 +1469,8 @@ public class FileBasedSystemAccessControl
                     sessionPropertyRules,
                     catalogSessionPropertyRules,
                     functionRules,
-                    procedureRules);
+                    procedureRules,
+                    showCreateTableWithSelectEnabled);
         }
     }
 }

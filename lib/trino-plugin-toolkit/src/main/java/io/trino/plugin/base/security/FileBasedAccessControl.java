@@ -123,8 +123,9 @@ public class FileBasedAccessControl
     private final List<ProcedureAccessControlRule> procedureRules;
     private final List<AuthorizationRule> authorizationRules;
     private final Set<AnySchemaPermissionsRule> anySchemaPermissionsRules;
+    private final boolean showCreateTableWithSelectEnabled;
 
-    public FileBasedAccessControl(CatalogName catalogName, AccessControlRules rules)
+    public FileBasedAccessControl(CatalogName catalogName, AccessControlRules rules, boolean showCreateTableWithSelectEnabled)
     {
         this.catalogName = catalogName.toString();
 
@@ -136,6 +137,7 @@ public class FileBasedAccessControl
         this.functionRules = rules.getFunctionRules();
         this.procedureRules = rules.getProcedureRules();
         this.authorizationRules = rules.getAuthorizationRules();
+        this.showCreateTableWithSelectEnabled = showCreateTableWithSelectEnabled;
         ImmutableSet.Builder<AnySchemaPermissionsRule> anySchemaPermissionsRules = ImmutableSet.builder();
         schemaRules.stream()
                 .map(SchemaAccessControlRule::toAnySchemaPermissionsRule)
@@ -213,9 +215,14 @@ public class FileBasedAccessControl
     @Override
     public void checkCanShowCreateTable(ConnectorSecurityContext context, SchemaTableName tableName)
     {
-        if (!checkTablePermission(context, tableName, OWNERSHIP)) {
-            denyShowCreateTable(tableName.toString());
+        if (checkTablePermission(context, tableName, OWNERSHIP)) {
+            return;
         }
+        // SHOW CREATE does not filter columns, so the user must be able to select from all of them
+        if (showCreateTableWithSelectEnabled && checkTableRule(context, tableName, TableAccessControlRule::canSelectAllColumns)) {
+            return;
+        }
+        denyShowCreateTable(tableName.toString());
     }
 
     @Override
@@ -868,15 +875,15 @@ public class FileBasedAccessControl
 
     private boolean checkAnyTablePermission(ConnectorSecurityContext context, SchemaTableName tableName)
     {
-        return checkTablePermission(context, tableName, privileges -> !privileges.isEmpty());
+        return checkTableRule(context, tableName, rule -> !rule.getPrivileges().isEmpty());
     }
 
     private boolean checkTablePermission(ConnectorSecurityContext context, SchemaTableName tableName, TablePrivilege requiredPrivilege)
     {
-        return checkTablePermission(context, tableName, privileges -> privileges.contains(requiredPrivilege));
+        return checkTableRule(context, tableName, rule -> rule.getPrivileges().contains(requiredPrivilege));
     }
 
-    private boolean checkTablePermission(ConnectorSecurityContext context, SchemaTableName tableName, Predicate<Set<TablePrivilege>> checkPrivileges)
+    private boolean checkTableRule(ConnectorSecurityContext context, SchemaTableName tableName, Predicate<TableAccessControlRule> checkRule)
     {
         if (INFORMATION_SCHEMA_NAME.equals(tableName.getSchemaName())) {
             return true;
@@ -885,7 +892,7 @@ public class FileBasedAccessControl
         ConnectorIdentity identity = context.getIdentity();
         for (TableAccessControlRule rule : tableRules) {
             if (rule.matches(identity.getUser(), identity.getEnabledSystemRoles(), identity.getGroups(), tableName)) {
-                return checkPrivileges.test(rule.getPrivileges());
+                return checkRule.test(rule);
             }
         }
         return false;
