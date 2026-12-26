@@ -25,6 +25,7 @@ import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.iceberg.ColumnIdentity;
 import io.trino.plugin.iceberg.CommitTaskData;
+import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
@@ -49,6 +50,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.jdbc.JdbcClientPool;
 import org.apache.iceberg.types.Types;
@@ -99,6 +101,8 @@ public class TestTrinoSnowflakeCatalog
                     .setRole(SNOWFLAKE_ROLE)
                     .setUser(SNOWFLAKE_USER)
                     .setPassword(SNOWFLAKE_PASSWORD);
+
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
 
     @BeforeAll
     public static void setupServer()
@@ -188,7 +192,7 @@ public class TestTrinoSnowflakeCatalog
         SnowflakeCatalog snowflakeCatalog = new SnowflakeCatalog();
         snowflakeCatalog.initialize(catalogName.toString(), snowflakeClient, catalogFileIOFactory, properties);
 
-        IcebergTableOperationsProvider tableOperationsProvider = new SnowflakeIcebergTableOperationsProvider(s3FileSystemFactory, FILE_IO_FACTORY, CATALOG_CONFIG, ENCRYPTION_MANAGER_FACTORY);
+        IcebergTableOperationsProvider tableOperationsProvider = new SnowflakeIcebergTableOperationsProvider(s3FileSystemFactory, FILE_IO_FACTORY, CATALOG_CONFIG, ENCRYPTION_MANAGER_FACTORY, tableMetadataReader);
 
         return new TrinoSnowflakeCatalog(
                 snowflakeCatalog,
@@ -198,12 +202,6 @@ public class TestTrinoSnowflakeCatalog
                 FILE_IO_FACTORY,
                 tableOperationsProvider,
                 SNOWFLAKE_TEST_DATABASE);
-    }
-
-    @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return false;
     }
 
     @Test
@@ -415,6 +413,17 @@ public class TestTrinoSnowflakeCatalog
         Table table = catalog.loadTable(SESSION, SchemaTableName.schemaTableName(SNOWFLAKE_TEST_SCHEMA, TpchTable.REGION.getTableName()));
         assertThat(table.schema().columns().stream().map(Types.NestedField::name).toList())
                 .containsExactlyInAnyOrder("REGIONKEY", "NAME", "COMMENT");
+    }
+
+    // Overridden to load an existing table, as the Snowflake catalog cannot create tables
+    @Test
+    @Override
+    public void testTableMetadataSharedAcrossCatalogs()
+    {
+        SchemaTableName schemaTableName = SchemaTableName.schemaTableName(SNOWFLAKE_TEST_SCHEMA, TpchTable.REGION.getTableName());
+        TableMetadata first = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
+        TableMetadata second = createTrinoCatalog(false).loadTable(SESSION, schemaTableName).operations().current();
+        assertThat(second).isSameAs(first);
     }
 
     @Test
