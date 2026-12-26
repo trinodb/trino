@@ -16,10 +16,12 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.plugin.hive.ChannelPageMemory;
 import io.trino.plugin.iceberg.delete.CallerDrainedExecutor;
 import io.trino.plugin.iceberg.delete.PageFilter;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metrics;
 
@@ -42,7 +44,7 @@ import static java.util.Objects.requireNonNull;
  * If the split finishes without producing a row or is closed early, the load is canceled.
  */
 public final class AsyncFilteredPageSource
-        implements ConnectorPageSource
+        implements ChannelPageMemory
 {
     private final ConnectorPageSource delegate;
     private final CallerDrainedExecutor decodeExecutor;
@@ -60,6 +62,25 @@ public final class AsyncFilteredPageSource
         this.decodeExecutor = requireNonNull(decodeExecutor, "decodeExecutor is null");
         this.bufferedPageMemoryContext = requireNonNull(bufferedPageMemoryContext, "bufferedPageMemoryContext is null");
         this.state = new State.Loading(requireNonNull(pendingLoad, "pendingLoad is null"));
+    }
+
+    // The filter selects within the delegate's own page, so the delegate answers for the returned page
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        if (state instanceof State.Canceled || !(delegate instanceof ChannelPageMemory source)) {
+            return 0;
+        }
+        return source.coveredBytes(memoryContext, page);
+    }
+
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page, int channel)
+    {
+        if (state instanceof State.Canceled || !(delegate instanceof ChannelPageMemory source)) {
+            return 0;
+        }
+        return source.coveredBytes(memoryContext, page, channel);
     }
 
     @Override

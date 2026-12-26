@@ -299,6 +299,7 @@ public abstract class AbstractParquetDataSource
         // See jdk.internal.util.ArraysSupport.SOFT_MAX_ARRAY_LENGTH for an explanation
         private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
         private final DiskRange range;
+        private final AggregatedMemoryContext memoryContext;
         private final LocalMemoryContext readerMemoryUsage;
         private Slice data;
         private int referenceCount = 1;
@@ -307,6 +308,7 @@ public abstract class AbstractParquetDataSource
         {
             this.range = range;
             checkArgument(range.length() <= MAX_ARRAY_SIZE, "Cannot read range bigger than %s but got %s", MAX_ARRAY_SIZE, range);
+            this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
             this.readerMemoryUsage = memoryContext.newLocalMemoryContext(ReferenceCountedReader.class.getSimpleName());
         }
 
@@ -329,10 +331,12 @@ public abstract class AbstractParquetDataSource
             checkState(referenceCount > 0, "Chunk reader is already closed");
 
             if (data == null) {
-                // Charge the range before allocating its buffer, so a refused charge allocates nothing
+                // Charge the range before allocating its buffer, so a refused charge allocates nothing,
+                // and let an engine that can wait grant it first
                 int length = toIntExact(range.length());
                 readerMemoryUsage.setBytes(length);
                 try {
+                    memoryContext.waitForMemory();
                     data = readFully(range.offset(), length);
                 }
                 catch (Throwable failure) {

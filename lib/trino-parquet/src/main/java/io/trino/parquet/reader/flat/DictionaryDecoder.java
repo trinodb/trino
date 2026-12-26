@@ -13,13 +13,16 @@
  */
 package io.trino.parquet.reader.flat;
 
+import io.airlift.slice.Slice;
 import io.trino.parquet.DictionaryPage;
 import io.trino.parquet.reader.SimpleSliceInputStream;
 import io.trino.parquet.reader.decoders.RleBitPackingHybridDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.VariableWidthBlock;
 import jakarta.annotation.Nullable;
 
+import static io.airlift.slice.SizeOf.sizeOf;
 import static java.util.Objects.requireNonNull;
 
 public final class DictionaryDecoder<T>
@@ -71,6 +74,25 @@ public final class DictionaryDecoder<T>
     public long getRetainedSizeInBytes()
     {
         return retainedSizeInBytes;
+    }
+
+    /// Returns the part of [#getRetainedSizeInBytes()] held in arrays that the block's values also reference.
+    /// Only a dictionary block already created can share its arrays. Data is counted only when the dictionary
+    /// block holds it as a whole non-empty array, since a dictionary read in place views a larger array.
+    public long getSharedSizeInBytes(Block block)
+    {
+        if (!(dictionaryBlock instanceof VariableWidthBlock dictionaryValues) || !(block.getUnderlyingValueBlock() instanceof VariableWidthBlock values)) {
+            return 0;
+        }
+        long sharedSize = 0;
+        if (values.getRawOffsets() == dictionaryValues.getRawOffsets()) {
+            sharedSize += sizeOf(dictionaryValues.getRawOffsets());
+        }
+        Slice data = dictionaryValues.getRawSlice();
+        if (data.length() > 0 && data.isCompact() && values.getRawSlice().byteArray() == data.byteArray()) {
+            sharedSize += sizeOf(data.byteArray());
+        }
+        return sharedSize;
     }
 
     public void readDictionaryIds(int[] ids, int offset, int length)

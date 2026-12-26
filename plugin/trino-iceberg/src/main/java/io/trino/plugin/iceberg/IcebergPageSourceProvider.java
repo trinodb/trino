@@ -54,6 +54,8 @@ import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.hive.ChannelPageMemory.ChannelView;
+import io.trino.plugin.hive.PrunedPageSource;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.orc.OrcPageSource;
 import io.trino.plugin.hive.parquet.ParquetPageSource;
@@ -369,7 +371,9 @@ public class IcebergPageSourceProvider
                 split.fileFirstRowId(),
                 tableHandle.getNameMappingJson().map(NameMappingParser::fromJson),
                 newAggregatedMemoryContext(memoryContext),
-                split.parquetFileDecryptionData());
+                split.parquetFileDecryptionData(),
+                memoryContext,
+                true);
     }
 
     public ConnectorPageSource createPageSource(
@@ -394,6 +398,59 @@ public class IcebergPageSourceProvider
             Optional<NameMapping> nameMapping,
             AggregatedMemoryContext memoryContext,
             Optional<ParquetFileDecryptionData> parquetFileDecryptionData)
+    {
+        // Other callers do not account the split, so their readers report no page coverage, and they keep their reader lifecycle
+        return createPageSource(
+                session,
+                icebergColumns,
+                tableSchema,
+                partitionSpec,
+                partitionData,
+                deletes,
+                dynamicFilter,
+                unenforcedPredicate,
+                fileStatisticsDomain,
+                path,
+                start,
+                length,
+                fileSize,
+                fileRecordCount,
+                fileFormat,
+                tableCredentials,
+                dataSequenceNumber,
+                fileFirstRowId,
+                nameMapping,
+                memoryContext,
+                parquetFileDecryptionData,
+                MemoryContext.NO_LIMIT,
+                false);
+    }
+
+    /// The memory context must report to the split memory context.
+    private ConnectorPageSource createPageSource(
+            ConnectorSession session,
+            List<IcebergColumnHandle> icebergColumns,
+            Schema tableSchema,
+            PartitionSpec partitionSpec,
+            PartitionData partitionData,
+            List<DeleteFile> deletes,
+            DynamicFilter dynamicFilter,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
+            String path,
+            long start,
+            long length,
+            long fileSize,
+            long fileRecordCount,
+            IcebergFileFormat fileFormat,
+            IcebergTableCredentials tableCredentials,
+            OptionalLong dataSequenceNumber,
+            OptionalLong fileFirstRowId,
+            Optional<NameMapping> nameMapping,
+            AggregatedMemoryContext memoryContext,
+            Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
+            MemoryContext splitMemory,
+            boolean finishPrunedSplit)
     {
         Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(partitionData, partitionSpec);
         // Only the $partition column and the partition fields projected out of it read the partition field values
@@ -447,6 +504,7 @@ public class IcebergPageSourceProvider
                 .forEach(requiredColumns::add);
 
         Optional<FileDecryptionProperties> parquetFileDecryptionProperties = createParquetFileDecryptionProperties(parquetFileDecryptionData, arePlaintextFilesAllowedForEncryptedTables(session));
+        AggregatedMemoryContext readerMemoryContext = memoryContext.newAggregatedMemoryContext();
         ReaderPageSourceWithRowPositions readerPageSourceWithRowPositions = createDataPageSource(
                 session,
                 inputFile,
@@ -465,10 +523,15 @@ public class IcebergPageSourceProvider
                 partitionKeys,
                 dataSequenceNumber,
                 fileFirstRowId,
-                memoryContext.newAggregatedMemoryContext(),
-                parquetFileDecryptionProperties);
+                readerMemoryContext,
+                parquetFileDecryptionProperties,
+                splitMemory);
 
         ConnectorPageSource pageSource = readerPageSourceWithRowPositions.pageSource();
+        if (finishPrunedSplit && fileFormat == PARQUET && readerPageSourceWithRowPositions.allRowsPruned()) {
+            // The reader's context also holds the file the data source cached. The page source owns the input now.
+            return PrunedPageSource.finish(pageSource, readerMemoryContext);
+        }
 
         // No need to load deletes if empty or all data rows are pruned so no pages will be produced
         if (!deletes.isEmpty() && !readerPageSourceWithRowPositions.allRowsPruned()) {
@@ -697,7 +760,8 @@ public class IcebergPageSourceProvider
                 OptionalLong.empty(),
                 OptionalLong.empty(),
                 memoryContext,
-                createParquetFileDecryptionProperties(delete.fileDecryptionData().map(ParquetFileDecryptionData.class::cast), arePlaintextFilesAllowedForEncryptedTables(session)))
+                createParquetFileDecryptionProperties(delete.fileDecryptionData().map(ParquetFileDecryptionData.class::cast), arePlaintextFilesAllowedForEncryptedTables(session)),
+                MemoryContext.NO_LIMIT)
                 .pageSource();
     }
 
@@ -720,7 +784,8 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            MemoryContext splitMemory)
     {
         return switch (fileFormat) {
             case ORC -> createOrcPageSource(
@@ -765,7 +830,8 @@ public class IcebergPageSourceProvider
                     dataSequenceNumber,
                     fileFirstRowId,
                     memoryContext,
-                    parquetFileDecryptionProperties);
+                    parquetFileDecryptionProperties,
+                    splitMemory);
             case AVRO -> createAvroPageSource(
                     inputFile,
                     start,
@@ -1190,7 +1256,8 @@ public class IcebergPageSourceProvider
             OptionalLong dataSequenceNumber,
             OptionalLong fileFirstRowId,
             AggregatedMemoryContext memoryContext,
-            Optional<FileDecryptionProperties> parquetFileDecryptionProperties)
+            Optional<FileDecryptionProperties> parquetFileDecryptionProperties,
+            MemoryContext splitMemory)
     {
         ParquetDataSource dataSource = null;
         try {
@@ -1367,7 +1434,7 @@ public class IcebergPageSourceProvider
                     Optional.empty(),
                     parquetMetadata.getDecryptionContext());
 
-            ConnectorPageSource pageSource = new ParquetPageSource(parquetReader);
+            ConnectorPageSource pageSource = new ParquetPageSource(parquetReader, splitMemory);
             pageSource = transforms.build(pageSource);
 
             OptionalLong startRowPosition = OptionalLong.empty();
@@ -2189,7 +2256,7 @@ public class IcebergPageSourceProvider
     }
 
     private record PrefixColumnsSourcePage(SourcePage sourcePage, int channelCount, int[] channels)
-            implements SourcePage
+            implements ChannelView
     {
         private static final long INSTANCE_SIZE = instanceSize(PrefixColumnsSourcePage.class);
 
@@ -2204,6 +2271,13 @@ public class IcebergPageSourceProvider
         private PrefixColumnsSourcePage(SourcePage sourcePage, int channelCount)
         {
             this(sourcePage, channelCount, IntStream.range(0, channelCount).toArray());
+        }
+
+        @Override
+        public int sourceChannel(int channel)
+        {
+            checkIndex(channel, channelCount);
+            return channel;
         }
 
         @Override

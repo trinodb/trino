@@ -20,12 +20,22 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
+import io.trino.orc.OrcWriter;
+import io.trino.orc.OrcWriterOptions;
+import io.trino.orc.OrcWriterStats;
+import io.trino.orc.OutputStreamOrcDataSink;
+import io.trino.orc.metadata.CompressionKind;
+import io.trino.orc.metadata.OrcType;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.AcidInfo;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.HivePageSourceFactory;
 import io.trino.plugin.hive.Schema;
+import io.trino.plugin.hive.TransformConnectorPageSource;
+import io.trino.spi.Page;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
@@ -47,10 +57,13 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongPredicate;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.Resources.getResource;
+import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.orc.OrcWriteValidation.OrcWriteValidationMode.BOTH;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
 import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
 import static io.trino.plugin.hive.HiveStorageFormat.ORC;
@@ -104,6 +117,97 @@ public class TestOrcPageSourceFactory
             throws IOException
     {
         assertRead(ALL_COLUMNS, OptionalLong.of(5L), Optional.empty(), _ -> false);
+    }
+
+    @Test
+    public void testPrunedSplitReleasesReaderAtOpen()
+            throws IOException
+    {
+        AtomicLong splitBytes = new AtomicLong(-1);
+        try (ConnectorPageSource pageSource = openNationFile(OptionalLong.of(100L), splitBytes::set)) {
+            // No stripe can match, so the reader closes and releases its split memory before the first read
+            assertThat(pageSource.isFinished()).isTrue();
+            assertThat(splitBytes).hasValue(0);
+            assertThat(pageSource.getNextSourcePage()).isNull();
+            assertThat(pageSource.getCompletedPositions()).hasValue(0);
+            // The file footer was still read
+            assertThat(pageSource.getCompletedBytes()).isPositive();
+        }
+    }
+
+    @Test
+    public void testDiscardedLastPageFinishesSplit()
+            throws IOException
+    {
+        // Like a bucket adapter that keeps no row of the split
+        try (ConnectorPageSource pageSource = TransformConnectorPageSource.create(openNationFile(OptionalLong.empty(), MemoryContext.NO_LIMIT), _ -> null)) {
+            while (pageSource.getCompletedPositions().orElseThrow() < 25_000) {
+                assertThat(pageSource.isFinished()).isFalse();
+                assertThat(pageSource.getNextSourcePage()).isNull();
+            }
+            // Discarding the last page releases the reader without another poll
+            assertThat(pageSource.isFinished()).isTrue();
+        }
+    }
+
+    @Test
+    public void testCoveredBytesOfSharedDictionary()
+            throws IOException
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        TrinoFileSystem fileSystem = fileSystemFactory.create(ConnectorIdentity.ofUser("test"));
+        Location location = Location.of("memory:///dictionary.orc");
+        List<String> names = ImmutableList.of("name");
+        List<Type> types = ImmutableList.of(VARCHAR);
+        try (OrcWriter writer = new OrcWriter(
+                OutputStreamOrcDataSink.create(fileSystem.newOutputFile(location)),
+                names,
+                types,
+                OrcType.createRootOrcType(names, types),
+                CompressionKind.NONE,
+                new OrcWriterOptions(),
+                ImmutableMap.of(),
+                false,
+                BOTH,
+                new OrcWriterStats())) {
+            // a few distinct values, so the writer encodes the column with a dictionary
+            BlockBuilder values = VARCHAR.createBlockBuilder(null, 1000);
+            for (int i = 0; i < 1000; i++) {
+                VARCHAR.writeString(values, "name " + (i % 7));
+            }
+            writer.write(new Page(values.build()));
+        }
+        long fileSize = fileSystem.newInputFile(location).length();
+
+        MemoryContext splitMemory = _ -> {};
+        // A plain table needs no Hive transform, which would hide the ORC source
+        try (ConnectorPageSource pageSource = new OrcPageSourceFactory(new OrcReaderConfig(), fileSystemFactory, new FileFormatDataSourceStats(), new HiveConfig())
+                .createPageSource(
+                        SESSION,
+                        location,
+                        0,
+                        fileSize,
+                        fileSize,
+                        12345,
+                        new Schema(ORC.getSerde(), false, ImmutableMap.of()),
+                        ImmutableList.of(createBaseColumn("name", 0, toHiveType(VARCHAR), VARCHAR, REGULAR, Optional.empty())),
+                        TupleDomain.all(),
+                        Optional.empty(),
+                        OptionalInt.empty(),
+                        false,
+                        NO_ACID_TRANSACTION,
+                        splitMemory)
+                .orElseThrow()) {
+            ConnectorPageSource.WithPageMemory coverage = (ConnectorPageSource.WithPageMemory) pageSource;
+            SourcePage page = pageSource.getNextSourcePage();
+            // The values come from the stripe dictionary that the reader holds in split memory
+            VariableWidthBlock dictionary = (VariableWidthBlock) page.getBlock(0).getUnderlyingValueBlock();
+            assertThat(coverage.coveredBytes(splitMemory, page))
+                    .isPositive()
+                    .isEqualTo(sizeOf(dictionary.getRawSlice().byteArray()) + sizeOf(dictionary.getRawOffsets()));
+            // Another split context does not hold the reader's memory
+            assertThat(coverage.coveredBytes(_ -> {}, page)).isZero();
+        }
     }
 
     @Test
@@ -228,41 +332,12 @@ public class TestOrcPageSourceFactory
             Location location,
             long fileSize)
     {
-        TupleDomain<HiveColumnHandle> tupleDomain = TupleDomain.all();
-        if (nationKeyPredicate.isPresent()) {
-            tupleDomain = TupleDomain.withColumnDomains(ImmutableMap.of(toHiveColumnHandle(NATION_KEY, 0), Domain.singleValue(INTEGER, nationKeyPredicate.orElseThrow())));
-        }
-
-        List<HiveColumnHandle> columnHandles = columns.entrySet().stream()
+        List<String> columnNames = columns.entrySet().stream()
                 .map(entry -> toHiveColumnHandle(entry.getKey(), entry.getValue()))
-                .collect(toImmutableList());
-
-        List<String> columnNames = columnHandles.stream()
                 .map(HiveColumnHandle::getName)
                 .collect(toImmutableList());
 
-        HivePageSourceFactory pageSourceFactory = new OrcPageSourceFactory(
-                new OrcReaderConfig(),
-                fileSystemFactory,
-                new FileFormatDataSourceStats(),
-                new HiveConfig());
-
-        ConnectorPageSource pageSource = pageSourceFactory.createPageSource(
-                        SESSION,
-                        location,
-                        0,
-                        fileSize,
-                        fileSize,
-                        12345,
-                        createSchema(),
-                        columnHandles,
-                        tupleDomain,
-                        acidInfo,
-                        OptionalInt.empty(),
-                        false,
-                        NO_ACID_TRANSACTION,
-                        MemoryContext.NO_LIMIT)
-                .orElseThrow();
+        ConnectorPageSource pageSource = createPageSource(fileSystemFactory, columns, nationKeyPredicate, acidInfo, location, fileSize, MemoryContext.NO_LIMIT);
 
         int nationKeyColumn = columnNames.indexOf("n_nationkey");
         int nameColumn = columnNames.indexOf("n_name");
@@ -301,6 +376,57 @@ public class TestOrcPageSourceFactory
             }
         }
         return rows.build();
+    }
+
+    private static ConnectorPageSource openNationFile(OptionalLong nationKeyPredicate, MemoryContext memoryContext)
+            throws IOException
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        Location fileLocation = copyResource(fileSystemFactory, "nationFile25kRowsSortedOnNationKey/bucket_00000");
+        long fileLength = fileSystemFactory.create(ConnectorIdentity.ofUser("test")).newInputFile(fileLocation).length();
+        return createPageSource(fileSystemFactory, ALL_COLUMNS, nationKeyPredicate, Optional.empty(), fileLocation, fileLength, memoryContext);
+    }
+
+    private static ConnectorPageSource createPageSource(
+            TrinoFileSystemFactory fileSystemFactory,
+            Map<NationColumn, Integer> columns,
+            OptionalLong nationKeyPredicate,
+            Optional<AcidInfo> acidInfo,
+            Location location,
+            long fileSize,
+            MemoryContext memoryContext)
+    {
+        TupleDomain<HiveColumnHandle> tupleDomain = TupleDomain.all();
+        if (nationKeyPredicate.isPresent()) {
+            tupleDomain = TupleDomain.withColumnDomains(ImmutableMap.of(toHiveColumnHandle(NATION_KEY, 0), Domain.singleValue(INTEGER, nationKeyPredicate.orElseThrow())));
+        }
+
+        List<HiveColumnHandle> columnHandles = columns.entrySet().stream()
+                .map(entry -> toHiveColumnHandle(entry.getKey(), entry.getValue()))
+                .collect(toImmutableList());
+
+        HivePageSourceFactory pageSourceFactory = new OrcPageSourceFactory(
+                new OrcReaderConfig(),
+                fileSystemFactory,
+                new FileFormatDataSourceStats(),
+                new HiveConfig());
+
+        return pageSourceFactory.createPageSource(
+                        SESSION,
+                        location,
+                        0,
+                        fileSize,
+                        fileSize,
+                        12345,
+                        createSchema(),
+                        columnHandles,
+                        tupleDomain,
+                        acidInfo,
+                        OptionalInt.empty(),
+                        false,
+                        NO_ACID_TRANSACTION,
+                        memoryContext)
+                .orElseThrow();
     }
 
     private static HiveColumnHandle toHiveColumnHandle(NationColumn nationColumn, int hiveColumnIndex)

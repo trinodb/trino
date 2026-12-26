@@ -333,10 +333,16 @@ public class ScanFilterAndProjectOperator
     private class ConnectorPageSourceToPages
             implements WorkProcessor.Process<SourcePage>
     {
+        private boolean polled;
+
         @Override
         public ProcessState<SourcePage> process()
         {
             if (pageSource.isFinished()) {
+                if (!polled) {
+                    // Opening the split can read input even when it produces no pages.
+                    recordInput();
+                }
                 return ProcessState.finished();
             }
 
@@ -346,11 +352,9 @@ public class ScanFilterAndProjectOperator
             }
 
             SourcePage page = pageSource.getNextSourcePage();
-
-            // update operator stats
+            polled = true;
             processedPositions += page == null ? 0 : page.getPositionCount();
-            updatePhysicalInputStats(pageSource);
-            metrics = pageSource.getMetrics();
+            recordInput();
 
             if (page == null) {
                 if (pageSource.isFinished()) {
@@ -360,6 +364,12 @@ public class ScanFilterAndProjectOperator
             }
 
             return ProcessState.ofResult(page);
+        }
+
+        private void recordInput()
+        {
+            updatePhysicalInputStats(pageSource);
+            metrics = pageSource.getMetrics();
         }
     }
 

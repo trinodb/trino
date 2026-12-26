@@ -39,6 +39,7 @@ import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveColumnProjectionInfo;
 import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.HivePageSourceFactory;
+import io.trino.plugin.hive.PrunedPageSource;
 import io.trino.plugin.hive.Schema;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.acid.AcidSchema;
@@ -257,6 +258,7 @@ public class OrcPageSourceFactory
         }
 
         AggregatedMemoryContext memoryUsage = newAggregatedMemoryContext(memoryContext);
+        ConnectorPageSource prunedSource;
         try {
             Optional<OrcReader> optionalOrcReader = OrcReader.createOrcReader(orcDataSource, options);
             if (optionalOrcReader.isEmpty()) {
@@ -456,8 +458,13 @@ public class OrcPageSourceFactory
                     originalFileRowId,
                     memoryUsage,
                     stats,
-                    reader.getCompressionKind());
-            return transforms.build(pageSource);
+                    reader.getCompressionKind(),
+                    memoryContext);
+            ConnectorPageSource source = transforms.build(pageSource);
+            if (recordReader.getStartRowPosition().isPresent()) {
+                return source;
+            }
+            prunedSource = source;
         }
         catch (Exception e) {
             try {
@@ -473,6 +480,9 @@ public class OrcPageSourceFactory
             }
             throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, splitError(e, path, start, length), e);
         }
+
+        // The page source owns the input now. Do not retry a failed close in the setup handler.
+        return PrunedPageSource.finish(prunedSource, memoryUsage);
     }
 
     private static void validateOrcAcidVersion(Location path, OrcReader reader)

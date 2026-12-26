@@ -16,8 +16,9 @@ package io.trino.plugin.hive.parquet;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.reader.ParquetReader;
+import io.trino.plugin.hive.ChannelPageMemory;
 import io.trino.spi.TrinoException;
-import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metrics;
 
@@ -32,16 +33,42 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public class ParquetPageSource
-        implements ConnectorPageSource
+        implements ChannelPageMemory
 {
     private final ParquetReader parquetReader;
+    private final MemoryContext splitMemory;
 
     private boolean closed;
     private long completedPositions;
 
     public ParquetPageSource(ParquetReader parquetReader)
     {
+        this(parquetReader, MemoryContext.NO_LIMIT);
+    }
+
+    /// The reader's memory context must report to the split memory context.
+    public ParquetPageSource(ParquetReader parquetReader, MemoryContext splitMemory)
+    {
         this.parquetReader = requireNonNull(parquetReader, "parquetReader is null");
+        this.splitMemory = requireNonNull(splitMemory, "splitMemory is null");
+    }
+
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        if (closed || splitMemory == MemoryContext.NO_LIMIT || splitMemory != memoryContext) {
+            return 0;
+        }
+        return parquetReader.coveredBytes(page);
+    }
+
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page, int channel)
+    {
+        if (closed || splitMemory == MemoryContext.NO_LIMIT || splitMemory != memoryContext) {
+            return 0;
+        }
+        return parquetReader.coveredBytes(page, channel);
     }
 
     @Override

@@ -26,6 +26,7 @@ import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
@@ -36,6 +37,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_CURSOR_ERROR;
@@ -43,7 +45,7 @@ import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public class OrcPageSource
-        implements ConnectorPageSource
+        implements ConnectorPageSource.WithPageMemory
 {
     private static final String ORC_CODEC_METRIC_PREFIX = "OrcReaderCompressionFormat_";
 
@@ -55,6 +57,7 @@ public class OrcPageSource
 
     private final AggregatedMemoryContext memoryContext;
     private final LocalMemoryContext localMemoryContext;
+    private final MemoryContext splitMemory;
 
     private final FileFormatDataSourceStats stats;
 
@@ -75,6 +78,20 @@ public class OrcPageSource
             FileFormatDataSourceStats stats,
             CompressionKind compressionKind)
     {
+        this(recordReader, orcDataSource, deletedRows, originalFileRowId, memoryContext, stats, compressionKind, MemoryContext.NO_LIMIT);
+    }
+
+    OrcPageSource(
+            OrcRecordReader recordReader,
+            OrcDataSource orcDataSource,
+            Optional<OrcDeletedRows> deletedRows,
+            Optional<Long> originalFileRowId,
+            AggregatedMemoryContext memoryContext,
+            FileFormatDataSourceStats stats,
+            CompressionKind compressionKind,
+            MemoryContext splitMemory)
+    {
+        this.splitMemory = requireNonNull(splitMemory, "splitMemory is null");
         this.recordReader = requireNonNull(recordReader, "recordReader is null");
         this.orcDataSource = requireNonNull(orcDataSource, "orcDataSource is null");
         this.deletedRows = requireNonNull(deletedRows, "deletedRows is null");
@@ -83,6 +100,16 @@ public class OrcPageSource
         this.localMemoryContext = memoryContext.newLocalMemoryContext(OrcPageSource.class.getSimpleName());
         this.originalFileRowId = requireNonNull(originalFileRowId, "originalFileRowId is null");
         this.compressionKind = requireNonNull(compressionKind, "compressionKind is null");
+    }
+
+    // Whole pages only. A Hive transform needs coverage per column, so over ORC it reports none.
+    @Override
+    public long coveredBytes(MemoryContext memoryContext, SourcePage page)
+    {
+        if (closed || splitMemory == MemoryContext.NO_LIMIT || splitMemory != memoryContext) {
+            return 0;
+        }
+        return recordReader.coveredBytes(page);
     }
 
     @Override
@@ -107,6 +134,16 @@ public class OrcPageSource
     public boolean isFinished()
     {
         return closed;
+    }
+
+    /// The caller discarded a non-null page. Advance only to release its
+    /// final stripe. A delete yield can still own a page and need more input.
+    public void finishIfLastPageDiscarded()
+    {
+        if (!closed && outstandingPage.isEmpty() && isBlocked().isDone() && recordReader.hasReadLastPage()) {
+            SourcePage last = getNextSourcePage();
+            checkState(last == null && isFinished(), "Expected end of ORC split");
+        }
     }
 
     @Override
