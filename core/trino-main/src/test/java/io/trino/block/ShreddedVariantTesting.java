@@ -93,7 +93,8 @@ public final class ShreddedVariantTesting
 {
     /// The names of the fields in random schemas and values
     public static final List<Slice> FIELD_NAMES = ImmutableList.of(utf8Slice("a"), utf8Slice("ab"), utf8Slice("b"), utf8Slice("c d"), utf8Slice("z"), utf8Slice("\u00e9"));
-    private static final List<Type> PRIMITIVE_TYPES = ImmutableList.of(
+    /// A column type for every way to shred a primitive
+    public static final List<Type> PRIMITIVE_TYPES = ImmutableList.of(
             BOOLEAN,
             TINYINT,
             SMALLINT,
