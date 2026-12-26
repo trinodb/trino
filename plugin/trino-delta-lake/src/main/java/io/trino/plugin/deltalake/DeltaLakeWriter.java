@@ -40,11 +40,11 @@ import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.hasInvalidStatistics;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.jsonEncodeMax;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.jsonEncodeMin;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.tightBounds;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.UnaryOperator.identity;
@@ -155,10 +155,16 @@ public final class DeltaLakeWriter
         ImmutableMultimap.Builder<String, ColumnChunkMetadata> metadataForColumn = ImmutableMultimap.builder();
         for (BlockMetadata blockMetaData : parquetMetadata.getBlocks()) {
             for (ColumnChunkMetadata columnChunkMetaData : blockMetaData.columns()) {
-                if (columnChunkMetaData.getPath().size() != 1) {
+                if (columnChunkMetaData.getPath().size() > 2) {
+                    continue;
+                }
+                String[] path = columnChunkMetaData.getPath().toArray();
+                String columnName = path[0];
+                // The required metadata field of a VARIANT column is null exactly when the column is null
+                boolean isVariantMetadata = path.length == 2 && path[1].equals("metadata") && VARIANT.equals(typeForColumn.get(columnName));
+                if (path.length != 1 && !isVariantMetadata) {
                     continue; // Only base column stats are supported
                 }
-                String columnName = getOnlyElement(columnChunkMetaData.getPath());
                 metadataForColumn.put(columnName, columnChunkMetaData);
             }
         }

@@ -101,6 +101,8 @@ import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntr
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.PROTOCOL;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.TransactionLogTail.getEntriesFromJson;
 import static io.trino.plugin.deltalake.util.DeltaLakeDomains.partitionMatchesPredicate;
+import static io.trino.spi.type.TypeUtils.containsType;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -513,7 +515,11 @@ public class TransactionLogAccess
                 .filter(column -> !partitionColumns.contains(column.name()))
                 .filter(column -> {
                     Type type = column.type();
-                    return !(type instanceof MapType || type instanceof ArrayType || type.equals(BooleanType.BOOLEAN) || type.equals(VarbinaryType.VARBINARY));
+                    return !(type instanceof MapType ||
+                            type instanceof ArrayType ||
+                            type.equals(BooleanType.BOOLEAN) ||
+                            type.equals(VarbinaryType.VARBINARY) ||
+                            containsType(type, VARIANT::equals));
                 })
                 .collect(toImmutableList());
     }

@@ -315,6 +315,7 @@ import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_CHANG
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_RANDOMIZE_FILE_PREFIXES_PROPERTY;
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.configurationForNewTable;
 import static io.trino.plugin.deltalake.transactionlog.TemporalTimeTravelUtil.findLatestVersionUsingTemporal;
+import static io.trino.plugin.deltalake.transactionlog.TransactionLogAccess.columnsWithStats;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.findLatestCommitVersion;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.getMandatoryCurrentVersion;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.readLastCheckpoint;
@@ -383,6 +384,7 @@ import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -1536,7 +1538,6 @@ public class DeltaLakeMetadata
         AtomicInteger fieldId = new AtomicInteger();
 
         validateTableColumns(tableMetadata);
-        boolean containsTimestampType = false;
         DeltaLakeTable.Builder deltaTable = DeltaLakeTable.builder();
         for (ColumnMetadata column : tableMetadata.getColumns()) {
             deltaTable.addColumn(
@@ -1545,9 +1546,6 @@ public class DeltaLakeMetadata
                     column.isNullable(),
                     column.getComment(),
                     generateColumnMetadata(columnMappingMode, fieldId));
-            if (!containsTimestampType) {
-                containsTimestampType = containsTimestampType(column.getType());
-            }
         }
 
         OptionalInt maxFieldId = OptionalInt.empty();
@@ -1580,12 +1578,12 @@ public class DeltaLakeMetadata
                             transactionLogWriter.appendRemoveFileEntry(new RemoveFileEntry(addFileEntry.getPath(), addFileEntry.getPartitionValues(), writeTimestamp, true, addFileEntry.getDeletionVector()));
                         }
                     }
-                    protocolEntry = protocolEntryForTable(ProtocolEntry.builder(tableHandle.getProtocolEntry()), containsTimestampType, tableMetadata.getProperties());
+                    protocolEntry = protocolEntryForTable(ProtocolEntry.builder(tableHandle.getProtocolEntry()), tableMetadata);
                     statisticsAccess.deleteExtendedStatistics(session, schemaTableName, location, tableCredentials);
                 }
                 else {
                     setRollback(() -> deleteRecursivelyIfExists(fileSystem, deltaLogDirectory));
-                    protocolEntry = protocolEntryForTable(ProtocolEntry.builder(DEFAULT_READER_VERSION, DEFAULT_WRITER_VERSION), containsTimestampType, tableMetadata.getProperties());
+                    protocolEntry = protocolEntryForTable(ProtocolEntry.builder(DEFAULT_READER_VERSION, DEFAULT_WRITER_VERSION), tableMetadata);
                 }
 
                 Map<String, String> configuration = configurationForNewTable(checkpointInterval, changeDataFeedEnabled, deletionVectorsEnabled, objectStoreLayoutEnabled, columnMappingMode, maxFieldId);
@@ -1727,12 +1725,10 @@ public class DeltaLakeMetadata
         Location finalLocation = Location.of(location);
 
         boolean usePhysicalName = columnMappingMode == ID || columnMappingMode == NAME;
-        boolean containsTimestampType = false;
         int columnSize = tableMetadata.getColumns().size();
         DeltaLakeTable.Builder deltaTable = DeltaLakeTable.builder();
         ImmutableList.Builder<DeltaLakeColumnHandle> columnHandles = ImmutableList.builderWithExpectedSize(columnSize);
         for (ColumnMetadata column : tableMetadata.getColumns()) {
-            containsTimestampType |= containsTimestampType(column.getType());
             Object serializedType = serializeColumnType(columnMappingMode, fieldId, column.getType());
             Type physicalType;
             try {
@@ -1772,7 +1768,7 @@ public class DeltaLakeMetadata
         Optional<List<DeltaLakeColumnHandle>> existingColumns = Optional.empty();
 
         if (replaceExistingTable) {
-            protocolEntry = protocolEntryForTable(ProtocolEntry.builder(handle.getProtocolEntry()), containsTimestampType, tableMetadata.getProperties());
+            protocolEntry = protocolEntryForTable(ProtocolEntry.builder(handle.getProtocolEntry()), tableMetadata);
             readVersion = OptionalLong.of(handle.getReadVersion());
             existingColumns = Optional.of(getColumns(handle.getMetadataEntry(), handle.getProtocolEntry()));
         }
@@ -1780,7 +1776,7 @@ public class DeltaLakeMetadata
             TrinoFileSystem fileSystem = fileSystemFactory.create(session, location);
             checkPathContainsNoFiles(fileSystem, finalLocation);
             setRollback(() -> deleteRecursivelyIfExists(fileSystem, finalLocation));
-            protocolEntry = protocolEntryForTable(ProtocolEntry.builder(DEFAULT_READER_VERSION, DEFAULT_WRITER_VERSION), containsTimestampType, tableMetadata.getProperties());
+            protocolEntry = protocolEntryForTable(ProtocolEntry.builder(DEFAULT_READER_VERSION, DEFAULT_WRITER_VERSION), tableMetadata);
         }
 
         return new DeltaLakeOutputTableHandle(
@@ -1874,7 +1870,7 @@ public class DeltaLakeMetadata
 
         columns.stream()
                 .filter(column -> partitionColumnNames.contains(column.getName()))
-                .filter(column -> isStructural(column.getType()) || column.getType().equals(VARBINARY))
+                .filter(column -> isStructural(column.getType()) || column.getType().equals(VARBINARY) || column.getType().equals(VARIANT))
                 .findFirst()
                 .ifPresent(column -> {
                     throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Unsupported partition column type: " + column.getType().getDisplayName());
@@ -1904,11 +1900,6 @@ public class DeltaLakeMetadata
         catch (IOException e) {
             LOG.warn(e, "IOException while trying to delete '%s'", path);
         }
-    }
-
-    private static boolean containsTimestampType(Type type)
-    {
-        return containsType(type, TimestampType.class::isInstance);
     }
 
     @Override
@@ -2215,7 +2206,7 @@ public class DeltaLakeMetadata
                     session,
                     protocolEntry(
                             ProtocolEntry.builder(protocolEntry),
-                            containsTimestampType(newColumnMetadata.getType()),
+                            ImmutableList.of(newColumnMetadata.getType()),
                             changeDataFeedEnabled,
                             columnMappingMode,
                             deletionVectorEnabled),
@@ -3439,11 +3430,12 @@ public class DeltaLakeMetadata
         }
     }
 
-    private ProtocolEntry protocolEntryForTable(ProtocolEntry.Builder builder, boolean containsTimestampType, Map<String, Object> properties)
+    private ProtocolEntry protocolEntryForTable(ProtocolEntry.Builder builder, ConnectorTableMetadata tableMetadata)
     {
+        Map<String, Object> properties = tableMetadata.getProperties();
         return protocolEntry(
                 builder,
-                containsTimestampType,
+                tableMetadata.getColumns().stream().map(ColumnMetadata::getType).collect(toImmutableList()),
                 getChangeDataFeedEnabled(properties),
                 getColumnMappingMode(properties),
                 getDeletionVectorsEnabled(properties));
@@ -3451,7 +3443,7 @@ public class DeltaLakeMetadata
 
     private ProtocolEntry protocolEntry(
             ProtocolEntry.Builder protocolEntry,
-            boolean containsTimestampType,
+            List<Type> columnTypes,
             Optional<Boolean> changeDataFeedEnabled,
             ColumnMappingMode columnMappingMode,
             boolean deletionVectorsEnabled)
@@ -3462,8 +3454,11 @@ public class DeltaLakeMetadata
         if (columnMappingMode == ID || columnMappingMode == NAME) {
             protocolEntry.enableColumnMapping();
         }
-        if (containsTimestampType) {
+        if (columnTypes.stream().anyMatch(type -> containsType(type, TimestampType.class::isInstance))) {
             protocolEntry.enableTimestampNtz();
+        }
+        if (columnTypes.stream().anyMatch(type -> containsType(type, VARIANT::equals))) {
+            protocolEntry.enableVariantType();
         }
         if (deletionVectorsEnabled) {
             protocolEntry.enableDeletionVector();
@@ -4164,7 +4159,10 @@ public class DeltaLakeMetadata
         }
 
         List<DeltaLakeColumnMetadata> columnsMetadata = extractSchema(metadata, handle.getProtocolEntry(), typeManager);
-        Set<String> allColumnNames = columnsMetadata.stream().map(columnMetadata -> columnMetadata.name().toLowerCase(ENGLISH)).collect(toImmutableSet());
+        Set<String> analyzableColumnNames = columnsMetadata.stream()
+                .filter(column -> shouldCollectExtendedStatistics(column.columnMetadata()))
+                .map(column -> column.name().toLowerCase(ENGLISH))
+                .collect(toImmutableSet());
         Optional<Set<String>> analyzeColumnNames = getColumnNames(analyzeProperties);
         if (analyzeColumnNames.isPresent()) {
             Set<String> columnNames = analyzeColumnNames.get();
@@ -4173,10 +4171,10 @@ public class DeltaLakeMetadata
                 throw new TrinoException(INVALID_ANALYZE_PROPERTY, "Cannot specify empty list of columns for analysis");
             }
 
-            if (!allColumnNames.containsAll(columnNames)) {
+            if (!analyzableColumnNames.containsAll(columnNames)) {
                 throw new TrinoException(
                         INVALID_ANALYZE_PROPERTY,
-                        format("Invalid columns specified for analysis: %s", Sets.difference(columnNames, allColumnNames)));
+                        format("Invalid columns specified for analysis: %s", Sets.difference(columnNames, analyzableColumnNames)));
             }
         }
 
@@ -4207,7 +4205,7 @@ public class DeltaLakeMetadata
                 handle.isTimeTravel());
         TableStatisticsMetadata statisticsMetadata = getStatisticsCollectionMetadata(
                 columnsMetadata.stream().map(DeltaLakeColumnMetadata::columnMetadata).collect(toImmutableList()),
-                analyzeColumnNames.orElse(allColumnNames),
+                analyzeColumnNames.orElse(analyzableColumnNames),
                 statistics.isPresent(),
                 false);
 
@@ -4299,10 +4297,8 @@ public class DeltaLakeMetadata
             return false;
         }
         Type type = columnMetadata.getType();
-        if (isStructural(type)) {
-            return false;
-        }
-        return true;
+        // VARIANT does not support NDV statistics
+        return !isStructural(type) && !type.equals(VARIANT);
     }
 
     @Override
@@ -4339,6 +4335,8 @@ public class DeltaLakeMetadata
 
     private void generateMissingFileStatistics(ConnectorSession session, DeltaLakeTableHandle tableHandle, Collection<ComputedStatistics> computedStatistics)
     {
+        // Checkpoints have no min and max when no column supports them
+        boolean hasMinMaxColumns = !columnsWithStats(tableHandle.getMetadataEntry(), tableHandle.getProtocolEntry(), typeManager).isEmpty();
         Map<String, AddFileEntry> addFileEntriesWithNoStats;
         try (Stream<AddFileEntry> activeFiles = transactionLogAccess.getActiveFiles(
                 session,
@@ -4353,8 +4351,7 @@ public class DeltaLakeMetadata
                     .filter(addFileEntry -> addFileEntry.getDeletionVector().isEmpty())
                     .filter(addFileEntry -> addFileEntry.getStats().isEmpty()
                             || addFileEntry.getStats().get().getNumRecords().isEmpty()
-                            || addFileEntry.getStats().get().getMaxValues().isEmpty()
-                            || addFileEntry.getStats().get().getMinValues().isEmpty()
+                            || (hasMinMaxColumns && (addFileEntry.getStats().get().getMaxValues().isEmpty() || addFileEntry.getStats().get().getMinValues().isEmpty()))
                             || addFileEntry.getStats().get().getNullCount().isEmpty())
                     .filter(addFileEntry -> !URI.create(addFileEntry.getPath()).isAbsolute()) // TODO: Support absolute paths https://github.com/trinodb/trino/issues/18277
                     // Statistics returns whole path to file build in DeltaLakeSplitManager, so we need to create corresponding map key for AddFileEntry.

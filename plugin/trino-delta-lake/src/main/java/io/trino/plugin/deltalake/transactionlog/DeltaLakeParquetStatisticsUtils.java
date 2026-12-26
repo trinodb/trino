@@ -82,9 +82,11 @@ import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.containsType;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.toIntExact;
@@ -240,7 +242,7 @@ public final class DeltaLakeParquetStatisticsUtils
                 // The column was dropped from the table
                 continue;
             }
-            if (type instanceof ArrayType || type instanceof MapType) {
+            if (type instanceof ArrayType || type instanceof MapType || containsType(type, VARIANT::equals)) {
                 continue;
             }
             jsonValues.put(value.getKey(), toJsonValue(type, value.getValue(), upperBound));
@@ -513,8 +515,8 @@ public final class DeltaLakeParquetStatisticsUtils
             return Optional.of(new String(((BinaryStatistics) statistics).genericGetMin().getBytes(), UTF_8));
         }
 
-        if (type.equals(BOOLEAN) || type.equals(VARBINARY)) {
-            // Boolean and varbinary columns do not collect min/max stats
+        if (type.equals(BOOLEAN) || type.equals(VARBINARY) || type.equals(VARIANT)) {
+            // Boolean, varbinary and variant columns do not collect min/max stats
             return Optional.empty();
         }
 
@@ -599,8 +601,8 @@ public final class DeltaLakeParquetStatisticsUtils
             return Optional.of(new String(((BinaryStatistics) statistics).genericGetMax().getBytes(), UTF_8));
         }
 
-        if (type.equals(BOOLEAN) || type.equals(VARBINARY)) {
-            // Boolean and varbinary columns do not collect min/max stats
+        if (type.equals(BOOLEAN) || type.equals(VARBINARY) || type.equals(VARIANT)) {
+            // Boolean, varbinary and variant columns do not collect min/max stats
             return Optional.empty();
         }
 

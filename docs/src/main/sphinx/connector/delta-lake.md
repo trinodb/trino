@@ -330,7 +330,7 @@ this table:
 * - `TIMESTAMP`
   - `TIMESTAMP(6) WITH TIME ZONE`
 * - `VARIANT`
-  - `JSON`
+  - `VARIANT`
 * - `ARRAY`
   - `ARRAY`
 * - `MAP`
@@ -378,12 +378,21 @@ this table:
   - `TIMESTAMPNTZ` (`TIMESTAMP_NTZ`)
 * - `TIMESTAMP WITH TIME ZONE`
   - `TIMESTAMP`
+* - `VARIANT`
+  - `VARIANT`
 * - `ARRAY`
   - `ARRAY`
 * - `MAP`
   - `MAP`
 * - `ROW(...)`
   - `STRUCT(...)`
+:::
+
+:::{note}
+`VARIANT` columns cannot be used as partition columns. Data files that Trino
+writes for tables with `VARIANT` columns use the Parquet `VARIANT` logical type,
+which readers based on Parquet Java versions before 1.16, such as Apache Spark
+4.0, cannot read.
 :::
 
 No other types are supported.
@@ -421,11 +430,14 @@ features](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#table-featur
   - Readers only
 * - Vacuum protocol check
   - Readers and writers
+* - Variant type
+  - Readers and writers
 * - V2 checkpoint
   - Readers only
 :::
 
-No other features are supported.
+No other features are supported. In particular, tables that use the variant
+shredding feature cannot be read or written.
 
 ## Security
 
