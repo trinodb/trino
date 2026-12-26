@@ -19,6 +19,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.PlanNodeIdAllocator;
@@ -45,8 +46,12 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.expression;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.strictProject;
@@ -62,6 +67,7 @@ public class TestEliminateCrossJoins
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
     private static final ResolvedFunction NEGATION_BIGINT = FUNCTIONS.resolveOperator(OperatorType.NEGATION, ImmutableList.of(BIGINT));
+    private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", ImmutableList.of());
 
     private final PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
 
@@ -103,6 +109,72 @@ public class TestEliminateCrossJoins
                 .setSystemProperty(JOIN_REORDERING_STRATEGY, "ELIMINATE_CROSS_JOINS")
                 .on(crossJoinAndJoin(JoinType.LEFT))
                 .doesNotFire();
+    }
+
+    @Test
+    public void testKeepsNonDeterministicFilterWithItsJoin()
+    {
+        // above the reordered joins, the filter would decide once for every joined row instead of once for every row of a and b
+        Expression filter = comparison(LESS_THAN, new Call(RANDOM, ImmutableList.of()), new Constant(DOUBLE, 0.5));
+        tester().assertThat(new EliminateCrossJoins())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "ELIMINATE_CROSS_JOINS")
+                .on(p -> {
+                    Symbol axSymbol = p.symbol("axSymbol");
+                    Symbol bxSymbol = p.symbol("bxSymbol");
+                    Symbol cSymbol = p.symbol("cSymbol");
+                    Symbol dxSymbol = p.symbol("dxSymbol");
+                    // ((a inner join b on a.x = b.x and random() < 0.5) cross join c) inner join d on d.x = a.x
+                    return p.join(
+                            INNER,
+                            p.join(
+                                    INNER,
+                                    p.join(INNER, p.values(axSymbol), p.values(bxSymbol), filter, new EquiJoinClause(axSymbol, bxSymbol)),
+                                    p.values(cSymbol)),
+                            p.values(dxSymbol),
+                            new EquiJoinClause(axSymbol, dxSymbol));
+                })
+                .matches(
+                        join(INNER, builder -> builder
+                                .left(
+                                        join(INNER, leftJoinBuilder -> leftJoinBuilder
+                                                .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "dxSymbol"))))
+                                                .left(
+                                                        join(INNER, innerJoinBuilder -> innerJoinBuilder
+                                                                .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "bxSymbol"))))
+                                                                .filter(filter)
+                                                                .left(any())
+                                                                .right(any())))
+                                                .right(any())))
+                                .right(any())));
+
+        // the same for a filter between the joins
+        tester().assertThat(new EliminateCrossJoins())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "ELIMINATE_CROSS_JOINS")
+                .on(p -> {
+                    Symbol axSymbol = p.symbol("axSymbol");
+                    Symbol bxSymbol = p.symbol("bxSymbol");
+                    Symbol cSymbol = p.symbol("cSymbol");
+                    Symbol dxSymbol = p.symbol("dxSymbol");
+                    return p.join(
+                            INNER,
+                            p.join(
+                                    INNER,
+                                    p.filter(filter, p.join(INNER, p.values(axSymbol), p.values(bxSymbol), new EquiJoinClause(axSymbol, bxSymbol))),
+                                    p.values(cSymbol)),
+                            p.values(dxSymbol),
+                            new EquiJoinClause(axSymbol, dxSymbol));
+                })
+                .matches(
+                        join(INNER, builder -> builder
+                                .left(
+                                        join(INNER, leftJoinBuilder -> leftJoinBuilder
+                                                .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "dxSymbol"))))
+                                                .left(filter(filter, join(INNER, innerJoinBuilder -> innerJoinBuilder
+                                                        .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "bxSymbol"))))
+                                                        .left(any())
+                                                        .right(any()))))
+                                                .right(any())))
+                                .right(any())));
     }
 
     @Test

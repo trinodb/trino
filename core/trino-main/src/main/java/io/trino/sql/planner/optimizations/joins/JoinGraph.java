@@ -37,6 +37,8 @@ import java.util.Optional;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.iterative.rule.PushProjectionThroughJoin.pushProjectionThroughJoin;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static java.util.Objects.requireNonNull;
@@ -207,6 +209,10 @@ public class JoinGraph
         @Override
         public JoinGraph visitFilter(FilterNode node, Context context)
         {
+            // the graph applies its filters above all of its joins, where a non-deterministic filter would decide once for every joined row
+            if (!isDeterministic(node.getPredicate())) {
+                return visitPlan(node, context);
+            }
             JoinGraph graph = node.getSource().accept(this, context);
             return graph.withFilter(node.getPredicate());
         }
@@ -215,7 +221,7 @@ public class JoinGraph
         public JoinGraph visitJoin(JoinNode node, Context context)
         {
             // TODO: add support for non inner joins
-            if (node.getType() != INNER) {
+            if (node.getType() != INNER || !isDeterministic(node.getFilter().orElse(TRUE))) {
                 return visitPlan(node, context);
             }
 

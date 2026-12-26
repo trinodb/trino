@@ -23,6 +23,8 @@ import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.sql.PlannerContext;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.planner.Symbol;
@@ -32,10 +34,12 @@ import io.trino.sql.planner.iterative.Rule.Context;
 import io.trino.sql.planner.iterative.Rule.Result;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.type.CharVarcharCoercion;
 
 import java.util.HashSet;
 import java.util.List;
@@ -48,7 +52,13 @@ import java.util.stream.Collectors;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Sets.intersection;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isPushPartialAggregationThroughJoin;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.iterative.rule.PushProjectionThroughJoin.pushProjectionThroughJoin;
 import static io.trino.sql.planner.iterative.rule.Util.restrictOutputs;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
@@ -59,9 +69,17 @@ import static io.trino.sql.planner.plan.Patterns.join;
 import static io.trino.sql.planner.plan.Patterns.project;
 import static io.trino.sql.planner.plan.Patterns.source;
 import static java.lang.Double.isNaN;
+import static java.util.Objects.requireNonNull;
 
 public class PushPartialAggregationThroughJoin
 {
+    private final PlannerContext plannerContext;
+
+    public PushPartialAggregationThroughJoin(PlannerContext plannerContext)
+    {
+        this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
+    }
+
     private static boolean isSupportedAggregationNode(AggregationNode aggregationNode)
     {
         // Don't split streaming aggregations
@@ -156,6 +174,12 @@ public class PushPartialAggregationThroughJoin
             return Result.empty();
         }
 
+        // The pushed aggregation groups by every column the join filter reads, so a deterministic filter treats all rows
+        // of a group alike. A non-deterministic one would decide once for each group instead of once for each row.
+        if (!isDeterministic(joinNode.getFilter().orElse(TRUE))) {
+            return Result.empty();
+        }
+
         if (allAggregationsOn(aggregationNode.getAggregations(), joinNode.getLeft().getOutputSymbols())) {
             return pushPartialToLeftChild(aggregationNode, joinNode, context).map(Result::ofPlanNode).orElse(Result.empty());
         }
@@ -178,13 +202,13 @@ public class PushPartialAggregationThroughJoin
     private Optional<PlanNode> pushPartialToLeftChild(AggregationNode node, JoinNode child, Context context)
     {
         return getPushedAggregation(node, child, child.getLeft(), context)
-                .map(pushedAggregation -> replaceJoin(node, pushedAggregation, child, pushedAggregation, child.getRight(), context));
+                .map(pushedAggregation -> replaceJoin(node, pushedAggregation, child, removeRowForEmptyInput(node, pushedAggregation, context), child.getRight(), context));
     }
 
     private Optional<PlanNode> pushPartialToRightChild(AggregationNode node, JoinNode child, Context context)
     {
         return getPushedAggregation(node, child, child.getRight(), context)
-                .map(pushedAggregation -> replaceJoin(node, pushedAggregation, child, child.getLeft(), pushedAggregation, context));
+                .map(pushedAggregation -> replaceJoin(node, pushedAggregation, child, child.getLeft(), removeRowForEmptyInput(node, pushedAggregation, context), context));
     }
 
     private Optional<AggregationNode> getPushedAggregation(AggregationNode node, JoinNode child, PlanNode joinSource, Context context)
@@ -196,6 +220,36 @@ public class PushPartialAggregationThroughJoin
             return Optional.empty();
         }
         return Optional.of(pushedAggregation);
+    }
+
+    /**
+     * An aggregation without grouping keys produces a row even for empty input, and the join would turn that row into
+     * groups that do not exist. Remove that row when the original aggregation has grouping keys but the pushed one has none.
+     */
+    private PlanNode removeRowForEmptyInput(AggregationNode node, AggregationNode pushedAggregation, Context context)
+    {
+        if (node.getGroupingKeys().isEmpty() || !pushedAggregation.getGroupingKeys().isEmpty()) {
+            return pushedAggregation;
+        }
+        CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(context.getSession());
+        Symbol count = context.getSymbolAllocator().newSymbol("count", BIGINT);
+        Aggregation countAll = new Aggregation(
+                plannerContext.getMetadata().resolveBuiltinFunction(charVarcharCoercion, "count", ImmutableList.of()),
+                ImmutableList.of(),
+                false,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+        AggregationNode aggregationWithCount = AggregationNode.builderFrom(pushedAggregation)
+                .setAggregations(ImmutableMap.<Symbol, Aggregation>builder()
+                        .putAll(pushedAggregation.getAggregations())
+                        .put(count, countAll)
+                        .buildOrThrow())
+                .build();
+        return new FilterNode(
+                context.getIdAllocator().getNextId(),
+                aggregationWithCount,
+                comparison(plannerContext.getMetadata(), charVarcharCoercion, GREATER_THAN, count.toSymbolReference(), new Constant(BIGINT, 0L)));
     }
 
     private boolean skipPartialAggregationPushdown(
