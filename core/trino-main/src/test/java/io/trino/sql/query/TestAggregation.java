@@ -205,6 +205,13 @@ public class TestAggregation
                 .matches("VALUES (BIGINT '1', BIGINT '3')");
     }
 
+    @Test
+    void testCountOverConstantWithFilter()
+    {
+        assertThat(assertions.query("SELECT k, count(1) FILTER (WHERE x > 1) FROM (VALUES (1, 1), (1, 2), (2, 1)) t(k, x) GROUP BY k"))
+                .matches("VALUES (1, BIGINT '1'), (2, BIGINT '0')");
+    }
+
     /**
      * The heap backing max_by and min_by with a count writes a new entry over the record of the
      * entry it replaces. A value whose first element is null in the replaced entry and not null in
