@@ -19,6 +19,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.PlanNodeIdAllocator;
@@ -45,8 +46,12 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.expression;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.strictProject;
@@ -62,6 +67,8 @@ public class TestEliminateCrossJoins
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
     private static final ResolvedFunction NEGATION_BIGINT = FUNCTIONS.resolveOperator(OperatorType.NEGATION, ImmutableList.of(BIGINT));
+    private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", ImmutableList.of());
+    private static final Expression RANDOM_FILTER = comparison(LESS_THAN, new Call(RANDOM, ImmutableList.of()), new Constant(DOUBLE, 0.5));
 
     private final PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
 
@@ -103,6 +110,58 @@ public class TestEliminateCrossJoins
                 .setSystemProperty(JOIN_REORDERING_STRATEGY, "ELIMINATE_CROSS_JOINS")
                 .on(crossJoinAndJoin(JoinType.LEFT))
                 .doesNotFire();
+    }
+
+    @Test
+    public void testKeepsNonDeterministicJoinFilterWithItsJoin()
+    {
+        // above the reordered joins, the filter would decide once for every joined row instead of once for every row of a and b
+        assertKeepsInnermostJoin(
+                p -> p.join(INNER, p.values(p.symbol("axSymbol")), p.values(p.symbol("bxSymbol")), RANDOM_FILTER, new EquiJoinClause(p.symbol("axSymbol"), p.symbol("bxSymbol"))),
+                join(INNER, builder -> builder
+                        .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "bxSymbol"))))
+                        .filter(RANDOM_FILTER)
+                        .left(any())
+                        .right(any())));
+    }
+
+    @Test
+    public void testKeepsNonDeterministicFilterBetweenJoins()
+    {
+        assertKeepsInnermostJoin(
+                p -> p.filter(RANDOM_FILTER, p.join(INNER, p.values(p.symbol("axSymbol")), p.values(p.symbol("bxSymbol")), new EquiJoinClause(p.symbol("axSymbol"), p.symbol("bxSymbol")))),
+                filter(RANDOM_FILTER, join(INNER, builder -> builder
+                        .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "bxSymbol"))))
+                        .left(any())
+                        .right(any()))));
+    }
+
+    @Test
+    public void testReordersBelowNonDeterministicFilterOfTopJoin()
+    {
+        // a filter on the top join already applies to every row of the whole join
+        tester().assertThat(new EliminateCrossJoins())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "ELIMINATE_CROSS_JOINS")
+                .on(p -> {
+                    Symbol axSymbol = p.symbol("axSymbol");
+                    Symbol bxSymbol = p.symbol("bxSymbol");
+                    Symbol cSymbol = p.symbol("cSymbol");
+                    // (a cross join c) inner join b on a.x = b.x and random() < 0.5
+                    return p.join(
+                            INNER,
+                            p.join(INNER, p.values(axSymbol), p.values(cSymbol)),
+                            p.values(bxSymbol),
+                            RANDOM_FILTER,
+                            new EquiJoinClause(axSymbol, bxSymbol));
+                })
+                .matches(
+                        filter(RANDOM_FILTER, join(INNER, builder -> builder
+                                .left(
+                                        join(INNER, leftJoinBuilder -> leftJoinBuilder
+                                                .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "bxSymbol"))))
+                                                .left(any())
+                                                .right(any())))
+                                .right(any()))));
     }
 
     @Test
@@ -307,6 +366,30 @@ public class TestEliminateCrossJoins
                         "c");
 
         assertThat(JoinGraph.buildFrom(plan, noLookup(), new PlanNodeIdAllocator()).size()).isEqualTo(2);
+    }
+
+    // (innermost cross join c) inner join d on d.x = a.x, where innermost joins a and b, joins d before c and keeps innermost whole
+    private void assertKeepsInnermostJoin(Function<PlanBuilder, PlanNode> innermost, PlanMatchPattern expectedInnermost)
+    {
+        tester().assertThat(new EliminateCrossJoins())
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "ELIMINATE_CROSS_JOINS")
+                .on(p -> {
+                    Symbol axSymbol = p.symbol("axSymbol");
+                    Symbol dxSymbol = p.symbol("dxSymbol");
+                    return p.join(
+                            INNER,
+                            p.join(INNER, innermost.apply(p), p.values(p.symbol("cSymbol"))),
+                            p.values(dxSymbol),
+                            new EquiJoinClause(axSymbol, dxSymbol));
+                })
+                .matches(
+                        join(INNER, builder -> builder
+                                .left(
+                                        join(INNER, leftJoinBuilder -> leftJoinBuilder
+                                                .equiCriteria(ImmutableList.of(_ -> new EquiJoinClause(new Symbol(BIGINT, "axSymbol"), new Symbol(BIGINT, "dxSymbol"))))
+                                                .left(expectedInnermost)
+                                                .right(any())))
+                                .right(any())));
     }
 
     private Function<PlanBuilder, PlanNode> crossJoinAndJoin(JoinType secondJoinType)
