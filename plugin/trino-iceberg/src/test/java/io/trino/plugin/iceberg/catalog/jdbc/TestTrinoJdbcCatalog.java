@@ -16,7 +16,9 @@ package io.trino.plugin.iceberg.catalog.jdbc;
 import com.google.common.collect.ImmutableMap;
 import io.trino.metastore.TableInfo.ExtendedRelationType;
 import io.trino.plugin.base.util.AutoCloseableCloser;
+import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.security.PrincipalType;
@@ -58,6 +60,7 @@ final class TestTrinoJdbcCatalog
     private static final String CATALOG_NAME = "iceberg_jdbc";
 
     private final AutoCloseableCloser closer = AutoCloseableCloser.create();
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
     private TestingIcebergJdbcServer server;
 
     @BeforeAll
@@ -84,13 +87,7 @@ final class TestTrinoJdbcCatalog
         return createTrinoJdbcCatalog(useUniqueTableLocations, warehouseLocation, server.getJdbcUrl(), jdbcCatalog);
     }
 
-    @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return false;
-    }
-
-    private static TrinoJdbcCatalog createTrinoJdbcCatalog(boolean useUniqueTableLocations, Path warehouseLocation, String jdbcUrl, JdbcCatalog jdbcCatalog)
+    private TrinoJdbcCatalog createTrinoJdbcCatalog(boolean useUniqueTableLocations, Path warehouseLocation, String jdbcUrl, JdbcCatalog jdbcCatalog)
     {
         IcebergJdbcClient jdbcClient = new IcebergJdbcClient(
                 new IcebergJdbcConnectionFactory(new Driver(), jdbcUrl, Optional.of(USER), Optional.of(PASSWORD)),
@@ -99,7 +96,7 @@ final class TestTrinoJdbcCatalog
         return new TrinoJdbcCatalog(
                 new CatalogName(CATALOG_NAME),
                 TESTING_TYPE_MANAGER,
-                new IcebergJdbcTableOperationsProvider(HDFS_FILE_SYSTEM_FACTORY, FILE_IO_FACTORY, jdbcClient, ENCRYPTION_MANAGER_FACTORY),
+                new IcebergJdbcTableOperationsProvider(HDFS_FILE_SYSTEM_FACTORY, FILE_IO_FACTORY, jdbcClient, ENCRYPTION_MANAGER_FACTORY, tableMetadataReader),
                 jdbcCatalog,
                 jdbcClient,
                 HDFS_FILE_SYSTEM_FACTORY,
