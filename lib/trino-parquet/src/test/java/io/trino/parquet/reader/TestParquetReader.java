@@ -112,10 +112,13 @@ import static io.trino.parquet.reader.ParquetReader.SELECTED_POSITIONS_PUSHDOWNS
 import static io.trino.parquet.reader.ParquetReader.isRowSelectionBeneficial;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.JsonType.JSON;
 import static java.lang.Math.max;
@@ -1336,6 +1339,33 @@ public class TestParquetReader
             assertReadValues(parquetFile, ImmutableList.of("repeatedInt"), INTEGER, expectedValues);
         }).hasMessage("Unsupported Trino column type (integer) for Parquet column ([repeatedint] repeated int32 repeatedint)")
                 .isInstanceOf(TrinoException.class);
+    }
+
+    @Test
+    public void testReadUnknownLogicalTypeColumns()
+            throws Exception
+    {
+        // pyarrow writes columns of null type as INT32 annotated with the UNKNOWN logical type
+        File parquetFile = new File(Resources.getResource("parquet_unknown_logical_type/pyarrow-null-columns.parquet").toURI());
+
+        // UNKNOWN columns contain only nulls, so they can be read as any type
+        for (Type type : ImmutableList.of(BooleanType.BOOLEAN, INTEGER, BIGINT, DOUBLE, DATE, TIMESTAMP_MILLIS, createDecimalType(20, 2), VARCHAR, VARBINARY)) {
+            assertReadValues(parquetFile, ImmutableList.of("all_null"), type, Arrays.asList(null, null, null));
+        }
+        assertReadValues(parquetFile, ImmutableList.of("id"), BIGINT, ImmutableList.of(1L, 2L, 3L));
+        assertReadValues(parquetFile, ImmutableList.of("name"), VARCHAR, Arrays.asList("a", "b", null));
+
+        // Nested UNKNOWN columns are read based on their physical type
+        assertReadValues(
+                parquetFile,
+                ImmutableList.of("nested"),
+                rowType(field("x", BIGINT), field("n", INTEGER)),
+                Arrays.asList(Arrays.asList(1L, null), null, Arrays.asList(3L, null)));
+        assertReadValues(
+                parquetFile,
+                ImmutableList.of("null_list"),
+                new ArrayType(INTEGER),
+                Arrays.asList(Arrays.asList(null, null), null, ImmutableList.of()));
     }
 
     @Test

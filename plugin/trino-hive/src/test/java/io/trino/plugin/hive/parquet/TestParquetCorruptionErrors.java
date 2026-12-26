@@ -31,12 +31,12 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-import static io.trino.metastore.HiveType.HIVE_INT;
+import static io.trino.metastore.HiveType.HIVE_TIMESTAMP;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
 import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.createPageSource;
-import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.joda.time.DateTimeZone.UTC;
@@ -47,8 +47,8 @@ public class TestParquetCorruptionErrors
     public void testOversizedPageIsReportedAsBadData()
             throws Exception
     {
-        File parquetFile = new File(Resources.getResource("issue-10873.parquet").toURI());
-        HiveColumnHandle column = createBaseColumn("x", 0, HIVE_INT, INTEGER, REGULAR, Optional.empty());
+        File parquetFile = new File(Resources.getResource("issue-5483.parquet").toURI());
+        HiveColumnHandle column = createBaseColumn("created", 0, HIVE_TIMESTAMP, TIMESTAMP_MILLIS, REGULAR, Optional.empty());
         ParquetReaderOptions options = ParquetReaderOptions.builder()
                 .withMaxPageReadSize(DataSize.ofBytes(1))
                 .build();
@@ -73,8 +73,8 @@ public class TestParquetCorruptionErrors
             assertThatThrownBy(() -> page.getBlock(0))
                     .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(HIVE_BAD_DATA.toErrorCode()))
                     .hasMessageContaining("exceeds maximum allowed size")
-                    .hasMessageContaining("issue-10873.parquet")
-                    .hasMessageContaining("[x]");
+                    .hasMessageContaining("issue-5483.parquet")
+                    .hasMessageContaining("[created]");
         }
     }
 }

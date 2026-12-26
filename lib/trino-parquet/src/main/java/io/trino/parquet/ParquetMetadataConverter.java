@@ -96,6 +96,7 @@ import static org.apache.parquet.schema.LogicalTypeAnnotation.mapType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.stringType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.timeType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.timestampType;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.unknownType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.uuidType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.variantType;
 
@@ -160,7 +161,7 @@ public final class ParquetMetadataConverter
                 IntType integer = type.getINTEGER();
                 yield intType(integer.bitWidth, integer.isSigned);
             }
-            case UNKNOWN -> null;
+            case UNKNOWN -> unknownType();
             case TIMESTAMP -> {
                 TimestampType timestamp = type.getTIMESTAMP();
                 yield timestampType(timestamp.isAdjustedToUTC, convertTimeUnit(timestamp.unit));
