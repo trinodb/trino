@@ -20,10 +20,12 @@ import io.trino.Session;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.iterative.rule.test.RuleAssert;
 import io.trino.sql.planner.iterative.rule.test.RuleTester;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanFragmentId;
+import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
@@ -39,6 +41,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.remoteSource;
+import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
@@ -190,6 +193,35 @@ public class TestAdaptiveReorderPartitionedJoin
                                                 ImmutableList.of(new PlanFragmentId("2")),
                                                 ImmutableList.of("symbol22", "probeSymbol2"),
                                                 REPARTITION)))));
+    }
+
+    @Test
+    public void testNoChangesWhenJoinOutputIsPartitioned()
+    {
+        RuleTester ruleTester = tester();
+        ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
+                .setSystemProperty(RETRY_POLICY, TASK.name())
+                .overrideStats("buildRemoteSourceId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(20_000_000_000L)
+                        .build())
+                .overrideStats("probeAggregationId", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(10_000_000_000L)
+                        .build())
+                .on(p -> {
+                    Symbol buildSymbol = p.symbol("buildSymbol", BIGINT);
+                    Symbol probeSymbol = p.symbol("probeSymbol", BIGINT);
+                    return p.join(
+                            INNER,
+                            PARTITIONED,
+                            p.aggregation(aggregationBuilder -> aggregationBuilder
+                                    .nodeId(new PlanNodeId("probeAggregationId"))
+                                    .step(FINAL)
+                                    .singleGroupingSet(probeSymbol)
+                                    .source(localHashExchange(p, remoteSourceNode(p, "probeRemoteSourceId", "1", probeSymbol), probeSymbol))),
+                            localHashExchange(p, remoteSourceNode(p, "buildRemoteSourceId", "2", buildSymbol), buildSymbol),
+                            new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
+                })
+                .doesNotFire();
     }
 
     @Test
@@ -495,5 +527,26 @@ public class TestAdaptiveReorderPartitionedJoin
                 .setSystemProperty("fault_tolerant_execution_adaptive_join_reordering_enabled", "true")
                 .build();
         return Optional.of(PlanTester.create(session));
+    }
+
+    private static PlanNode localHashExchange(PlanBuilder p, PlanNode source, Symbol... partitioningColumns)
+    {
+        return p.exchange(builder -> builder
+                .addInputsSet(source.getOutputSymbols())
+                .addSource(source)
+                .fixedHashDistributionPartitioningScheme(source.getOutputSymbols(), ImmutableList.copyOf(partitioningColumns))
+                .type(REPARTITION)
+                .scope(LOCAL));
+    }
+
+    private static PlanNode remoteSourceNode(PlanBuilder p, String nodeId, String sourceFragmentId, Symbol... outputSymbols)
+    {
+        return p.remoteSource(
+                new PlanNodeId(nodeId),
+                ImmutableList.of(new PlanFragmentId(sourceFragmentId)),
+                ImmutableList.copyOf(outputSymbols),
+                Optional.empty(),
+                REPARTITION,
+                TASK);
     }
 }

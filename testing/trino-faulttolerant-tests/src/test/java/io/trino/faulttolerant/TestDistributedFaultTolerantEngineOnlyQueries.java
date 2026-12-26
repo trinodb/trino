@@ -167,6 +167,37 @@ public class TestDistributedFaultTolerantEngineOnlyQueries
                 "VALUES (4766, 95759, 316087, 348135)");
     }
 
+    @Test
+    public void testAdaptiveJoinReorderingBelowAggregation()
+    {
+        assertQuery(
+                adaptiveJoinReorderingSession(),
+                """
+                SELECT count(*), sum(line_count)
+                FROM (
+                    SELECT a.suppkey, a.partkey, count(*) line_count
+                    FROM (SELECT suppkey, partkey FROM lineitem WHERE orderkey % 8 = 0 GROUP BY suppkey, partkey) a
+                    JOIN lineitem l ON a.suppkey = l.suppkey AND a.partkey = l.partkey
+                    GROUP BY a.suppkey, a.partkey)
+                """,
+                "VALUES (4857, 39316)");
+    }
+
+    @Test
+    public void testAdaptiveJoinReorderingBelowWindow()
+    {
+        assertQuery(
+                adaptiveJoinReorderingSession(),
+                """
+                SELECT count(*), sum(row_number)
+                FROM (
+                    SELECT row_number() OVER (PARTITION BY a.custkey ORDER BY b.orderkey) row_number
+                    FROM (SELECT custkey FROM orders GROUP BY custkey) a
+                    JOIN orders b ON a.custkey = b.custkey)
+                """,
+                "VALUES (15000, 139210)");
+    }
+
     private Session adaptiveJoinReorderingSession()
     {
         return Session.builder(getSession())
