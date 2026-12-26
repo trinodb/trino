@@ -167,7 +167,6 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static com.google.common.collect.Maps.uniqueIndex;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -1122,9 +1121,10 @@ public class IcebergPageSourceProvider
         @Override
         public OrcReader.FieldMapper create(OrcColumn column)
         {
-            Map<Integer, OrcColumn> nestedColumns = uniqueIndex(
-                    column.getNestedColumns(),
-                    IcebergPageSourceProvider::getIcebergFieldId);
+            // A nested column without an ID, such as one the name mapping does not list, cannot match
+            Map<Integer, OrcColumn> nestedColumns = column.getNestedColumns().stream()
+                    .filter(nestedColumn -> nestedColumn.getAttributes().containsKey(ORC_ICEBERG_ID_KEY))
+                    .collect(toImmutableMap(IcebergPageSourceProvider::getIcebergFieldId, identity()));
 
             int icebergId = getIcebergFieldId(column);
             return new IdBasedFieldMapper(nestedColumns, fieldNameToIdMappingForTableColumns.get(icebergId));

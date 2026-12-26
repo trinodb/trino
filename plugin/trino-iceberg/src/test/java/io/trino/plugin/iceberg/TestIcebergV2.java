@@ -506,12 +506,12 @@ public class TestIcebergV2
             String hiveTableName = "test_hive_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
             String icebergTableName = "test_iceberg_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
             try {
-                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
-                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 2)", 1);
+                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, b integer, nested ROW(x integer, y integer), m MAP(varchar, ROW(z integer))) WITH (format = '" + formatName + "')");
+                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 2, ROW(10, 20), MAP(ARRAY['k1', 'k2'], ARRAY[ROW(30), ROW(40)]))", 1);
 
                 TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
 
-                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
+                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, b integer, nested ROW(x integer, y integer), m MAP(varchar, ROW(z integer))) WITH (format = '" + formatName + "')");
                 Table icebergTable = loadTable(icebergTableName);
                 icebergTable.newAppend()
                         .appendFile(DataFiles.builder(icebergTable.spec())
@@ -522,10 +522,14 @@ public class TestIcebergV2
                                 .build())
                         .commit();
                 icebergTable.updateProperties()
-                        .set(DEFAULT_NAME_MAPPING, "[{\"field-id\": 1, \"names\": [\"a\"]}, {\"field-id\": 2, \"names\": [\"c\"]}]")
+                        .set(DEFAULT_NAME_MAPPING, "[{\"field-id\": 1, \"names\": [\"a\"]}, {\"field-id\": 2, \"names\": [\"c\"]}, {\"field-id\": 3, \"names\": [\"nested\"], \"fields\": [{\"field-id\": 5, \"names\": [\"x\"]}]}, {\"field-id\": 4, \"names\": [\"m\"], \"fields\": [{\"field-id\": 7, \"names\": [\"key\"]}, {\"field-id\": 8, \"names\": [\"value\"]}]}]")
                         .commit();
 
-                assertQuery("SELECT a, b FROM " + icebergTableName, "VALUES (1, CAST(NULL AS integer))");
+                // The file fields b, nested.y, and m.value.z have no ID because the mapping does not list them, so they read as NULL.
+                // Parquet reads a struct with no fields in the file as NULL, like testMapValueSchemaChange.
+                String expectedMap = fileFormat == PARQUET ? "MAP(ARRAY['k1', 'k2'], ARRAY[NULL, NULL])" : "MAP(ARRAY['k1', 'k2'], ARRAY[ROW(NULL), ROW(NULL)])";
+                assertThat(query("SELECT a, b, nested, m FROM " + icebergTableName))
+                        .matches("SELECT 1, CAST(NULL AS integer), CAST(ROW(10, NULL) AS ROW(x integer, y integer)), CAST(" + expectedMap + " AS MAP(varchar, ROW(z integer)))");
             }
             finally {
                 assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
