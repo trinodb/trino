@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.SetMultimap;
 import com.google.common.graph.Traverser;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
@@ -46,6 +47,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -59,12 +62,11 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 class StageManager
 {
     private final QueryStateMachine queryStateMachine;
-    private final Map<StageId, SqlStage> stages;
-    private final List<SqlStage> coordinatorStagesInTopologicalOrder;
-    private final List<SqlStage> distributedStagesInTopologicalOrder;
-    private final StageId rootStageId;
-    private final Map<StageId, Set<StageId>> children;
-    private final SetMultimap<StageId, StageId> parents;
+    private final Function<PlanFragment, SqlStage> stageFactory;
+    // Written under the lock, which is never held while calling a stage
+    private volatile StageTree tree;
+    @GuardedBy("this")
+    private boolean planFixed;
 
     static StageManager create(
             QueryStateMachine queryStateMachine,
@@ -80,7 +82,30 @@ class StageManager
             LocalExchangeBucketCountProvider bucketCountProvider)
     {
         Session session = queryStateMachine.getSession();
+        Function<PlanFragment, SqlStage> stageFactory = fragment -> createSqlStage(
+                metadata,
+                getStageId(session.getQueryId(), fragment.getId()),
+                fragment,
+                TableInfo.extract(session, metadata, fragment),
+                taskFactory,
+                session,
+                summarizeTaskInfo,
+                nodeTaskMap,
+                nodeManager,
+                queryStateMachine.getStateMachineExecutor(),
+                tracer,
+                schedulerSpan,
+                schedulerStats,
+                bucketCountProvider);
+        StageManager stageManager = new StageManager(queryStateMachine, stageFactory, createStageTree(session.getQueryId(), planTree, stageFactory));
+        stageManager.tree.stages().values().forEach(stageManager::initialize);
+        return stageManager;
+    }
+
+    private static StageTree createStageTree(QueryId queryId, SubPlan planTree, Function<PlanFragment, SqlStage> stageFactory)
+    {
         ImmutableMap.Builder<StageId, SqlStage> stages = ImmutableMap.builder();
+        ImmutableMap.Builder<StageId, PlanFragment> fragments = ImmutableMap.builder();
         ImmutableList.Builder<SqlStage> coordinatorStagesInTopologicalOrder = ImmutableList.builder();
         ImmutableList.Builder<SqlStage> distributedStagesInTopologicalOrder = ImmutableList.builder();
         StageId rootStageId = null;
@@ -88,23 +113,10 @@ class StageManager
         ImmutableSetMultimap.Builder<StageId, StageId> parents = ImmutableSetMultimap.builder();
         for (SubPlan planNode : getSubPlansInTopologicalOrder(planTree)) {
             PlanFragment fragment = planNode.getFragment();
-            SqlStage stage = createSqlStage(
-                    metadata,
-                    getStageId(session.getQueryId(), fragment.getId()),
-                    fragment,
-                    TableInfo.extract(session, metadata, fragment),
-                    taskFactory,
-                    session,
-                    summarizeTaskInfo,
-                    nodeTaskMap,
-                    nodeManager,
-                    queryStateMachine.getStateMachineExecutor(),
-                    tracer,
-                    schedulerSpan,
-                    schedulerStats,
-                    bucketCountProvider);
+            SqlStage stage = stageFactory.apply(fragment);
             StageId stageId = stage.getStageId();
             stages.put(stageId, stage);
+            fragments.put(stageId, fragment);
             if (fragment.getPartitioning().isCoordinatorOnly()) {
                 // Coordinator stages are scheduled with no connector splits, so a split source here would be dropped and the stage would produce no rows.
                 verify(fragment.getPartitionedSources().isEmpty(), "Coordinator only fragment %s has partitioned sources: %s", fragment.getId(), fragment.getPartitionedSources());
@@ -117,21 +129,19 @@ class StageManager
                 rootStageId = stageId;
             }
             Set<StageId> childStageIds = planNode.getChildren().stream()
-                    .map(childStage -> getStageId(session.getQueryId(), childStage.getFragment().getId()))
+                    .map(childStage -> getStageId(queryId, childStage.getFragment().getId()))
                     .collect(toImmutableSet());
             children.put(stageId, childStageIds);
             childStageIds.forEach(child -> parents.put(child, stageId));
         }
-        StageManager stageManager = new StageManager(
-                queryStateMachine,
+        return new StageTree(
                 stages.buildOrThrow(),
+                fragments.buildOrThrow(),
                 coordinatorStagesInTopologicalOrder.build(),
                 distributedStagesInTopologicalOrder.build(),
                 rootStageId,
                 children.buildOrThrow(),
                 parents.build());
-        stageManager.initialize();
-        return stageManager;
     }
 
     private static List<SubPlan> getSubPlansInTopologicalOrder(SubPlan planTree)
@@ -156,59 +166,99 @@ class StageManager
 
     private StageManager(
             QueryStateMachine queryStateMachine,
-            Map<StageId, SqlStage> stages,
-            List<SqlStage> coordinatorStagesInTopologicalOrder,
-            List<SqlStage> distributedStagesInTopologicalOrder,
-            StageId rootStageId,
-            Map<StageId, Set<StageId>> children,
-            SetMultimap<StageId, StageId> parents)
+            Function<PlanFragment, SqlStage> stageFactory,
+            StageTree tree)
     {
         this.queryStateMachine = requireNonNull(queryStateMachine, "queryStateMachine is null");
-        this.stages = ImmutableMap.copyOf(requireNonNull(stages, "stages is null"));
-        this.coordinatorStagesInTopologicalOrder = ImmutableList.copyOf(requireNonNull(coordinatorStagesInTopologicalOrder, "coordinatorStagesInTopologicalOrder is null"));
-        this.distributedStagesInTopologicalOrder = ImmutableList.copyOf(requireNonNull(distributedStagesInTopologicalOrder, "distributedStagesInTopologicalOrder is null"));
-        this.rootStageId = requireNonNull(rootStageId, "rootStageId is null");
-        this.children = ImmutableMap.copyOf(requireNonNull(children, "children is null"));
-        this.parents = ImmutableSetMultimap.copyOf(requireNonNull(parents, "parents is null"));
+        this.stageFactory = requireNonNull(stageFactory, "stageFactory is null");
+        this.tree = requireNonNull(tree, "tree is null");
     }
 
     // this is a separate method to ensure that the `this` reference is not leaked during construction
-    private void initialize()
+    private void initialize(SqlStage stage)
     {
-        for (SqlStage stage : stages.values()) {
-            stage.addFinalStageInfoListener(_ -> queryStateMachine.updateFinalQueryInfo(() -> Optional.of(getStagesInfo())));
+        stage.addFinalStageInfoListener(_ -> queryStateMachine.updateFinalQueryInfo(() -> Optional.of(getStagesInfo())));
+    }
+
+    /**
+     * Change to another plan with a new stage for one fragment, which also scans what a fragment that is gone did.
+     * All other stages keep running, also when the new plan describes them differently. The stages the new plan does
+     * not have must not have any tasks.
+     *
+     * @return false if the plan is not changed, because its stages are ending
+     */
+    public boolean changePlan(SubPlan plan, PlanFragmentId newStageFragmentId, PlanFragmentId removedFragmentId)
+    {
+        StageTree oldTree = tree;
+        StageTree newTree = createStageTree(
+                queryStateMachine.getQueryId(),
+                plan,
+                fragment -> fragment.getId().equals(newStageFragmentId) ? stageFactory.apply(fragment) : get(fragment.getId()));
+        SqlStage newStage = newTree.stages().get(getStageId(queryStateMachine.getQueryId(), newStageFragmentId));
+        boolean changed;
+        synchronized (this) {
+            changed = !planFixed;
+            if (changed) {
+                tree = newTree;
+                queryStateMachine.moveInputs(removedFragmentId, newStageFragmentId);
+            }
         }
+        if (!changed) {
+            newStage.abort();
+            return false;
+        }
+        initialize(newStage);
+        oldTree.stages().values().stream()
+                .filter(stage -> !newTree.stages().containsValue(stage))
+                .forEach(SqlStage::abort);
+        return true;
+    }
+
+    /**
+     * Keep the plan from changing anymore. Call this before ending any distributed stage, so that no stage is added
+     * that nobody ends, and the final query info describes the plan whose stages ended.
+     */
+    public synchronized void fixPlan()
+    {
+        planFixed = true;
     }
 
     public void finish()
     {
-        stages.values().forEach(SqlStage::finish);
+        end(SqlStage::finish);
     }
 
     public void abort()
     {
-        stages.values().forEach(SqlStage::abort);
+        end(SqlStage::abort);
+    }
+
+    private void end(Consumer<SqlStage> end)
+    {
+        fixPlan();
+        tree.stages().values().forEach(end);
     }
 
     public void failTaskRemotely(TaskId taskId, Throwable failureCause)
     {
-        SqlStage sqlStage = requireNonNull(stages.get(taskId.stageId()), () -> "stage not found: %s" + taskId.stageId());
+        SqlStage sqlStage = requireNonNull(tree.stages().get(taskId.stageId()), () -> "stage not found: %s" + taskId.stageId());
         sqlStage.failTaskRemotely(taskId, failureCause);
     }
 
     public List<SqlStage> getCoordinatorStagesInTopologicalOrder()
     {
-        return coordinatorStagesInTopologicalOrder;
+        return tree.coordinatorStagesInTopologicalOrder();
     }
 
     public List<SqlStage> getDistributedStagesInTopologicalOrder()
     {
-        return distributedStagesInTopologicalOrder;
+        return tree.distributedStagesInTopologicalOrder();
     }
 
     public SqlStage getOutputStage()
     {
-        return stages.get(rootStageId);
+        StageTree tree = this.tree;
+        return tree.stages().get(tree.rootStageId());
     }
 
     public SqlStage get(PlanFragmentId fragmentId)
@@ -218,13 +268,14 @@ class StageManager
 
     public SqlStage get(StageId stageId)
     {
-        return requireNonNull(stages.get(stageId), () -> "stage not found: " + stageId);
+        return requireNonNull(tree.stages().get(stageId), () -> "stage not found: " + stageId);
     }
 
     public Set<SqlStage> getChildren(StageId stageId)
     {
-        return children.get(stageId).stream()
-                .map(this::get)
+        StageTree tree = this.tree;
+        return tree.children().get(stageId).stream()
+                .map(tree.stages()::get)
                 .collect(toImmutableSet());
     }
 
@@ -234,14 +285,15 @@ class StageManager
      */
     public Set<SqlStage> getParents(StageId stageId)
     {
-        return parents.get(stageId).stream()
-                .map(this::get)
+        StageTree tree = this.tree;
+        return tree.parents().get(stageId).stream()
+                .map(tree.stages()::get)
                 .collect(toImmutableSet());
     }
 
     public BasicStageStats getBasicStageStats()
     {
-        List<BasicStageStats> stageStats = stages.values().stream()
+        List<BasicStageStats> stageStats = tree.stages().values().stream()
                 .map(SqlStage::getBasicStageStats)
                 .collect(toImmutableList());
 
@@ -250,12 +302,13 @@ class StageManager
 
     public BasicStagesInfo getBasicStagesInfo()
     {
+        StageTree tree = this.tree;
         return new BasicStagesInfo(
-                rootStageId,
-                stages.values().stream()
+                tree.rootStageId(),
+                tree.stages().values().stream()
                         .map(sqlStage -> {
                             BasicStageInfo stageInfo = sqlStage.getBasicStageInfo();
-                            List<StageId> childStages = ImmutableList.copyOf(children.get(stageInfo.getStageId()));
+                            List<StageId> childStages = ImmutableList.copyOf(tree.children().get(stageInfo.getStageId()));
                             if (childStages.isEmpty()) {
                                 return stageInfo;
                             }
@@ -266,11 +319,16 @@ class StageManager
 
     public StagesInfo getStagesInfo()
     {
+        StageTree tree = this.tree;
         return new StagesInfo(
-                rootStageId,
-                stages.values().stream().map(sqlStage -> {
+                tree.rootStageId(),
+                tree.stages().values().stream().map(sqlStage -> {
                     StageInfo stageInfo = sqlStage.getStageInfo();
-                    List<StageId> childStages = ImmutableList.copyOf(children.get(stageInfo.stageId()));
+                    PlanFragment fragment = tree.fragments().get(stageInfo.stageId());
+                    if (fragment != sqlStage.getFragment()) {
+                        stageInfo = stageInfo.withPlan(fragment);
+                    }
+                    List<StageId> childStages = ImmutableList.copyOf(tree.children().get(stageInfo.stageId()));
                     if (childStages.isEmpty()) {
                         return stageInfo;
                     }
@@ -280,21 +338,21 @@ class StageManager
 
     public long getUserMemoryReservation()
     {
-        return stages.values().stream()
+        return tree.stages().values().stream()
                 .mapToLong(SqlStage::getUserMemoryReservation)
                 .sum();
     }
 
     public long getTotalMemoryReservation()
     {
-        return stages.values().stream()
+        return tree.stages().values().stream()
                 .mapToLong(SqlStage::getTotalMemoryReservation)
                 .sum();
     }
 
     public Duration getTotalCpuTime()
     {
-        long millis = stages.values().stream()
+        long millis = tree.stages().values().stream()
                 .mapToLong(stage -> stage.getTotalCpuTime().toMillis())
                 .sum();
         return new Duration(millis, MILLISECONDS);
@@ -303,7 +361,7 @@ class StageManager
     public long getPhysicalInputDataSize()
     {
         long bytes = 0;
-        for (SqlStage stage : stages.values()) {
+        for (SqlStage stage : tree.stages().values()) {
             bytes += stage.getPhysicalInputDataSize();
         }
         return bytes;
@@ -312,7 +370,7 @@ class StageManager
     public long getPhysicalWrittenDataSize()
     {
         long bytes = 0;
-        for (SqlStage stage : stages.values()) {
+        for (SqlStage stage : tree.stages().values()) {
             bytes += stage.getPhysicalWrittenDataSize();
         }
         return bytes;
@@ -321,5 +379,29 @@ class StageManager
     public long getOutputDataSize()
     {
         return getOutputStage().getOutputDataSize();
+    }
+
+    /**
+     * @param fragments the plan of each stage, which can differ from the one its tasks got if the plan changed since
+     */
+    private record StageTree(
+            Map<StageId, SqlStage> stages,
+            Map<StageId, PlanFragment> fragments,
+            List<SqlStage> coordinatorStagesInTopologicalOrder,
+            List<SqlStage> distributedStagesInTopologicalOrder,
+            StageId rootStageId,
+            Map<StageId, Set<StageId>> children,
+            SetMultimap<StageId, StageId> parents)
+    {
+        private StageTree
+        {
+            stages = ImmutableMap.copyOf(stages);
+            fragments = ImmutableMap.copyOf(fragments);
+            coordinatorStagesInTopologicalOrder = ImmutableList.copyOf(coordinatorStagesInTopologicalOrder);
+            distributedStagesInTopologicalOrder = ImmutableList.copyOf(distributedStagesInTopologicalOrder);
+            requireNonNull(rootStageId, "rootStageId is null");
+            children = ImmutableMap.copyOf(children);
+            parents = ImmutableSetMultimap.copyOf(parents);
+        }
     }
 }

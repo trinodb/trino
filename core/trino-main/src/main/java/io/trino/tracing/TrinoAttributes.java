@@ -36,6 +36,8 @@ public final class TrinoAttributes
     public static final AttributeKey<String> EXECUTION_FALLBACK = stringKey("trino.execution_fallback");
     public static final AttributeKey<List<String>> V2_OPERATORS = stringArrayKey("trino.v2_operators");
 
+    public static final AttributeKey<String> ADAPTIVE_JOIN = stringKey("trino.adaptive_join");
+
     public static final AttributeKey<String> QUERY_TYPE = stringKey("trino.query_type");
 
     public static final AttributeKey<Long> ERROR_CODE = longKey("trino.error_code");

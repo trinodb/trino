@@ -46,4 +46,9 @@ public record Input(
         requireNonNull(fragmentId, "fragmentId is null");
         requireNonNull(planNodeId, "planNodeId is null");
     }
+
+    public Input withFragmentId(PlanFragmentId fragmentId)
+    {
+        return new Input(connectorName, catalogName, catalogVersion, schema, table, connectorInfo, columns, fragmentId, planNodeId);
+    }
 }

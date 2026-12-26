@@ -117,7 +117,9 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.EXECUTION_POLICY;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
+import static io.trino.SystemSessionProperties.JOIN_MAX_BROADCAST_TABLE_SIZE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.execution.v2.V2SessionProperties.V2_ADAPTIVE_JOIN_ENABLED;
 import static io.trino.execution.v2.V2SessionProperties.V2_CONTROL_PLANE_ENABLED;
 import static io.trino.execution.v2.V2SessionProperties.V2_CONTROL_PLANE_STRICT;
 import static io.trino.execution.v2.control.V2ControlResource.CONTROL_STREAM_TYPE;
@@ -711,6 +713,14 @@ public class TestV2ControlPlane
                 controlPlaneSession(broadcastProbe),
                 "SELECT count(*) FROM system.runtime.nodes s JOIN nation n ON s.node_id = n.name",
                 "V2 control plane rejected the query: Scan of a system table in a stage that reads other stages");
+        Session adaptiveJoin = Session.builder(joinSession("AUTOMATIC"))
+                .setSystemProperty(JOIN_MAX_BROADCAST_TABLE_SIZE, "1kB")
+                .setSystemProperty(V2_ADAPTIVE_JOIN_ENABLED, "true")
+                .build();
+        assertQueryFails(
+                controlPlaneSession(adaptiveJoin),
+                "SELECT count(*) FROM orders o JOIN lineitem l ON o.orderkey = l.orderkey",
+                "V2 control plane rejected the query: Adaptive join");
 
         V2ControlPlane controlPlane = getDistributedQueryRunner().getCoordinator().getInstance(Key.get(V2ControlPlane.class));
         long rejected = controlPlane.getRejected().getTotalCount();

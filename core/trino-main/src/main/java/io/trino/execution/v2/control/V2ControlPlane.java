@@ -127,7 +127,7 @@ public final class V2ControlPlane
      * admit runs on the default scheduler, unless the session is strict. The execution policy of the
      * query decides when each stage starts, as it does for the default scheduler.
      */
-    public Optional<QueryScheduler> createScheduler(QueryStateMachine queryStateMachine, SubPlan plan, boolean summarizeTaskInfo, ExecutionPolicy executionPolicy)
+    public Optional<QueryScheduler> createScheduler(QueryStateMachine queryStateMachine, SubPlan plan, boolean adaptiveJoin, boolean summarizeTaskInfo, ExecutionPolicy executionPolicy)
     {
         Session session = queryStateMachine.getSession();
         if (!isV2ControlPlaneEnabled(session)) {
@@ -137,6 +137,7 @@ public final class V2ControlPlane
         Admission admission = V2Admission.admit(
                 session,
                 plan,
+                adaptiveJoin,
                 nodePartitioningManager,
                 nodeSelector.allNodes(),
                 nodeSelector.selectCurrentNode(),
