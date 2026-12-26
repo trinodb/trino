@@ -121,6 +121,13 @@ Use the following properties for further configuration.
   - Comma-separated list of field names to exclude from the Kafka event, for
     example `payload,user`. Values are replaced with null.
   -
+* - `kafka-event-listener.record-key`
+  - Field of the query event used as the Kafka record key. Records with the
+    same key are sent to the same partition, so for example `QUERY_ID` keeps
+    the creation and completion events of a query in order. Valid values are
+    `NONE`, `QUERY_ID`, `USER`, `SOURCE`, `CATALOG`, and `ENVIRONMENT`. If the
+    selected field is not set for a query, the record is sent without a key.
+  - `NONE`
 * - `kafka-event-listener.request-timeout`
   - Timeout [duration](prop-type-duration) to complete a Kafka request. Minimum
     value of `1ms`.

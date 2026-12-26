@@ -65,7 +65,7 @@ public class KafkaEventPublisher
                 configOverrides);
         kafkaProducer = producerFactory.producer(configOverrides);
         checkConnectivityToBrokers(config.getPublishCreatedEvent() ? createdTopic : completedTopic, config.getRequestTimeout().toMillis());
-        kafkaRecordBuilder = new KafkaRecordBuilder(createdTopic, completedTopic, config.getExcludedFields(), metadataProvider(config));
+        kafkaRecordBuilder = new KafkaRecordBuilder(createdTopic, completedTopic, config.getExcludedFields(), metadataProvider(config), config.getRecordKey());
         LOG.info("Successfully created Kafka publisher.");
     }
 

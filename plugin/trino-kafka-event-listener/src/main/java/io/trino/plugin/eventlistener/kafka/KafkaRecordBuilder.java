@@ -28,6 +28,7 @@ import tools.jackson.databind.ser.std.SimpleFilterProvider;
 
 import java.util.Set;
 
+import static java.util.Objects.requireNonNull;
 import static tools.jackson.databind.ser.std.SimpleBeanPropertyFilter.serializeAllExcept;
 
 public class KafkaRecordBuilder
@@ -36,14 +37,16 @@ public class KafkaRecordBuilder
     private final String startedTopic;
     private final String completedTopic;
     private final MetadataProvider metadataProvider;
+    private final KafkaRecordKey recordKey;
 
     @JsonFilter("property-name-filter")
     static class PropertyFilterMixIn {}
 
-    public KafkaRecordBuilder(String startedTopic, String completedTopic, Set<String> excludedFields, MetadataProvider metadataProvider)
+    public KafkaRecordBuilder(String startedTopic, String completedTopic, Set<String> excludedFields, MetadataProvider metadataProvider, KafkaRecordKey recordKey)
     {
         this.startedTopic = startedTopic;
         this.completedTopic = completedTopic;
+        this.recordKey = requireNonNull(recordKey, "recordKey is null");
         FilterProvider filter = new SimpleFilterProvider().addFilter("property-name-filter", serializeAllExcept(excludedFields));
         this.writer = new JsonMapperProvider()
                 .get()
@@ -57,13 +60,15 @@ public class KafkaRecordBuilder
     public ProducerRecord<String, String> buildStartedRecord(QueryCreatedEvent event)
     {
         QueryCreatedEventWrapper queryCreatedEvent = new QueryCreatedEventWrapper(event, metadataProvider.getMetadata());
-        return new ProducerRecord<>(startedTopic, writeJson(queryCreatedEvent));
+        String key = recordKey.extract(event.getMetadata(), event.getContext());
+        return new ProducerRecord<>(startedTopic, key, writeJson(queryCreatedEvent));
     }
 
     public ProducerRecord<String, String> buildCompletedRecord(QueryCompletedEvent event)
     {
         QueryCompletedEventWrapper queryCompletedEvent = new QueryCompletedEventWrapper(event, metadataProvider.getMetadata());
-        return new ProducerRecord<>(completedTopic, writeJson(queryCompletedEvent));
+        String key = recordKey.extract(event.getMetadata(), event.getContext());
+        return new ProducerRecord<>(completedTopic, key, writeJson(queryCompletedEvent));
     }
 
     private String writeJson(Object payload)
