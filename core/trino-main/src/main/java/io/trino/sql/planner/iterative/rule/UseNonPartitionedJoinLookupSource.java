@@ -17,7 +17,6 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.cost.StatsProvider;
-import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.operator.join.spilling.LookupJoinOperator;
@@ -26,9 +25,12 @@ import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.iterative.Lookup;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
+import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
@@ -40,8 +42,7 @@ import static io.trino.SystemSessionProperties.getJoinPartitionedBuildMinRowCoun
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
-import static io.trino.sql.planner.plan.Patterns.Join.right;
-import static io.trino.sql.planner.plan.Patterns.exchange;
+import static io.trino.sql.planner.plan.ExchangeNode.gatheringExchange;
 import static io.trino.sql.planner.plan.Patterns.join;
 
 /**
@@ -60,16 +61,13 @@ import static io.trino.sql.planner.plan.Patterns.join;
  *         localExchange(gather)
  * </pre>
  * for small build sides.
+ * When the partitioned exchange is below an aggregation, projection or filter, the gathering exchange is added on top of the build.
  * Avoiding partitioned exchange on the probe side improves {@link LookupJoinOperator} performance.
  */
 public class UseNonPartitionedJoinLookupSource
         implements Rule<JoinNode>
 {
-    private static final Capture<ExchangeNode> RIGHT_EXCHANGE_NODE = Capture.newCapture();
-    private static final Pattern<JoinNode> JOIN_PATTERN = join()
-            .with(right().matching(exchange()
-                    .matching(UseNonPartitionedJoinLookupSource::canBeTranslatedToLocalGather)
-                    .capturedAs(RIGHT_EXCHANGE_NODE)));
+    private static final Pattern<JoinNode> JOIN_PATTERN = join();
 
     @Override
     public Pattern<JoinNode> getPattern()
@@ -86,7 +84,12 @@ public class UseNonPartitionedJoinLookupSource
     @Override
     public Result apply(JoinNode node, Captures captures, Context context)
     {
-        double buildSideRowCount = getSourceTablesRowCount(node.getRight(), context);
+        PlanNode build = context.getLookup().resolve(node.getRight());
+        if (!isPartitionedByLocalExchange(build, context.getLookup())) {
+            return Result.empty();
+        }
+
+        double buildSideRowCount = getSourceTablesRowCount(build, context);
         if (Double.isNaN(buildSideRowCount)) {
             // buildSideRowCount = NaN means stats are not available or build side contains join
             return Result.empty();
@@ -96,9 +99,25 @@ public class UseNonPartitionedJoinLookupSource
             return Result.empty();
         }
 
-        ExchangeNode rightSideExchange = captures.get(RIGHT_EXCHANGE_NODE);
-        ExchangeNode singleThreadedExchange = toGatheringExchange(rightSideExchange);
+        ExchangeNode singleThreadedExchange;
+        if (build instanceof ExchangeNode rightSideExchange) {
+            singleThreadedExchange = toGatheringExchange(rightSideExchange);
+        }
+        else {
+            singleThreadedExchange = gatheringExchange(context.getIdAllocator().getNextId(), LOCAL, node.getRight());
+        }
         return Result.ofPlanNode(node.replaceChildren(ImmutableList.of(node.getLeft(), singleThreadedExchange)));
+    }
+
+    private static boolean isPartitionedByLocalExchange(PlanNode build, Lookup lookup)
+    {
+        return PlanNodeSearcher.searchFrom(build, lookup)
+                .where(ExchangeNode.class::isInstance)
+                .recurseOnlyWhen(node -> node instanceof AggregationNode || node instanceof ProjectNode || node instanceof FilterNode)
+                .findFirst()
+                .map(ExchangeNode.class::cast)
+                .filter(UseNonPartitionedJoinLookupSource::canBeTranslatedToLocalGather)
+                .isPresent();
     }
 
     private static ExchangeNode toGatheringExchange(ExchangeNode exchangeNode)

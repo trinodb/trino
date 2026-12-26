@@ -14,6 +14,7 @@
 package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
@@ -25,6 +26,7 @@ import io.trino.sql.planner.plan.UnnestNode;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
@@ -68,6 +70,49 @@ public class TestUseNonPartitionedJoinLookupSource
                         join(INNER, builder -> builder
                                 .left(values("a"))
                                 .right(exchange(LOCAL, GATHER, values("b")))));
+    }
+
+    @Test
+    public void testGatherAddedAboveAggregationOverLocalRepartitioningExchange()
+    {
+        tester().assertThat(new UseNonPartitionedJoinLookupSource())
+                .on(p -> {
+                    Symbol a = p.symbol("a");
+                    Symbol b = p.symbol("b");
+                    return p.join(
+                            INNER,
+                            p.values(a),
+                            p.aggregation(aggregation -> aggregation
+                                    .singleGroupingSet(b)
+                                    .source(repartitioningExchange(p, b, p.values(b)))));
+                })
+                .matches(
+                        join(INNER, builder -> builder
+                                .left(values("a"))
+                                .right(exchange(LOCAL, GATHER,
+                                        aggregation(ImmutableMap.of(),
+                                                exchange(LOCAL, REPARTITION, values("b")))))));
+    }
+
+    @Test
+    public void testAggregationOverLocalRepartitioningExchangeNotChangedIfBuildSideTooBig()
+    {
+        tester()
+                .assertThat(new UseNonPartitionedJoinLookupSource())
+                .overrideStats("source", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(5_000_001)
+                        .build())
+                .on(p -> {
+                    Symbol a = p.symbol("a");
+                    Symbol b = p.symbol("b");
+                    return p.join(
+                            INNER,
+                            p.values(a),
+                            p.aggregation(aggregation -> aggregation
+                                    .singleGroupingSet(b)
+                                    .source(repartitioningExchange(p, b, p.values(new PlanNodeId("source"), b)))));
+                })
+                .doesNotFire();
     }
 
     @Test
