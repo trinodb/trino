@@ -71,6 +71,7 @@ import jakarta.ws.rs.NotFoundException;
 
 import java.io.EOFException;
 import java.net.URI;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -803,10 +804,10 @@ class Query
 
     private static Optional<Integer> findCancelableLeafStage(BasicStagesInfo stages)
     {
-        return findCancelableLeafStage(stages.getOutputStageId(), stages);
+        return findCancelableLeafStage(stages.getOutputStageId(), stages, new HashSet<>());
     }
 
-    private static Optional<Integer> findCancelableLeafStage(StageId stageId, BasicStagesInfo stages)
+    private static Optional<Integer> findCancelableLeafStage(StageId stageId, BasicStagesInfo stages, Set<StageId> visitedStages)
     {
         BasicStageInfo stage = stages.getStagesById().get(stageId);
         // if this stage is already done, we can't cancel it
@@ -817,7 +818,11 @@ class Query
         // attempt to find a cancelable sub stage
         // check in reverse order since build side of a join will be later in the list
         for (StageId subStageId : stage.getSubStages().reversed()) {
-            Optional<Integer> leafStage = findCancelableLeafStage(subStageId, stages);
+            // a stage read by several consumers is searched only once
+            if (!visitedStages.add(subStageId)) {
+                continue;
+            }
+            Optional<Integer> leafStage = findCancelableLeafStage(subStageId, stages, visitedStages);
             if (leafStage.isPresent()) {
                 return leafStage;
             }

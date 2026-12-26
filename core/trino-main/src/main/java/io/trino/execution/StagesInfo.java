@@ -17,10 +17,10 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -97,21 +97,22 @@ public class StagesInfo
         StageInfo stageInfo = stagesById.get(root);
         checkArgument(stageInfo != null, "stage %s not found", root);
 
-        ImmutableSet.Builder<StageId> subStagesIds = ImmutableSet.builder();
+        Set<StageId> subStagesIds = new LinkedHashSet<>();
         if (includeRoot) {
             subStagesIds.add(root);
         }
         collectSubStageIdsPreOrder(stageInfo, subStagesIds);
 
-        return subStagesIds.build().stream().map(stagesById::get).collect(toImmutableList());
+        return subStagesIds.stream().map(stagesById::get).collect(toImmutableList());
     }
 
-    private void collectSubStageIdsPreOrder(StageInfo stageInfo, ImmutableSet.Builder<StageId> collector)
+    private void collectSubStageIdsPreOrder(StageInfo stageInfo, Set<StageId> collector)
     {
-        stageInfo.subStages().stream().forEach(subStageId -> {
-            collector.add(subStageId);
-            StageInfo subStage = stagesById.get(subStageId);
-            collectSubStageIdsPreOrder(subStage, collector);
+        stageInfo.subStages().forEach(subStageId -> {
+            // a stage read by several consumers is visited once
+            if (collector.add(subStageId)) {
+                collectSubStageIdsPreOrder(stagesById.get(subStageId), collector);
+            }
         });
     }
 
