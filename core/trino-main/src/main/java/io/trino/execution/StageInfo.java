@@ -81,6 +81,21 @@ public record StageInfo(
                 failureCause);
     }
 
+    public StageInfo withPlan(PlanFragment plan)
+    {
+        return new StageInfo(
+                stageId,
+                state,
+                plan,
+                coordinatorOnly,
+                types,
+                stageStats,
+                tasks,
+                subStages,
+                tables,
+                failureCause);
+    }
+
     public static StageInfo createInitial(QueryId queryId, StageState state, PlanFragment fragment, Map<PlanNodeId, TableInfo> tables)
     {
         return new StageInfo(

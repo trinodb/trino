@@ -128,7 +128,7 @@ public final class V2Admission
          */
         SESSION,
         /**
-         * The plan has a fragment or exchange the control plane does not run.
+         * The plan has a fragment, an exchange or an adaptive join the control plane does not run.
          */
         PLAN,
         /**
@@ -187,6 +187,7 @@ public final class V2Admission
     public static Admission admit(
             Session session,
             SubPlan root,
+            boolean adaptiveJoin,
             NodePartitioningManager nodePartitioningManager,
             List<InternalNode> selectableNodes,
             InternalNode currentNode,
@@ -198,6 +199,10 @@ public final class V2Admission
         }
         if (!isV2ExecutionEnabled(session)) {
             return new Rejected(SESSION, "V2 execution is disabled");
+        }
+        if (adaptiveJoin) {
+            // the control plane places every task up front, but an adaptive join chooses its stages while the query runs
+            return new Rejected(PLAN, "Adaptive join");
         }
         if (selectableNodes.isEmpty()) {
             return new Rejected(NODE, "No worker nodes available");

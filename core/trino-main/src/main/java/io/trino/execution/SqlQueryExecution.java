@@ -98,6 +98,7 @@ import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
+import static io.trino.SystemSessionProperties.getQueryMaxStageCount;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.execution.ParameterExtractor.bindParameters;
@@ -133,6 +134,7 @@ public class SqlQueryExecution
     private final PlanFragmenter planFragmenter;
     private final RemoteTaskFactory remoteTaskFactory;
     private final int scheduleSplitBatchSize;
+    private final boolean adaptiveJoinSupported;
     private final ExecutorService queryExecutor;
     private final ScheduledExecutorService schedulerExecutor;
     private final InternalNodeManager nodeManager;
@@ -177,6 +179,7 @@ public class SqlQueryExecution
             PlanFragmenter planFragmenter,
             RemoteTaskFactory remoteTaskFactory,
             int scheduleSplitBatchSize,
+            boolean adaptiveJoinSupported,
             ExecutorService queryExecutor,
             ScheduledExecutorService schedulerExecutor,
             InternalNodeManager nodeManager,
@@ -225,6 +228,7 @@ public class SqlQueryExecution
 
             checkArgument(scheduleSplitBatchSize > 0, "scheduleSplitBatchSize must be greater than 0");
             this.scheduleSplitBatchSize = scheduleSplitBatchSize;
+            this.adaptiveJoinSupported = adaptiveJoinSupported;
 
             this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
 
@@ -270,7 +274,7 @@ public class SqlQueryExecution
         }
 
         Plan logicalPlan = getQueryPlan().orElseThrow();
-        dynamicFilterService.registerQuery(getSession(), logicalPlan.getRoot(), logicalPlan.getStatsAndCosts(), plan.getRoot());
+        dynamicFilterService.registerQuery(getSession(), logicalPlan.getRoot(), logicalPlan.getStatsAndCosts(), plan.getInitialRoot());
         stateMachine.setDynamicFiltersStatsSupplier(
                 () -> dynamicFilterService.getDynamicFilteringStats(stateMachine.getQueryId()));
     }
@@ -287,7 +291,7 @@ public class SqlQueryExecution
         if (!isBloomFilterJoinEnabled(session)) {
             return;
         }
-        List<PlanFragment> fragments = plan.getRoot().getAllFragments();
+        List<PlanFragment> fragments = plan.getInitialRoot().getAllFragments();
         if (fragments.stream().noneMatch(fragment -> hasBloomFilterJoin(fragment.getRoot()))) {
             return;
         }
@@ -604,15 +608,28 @@ public class SqlQueryExecution
             fragmentedPlan = planFragmenter.createSubPlans(stateMachine.getSession(), plan, false, stateMachine.getWarningCollector());
         }
 
+        Optional<AdaptiveJoinPlan> adaptiveJoinPlan = createAdaptiveJoinPlan(fragmentedPlan);
+        boolean explainAnalyze = analysis.getStatement() instanceof ExplainAnalyze;
+        PlanRoot planRoot = new PlanRoot(fragmentedPlan, adaptiveJoinPlan, !explainAnalyze);
+
         // extract inputs
         try (var _ = scopedSpan(tracer, "extract-inputs")) {
-            stateMachine.setInputs(new InputExtractor(plannerContext.getMetadata(), stateMachine.getSession()).extractInputs(fragmentedPlan));
+            stateMachine.setInputs(new InputExtractor(plannerContext.getMetadata(), stateMachine.getSession()).extractInputs(planRoot.getInitialRoot()));
         }
 
         stateMachine.setOutput(analysis.getTarget());
 
-        boolean explainAnalyze = analysis.getStatement() instanceof ExplainAnalyze;
-        return new PlanRoot(fragmentedPlan, !explainAnalyze);
+        return planRoot;
+    }
+
+    private Optional<AdaptiveJoinPlan> createAdaptiveJoinPlan(SubPlan plan)
+    {
+        if (!adaptiveJoinSupported) {
+            return Optional.empty();
+        }
+        // Partitioning a join that is planned as broadcast adds a stage
+        return AdaptiveJoinPlan.create(getSession(), plan)
+                .filter(adaptivePlan -> adaptivePlan.partitionedPlan().getAllFragments().size() <= getQueryMaxStageCount(getSession()));
     }
 
     private void planDistribution(PlanRoot plan, CachingTableStatsProvider tableStatsProvider)
@@ -629,11 +646,12 @@ public class SqlQueryExecution
                 rootFragment.getTypes());
 
         RetryPolicy retryPolicy = getRetryPolicy(getSession());
-        Optional<QueryScheduler> v2Scheduler = v2ControlPlane.flatMap(controlPlane -> controlPlane.createScheduler(stateMachine, plan.getRoot(), plan.isSummarizeTaskInfos(), executionPolicy));
+        Optional<QueryScheduler> v2Scheduler = v2ControlPlane.flatMap(controlPlane -> controlPlane.createScheduler(stateMachine, plan.getRoot(), plan.getAdaptiveJoinPlan().isPresent(), plan.isSummarizeTaskInfos(), executionPolicy));
         QueryScheduler scheduler = v2Scheduler.isPresent() ? v2Scheduler.get() : switch (retryPolicy) {
             case QUERY, NONE -> new PipelinedQueryScheduler(
                     stateMachine,
                     plan.getRoot(),
+                    plan.getAdaptiveJoinPlan(),
                     nodePartitioningManager,
                     nodeScheduler,
                     remoteTaskFactory,
@@ -867,17 +885,32 @@ public class SqlQueryExecution
     private static class PlanRoot
     {
         private final SubPlan root;
+        private final Optional<AdaptiveJoinPlan> adaptiveJoinPlan;
         private final boolean summarizeTaskInfos;
 
-        public PlanRoot(SubPlan root, boolean summarizeTaskInfos)
+        public PlanRoot(SubPlan root, Optional<AdaptiveJoinPlan> adaptiveJoinPlan, boolean summarizeTaskInfos)
         {
             this.root = requireNonNull(root, "root is null");
+            this.adaptiveJoinPlan = requireNonNull(adaptiveJoinPlan, "adaptiveJoinPlan is null");
             this.summarizeTaskInfos = summarizeTaskInfos;
         }
 
         public SubPlan getRoot()
         {
             return root;
+        }
+
+        public Optional<AdaptiveJoinPlan> getAdaptiveJoinPlan()
+        {
+            return adaptiveJoinPlan;
+        }
+
+        /**
+         * The plan the scheduler starts with. An adaptive join starts as partitioned, also if it is planned as broadcast.
+         */
+        public SubPlan getInitialRoot()
+        {
+            return adaptiveJoinPlan.map(AdaptiveJoinPlan::partitionedPlan).orElse(root);
         }
 
         public boolean isSummarizeTaskInfos()
@@ -892,6 +925,7 @@ public class SqlQueryExecution
         private final Tracer tracer;
         private final SplitSchedulerStats schedulerStats;
         private final int scheduleSplitBatchSize;
+        private final boolean adaptiveJoinSupported;
         private final PlannerContext plannerContext;
         private final AnalyzerFactory analyzerFactory;
         private final SplitSourceFactory splitSourceFactory;
@@ -927,6 +961,7 @@ public class SqlQueryExecution
         SqlQueryExecutionFactory(
                 Tracer tracer,
                 QueryManagerConfig config,
+                TaskManagerConfig taskManagerConfig,
                 PlannerContext plannerContext,
                 AnalyzerFactory analyzerFactory,
                 SplitSourceFactory splitSourceFactory,
@@ -961,6 +996,7 @@ public class SqlQueryExecution
             this.tracer = requireNonNull(tracer, "tracer is null");
             this.schedulerStats = requireNonNull(schedulerStats, "schedulerStats is null");
             this.scheduleSplitBatchSize = config.getScheduleSplitBatchSize();
+            this.adaptiveJoinSupported = taskManagerConfig.isV2ExecutionEnabled() && taskManagerConfig.isThreadPerDriverSchedulerEnabled();
             this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
             this.analyzerFactory = requireNonNull(analyzerFactory, "analyzerFactory is null");
             this.splitSourceFactory = requireNonNull(splitSourceFactory, "splitSourceFactory is null");
@@ -1026,6 +1062,7 @@ public class SqlQueryExecution
                     planFragmenter,
                     remoteTaskFactory,
                     scheduleSplitBatchSize,
+                    adaptiveJoinSupported,
                     queryExecutor,
                     schedulerExecutor,
                     nodeManager,

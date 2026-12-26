@@ -24,6 +24,8 @@ import io.trino.execution.NodeTaskMap;
 import io.trino.execution.QueryInfo;
 import io.trino.execution.QueryStateMachine;
 import io.trino.execution.SqlStage;
+import io.trino.execution.StageInfo;
+import io.trino.execution.StagesInfo;
 import io.trino.execution.TestingRemoteTaskFactory;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.warnings.WarningCollector;
@@ -51,11 +53,13 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.net.URI;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -65,6 +69,7 @@ import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createP
 import static io.trino.metadata.AbstractMockMetadata.dummyMetadata;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static java.util.concurrent.Executors.newCachedThreadPool;
@@ -74,6 +79,8 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 @TestInstance(PER_CLASS)
 public class TestStageManager
 {
+    private static final InternalNode NODE = new InternalNode("node0", "node0-instance", URI.create("http://node/0"), NodeVersion.UNKNOWN, false);
+
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
 
     @AfterAll
@@ -97,22 +104,10 @@ public class TestStageManager
         TestingRemoteTaskFactory taskFactory = new TestingRemoteTaskFactory(taskId -> statsByStageId.get(taskId.stageId().id()));
         QueryStateMachine stateMachine = createQueryStateMachine(executor);
 
-        InternalNode node = new InternalNode("node0", "node0-instance", URI.create("http://node/0"), NodeVersion.UNKNOWN, false);
-        StageManager stageManager = StageManager.create(
-                stateMachine,
-                dummyMetadata(),
-                taskFactory,
-                new NodeTaskMap(new FinalizerService()),
-                TestingInternalNodeManager.createDefault(node),
-                noopTracer(),
-                Span.getInvalid(),
-                new SplitSchedulerStats(),
-                subPlan,
-                true,
-                (_, _) -> OptionalInt.empty());
+        StageManager stageManager = createStageManager(stateMachine, taskFactory, subPlan);
 
-        createTask(stageManager.get(rootFragmentId), node);
-        createTask(stageManager.get(childFragmentId), node);
+        createTask(stageManager.get(rootFragmentId), NODE);
+        createTask(stageManager.get(childFragmentId), NODE);
 
         QueryInfo queryInfo = stateMachine.updateQueryInfo(Optional.of(stageManager.getStagesInfo()));
 
@@ -130,6 +125,69 @@ public class TestStageManager
                 .isEqualTo(queryInfo.getQueryStats().getOutputDataSize().toBytes());
 
         stageManager.finish();
+    }
+
+    @Test
+    public void testPlanChangesOnlyBeforeTheEnd()
+    {
+        PlanFragmentId joinFragmentId = new PlanFragmentId("1");
+        PlanFragmentId probeFragmentId = new PlanFragmentId("2");
+        SubPlan plan = createTwoStagePlan(joinFragmentId, probeFragmentId);
+        PlanFragment join = plan.getFragment();
+        PlanFragment probe = getOnlyElement(plan.getChildren()).getFragment();
+        // One stage with the id of the join, which replaces the join and the probe
+        SubPlan changedPlan = getOnlyElement(createTwoStagePlan(new PlanFragmentId("0"), joinFragmentId).getChildren());
+
+        TestingRemoteTaskFactory taskFactory = new TestingRemoteTaskFactory(_ -> taskStats(0, 0, 0));
+        QueryStateMachine changedQuery = createQueryStateMachine(executor);
+        changedQuery.transitionToStarting();
+        StageManager changed = createStageManager(changedQuery, taskFactory, plan);
+        assertThat(changed.changePlan(changedPlan, joinFragmentId, probeFragmentId)).isTrue();
+        end(changedQuery, changed);
+        assertFinalPlan(changedQuery, changed, changedPlan.getFragment());
+
+        QueryStateMachine endedQuery = createQueryStateMachine(executor);
+        endedQuery.transitionToStarting();
+        StageManager ended = createStageManager(endedQuery, taskFactory, plan);
+        end(endedQuery, ended);
+        assertThat(ended.changePlan(changedPlan, joinFragmentId, probeFragmentId)).isFalse();
+        assertFinalPlan(endedQuery, ended, join, probe);
+    }
+
+    private static void end(QueryStateMachine query, StageManager stageManager)
+    {
+        query.transitionToCanceled();
+        stageManager.abort();
+    }
+
+    private static void assertFinalPlan(QueryStateMachine query, StageManager stageManager, PlanFragment... expected)
+    {
+        assertThat(plan(stageManager.getStagesInfo())).containsExactly(expected);
+        assertEventually(() -> assertThat(query.getFinalQueryInfo()).isPresent());
+        assertThat(plan(query.getFinalQueryInfo().flatMap(QueryInfo::getStages).orElseThrow())).containsExactly(expected);
+    }
+
+    private static List<PlanFragment> plan(StagesInfo stages)
+    {
+        return stages.getStages().stream()
+                .map(StageInfo::plan)
+                .toList();
+    }
+
+    private static StageManager createStageManager(QueryStateMachine stateMachine, TestingRemoteTaskFactory taskFactory, SubPlan subPlan)
+    {
+        return StageManager.create(
+                stateMachine,
+                dummyMetadata(),
+                taskFactory,
+                new NodeTaskMap(new FinalizerService()),
+                TestingInternalNodeManager.createDefault(NODE),
+                noopTracer(),
+                Span.getInvalid(),
+                new SplitSchedulerStats(),
+                subPlan,
+                true,
+                (_, _) -> OptionalInt.empty());
     }
 
     public static SubPlan createTwoStagePlan(PlanFragmentId rootFragmentId, PlanFragmentId childFragmentId)

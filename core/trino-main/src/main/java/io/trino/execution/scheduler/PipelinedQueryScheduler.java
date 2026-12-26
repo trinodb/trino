@@ -33,6 +33,7 @@ import io.opentelemetry.context.Context;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.exchange.DirectExchangeInput;
+import io.trino.execution.AdaptiveJoinPlan;
 import io.trino.execution.BasicStageStats;
 import io.trino.execution.BasicStagesInfo;
 import io.trino.execution.ExecutionFailureInfo;
@@ -73,6 +74,7 @@ import io.trino.sql.planner.SplitSourceFactory;
 import io.trino.sql.planner.SubPlan;
 import io.trino.sql.planner.SystemPartitioningHandle;
 import io.trino.sql.planner.optimizations.PlanNodeSearcher;
+import io.trino.sql.planner.plan.JoinNode.DistributionType;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableScanNode;
@@ -151,6 +153,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_
 import static io.trino.sql.planner.SystemPartitioningHandle.SOURCE_DISTRIBUTION;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.util.Failures.checkCondition;
 import static io.trino.util.Failures.toFailure;
 import static java.lang.Math.min;
@@ -183,6 +186,7 @@ public class PipelinedQueryScheduler
     private final TableExecuteContextManager tableExecuteContextManager;
     private final SplitSourceFactory splitSourceFactory;
 
+    private final Optional<AdaptiveJoinPlan> adaptiveJoinPlan;
     private final StageManager stageManager;
     private final CoordinatorStagesScheduler coordinatorStagesScheduler;
 
@@ -205,6 +209,7 @@ public class PipelinedQueryScheduler
     public PipelinedQueryScheduler(
             QueryStateMachine queryStateMachine,
             SubPlan plan,
+            Optional<AdaptiveJoinPlan> adaptiveJoinPlan,
             NodePartitioningManager nodePartitioningManager,
             NodeScheduler nodeScheduler,
             RemoteTaskFactory remoteTaskFactory,
@@ -242,6 +247,8 @@ public class PipelinedQueryScheduler
                 .setAttribute(TrinoAttributes.QUERY_ID, queryStateMachine.getQueryId().toString())
                 .startSpan();
 
+        this.adaptiveJoinPlan = requireNonNull(adaptiveJoinPlan, "adaptiveJoinPlan is null");
+        // An adaptive join looks like the partitioned plan until its stages choose
         stageManager = StageManager.create(
                 queryStateMachine,
                 metadata,
@@ -251,7 +258,7 @@ public class PipelinedQueryScheduler
                 tracer,
                 schedulerSpan,
                 schedulerStats,
-                plan,
+                adaptiveJoinPlan.map(AdaptiveJoinPlan::partitionedPlan).orElse(plan),
                 summarizeTaskInfo,
                 nodePartitioningManager::getBucketCount);
 
@@ -265,6 +272,7 @@ public class PipelinedQueryScheduler
 
         retryPolicy = getRetryPolicy(queryStateMachine.getSession());
         verify(retryPolicy == NONE || retryPolicy == QUERY, "unexpected retry policy: %s", retryPolicy);
+        verify(retryPolicy == NONE || adaptiveJoinPlan.isEmpty(), "an adaptive join changes the plan, so a query retry cannot run it");
         maxQueryRetryAttempts = getQueryRetryAttempts(queryStateMachine.getSession());
         retryInitialDelay = getRetryInitialDelay(queryStateMachine.getSession());
         retryMaxDelay = getRetryMaxDelay(queryStateMachine.getSession());
@@ -347,6 +355,8 @@ public class PipelinedQueryScheduler
                         dynamicFilterService,
                         runtimeConstraintService,
                         tableExecuteContextManager,
+                        adaptiveJoinPlan.map(AdaptiveJoinStages::new),
+                        schedulerSpan,
                         retryPolicy,
                         attempt);
             }
@@ -357,6 +367,10 @@ public class PipelinedQueryScheduler
         distributedStagesScheduler.addStateChangeListener(state -> {
             if (queryStateMachine.getQueryState() == QueryState.STARTING && (state == DistributedStagesSchedulerState.RUNNING || state.isDone())) {
                 queryStateMachine.transitionToRunning();
+            }
+
+            if (state.isDone()) {
+                stageManager.fixPlan();
             }
 
             if (state.isDone() && !state.isFailure()) {
@@ -886,13 +900,22 @@ public class PipelinedQueryScheduler
         private final QueryStateMachine queryStateMachine;
         private final SplitSchedulerStats schedulerStats;
         private final StageManager stageManager;
-        private final ExecutionSchedule executionSchedule;
-        private final Map<StageId, StageScheduler> stageSchedulers;
-        private final Map<StageId, StageExecution> stageExecutions;
+        private final ExecutionPolicy executionPolicy;
         private final DynamicFilterService dynamicFilterService;
         private final RuntimeConstraintService runtimeConstraintService;
+        private final StageExecutionFactory stageExecutionFactory;
+        private final Function<StageExecution, StageScheduler> stageSchedulerFactory;
+        private final Optional<AdaptiveJoinStages> adaptiveJoin;
+        private final Span schedulerSpan;
 
+        private final Set<StageId> finishedStages = ConcurrentHashMap.newKeySet();
         private final AtomicBoolean started = new AtomicBoolean();
+
+        // These change at most once, on the scheduling thread, when an adaptive join chooses its plan
+        private ExecutionSchedule executionSchedule;
+        private Map<StageId, StageScheduler> stageSchedulers;
+        private volatile Map<StageId, StageExecution> stageExecutions;
+        private boolean adaptiveJoinStarted;
 
         public static DistributedStagesScheduler create(
                 QueryStateMachine queryStateMachine,
@@ -909,6 +932,8 @@ public class PipelinedQueryScheduler
                 DynamicFilterService dynamicFilterService,
                 RuntimeConstraintService runtimeConstraintService,
                 TableExecuteContextManager tableExecuteContextManager,
+                Optional<AdaptiveJoinStages> adaptiveJoin,
+                Span schedulerSpan,
                 RetryPolicy retryPolicy,
                 int attempt)
         {
@@ -932,11 +957,14 @@ public class PipelinedQueryScheduler
                             stageManager.getDistributedStagesInTopologicalOrder().stream())
                     .map(SqlStage::getFragment)
                     .collect(toImmutableList()));
-            Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers = createOutputBufferManagers(
+            Map<PlanFragmentId, PipelinedOutputBufferManager> plannedOutputBufferManagers = createOutputBufferManagers(
                     coordinatorStagesScheduler.getOutputBuffersForStagesConsumedByCoordinator(),
                     stageManager,
                     bucketToPartitionMap,
                     exchangeConsumers);
+            Map<PlanFragmentId, PipelinedOutputBufferManager> outputBufferManagers = adaptiveJoin
+                    .map(join -> join.deferBuildOutput(plannedOutputBufferManagers))
+                    .orElse(plannedOutputBufferManagers);
 
             TaskLifecycleListener coordinatorTaskLifecycleListener = coordinatorStagesScheduler.getTaskLifecycleListener();
             if (retryPolicy != RetryPolicy.NONE) {
@@ -958,6 +986,37 @@ public class PipelinedQueryScheduler
                     fragmentId -> getRequiredBucketToPartition(bucketToPartitionMap, fragmentId).bucketToPartition(),
                     queryStateMachine.getStateMachineExecutor(),
                     executor);
+
+            StageExecutionFactory stageExecutionFactory = (stage, consumerListener) -> {
+                PlanFragment fragment = stage.getFragment();
+                TaskLifecycleListener taskLifecycleListener = joinSkewCoordinator
+                        .<TaskLifecycleListener>map(coordinator -> new JoinSkewTaskListener(coordinator, consumerListener))
+                        .orElse(consumerListener);
+                // TODO partitioning should be locked down during the planning phase
+                // This is a compromise to compute output partitioning and skew handling in the
+                // coordinator without having to change the planner code.
+                BucketToPartition bucketToPartition = getRequiredBucketToPartition(bucketToPartitionMap, fragment.getId());
+                OptionalInt skewedBucketCount = getSkewedBucketCount(queryStateMachine.getSession(), fragment.getOutputPartitioningScheme(), bucketToPartition, nodePartitioningManager);
+                StageExecution stageExecution = createPipelinedStageExecution(
+                        stage,
+                        outputBufferManagers,
+                        // Every remote source of a replacement stage keeps the id it had in the join or probe stage
+                        exchangeConsumers,
+                        taskLifecycleListener,
+                        nodeManager,
+                        queryStateMachine.getStateMachineExecutor(),
+                        getInputPartitionCount(fragment, queryStateMachine.getSession(), partitioningCache),
+                        bucketToPartition.bucketToPartition(),
+                        skewedBucketCount,
+                        joinSkewCoordinator.map(coordinator -> coordinator.isProbeSource(fragment.getId())).orElse(false),
+                        attempt);
+                joinSkewCoordinator.ifPresent(coordinator -> stageExecution.addStateChangeListener(state -> {
+                    if (state == FLUSHING || state.isDone()) {
+                        coordinator.stageFinished(fragment.getId());
+                    }
+                }));
+                return stageExecution;
+            };
 
             // Preserve topological ordering in stageExecutionsMap
             Map<StageId, StageExecution> stageExecutions = new LinkedHashMap<>();
@@ -983,45 +1042,31 @@ public class PipelinedQueryScheduler
                     }
                 }
 
-                PlanFragment fragment = stage.getFragment();
-                if (joinSkewCoordinator.isPresent()) {
-                    taskLifecycleListener = new JoinSkewTaskListener(joinSkewCoordinator.get(), taskLifecycleListener);
+                if (adaptiveJoin.isPresent()) {
+                    taskLifecycleListener = adaptiveJoin.get().deferEvents(
+                            stage.getFragment().getId(),
+                            parentStages.size() == 1 ? Optional.of(getOnlyElement(parentStages).getFragment().getId()) : Optional.empty(),
+                            taskLifecycleListener);
                 }
-                // TODO partitioning should be locked down during the planning phase
-                // This is a compromise to compute output partitioning and skew handling in the
-                // coordinator without having to change the planner code.
-                BucketToPartition bucketToPartition = getRequiredBucketToPartition(bucketToPartitionMap, fragment.getId());
-                OptionalInt skewedBucketCount = getSkewedBucketCount(queryStateMachine.getSession(), fragment.getOutputPartitioningScheme(), bucketToPartition, nodePartitioningManager);
-                StageExecution stageExecution = createPipelinedStageExecution(
-                        stageManager.get(fragment.getId()),
-                        outputBufferManagers,
-                        exchangeConsumers,
-                        taskLifecycleListener,
-                        nodeManager,
-                        queryStateMachine.getStateMachineExecutor(),
-                        getInputPartitionCount(fragment, queryStateMachine.getSession(), partitioningCache),
-                        bucketToPartition.bucketToPartition(),
-                        skewedBucketCount,
-                        joinSkewCoordinator.map(coordinator -> coordinator.isProbeSource(fragment.getId())).orElse(false),
-                        attempt);
-                joinSkewCoordinator.ifPresent(coordinator -> stageExecution.addStateChangeListener(state -> {
-                    if (state == FLUSHING || state.isDone()) {
-                        coordinator.stageFinished(fragment.getId());
-                    }
-                }));
-                stageExecutions.put(stage.getStageId(), stageExecution);
+                stageExecutions.put(stage.getStageId(), stageExecutionFactory.create(stage, taskLifecycleListener));
             }
+            adaptiveJoin.ifPresent(join -> join.initialize(stageExecutions.values()));
 
-            ImmutableMap.Builder<StageId, StageScheduler> stageSchedulers = ImmutableMap.builder();
-            for (StageExecution stageExecution : stageExecutions.values()) {
+            Function<StageExecution, StageScheduler> stageSchedulerFactory = stageExecution -> {
                 List<StageExecution> children = stageManager.getChildren(stageExecution.getStageId()).stream()
                         .map(stage -> requireNonNull(stageExecutions.get(stage.getStageId()), () -> "stage execution not found for stage: " + stage))
                         .collect(toImmutableList());
-                StageScheduler scheduler = createStageScheduler(
+                Supplier<List<StageExecution>> currentChildren = () -> children;
+                if (adaptiveJoin.isPresent()) {
+                    currentChildren = () -> children.stream()
+                            .map(adaptiveJoin.get()::getCurrentStage)
+                            .collect(toImmutableList());
+                }
+                return createStageScheduler(
                         queryStateMachine,
                         stageExecution,
                         splitSourceFactory,
-                        children,
+                        currentChildren,
                         partitioningCache,
                         nodeScheduler,
                         nodePartitioningManager,
@@ -1029,7 +1074,15 @@ public class PipelinedQueryScheduler
                         dynamicFilterService,
                         executor,
                         tableExecuteContextManager);
-                stageSchedulers.put(stageExecution.getStageId(), scheduler);
+            };
+
+            ImmutableMap.Builder<StageId, StageScheduler> stageSchedulers = ImmutableMap.builder();
+            for (StageExecution stageExecution : stageExecutions.values()) {
+                if (adaptiveJoin.isPresent() && adaptiveJoin.get().isJoinOrProbe(stageExecution)) {
+                    // Creating a scheduler opens the split sources, which depend on the plan the join chooses
+                    continue;
+                }
+                stageSchedulers.put(stageExecution.getStageId(), stageSchedulerFactory.apply(stageExecution));
             }
 
             DistributedStagesScheduler distributedStagesScheduler = new DistributedStagesScheduler(
@@ -1037,11 +1090,15 @@ public class PipelinedQueryScheduler
                     queryStateMachine,
                     schedulerStats,
                     stageManager,
-                    executionPolicy.createExecutionSchedule(stageExecutions.values()),
+                    executionPolicy,
                     stageSchedulers.buildOrThrow(),
                     ImmutableMap.copyOf(stageExecutions),
                     dynamicFilterService,
-                    runtimeConstraintService);
+                    runtimeConstraintService,
+                    stageExecutionFactory,
+                    stageSchedulerFactory,
+                    adaptiveJoin,
+                    schedulerSpan);
             distributedStagesScheduler.initialize();
             return distributedStagesScheduler;
         }
@@ -1155,7 +1212,7 @@ public class PipelinedQueryScheduler
                 QueryStateMachine queryStateMachine,
                 StageExecution stageExecution,
                 SplitSourceFactory splitSourceFactory,
-                List<StageExecution> childStageExecutions,
+                Supplier<List<StageExecution>> childStageExecutions,
                 Function<PartitioningKey, NodePartitionMap> partitioningCache,
                 NodeScheduler nodeScheduler,
                 NodePartitioningManager nodePartitioningManager,
@@ -1206,7 +1263,7 @@ public class PipelinedQueryScheduler
                             splitBatchSize,
                             dynamicFilterService,
                             tableExecuteContextManager,
-                            () -> childStageExecutions.stream().anyMatch(StageExecution::isAnyTaskBlocked));
+                            () -> childStageExecutions.get().stream().anyMatch(StageExecution::isAnyTaskBlocked));
                 }
                 Set<CatalogHandle> allCatalogHandles = splitSources.values()
                         .stream()
@@ -1223,11 +1280,11 @@ public class PipelinedQueryScheduler
                         splitBatchSize,
                         dynamicFilterService,
                         tableExecuteContextManager,
-                        () -> childStageExecutions.stream().anyMatch(StageExecution::isAnyTaskBlocked));
+                        () -> childStageExecutions.get().stream().anyMatch(StageExecution::isAnyTaskBlocked));
             }
 
             if (partitioningHandle.equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION)) {
-                Supplier<Collection<TaskStatus>> sourceTasksProvider = () -> childStageExecutions.stream()
+                Supplier<Collection<TaskStatus>> sourceTasksProvider = () -> childStageExecutions.get().stream()
                         .map(StageExecution::getTaskStatuses)
                         .flatMap(List::stream)
                         .collect(toImmutableList());
@@ -1242,7 +1299,7 @@ public class PipelinedQueryScheduler
                         getWriterScalingMinDataProcessed(session),
                         partitionCount);
 
-                whenAllStages(childStageExecutions, StageExecution.State::isDone)
+                whenAllStages(childStageExecutions.get(), StageExecution.State::isDone)
                         .addListener(scheduler::finish, directExecutor());
 
                 return scheduler;
@@ -1329,80 +1386,105 @@ public class PipelinedQueryScheduler
                 QueryStateMachine queryStateMachine,
                 SplitSchedulerStats schedulerStats,
                 StageManager stageManager,
-                ExecutionSchedule executionSchedule,
+                ExecutionPolicy executionPolicy,
                 Map<StageId, StageScheduler> stageSchedulers,
                 Map<StageId, StageExecution> stageExecutions,
                 DynamicFilterService dynamicFilterService,
-                RuntimeConstraintService runtimeConstraintService)
+                RuntimeConstraintService runtimeConstraintService,
+                StageExecutionFactory stageExecutionFactory,
+                Function<StageExecution, StageScheduler> stageSchedulerFactory,
+                Optional<AdaptiveJoinStages> adaptiveJoin,
+                Span schedulerSpan)
         {
             this.stateMachine = requireNonNull(stateMachine, "stateMachine is null");
             this.queryStateMachine = requireNonNull(queryStateMachine, "queryStateMachine is null");
             this.schedulerStats = requireNonNull(schedulerStats, "schedulerStats is null");
             this.stageManager = requireNonNull(stageManager, "stageManager is null");
-            this.executionSchedule = requireNonNull(executionSchedule, "executionSchedule is null");
+            this.executionPolicy = requireNonNull(executionPolicy, "executionPolicy is null");
             this.stageSchedulers = ImmutableMap.copyOf(requireNonNull(stageSchedulers, "stageSchedulers is null"));
             this.stageExecutions = ImmutableMap.copyOf(requireNonNull(stageExecutions, "stageExecutions is null"));
             this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
             this.runtimeConstraintService = requireNonNull(runtimeConstraintService, "runtimeConstraintService is null");
+            this.stageExecutionFactory = requireNonNull(stageExecutionFactory, "stageExecutionFactory is null");
+            this.stageSchedulerFactory = requireNonNull(stageSchedulerFactory, "stageSchedulerFactory is null");
+            this.adaptiveJoin = requireNonNull(adaptiveJoin, "adaptiveJoin is null");
+            this.schedulerSpan = requireNonNull(schedulerSpan, "schedulerSpan is null");
+            this.executionSchedule = executionPolicy.createExecutionSchedule(stageExecutions.values());
         }
 
         private void initialize()
         {
+            stageExecutions.values().forEach(this::cancelChildrenWithStage);
             for (StageExecution stageExecution : stageExecutions.values()) {
-                List<StageExecution> parentStageExecutions = stageManager.getParents(stageExecution.getStageId()).stream()
-                        // stages consumed by the coordinator are cancelled by the coordinator stages
-                        .filter(stage -> !stage.getFragment().getPartitioning().isCoordinatorOnly())
-                        .map(stage -> requireNonNull(stageExecutions.get(stage.getStageId()), () -> "stage execution not found for stage: " + stage))
-                        .collect(toImmutableList());
-                if (parentStageExecutions.isEmpty()) {
-                    continue;
+                // The stages of an adaptive join count only once it is known which of them run
+                if (!isWaitingForAdaptiveJoin(stageExecution)) {
+                    trackStage(stageExecution);
                 }
-                // cancel the stage once none of its consumers needs more input
-                StateChangeListener<StageExecution.State> listener = _ -> {
-                    if (parentStageExecutions.stream().allMatch(parent -> parent.getState() == FLUSHING || parent.getState().isDone())) {
-                        stageExecution.cancel();
-                    }
-                };
-                parentStageExecutions.forEach(parent -> parent.addStateChangeListener(listener));
             }
+        }
 
-            Set<StageId> finishedStages = ConcurrentHashMap.newKeySet();
-            for (StageExecution stageExecution : stageExecutions.values()) {
-                stageExecution.addStateChangeListener(state -> {
-                    // A stage that finished without tasks never delivers its dynamic filters, so they resolve as all.
-                    // A stage that finished with tasks may still deliver them, because the coordinator fetches them after
-                    // the tasks finish. A stage that failed, was aborted or was canceled leaves its dynamic filters pending:
-                    // a failure ends the attempt, and a canceled stage cancels itself and every stage below it, where every
-                    // scan consuming its filters runs, so the scans stop waiting when their split sources close, without
-                    // enumerating splits.
-                    if (state == FINISHED && stageExecution.getAllTasks().isEmpty()) {
-                        dynamicFilterService.abandonStageDynamicFilters(
-                                queryStateMachine.getQueryId(),
-                                stageExecution.getAttemptId(),
-                                stageExecution.getFragment().getId());
-                    }
-                    if (stateMachine.getState().isDone()) {
-                        return;
-                    }
-                    int numberOfTasks = stageExecution.getAllTasks().size();
-                    if (!state.canScheduleMoreTasks()) {
-                        dynamicFilterService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), stageExecution.getAttemptId(), numberOfTasks);
-                        runtimeConstraintService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), numberOfTasks);
-                    }
-                    if (state == FAILED) {
-                        RuntimeException failureCause = stageExecution.getFailureCause()
-                                .map(ExecutionFailureInfo::toException)
-                                .orElseGet(() -> new VerifyException(format("stage execution for stage %s is failed by failure cause is not present", stageExecution.getStageId())));
-                        fail(failureCause, Optional.of(stageExecution.getStageId()));
-                    }
-                    else if (state.isDone()) {
-                        finishedStages.add(stageExecution.getStageId());
-                        if (finishedStages.containsAll(stageExecutions.keySet())) {
-                            stateMachine.transitionToFinished();
-                        }
+        private void cancelChildrenWithStage(StageExecution stageExecution)
+        {
+            for (SqlStage childStage : stageManager.getChildren(stageExecution.getStageId())) {
+                StageExecution childStageExecution = getStageExecution(childStage);
+                List<StageExecution> consumers = stageManager.getParents(childStage.getStageId()).stream()
+                        .map(this::getStageExecution)
+                        .collect(toImmutableList());
+                // cancel the child stage once none of its consumers needs more input
+                stageExecution.addStateChangeListener(_ -> {
+                    if (consumers.stream().allMatch(consumer -> consumer.getState() == FLUSHING || consumer.getState().isDone())) {
+                        cancel(childStageExecution);
                     }
                 });
             }
+        }
+
+        private StageExecution getStageExecution(SqlStage stage)
+        {
+            return requireNonNull(stageExecutions.get(stage.getStageId()), () -> "stage execution not found for stage: " + stage);
+        }
+
+        private void trackStage(StageExecution stageExecution)
+        {
+            stageExecution.addStateChangeListener(state -> {
+                // A stage that finished without tasks never delivers its dynamic filters, so they resolve as all.
+                // A stage that finished with tasks may still deliver them, because the coordinator fetches them after
+                // the tasks finish. A stage that failed, was aborted or was canceled leaves its dynamic filters pending:
+                // a failure ends the attempt, and a canceled stage cancels itself and every stage below it, where every
+                // scan consuming its filters runs, so the scans stop waiting when their split sources close, without
+                // enumerating splits.
+                if (state == FINISHED && stageExecution.getAllTasks().isEmpty()) {
+                    dynamicFilterService.abandonStageDynamicFilters(
+                            queryStateMachine.getQueryId(),
+                            stageExecution.getAttemptId(),
+                            stageExecution.getFragment().getId());
+                }
+                if (stateMachine.getState().isDone()) {
+                    return;
+                }
+                int numberOfTasks = stageExecution.getAllTasks().size();
+                if (!state.canScheduleMoreTasks()) {
+                    dynamicFilterService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), stageExecution.getAttemptId(), numberOfTasks);
+                    runtimeConstraintService.stageCannotScheduleMoreTasks(stageExecution.getStageId(), numberOfTasks);
+                }
+                if (state == FAILED) {
+                    RuntimeException failureCause = stageExecution.getFailureCause()
+                            .map(ExecutionFailureInfo::toException)
+                            .orElseGet(() -> new VerifyException(format("stage execution for stage %s is failed by failure cause is not present", stageExecution.getStageId())));
+                    fail(failureCause, Optional.of(stageExecution.getStageId()));
+                }
+                else if (state.isDone()) {
+                    finishedStages.add(stageExecution.getStageId());
+                    if (finishedStages.containsAll(stageExecutions.keySet())) {
+                        stateMachine.transitionToFinished();
+                    }
+                }
+            });
+        }
+
+        private boolean isWaitingForAdaptiveJoin(StageExecution stageExecution)
+        {
+            return adaptiveJoin.isPresent() && !adaptiveJoinStarted && adaptiveJoin.get().isJoinOrProbe(stageExecution);
         }
 
         public void schedule()
@@ -1413,9 +1495,16 @@ public class PipelinedQueryScheduler
                 stageSchedulers.values().forEach(StageScheduler::start);
                 long sliceStart = System.nanoTime();
                 while (!executionSchedule.isFinished()) {
+                    if (adaptiveJoin.isPresent() && !adaptiveJoinStarted && adaptiveJoin.get().isChosen()) {
+                        startAdaptiveJoin(adaptiveJoin.get());
+                    }
                     List<ListenableFuture<Void>> blockedStages = new ArrayList<>();
                     StagesScheduleResult stagesScheduleResult = executionSchedule.getStagesToSchedule();
                     for (StageExecution stageExecution : stagesScheduleResult.getStagesToSchedule()) {
+                        if (isWaitingForAdaptiveJoin(stageExecution)) {
+                            blockedStages.add(adaptiveJoin.get().whenChosen());
+                            continue;
+                        }
                         stageExecution.beginScheduling();
 
                         // perform some scheduling work
@@ -1471,6 +1560,11 @@ public class PipelinedQueryScheduler
                     }
                 }
 
+                if (adaptiveJoin.isPresent() && !adaptiveJoinStarted) {
+                    // The schedule ends without the join only if its stage is canceled
+                    startAdaptiveJoin(adaptiveJoin.get());
+                }
+
                 for (StageExecution stageExecution : stageExecutions.values()) {
                     StageExecution.State state = stageExecution.getState();
                     if (state != SCHEDULED && state != RUNNING && state != FLUSHING && !state.isDone()) {
@@ -1493,12 +1587,90 @@ public class PipelinedQueryScheduler
             }
         }
 
+        /**
+         * Start the stages of the plan that an adaptive join chose. Runs once, on the scheduling thread, without any locks.
+         */
+        private void startAdaptiveJoin(AdaptiveJoinStages join)
+        {
+            adaptiveJoinStarted = true;
+            AdaptiveJoinPlan plan = join.getPlan();
+            Optional<DistributionType> distribution = join.getChoice();
+            boolean broadcast = distribution.equals(Optional.of(REPLICATED));
+            if (distribution.isEmpty() || (broadcast && !stageManager.changePlan(plan.broadcastPlan(), plan.joinFragmentId(), plan.probeFragmentId()))) {
+                // The stage above does not need the join, or the query is ending, so only pass on that its stages ended
+                join.getJoin().cancel();
+                join.getProbe().cancel();
+                trackStage(join.getJoin());
+                trackStage(join.getProbe());
+                join.connectPartitioned();
+                return;
+            }
+
+            String outcome = "unchanged";
+            if (distribution.get() != plan.plannedDistribution()) {
+                outcome = broadcast ? "promoted" : "fell_back";
+            }
+            log.debug("Adaptive join %s of query %s: %s", plan.joinId(), queryStateMachine.getQueryId(), outcome);
+            schedulerSpan.setAttribute(TrinoAttributes.ADAPTIVE_JOIN, outcome);
+
+            List<StageExecution> joinStages;
+            if (broadcast) {
+                joinStages = ImmutableList.of(replaceWithBroadcastJoin(join));
+                join.chooseBroadcast();
+            }
+            else {
+                joinStages = ImmutableList.of(join.getJoin(), join.getProbe());
+                joinStages.forEach(this::trackStage);
+                join.choosePartitioned();
+            }
+
+            for (StageExecution stageExecution : joinStages) {
+                StageScheduler scheduler = stageSchedulerFactory.apply(stageExecution);
+                // Add each one at once, so that it is closed if a later one fails
+                stageSchedulers = ImmutableMap.<StageId, StageScheduler>builder()
+                        .putAll(stageSchedulers)
+                        .put(stageExecution.getStageId(), scheduler)
+                        .buildOrThrow();
+                scheduler.start();
+            }
+        }
+
+        private StageExecution replaceWithBroadcastJoin(AdaptiveJoinStages join)
+        {
+            AdaptiveJoinPlan plan = join.getPlan();
+            SqlStage joinStage = stageManager.get(plan.joinFragmentId());
+            // The registered rule waits for all tasks of the join. Change it before the first task or split source uses it.
+            dynamicFilterService.registerReplicatedJoins(queryStateMachine.getQueryId(), joinStage.getFragment());
+
+            StageExecution stageExecution = stageExecutionFactory.create(joinStage, join.getJoinOutputListener());
+            join.replaceJoin(stageExecution);
+            ImmutableMap.Builder<StageId, StageExecution> newStageExecutions = ImmutableMap.builder();
+            for (SqlStage stage : stageManager.getDistributedStagesInTopologicalOrder()) {
+                newStageExecutions.put(stage.getStageId(), stage == joinStage ? stageExecution : stageExecutions.get(stage.getStageId()));
+            }
+            stageExecutions = newStageExecutions.buildOrThrow();
+            cancelChildrenWithStage(stageExecution);
+            trackStage(stageExecution);
+            // The stages that are already scheduled leave the new schedule at once
+            executionSchedule = executionPolicy.createExecutionSchedule(stageExecutions.values());
+            return stageExecution;
+        }
+
         public void cancelStage(StageId stageId)
         {
             StageExecution stageExecution = stageExecutions.get(stageId);
             if (stageExecution != null) {
-                stageExecution.cancel();
+                cancel(stageExecution);
             }
+        }
+
+        private void cancel(StageExecution stageExecution)
+        {
+            if (adaptiveJoin.isPresent()) {
+                adaptiveJoin.get().cancel(stageExecution);
+                return;
+            }
+            stageExecution.cancel();
         }
 
         public void cancel()
@@ -1545,6 +1717,11 @@ public class PipelinedQueryScheduler
         {
             return stateMachine.getFailureCause();
         }
+    }
+
+    private interface StageExecutionFactory
+    {
+        StageExecution create(SqlStage stage, TaskLifecycleListener taskLifecycleListener);
     }
 
     private enum DistributedStagesSchedulerState

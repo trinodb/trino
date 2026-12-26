@@ -63,6 +63,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.SessionPropertyResolver.SessionPropertiesApplier;
 import io.trino.sql.analyzer.Output;
 import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.tracing.TrinoAttributes;
 import io.trino.transaction.TransactionId;
@@ -95,6 +96,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
@@ -1056,6 +1058,16 @@ public class QueryStateMachine
     {
         requireNonNull(inputs, "inputs is null");
         this.inputs.set(ImmutableSet.copyOf(inputs));
+    }
+
+    /**
+     * Record that the stage {@code to} scans the tables of the stage {@code from}, which does not run.
+     */
+    public void moveInputs(PlanFragmentId from, PlanFragmentId to)
+    {
+        inputs.updateAndGet(inputs -> inputs.stream()
+                .map(input -> input.fragmentId().equals(from) ? input.withFragmentId(to) : input)
+                .collect(toImmutableSet()));
     }
 
     public void setOutput(Optional<Output> output)
