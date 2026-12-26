@@ -146,6 +146,7 @@ public class TestAdaptiveReorderPartitionedJoin
                                                 ImmutableList.of("probeSymbol2", "symbol22"),
                                                 REPARTITION)))));
 
+        // The second source of each exchange has its columns in another order
         assertWithoutPartialAggAndMultipleSources(20_000_000_000L, 10_000_000_000L)
                 .matches(
                         join(INNER, builder -> builder
@@ -168,7 +169,7 @@ public class TestAdaptiveReorderPartitionedJoin
                                                 REPARTITION),
                                         remoteSource(
                                                 ImmutableList.of(new PlanFragmentId("4")),
-                                                ImmutableList.of("buildSymbol2", "symbol12"),
+                                                ImmutableList.of("symbol12", "buildSymbol2"),
                                                 REPARTITION)))
                                 .right(exchange(
                                         LOCAL,
@@ -187,7 +188,7 @@ public class TestAdaptiveReorderPartitionedJoin
                                                 REPARTITION),
                                         remoteSource(
                                                 ImmutableList.of(new PlanFragmentId("2")),
-                                                ImmutableList.of("probeSymbol2", "symbol22"),
+                                                ImmutableList.of("symbol22", "probeSymbol2"),
                                                 REPARTITION)))));
     }
 
@@ -407,7 +408,7 @@ public class TestAdaptiveReorderPartitionedJoin
                                     .addSource(p.remoteSource(
                                             new PlanNodeId(probeRemoteSourceB),
                                             ImmutableList.of(new PlanFragmentId("2")),
-                                            ImmutableList.of(probeSymbol2, symbol22),
+                                            ImmutableList.of(symbol22, probeSymbol2),
                                             Optional.empty(),
                                             REPARTITION,
                                             TASK))
@@ -427,7 +428,7 @@ public class TestAdaptiveReorderPartitionedJoin
                                     .addSource(p.remoteSource(
                                             new PlanNodeId(buildRemoteSourceB),
                                             ImmutableList.of(new PlanFragmentId("4")),
-                                            ImmutableList.of(buildSymbol2, symbol12),
+                                            ImmutableList.of(symbol12, buildSymbol2),
                                             Optional.empty(),
                                             REPARTITION,
                                             TASK))
