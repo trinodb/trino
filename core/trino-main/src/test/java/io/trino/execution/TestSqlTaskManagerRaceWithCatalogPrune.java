@@ -82,6 +82,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.DoubleSupplier;
 import java.util.function.Predicate;
 
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.connector.CatalogHandle.createRootCatalogHandle;
 import static io.trino.execution.BaseTestSqlTaskManager.OUT;
@@ -289,6 +290,7 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                 new TestingGcMonitor(),
                 noopTracer(),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                _ -> immediateFailedFuture(new UnsupportedOperationException()),
                 _ -> true);
     }
 

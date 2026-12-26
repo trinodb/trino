@@ -62,6 +62,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
 import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import io.trino.util.EmbedVersion;
 import org.junit.jupiter.api.AfterAll;
@@ -84,6 +85,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -427,6 +429,7 @@ public abstract class BaseTestSqlTaskManager
                 new TestingGcMonitor(),
                 noopTracer(),
                 new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                _ -> immediateFailedFuture(new UnsupportedOperationException()),
                 STUCK_SPLIT_STACK_TRACE_PREDICATE);
     }
 
@@ -546,6 +549,12 @@ public abstract class BaseTestSqlTaskManager
         public URI createMemoryInfoLocation(InternalNode node)
         {
             return URI.create("http://fake.invalid/" + node.getNodeIdentifier() + "/memory");
+        }
+
+        @Override
+        public URI createLocalRuntimeConstraintPayloadLocation(QueryId queryId, RuntimeConstraintId constraintId, long version)
+        {
+            return URI.create("http://fake.invalid/runtimeconstraint/" + queryId + "/" + constraintId + "/" + version);
         }
     }
 

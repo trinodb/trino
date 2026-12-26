@@ -44,6 +44,7 @@ import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.operator.ForExchange;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.TaskRuntimeConstraintManager;
+import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.QueryId;
 import io.trino.sql.planner.Partitioning;
@@ -87,6 +88,7 @@ import static io.airlift.http.client.HeaderNames.ACCEPT_ENCODING;
 import static io.airlift.http.client.HeaderNames.CONTENT_ENCODING;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpStatus.BAD_REQUEST;
+import static io.airlift.http.client.HttpStatus.GONE;
 import static io.airlift.http.client.HttpStatus.HTTP_VERSION_NOT_SUPPORTED;
 import static io.airlift.http.client.HttpStatus.NO_CONTENT;
 import static io.airlift.http.client.HttpStatus.OK;
@@ -120,7 +122,7 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
-import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.DISABLED;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
 import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
@@ -267,6 +269,8 @@ final class TestTaskResource
                 .withBuffer(new OutputBufferId(1), 1)
                 .withNoMoreBufferIds();
         JsonCodec<TaskUpdateRequest> codec = server.getInstance(Key.get(new TypeLiteral<JsonCodec<TaskUpdateRequest>>() {}));
+        RuntimeConstraintPayloadStore payloadStore = server.getInstance(Key.get(RuntimeConstraintPayloadStore.class));
+        payloadStore.registerQuery(queryId);
 
         try {
             assertThat(updateTask(taskId, codec.toJsonBytes(taskUpdateRequest(session, Optional.of(fragment), outputBuffers, Optional.empty()))).getStatusCode())
@@ -275,16 +279,25 @@ final class TestTaskResource
             RuntimeConstraintId constraintId = new RuntimeConstraintId("join");
             manager.registerConsumer(constraintId);
 
-            // the task applies the coordinator's snapshot of a constraint it consumes, and acknowledges it
+            // the largest filter of two partitions, two full slabs, which the coordinator encodes once for every task
+            PartitionedBloomPayload filter = (PartitionedBloomPayload) fullBloomFilter(0).union(fullBloomFilter(1));
+            RuntimeConstraintSnapshotReference reference = payloadStore.publish(queryId, RuntimeConstraintSnapshot.finalSnapshot(constraintId, manager.getGeneration(), 1, filter)).orElseThrow();
             RuntimeConstraintUpdateBatch updates = new RuntimeConstraintUpdateBatch(
                     RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION,
                     1,
                     manager.getGeneration(),
-                    ImmutableList.of(RuntimeConstraintSnapshotReference.terminal(RuntimeConstraintSnapshot.terminal(constraintId, manager.getGeneration(), 1, DISABLED))));
-            assertThat(updateTask(taskId, codec.toJsonBytes(taskUpdateRequest(session, Optional.empty(), outputBuffers, Optional.of(updates)))).getStatusCode())
-                    .isEqualTo(OK.code());
+                    ImmutableList.of(reference));
+            byte[] update = codec.toJsonBytes(taskUpdateRequest(session, Optional.empty(), outputBuffers, Optional.of(updates)));
+            // the task update names the filter rather than carrying it
+            assertThat(update.length).isLessThan(10_000);
+
+            assertThat(updateTask(taskId, update).getStatusCode()).isEqualTo(OK.code());
             assertThat(manager.getUpdateAcknowledgement()).isEqualTo(1);
-            assertThat(manager.getSnapshot(constraintId).orElseThrow().state()).isEqualTo(DISABLED);
+            // the worker fetches the whole filter from the coordinator, rather than disabling it
+            assertEventually(() -> assertThat(manager.getSnapshot(constraintId)).hasValueSatisfying(snapshot -> {
+                assertThat(snapshot.state()).isEqualTo(FINAL);
+                assertThat(snapshot.payload()).contains(filter);
+            }));
 
             // the coordinator fetches a contribution, and its next fetch acknowledges it
             SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
@@ -303,10 +316,18 @@ final class TestTaskResource
             assertThat(httpClient.execute(misaddressed, createStatusResponseHandler()).getStatusCode()).isEqualTo(PRECONDITION_FAILED.code());
             assertThat(manager.getRetainedBytes()).isEqualTo(retainedBytes);
             assertThat(getRuntimeConstraintContributions(taskId, 1).contributions()).isEmpty();
-            assertThat(manager.getRetainedBytes()).isZero();
+            assertThat(manager.getRetainedBytes()).isEqualTo(filter.getRetainedSizeInBytes());
+
+            // the coordinator releases the payloads of a query that is done, so a task fetching one learns it is gone
+            payloadStore.removeQuery(queryId);
+            Request released = prepareGet()
+                    .setUri(reference.payloadLocation().orElseThrow())
+                    .build();
+            assertThat(httpClient.execute(released, createStatusResponseHandler()).getStatusCode()).isEqualTo(GONE.code());
         }
         finally {
             server.getTaskManager().cancelTask(taskId);
+            payloadStore.removeQuery(queryId);
         }
     }
 
@@ -329,6 +350,20 @@ final class TestTaskResource
                 false,
                 updates,
                 0);
+    }
+
+    private static PartitionedBloomPayload fullBloomFilter(int partition)
+    {
+        SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(SplitBlockBloomFilterBuilder.MAX_SLAB_BYTES);
+        long[] hashes = new long[1 << 20];
+        // enough rows that the filter keeps its whole slab
+        for (int chunk = 0; chunk < 4; chunk++) {
+            for (int index = 0; index < hashes.length; index++) {
+                hashes[index] = ((long) (partition * 4 + chunk) << 32 | index) * 0x9E3779B97F4A7C15L;
+            }
+            builder.insert(hashes, hashes.length);
+        }
+        return PartitionedBloomPayload.ofPartition(2, ImmutableList.of(BIGINT), partition, builder.build());
     }
 
     private StatusResponse updateTask(TaskId taskId, byte[] taskUpdateRequest)

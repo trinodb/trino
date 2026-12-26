@@ -55,6 +55,7 @@ import io.trino.memory.QueryContext;
 import io.trino.metadata.LanguageFunctionProvider;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.RetryPolicy;
+import io.trino.operator.RuntimeConstraintPayloadLoader;
 import io.trino.operator.scalar.JoniRegexpFunctions;
 import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
 import io.trino.spi.QueryId;
@@ -98,7 +99,6 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.trino.SystemSessionProperties.getQueryMaxMemoryPerNode;
@@ -189,7 +189,8 @@ public class SqlTaskManager
             FeaturesConfig featuresConfig,
             GcMonitor gcMonitor,
             Tracer tracer,
-            ExchangeManagerRegistry exchangeManagerRegistry)
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader)
     {
         this(versionEmbedder,
                 connectorServicesProvider,
@@ -209,6 +210,7 @@ public class SqlTaskManager
                 gcMonitor,
                 tracer,
                 exchangeManagerRegistry,
+                runtimeConstraintPayloadLoader,
                 STUCK_SPLIT_STACK_TRACE_PREDICATE);
     }
 
@@ -232,6 +234,7 @@ public class SqlTaskManager
             GcMonitor gcMonitor,
             Tracer tracer,
             ExchangeManagerRegistry exchangeManagerRegistry,
+            RuntimeConstraintPayloadLoader runtimeConstraintPayloadLoader,
             Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
     {
         this.connectorServicesProvider = requireNonNull(connectorServicesProvider, "connectorServicesProvider is null");
@@ -240,6 +243,7 @@ public class SqlTaskManager
         this.nodeId = requireNonNull(nodeInfo, "nodeInfo is null").getNodeId();
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
+        requireNonNull(runtimeConstraintPayloadLoader, "runtimeConstraintPayloadLoader is null");
         infoCacheTime = config.getInfoMaxAge();
         clientTimeout = config.getClientTimeout();
 
@@ -302,8 +306,7 @@ public class SqlTaskManager
                             maxBufferSize,
                             maxBroadcastBufferSize,
                             exchangeManagerRegistry,
-                            // the coordinator does not serve snapshot payloads yet, so a FINAL snapshot lets every row pass
-                            _ -> immediateFailedFuture(new UnsupportedOperationException("runtime constraint payloads are not served")),
+                            runtimeConstraintPayloadLoader,
                             failedTasks);
                 }));
 

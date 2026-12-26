@@ -20,6 +20,7 @@ import io.trino.execution.TaskId;
 import io.trino.node.InternalNode;
 import io.trino.server.InternalCommunicationConfig;
 import io.trino.spi.QueryId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 
 import java.net.URI;
 
@@ -77,5 +78,18 @@ public class HttpLocationFactory
         requireNonNull(node, "node is null");
         return uriBuilderFrom(node.getInternalUri())
                 .appendPath("/v1/memory").build();
+    }
+
+    @Override
+    public URI createLocalRuntimeConstraintPayloadLocation(QueryId queryId, RuntimeConstraintId constraintId, long version)
+    {
+        requireNonNull(queryId, "queryId is null");
+        requireNonNull(constraintId, "constraintId is null");
+        return uriBuilderFrom(currentNode.getInternalUri())
+                .appendPath("/v1/runtimeconstraint")
+                .appendPath(queryId.id())
+                .appendPath(constraintId.id())
+                .appendPath(Long.toString(version))
+                .build();
     }
 }

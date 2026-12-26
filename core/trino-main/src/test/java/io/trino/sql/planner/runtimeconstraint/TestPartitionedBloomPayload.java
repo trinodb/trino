@@ -18,6 +18,8 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
+import io.airlift.slice.DynamicSliceOutput;
+import io.airlift.slice.Slice;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload.Partition;
 import io.trino.type.TypeDeserializer;
@@ -29,7 +31,9 @@ import java.util.stream.LongStream;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol.CURRENT_FORMAT_VERSION;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -100,7 +104,7 @@ final class TestPartitionedBloomPayload
     }
 
     @Test
-    void testJsonRoundTrip()
+    void testRoundTrip()
     {
         JsonCodec<RuntimeConstraintPayload> codec = new JsonCodecFactory(new JsonMapperProvider()
                 .withJsonDeserializers(ImmutableMap.of(Type.class, new TypeDeserializer(TESTING_TYPE_MANAGER)))
@@ -117,6 +121,38 @@ final class TestPartitionedBloomPayload
         assertThatThrownBy(() -> codec.fromJson("{\"type\":\"partitioned_bloom\",\"partitionCount\":%s,\"keyTypes\":[\"bigint\"],\"partitions\":[]}".formatted(Integer.MAX_VALUE)))
                 .hasRootCauseMessage("invalid partitionCount: 2147483647");
         assertThat(payload.getEstimatedEncodedSizeInBytes()).isGreaterThanOrEqualTo(json.length());
+
+        // the binary form the coordinator sends to the probe side's producers
+        Slice encoded = payload.encode();
+        assertThat(PartitionedBloomPayload.decode(encoded, TESTING_TYPE_MANAGER)).isEqualTo(payload);
+        assertThatThrownBy(() -> PartitionedBloomPayload.decode(encoded.slice(0, encoded.length() - Long.BYTES), TESTING_TYPE_MANAGER))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PartitionedBloomPayload.decode(encoded.slice(0, 6), TESTING_TYPE_MANAGER))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Bloom payload is truncated");
+        // one partition of one bigint key whose slab length is negative
+        DynamicSliceOutput negativeSlab = new DynamicSliceOutput(64);
+        negativeSlab.writeInt(CURRENT_FORMAT_VERSION);
+        negativeSlab.writeInt(1);
+        negativeSlab.writeInt(1);
+        negativeSlab.writeInt(6);
+        negativeSlab.writeBytes("bigint".getBytes(UTF_8));
+        negativeSlab.writeInt(1);
+        negativeSlab.writeInt(0);
+        negativeSlab.writeLong(1);
+        negativeSlab.writeInt(-Long.BYTES);
+        assertThatThrownBy(() -> PartitionedBloomPayload.decode(negativeSlab.slice(), TESTING_TYPE_MANAGER))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("invalid slab size: -8");
+        // a partition count no stage has, which the decoder refuses before allocating anything for it
+        DynamicSliceOutput hugePartitionCount = new DynamicSliceOutput(16);
+        hugePartitionCount.writeInt(CURRENT_FORMAT_VERSION);
+        hugePartitionCount.writeInt(Integer.MAX_VALUE);
+        hugePartitionCount.writeInt(0);
+        hugePartitionCount.writeInt(0);
+        assertThatThrownBy(() -> PartitionedBloomPayload.decode(hugePartitionCount.slice(), TESTING_TYPE_MANAGER))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("invalid partitionCount: 2147483647");
     }
 
     private static PartitionedBloomPayload build(int slabCapacityBytes, int partition, int partitionCount, long[] rawHashes)

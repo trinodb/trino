@@ -1380,6 +1380,7 @@ public class TestResourceSecurity
         assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN);
         assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, TEST_USER_LOGIN, null);
         assertResponseCode(client, getInternalLocation(baseUri), HTTP_FORBIDDEN, MANAGEMENT_USER_LOGIN, null);
+        assertResponseCode(client, getRuntimeConstraintPayloadLocation(baseUri), HTTP_FORBIDDEN, MANAGEMENT_USER_LOGIN, null);
     }
 
     private void assertPasswordAuthentication(URI baseUri)
@@ -1512,6 +1513,11 @@ public class TestResourceSecurity
     private static String getInternalLocation(URI baseUri)
     {
         return getLocation(baseUri, "/v1/task");
+    }
+
+    private static String getRuntimeConstraintPayloadLocation(URI baseUri)
+    {
+        return getLocation(baseUri, "/v1/runtimeconstraint/query/constraint/1");
     }
 
     private static String getManagementLocation(URI baseUri)
