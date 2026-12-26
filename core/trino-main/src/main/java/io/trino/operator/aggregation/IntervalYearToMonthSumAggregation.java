@@ -42,11 +42,13 @@ public final class IntervalYearToMonthSumAggregation
     @CombineFunction
     public static void combine(NullableLongState state, NullableLongState otherState)
     {
-        if (state.isNull()) {
-            state.set(otherState);
+        // A null partial state is written as null and skipped, but a window function combines states directly
+        if (otherState.isNull()) {
             return;
         }
 
+        // The value of an empty state starts at zero, so adding to it needs no check
+        state.setNull(false);
         state.setValue(BigintOperators.add(state.getValue(), otherState.getValue()));
     }
 

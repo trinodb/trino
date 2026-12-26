@@ -45,11 +45,10 @@ public final class BigintSumAggregation
     @CombineFunction
     public static void combine(@AggregationState NullableLongState state, @AggregationState NullableLongState otherState)
     {
-        if (state.isNull()) {
-            state.set(otherState);
-            return;
-        }
-
+        // otherState is never null here: a null partial state is written as null and skipped, and a window
+        // function uses the accumulator below, which does not combine states. The value of an empty state
+        // starts at zero, so adding to it needs no check either.
+        state.setNull(false);
         state.setValue(BigintOperators.add(state.getValue(), otherState.getValue()));
     }
 
