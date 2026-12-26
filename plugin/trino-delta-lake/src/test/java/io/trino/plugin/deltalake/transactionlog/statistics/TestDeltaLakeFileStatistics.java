@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.deltalake.transactionlog.statistics;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.json.JsonMapperProvider;
 import io.trino.filesystem.TrinoInputFile;
@@ -20,6 +21,7 @@ import io.trino.filesystem.local.LocalInputFile;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
+import io.trino.plugin.deltalake.DeltaLakeColumnProjectionInfo;
 import io.trino.plugin.deltalake.DeltaLakeConfig;
 import io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
@@ -204,8 +206,29 @@ public class TestDeltaLakeFileStatistics
         assertThat(fileStatistics.getMinColumnValue(new DeltaLakeColumnHandle("fl", REAL, OptionalInt.empty(), "fl", REAL, REGULAR, Optional.empty()))).isEqualTo(Optional.of((long) floatToIntBits(0.123f)));
         assertThat(fileStatistics.getMinColumnValue(new DeltaLakeColumnHandle("in", INTEGER, OptionalInt.empty(), "in", INTEGER, REGULAR, Optional.empty()))).isEqualTo(Optional.of(20000000L));
         assertThat(fileStatistics.getMinColumnValue(new DeltaLakeColumnHandle("l", BIGINT, OptionalInt.empty(), "l", BIGINT, REGULAR, Optional.empty()))).isEqualTo(Optional.of(10000000L));
-        Type rowType = RowType.rowType(RowType.field("s1", INTEGER), RowType.field("s3", VarcharType.createUnboundedVarcharType()));
+        Type rowType = RowType.rowType(RowType.field("s1", INTEGER), RowType.field("s2", VarcharType.createUnboundedVarcharType()));
         assertThat(fileStatistics.getMinColumnValue(new DeltaLakeColumnHandle("row", rowType, OptionalInt.empty(), "row", rowType, REGULAR, Optional.empty()))).isEqualTo(Optional.empty());
+        DeltaLakeColumnHandle nestedInteger = new DeltaLakeColumnHandle(
+                "row",
+                rowType,
+                OptionalInt.empty(),
+                "row",
+                rowType,
+                REGULAR,
+                Optional.of(new DeltaLakeColumnProjectionInfo(INTEGER, ImmutableList.of(0), ImmutableList.of("s1"))));
+        assertThat(fileStatistics.getMinColumnValue(nestedInteger)).isEqualTo(Optional.of(1L));
+        assertThat(fileStatistics.getMaxColumnValue(nestedInteger)).isEqualTo(Optional.of(1L));
+        assertThat(fileStatistics.getNullCount(nestedInteger)).isEqualTo(Optional.of(0L));
+        DeltaLakeColumnHandle nestedString = new DeltaLakeColumnHandle(
+                "row",
+                rowType,
+                OptionalInt.empty(),
+                "row",
+                rowType,
+                REGULAR,
+                Optional.of(new DeltaLakeColumnProjectionInfo(VarcharType.createUnboundedVarcharType(), ImmutableList.of(1), ImmutableList.of("s2"))));
+        assertThat(fileStatistics.getMinColumnValue(nestedString)).isEqualTo(Optional.of(utf8Slice("a")));
+        assertThat(fileStatistics.getMaxColumnValue(nestedString)).isEqualTo(Optional.of(utf8Slice("a")));
         assertThat(fileStatistics.getMinColumnValue(new DeltaLakeColumnHandle("arr", new ArrayType(INTEGER), OptionalInt.empty(), "arr", new ArrayType(INTEGER), REGULAR, Optional.empty()))).isEqualTo(Optional.empty());
         assertThat(fileStatistics.getMinColumnValue(new DeltaLakeColumnHandle("m", new MapType(INTEGER, VarcharType.createUnboundedVarcharType(), new TypeOperators()), OptionalInt.empty(), "m", new MapType(INTEGER, VarcharType.createUnboundedVarcharType(), new TypeOperators()), REGULAR, Optional.empty()))).isEqualTo(Optional.empty());
         assertThat(fileStatistics.getMinColumnValue(new DeltaLakeColumnHandle("sh", SMALLINT, OptionalInt.empty(), "sh", SMALLINT, REGULAR, Optional.empty()))).isEqualTo(Optional.of(123L));

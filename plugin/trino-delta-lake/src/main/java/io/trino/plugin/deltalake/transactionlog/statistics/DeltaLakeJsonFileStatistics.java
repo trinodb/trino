@@ -133,32 +133,32 @@ public class DeltaLakeJsonFileStatistics
     @Override
     public Optional<Object> getMaxColumnValue(DeltaLakeColumnHandle columnHandle)
     {
-        if (!columnHandle.isBaseColumn()) {
-            return Optional.empty();
-        }
-        Optional<Object> value = getStat(columnHandle.basePhysicalColumnName(), maxValues);
+        Optional<Object> value = getStat(columnHandle, maxValues);
         return value.flatMap(o -> deserializeStatisticsValue(columnHandle, String.valueOf(o)));
     }
 
     @Override
     public Optional<Object> getMinColumnValue(DeltaLakeColumnHandle columnHandle)
     {
-        if (!columnHandle.isBaseColumn()) {
-            return Optional.empty();
-        }
-        Optional<Object> value = getStat(columnHandle.basePhysicalColumnName(), minValues);
+        Optional<Object> value = getStat(columnHandle, minValues);
         return value.flatMap(o -> deserializeStatisticsValue(columnHandle, String.valueOf(o)));
     }
 
     private Optional<Object> deserializeStatisticsValue(DeltaLakeColumnHandle columnHandle, String statValue)
     {
-        if (!columnHandle.isBaseColumn()) {
-            return Optional.empty();
-        }
-
         Object columnValue;
         try {
-            columnValue = deserializeColumnValue(columnHandle, statValue, DeltaLakeJsonFileStatistics::readStatisticsTimestamp, DeltaLakeJsonFileStatistics::readStatisticsTimestampWithZone);
+            DeltaLakeColumnHandle deserializationColumn = columnHandle.isBaseColumn()
+                    ? columnHandle
+                    : new DeltaLakeColumnHandle(
+                    columnHandle.baseColumnName(),
+                    columnHandle.type(),
+                    columnHandle.baseFieldId(),
+                    columnHandle.basePhysicalColumnName(),
+                    columnHandle.type(),
+                    columnHandle.columnType(),
+                    Optional.empty());
+            columnValue = deserializeColumnValue(deserializationColumn, statValue, DeltaLakeJsonFileStatistics::readStatisticsTimestamp, DeltaLakeJsonFileStatistics::readStatisticsTimestampWithZone);
         }
         catch (TrinoException e) {
             // Catching exception and returning empty stats so that one un-serializable column doesn't prevent the use of statistics for all columns
@@ -167,7 +167,7 @@ public class DeltaLakeJsonFileStatistics
             return Optional.empty();
         }
 
-        Type columnType = columnHandle.baseType();
+        Type columnType = columnHandle.type();
         if (columnType.equals(DATE)) {
             long epochDate = (long) columnValue;
             if (epochDate < START_OF_MODERN_ERA_EPOCH_DAY) {
@@ -210,6 +210,12 @@ public class DeltaLakeJsonFileStatistics
         return getStat(columnName, nullCount).map(o -> Long.valueOf(o.toString()));
     }
 
+    @Override
+    public Optional<Long> getNullCount(DeltaLakeColumnHandle columnHandle)
+    {
+        return getStat(columnHandle, nullCount).map(o -> Long.valueOf(o.toString()));
+    }
+
     private Optional<Object> getStat(String columnName, Optional<Map<CanonicalColumnName, Object>> stats)
     {
         if (stats.isEmpty()) {
@@ -225,6 +231,16 @@ public class DeltaLakeJsonFileStatistics
             return Optional.empty();
         }
         return Optional.of(contents);
+    }
+
+    private Optional<Object> getStat(DeltaLakeColumnHandle columnHandle, Optional<Map<CanonicalColumnName, Object>> stats)
+    {
+        if (stats.isEmpty()) {
+            return Optional.empty();
+        }
+        Object contents = stats.get().get(new CanonicalColumnName(columnHandle.basePhysicalColumnName()));
+        return DeltaLakeFileStatistics.getNestedValue(contents, columnHandle)
+                .filter(value -> !(value instanceof List || value instanceof Map));
     }
 
     @Override

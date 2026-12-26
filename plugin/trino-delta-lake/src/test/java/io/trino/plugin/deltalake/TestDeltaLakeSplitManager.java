@@ -31,6 +31,7 @@ import io.trino.plugin.deltalake.statistics.ExtendedStatistics;
 import io.trino.plugin.deltalake.statistics.MetaDirStatisticsAccess;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
 import io.trino.plugin.deltalake.transactionlog.DeletionVectorEntry;
+import io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
@@ -43,6 +44,7 @@ import io.trino.plugin.deltalake.transactionlog.reader.TransactionLogReaderFacto
 import io.trino.plugin.deltalake.transactionlog.writer.FileSystemTransactionLogWriterFactory;
 import io.trino.plugin.deltalake.transactionlog.writer.NoIsolationSynchronizer;
 import io.trino.plugin.deltalake.transactionlog.writer.TransactionLogSynchronizerManager;
+import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveTransactionHandle;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
@@ -54,7 +56,10 @@ import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilterSnapshot;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeManager;
 import io.trino.testing.TestingConnectorContext;
 import io.trino.testing.TestingConnectorSession;
@@ -69,10 +74,15 @@ import java.util.stream.Stream;
 
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.json.JsonCodec.jsonCodec;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.node.TestingInternalNodeManager.CURRENT_NODE;
+import static io.trino.plugin.deltalake.DeltaLakeColumnType.REGULAR;
 import static io.trino.plugin.deltalake.metastore.DeltaTableType.MANAGED_TABLE;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode.NONE;
 import static io.trino.plugin.hive.metastore.file.TestingFileHiveMetastore.createTestingFileHiveMetastore;
+import static io.trino.spi.predicate.Range.greaterThanOrEqual;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.Math.clamp;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -91,6 +101,42 @@ public class TestDeltaLakeSplitManager
             ImmutableList.of(),
             ImmutableMap.of(),
             0);
+    private static final MetadataEntry nestedMetadataEntry = new MetadataEntry(
+            "id",
+            "nested",
+            "description",
+            new MetadataEntry.Format("provider", ImmutableMap.of()),
+            """
+            {"type":"struct","fields":[
+              {"name":"id","type":"integer","nullable":false,"metadata":{}},
+              {"name":"meta","type":{"type":"struct","fields":[
+                {"name":"k","type":"integer","nullable":true,"metadata":{}},
+                {"name":"v","type":"string","nullable":true,"metadata":{}}
+              ]},"nullable":true,"metadata":{}}
+            ]}
+            """,
+            ImmutableList.of(),
+            ImmutableMap.of(),
+            0);
+    private static final MetadataEntry nameMappedNestedMetadataEntry = new MetadataEntry(
+            "id",
+            "nested_name_mapped",
+            "description",
+            new MetadataEntry.Format("provider", ImmutableMap.of()),
+            """
+            {"type":"struct","fields":[
+              {"name":"id","type":"integer","nullable":false,"metadata":{"delta.columnMapping.physicalName":"id_physical"}},
+              {"name":"meta","type":{"type":"struct","fields":[
+                {"name":"k","type":"integer","nullable":true,"metadata":{"delta.columnMapping.physicalName":"k_physical"}},
+                {"name":"v","type":"string","nullable":true,"metadata":{"delta.columnMapping.physicalName":"v_physical"}}
+              ]},"nullable":true,"metadata":{"delta.columnMapping.physicalName":"meta_physical"}}
+            ]}
+            """,
+            ImmutableList.of(),
+            ImmutableMap.of("delta.columnMapping.mode", "name"),
+            0);
+    private static final ProtocolEntry nestedProtocolEntry = new ProtocolEntry(1, 2, Optional.empty(), Optional.empty());
+    private static final ProtocolEntry nameMappedNestedProtocolEntry = new ProtocolEntry(1, 2, Optional.empty(), Optional.empty());
     private static final DeltaLakeTableHandle tableHandle = new DeltaLakeTableHandle(
             "schema",
             "table",
@@ -223,7 +269,168 @@ public class TestDeltaLakeSplitManager
         assertThat(splits).hasSize(1);
     }
 
+    @Test
+    public void testNestedRowStatisticsPruneFiles()
+            throws ExecutionException, InterruptedException
+    {
+        DeltaLakeColumnHandle nestedValue = nestedValueColumnHandle();
+        DeltaLakeTableHandle nestedTableHandle = nestedTableHandle(
+                nestedMetadataEntry,
+                nestedProtocolEntry,
+                nestedValue,
+                Domain.singleValue(VARCHAR, utf8Slice("val_3")));
+
+        DeltaLakeConfig config = new DeltaLakeConfig().setMaxSplitSize(DataSize.ofBytes(1_000_000));
+        DeltaLakeSplitManager splitManager = setupSplitManager(nestedStatisticsFiles(), config, nestedTableHandle);
+
+        List<DeltaLakeSplit> splits = getSplits(splitManager, config, nestedTableHandle);
+
+        assertThat(splits).extracting(DeltaLakeSplit::path)
+                .containsExactly(TABLE_PATH + "/file-3.parquet");
+    }
+
+    @Test
+    public void testNestedRowStatisticsPruneAllFilesForNonMatchingPredicate()
+            throws ExecutionException, InterruptedException
+    {
+        DeltaLakeColumnHandle nestedValue = nestedValueColumnHandle();
+        DeltaLakeTableHandle nestedTableHandle = nestedTableHandle(
+                nestedMetadataEntry,
+                nestedProtocolEntry,
+                nestedValue,
+                Domain.create(ValueSet.ofRanges(greaterThanOrEqual(VARCHAR, utf8Slice("zzz"))), false));
+
+        DeltaLakeConfig config = new DeltaLakeConfig().setMaxSplitSize(DataSize.ofBytes(1_000_000));
+        DeltaLakeSplitManager splitManager = setupSplitManager(nestedStatisticsFiles(), config, nestedTableHandle);
+
+        assertThat(getSplits(splitManager, config, nestedTableHandle)).isEmpty();
+    }
+
+    @Test
+    public void testNestedRowStatisticsPruneFilesWithNameColumnMapping()
+            throws ExecutionException, InterruptedException
+    {
+        DeltaLakeColumnHandle nestedValue = nestedValueColumnHandle(nameMappedNestedMetadataEntry, nameMappedNestedProtocolEntry);
+        DeltaLakeTableHandle nestedTableHandle = nestedTableHandle(
+                nameMappedNestedMetadataEntry,
+                nameMappedNestedProtocolEntry,
+                nestedValue,
+                Domain.singleValue(VARCHAR, utf8Slice("val_3")));
+
+        DeltaLakeConfig config = new DeltaLakeConfig().setMaxSplitSize(DataSize.ofBytes(1_000_000));
+        DeltaLakeSplitManager splitManager = setupSplitManager(
+                nestedStatisticsFiles("meta_physical", "k_physical", "v_physical"),
+                config,
+                nestedTableHandle);
+
+        assertThat(getSplits(splitManager, config, nestedTableHandle))
+                .extracting(DeltaLakeSplit::path)
+                .containsExactly(TABLE_PATH + "/file-3.parquet");
+    }
+
+    @Test
+    public void testNestedRowPredicateIsPushedToParquet()
+    {
+        DeltaLakeColumnHandle nestedValue = nestedValueColumnHandle();
+        Domain domain = Domain.singleValue(VARCHAR, utf8Slice("val_3"));
+
+        TupleDomain<HiveColumnHandle> parquetPredicate = DeltaLakePageSourceProvider.getParquetTupleDomain(
+                TupleDomain.withColumnDomains(ImmutableMap.of(nestedValue, domain)),
+                NONE,
+                ImmutableMap.of());
+
+        assertThat(parquetPredicate.getDomains().orElseThrow())
+                .containsEntry(nestedValue.toHiveColumnHandle(), domain);
+    }
+
+    private static DeltaLakeTableHandle nestedTableHandle(
+            MetadataEntry metadataEntry,
+            ProtocolEntry protocolEntry,
+            DeltaLakeColumnHandle column,
+            Domain domain)
+    {
+        return new DeltaLakeTableHandle(
+                "schema",
+                "nested",
+                MANAGED_TABLE,
+                TABLE_PATH,
+                metadataEntry,
+                protocolEntry,
+                TupleDomain.all(),
+                TupleDomain.withColumnDomains(ImmutableMap.of(column, domain)),
+                false,
+                Optional.empty(),
+                Optional.empty(),
+                0,
+                false);
+    }
+
+    private static DeltaLakeColumnHandle nestedValueColumnHandle()
+    {
+        return nestedValueColumnHandle(nestedMetadataEntry, nestedProtocolEntry);
+    }
+
+    private static DeltaLakeColumnHandle nestedValueColumnHandle(MetadataEntry metadataEntry, ProtocolEntry protocolEntry)
+    {
+        DeltaLakeColumnMetadata metadata = DeltaLakeSchemaSupport.extractSchema(metadataEntry, protocolEntry, TESTING_TYPE_MANAGER).stream()
+                .filter(column -> column.name().equals("meta"))
+                .findFirst()
+                .orElseThrow();
+        RowType physicalType = (RowType) metadata.physicalColumnType();
+        return new DeltaLakeColumnHandle(
+                metadata.name(),
+                metadata.type(),
+                metadata.fieldId(),
+                metadata.physicalName(),
+                metadata.physicalColumnType(),
+                REGULAR,
+                Optional.of(new DeltaLakeColumnProjectionInfo(
+                        VARCHAR,
+                        ImmutableList.of(1),
+                        ImmutableList.of(physicalType.getFields().get(1).getName().orElseThrow()))));
+    }
+
+    private static List<AddFileEntry> nestedStatisticsFiles()
+    {
+        return nestedStatisticsFiles("meta", "k", "v");
+    }
+
+    private static List<AddFileEntry> nestedStatisticsFiles(String baseColumnName, String keyColumnName, String valueColumnName)
+    {
+        ImmutableList.Builder<AddFileEntry> files = ImmutableList.builder();
+        for (int value = 1; value <= 5; value++) {
+            String stats =
+                    """
+                    {
+                      "numRecords": 1,
+                      "minValues": {"%2$s": {"%3$s": %1$d, "%4$s": "val_%1$d"}},
+                      "maxValues": {"%2$s": {"%3$s": %1$d, "%4$s": "val_%1$d"}},
+                      "nullCount": {"%2$s": {"%3$s": 0, "%4$s": 0}}
+                    }
+                    """.formatted(value, baseColumnName, keyColumnName, valueColumnName);
+            files.add(new AddFileEntry(
+                    "file-%d.parquet".formatted(value),
+                    ImmutableMap.of(),
+                    100,
+                    0,
+                    true,
+                    Optional.of(stats),
+                    Optional.empty(),
+                    ImmutableMap.of(),
+                    Optional.empty()));
+        }
+        return files.build();
+    }
+
     private DeltaLakeSplitManager setupSplitManager(List<AddFileEntry> addFileEntries, DeltaLakeConfig deltaLakeConfig)
+    {
+        return setupSplitManager(addFileEntries, deltaLakeConfig, tableHandle);
+    }
+
+    private DeltaLakeSplitManager setupSplitManager(
+            List<AddFileEntry> addFileEntries,
+            DeltaLakeConfig deltaLakeConfig,
+            DeltaLakeTableHandle tableHandle)
     {
         TestingConnectorContext context = new TestingConnectorContext();
         TypeManager typeManager = context.getTypeManager();
@@ -335,6 +542,15 @@ public class TestDeltaLakeSplitManager
     }
 
     private List<DeltaLakeSplit> getSplits(DeltaLakeSplitManager splitManager, DeltaLakeConfig deltaLakeConfig)
+            throws ExecutionException, InterruptedException
+    {
+        return getSplits(splitManager, deltaLakeConfig, tableHandle);
+    }
+
+    private List<DeltaLakeSplit> getSplits(
+            DeltaLakeSplitManager splitManager,
+            DeltaLakeConfig deltaLakeConfig,
+            DeltaLakeTableHandle tableHandle)
             throws ExecutionException, InterruptedException
     {
         ConnectorSplitSource splitSource = splitManager.getSplits(
