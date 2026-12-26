@@ -16,5 +16,8 @@ package io.trino.spi.connector;
 /**
  * Represents a handle to a relation returned from the connector to the engine.
  * It will be used by the engine whenever given relation will be accessed.
+ * <p>
+ * Handles that are equal must describe the same rows and columns, including everything that was pushed
+ * down into them, because the engine may read a table once for several scans with equal handles.
  */
 public interface ConnectorTableHandle {}
