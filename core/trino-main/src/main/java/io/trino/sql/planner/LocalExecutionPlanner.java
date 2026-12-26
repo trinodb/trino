@@ -1394,138 +1394,19 @@ public class LocalExecutionPlanner
                 windowFunctionsBuilder.add(window(windowFunctionSupplier, type, function.isIgnoreNulls(), lambdaProviders, arguments.build()));
             }
 
-            // prepare structures specific to PatternRecognitionNode
-            // 1. establish a two-way mapping of IrLabels to `int`
-            List<IrLabel> primaryLabels = ImmutableList.copyOf(node.getVariableDefinitions().keySet());
-            ImmutableList.Builder<String> labelNamesBuilder = ImmutableList.builder();
-            ImmutableMap.Builder<IrLabel, Integer> mappingBuilder = ImmutableMap.builder();
-            for (int i = 0; i < primaryLabels.size(); i++) {
-                IrLabel label = primaryLabels.get(i);
-                labelNamesBuilder.add(label.getName());
-                mappingBuilder.put(label, i);
-            }
-            Map<IrLabel, Integer> mapping = mappingBuilder.buildOrThrow();
-            List<String> labelNames = labelNamesBuilder.build();
-
-            // 2. rewrite pattern to program
-            Program program = IrRowPatternToProgramRewriter.rewrite(node.getPattern(), mapping);
-
-            // 3. prepare common base frame for pattern matching in window
-            Optional<FrameInfo> frame = node.getCommonBaseFrame()
-                    .map(baseFrame -> {
-                        checkArgument(
-                                baseFrame.getType() == ROWS &&
-                                        baseFrame.getStartType() == CURRENT_ROW,
-                                "invalid base frame");
-                        return new FrameInfo(
-                                baseFrame.getType(),
-                                baseFrame.getStartType(),
-                                Optional.empty(),
-                                Optional.empty(),
-                                baseFrame.getEndType(),
-                                baseFrame.getEndValue().map(source.getLayout()::get),
-                                Optional.empty(),
-                                Optional.empty(),
-                                Optional.empty(),
-                                // pattern recognition does not allow frame exclusion
-                                FrameExclusion.NO_OTHERS);
-                    });
-
-            ConnectorSession connectorSession = session.toConnectorSession();
-            // 4. prepare label evaluations (LabelEvaluator is to be instantiated once per Partition)
-
-            // during pattern matching, each thread will have a list of aggregations necessary for label evaluations.
-            // the list of aggregations for a thread will be produced at thread creation time from this supplier list, respecting the order.
-            // pointers in LabelEvaluator and ThreadEquivalence will access aggregations by position in list.
-            int matchAggregationIndex = 0;
-            ImmutableList.Builder<MatchAggregationInstantiator> labelEvaluationsAggregations = ImmutableList.builder();
-            // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
-            int firstUnusedChannel = source.getLayout().values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
-            ImmutableList.Builder<ArgumentComputationSupplier> labelEvaluationsAggregationArguments = ImmutableList.builder();
-            ImmutableList.Builder<List<PhysicalValueAccessor>> evaluationsValuePointers = ImmutableList.builder();
-
-            ImmutableList.Builder<MatchAggregationLabelDependency> aggregationsLabelDependencies = ImmutableList.builder();
-
-            ImmutableList.Builder<EvaluationSupplier> evaluationsBuilder = ImmutableList.builder();
-            for (ExpressionAndValuePointers expressionAndValuePointers : node.getVariableDefinitions().values()) {
-                // compile the rewritten expression
-                Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers);
-
-                // prepare physical value accessors to provide input for the expression
-                ValueAccessors valueAccessors = preparePhysicalValuePointers(expressionAndValuePointers, mapping, source, connectorSession, firstUnusedChannel, matchAggregationIndex);
-
-                firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
-                matchAggregationIndex = valueAccessors.getAggregationIndex();
-
-                // record aggregations
-                labelEvaluationsAggregations.addAll(valueAccessors.getAggregations());
-
-                // record aggregation argument computations
-                labelEvaluationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
-
-                // record aggregation label dependencies and value accessors for ThreadEquivalence
-                aggregationsLabelDependencies.addAll(valueAccessors.getLabelDependencies());
-                evaluationsValuePointers.add(valueAccessors.getValueAccessors());
-
-                // build label evaluation
-                evaluationsBuilder.add(new EvaluationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
-            }
-            List<EvaluationSupplier> labelEvaluations = evaluationsBuilder.build();
-
-            // 5. prepare measures computations
-
-            matchAggregationIndex = 0;
-            ImmutableList.Builder<MatchAggregationInstantiator> measureComputationsAggregations = ImmutableList.builder();
-            // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
-            // measure computations will use a different instance of WindowIndex than the label evaluations
-            firstUnusedChannel = source.getLayout().values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
-            ImmutableList.Builder<ArgumentComputationSupplier> measureComputationsAggregationArguments = ImmutableList.builder();
-
-            ImmutableList.Builder<MeasureComputationSupplier> measuresBuilder = ImmutableList.builder();
-            for (Measure measure : node.getMeasures().values()) {
-                ExpressionAndValuePointers expressionAndValuePointers = measure.getExpressionAndValuePointers();
-
-                // compile the rewritten expression
-                Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers);
-
-                // prepare physical value accessors to provide input for the expression
-                ValueAccessors valueAccessors = preparePhysicalValuePointers(expressionAndValuePointers, mapping, source, connectorSession, firstUnusedChannel, matchAggregationIndex);
-
-                firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
-                matchAggregationIndex = valueAccessors.getAggregationIndex();
-
-                // record aggregations
-                measureComputationsAggregations.addAll(valueAccessors.getAggregations());
-
-                // record aggregation argument computations
-                measureComputationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
-
-                // build measure computation
-                measuresBuilder.add(new MeasureComputationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
-            }
-            List<MeasureComputationSupplier> measureComputations = measuresBuilder.build();
-
-            // 6. prepare SKIP TO navigation
-            Optional<LogicalIndexNavigation> skipToNavigation = Optional.empty();
-            if (!node.getSkipToLabels().isEmpty()) {
-                boolean last = node.getSkipToPosition().equals(LAST);
-                skipToNavigation = Optional.of(new LogicalIndexPointer(node.getSkipToLabels(), last, false, 0, 0).toLogicalIndexNavigation(mapping));
-            }
-
-            // 7. pass additional info like: rowsPerMatch, skipToPosition, initial to the WindowPartition factory supplier
-            PartitionerSupplier partitionerSupplier = new PatternRecognitionPartitionerSupplier(
-                    measureComputations,
-                    measureComputationsAggregations.build(),
-                    measureComputationsAggregationArguments.build(),
-                    frame,
-                    node.getRowsPerMatch(),
-                    skipToNavigation,
-                    node.getSkipToPosition(),
-                    node.isInitial(),
-                    new Matcher(program, evaluationsValuePointers.build(), aggregationsLabelDependencies.build(), labelEvaluationsAggregations.build()),
-                    labelEvaluations,
-                    labelEvaluationsAggregationArguments.build(),
-                    labelNames);
+            PartitionerSupplier partitionerSupplier = createPatternRecognitionPartitionerSupplier(
+                    node,
+                    source.getLayout(),
+                    plannerContext,
+                    pageFunctionCompiler,
+                    session,
+                    (resolvedFunction, aggregationImplementation) -> uncheckedCacheGet(
+                            aggregationWindowFunctionSupplierCache,
+                            new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
+                            () -> new AggregationWindowFunctionSupplier(
+                                    resolvedFunction.signature(),
+                                    aggregationImplementation,
+                                    resolvedFunction.functionNullability())));
 
             OperatorFactory operatorFactory = new WindowOperatorFactory(
                     context.getNextOperatorId(),
@@ -1573,169 +1454,6 @@ public class LocalExecutionPlanner
                         aggregationImplementation,
                         resolvedFunction.functionNullability());
             });
-        }
-
-        private Supplier<PageProjection> prepareProjection(ExpressionAndValuePointers expressionAndValuePointers)
-        {
-            Expression rewritten = expressionAndValuePointers.getExpression();
-
-            // prepare input layout for compilation
-            ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
-
-            List<ExpressionAndValuePointers.Assignment> assignments = expressionAndValuePointers.getAssignments();
-            for (int i = 0; i < assignments.size(); i++) {
-                ExpressionAndValuePointers.Assignment assignment = assignments.get(i);
-                inputLayout.put(assignment.symbol(), i);
-            }
-
-            // compile expression using input layout and input types
-            return pageFunctionCompiler.compileProjection(rewritten, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
-        }
-
-        private ValueAccessors preparePhysicalValuePointers(
-                ExpressionAndValuePointers expressionAndValuePointers,
-                Map<IrLabel, Integer> mapping,
-                PhysicalOperation source,
-                ConnectorSession connectorSession,
-                int firstUnusedChannel,
-                int matchAggregationIndex)
-        {
-            Map<Symbol, Integer> sourceLayout = source.getLayout();
-
-            ImmutableList.Builder<MatchAggregationInstantiator> matchAggregations = ImmutableList.builder();
-
-            // runtime-evaluated aggregation arguments mapped to free channel slots
-            ImmutableList.Builder<ArgumentComputationSupplier> aggregationArguments = ImmutableList.builder();
-
-            // for thread equivalence
-            ImmutableList.Builder<MatchAggregationLabelDependency> labelDependencies = ImmutableList.builder();
-
-            ImmutableList.Builder<PhysicalValueAccessor> valueAccessors = ImmutableList.builder();
-            for (ExpressionAndValuePointers.Assignment assignment : expressionAndValuePointers.getAssignments()) {
-                switch (assignment.valuePointer()) {
-                    case ClassifierValuePointer pointer -> {
-                        valueAccessors.add(new PhysicalValuePointer(
-                                CLASSIFIER,
-                                VARCHAR,
-                                pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
-                    }
-                    case MatchNumberValuePointer _ -> {
-                        valueAccessors.add(new PhysicalValuePointer(MATCH_NUMBER, BIGINT, LogicalIndexNavigation.NO_OP));
-                    }
-                    case ScalarValuePointer pointer -> {
-                        valueAccessors.add(new PhysicalValuePointer(
-                                getOnlyElement(getChannelsForSymbols(ImmutableList.of(pointer.getInputSymbol()), sourceLayout)),
-                                pointer.getInputSymbol().type(),
-                                pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
-                    }
-                    case AggregationValuePointer pointer -> {
-                        boolean classifierInvolved = false;
-
-                        ResolvedFunction resolvedFunction = pointer.getFunction();
-                        AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(pointer.getFunction());
-
-                        ImmutableList.Builder<Entry<Expression, Type>> builder = ImmutableList.builder();
-                        List<Type> signatureTypes = resolvedFunction.signature().getArgumentTypes();
-                        for (int i = 0; i < pointer.getArguments().size(); i++) {
-                            builder.add(new SimpleEntry<>(pointer.getArguments().get(i), signatureTypes.get(i)));
-                        }
-                        Map<Boolean, List<Entry<Expression, Type>>> arguments = builder.build().stream()
-                                .collect(partitioningBy(entry -> entry.getKey() instanceof Lambda));
-
-                        // handle lambda arguments
-                        List<Lambda> lambdas = arguments.get(true).stream()
-                                .map(Entry::getKey)
-                                .map(Lambda.class::cast)
-                                .collect(toImmutableList());
-
-                        List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
-                                .filter(FunctionType.class::isInstance)
-                                .map(FunctionType.class::cast)
-                                .collect(toImmutableList());
-
-                        // TODO when we support lambda arguments: lambda cannot have runtime-evaluated symbols -- add check in the Analyzer
-                        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
-
-                        // handle non-lambda arguments
-                        List<Integer> valueChannels = new ArrayList<>();
-
-                        Optional<Symbol> classifierArgumentSymbol = pointer.getClassifierSymbol();
-                        Optional<Symbol> matchNumberArgumentSymbol = pointer.getMatchNumberSymbol();
-                        Set<Symbol> runtimeEvaluatedSymbols = ImmutableSet.of(classifierArgumentSymbol, matchNumberArgumentSymbol).stream()
-                                .flatMap(Optional::stream)
-                                .collect(toImmutableSet());
-
-                        for (Entry<Expression, Type> argumentWithType : arguments.get(false)) {
-                            Expression argument = argumentWithType.getKey();
-                            boolean isRuntimeEvaluated = !(argument instanceof Reference) || runtimeEvaluatedSymbols.contains(Symbol.from(argument));
-                            if (isRuntimeEvaluated) {
-                                List<Symbol> argumentInputSymbols = ImmutableList.copyOf(SymbolsExtractor.extractUnique(argument));
-                                Supplier<PageProjection> argumentProjectionSupplier = prepareArgumentProjection(argument, argumentInputSymbols);
-
-                                List<Integer> argumentInputChannels = new ArrayList<>();
-                                for (Symbol symbol : argumentInputSymbols) {
-                                    if (classifierArgumentSymbol.isPresent() && symbol.equals(classifierArgumentSymbol.get())) {
-                                        classifierInvolved = true;
-                                        argumentInputChannels.add(CLASSIFIER);
-                                    }
-                                    else if (matchNumberArgumentSymbol.isPresent() && symbol.equals(matchNumberArgumentSymbol.get())) {
-                                        argumentInputChannels.add(MATCH_NUMBER);
-                                    }
-                                    else {
-                                        argumentInputChannels.add(sourceLayout.get(symbol));
-                                    }
-                                }
-
-                                Type argumentType = argumentWithType.getValue();
-                                ArgumentComputationSupplier argumentComputationSupplier = new ArgumentComputationSupplier(argumentProjectionSupplier, argumentType, argumentInputChannels, connectorSession);
-                                aggregationArguments.add(argumentComputationSupplier);
-
-                                // the runtime-evaluated argument will appear in an extra channel after all input channels
-                                valueChannels.add(firstUnusedChannel);
-                                firstUnusedChannel++;
-                            }
-                            else {
-                                valueChannels.add(sourceLayout.get(Symbol.from(argument)));
-                            }
-                        }
-
-                        AggregationWindowFunctionSupplier aggregationWindowFunctionSupplier = uncheckedCacheGet(
-                                aggregationWindowFunctionSupplierCache,
-                                new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
-                                () -> new AggregationWindowFunctionSupplier(
-                                        resolvedFunction.signature(),
-                                        aggregationImplementation,
-                                        resolvedFunction.functionNullability()));
-                        matchAggregations.add(new MatchAggregationInstantiator(
-                                resolvedFunction.signature(),
-                                aggregationWindowFunctionSupplier,
-                                valueChannels,
-                                lambdaProviders,
-                                new SetEvaluatorSupplier(pointer.getSetDescriptor(), mapping)));
-                        labelDependencies.add(new MatchAggregationLabelDependency(
-                                pointer.getSetDescriptor().getLabels().stream()
-                                        .map(mapping::get)
-                                        .collect(toImmutableSet()),
-                                classifierInvolved));
-                        valueAccessors.add(new MatchAggregationPointer(matchAggregationIndex));
-                        matchAggregationIndex++;
-                    }
-                }
-            }
-
-            return new ValueAccessors(valueAccessors.build(), matchAggregations.build(), matchAggregationIndex, aggregationArguments.build(), firstUnusedChannel, labelDependencies.build());
-        }
-
-        private Supplier<PageProjection> prepareArgumentProjection(Expression argument, List<Symbol> inputSymbols)
-        {
-            // prepare input layout and type provider for compilation
-            ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
-            for (int i = 0; i < inputSymbols.size(); i++) {
-                inputLayout.put(inputSymbols.get(i), i);
-            }
-
-            // compile expression using input layout and input types
-            return pageFunctionCompiler.compileProjection(argument, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
         }
 
         @Override
@@ -4187,6 +3905,334 @@ public class LocalExecutionPlanner
             }
         }
         return lambdaProviders;
+    }
+
+    public static PartitionerSupplier createPatternRecognitionPartitionerSupplier(
+            PatternRecognitionNode node,
+            Map<Symbol, Integer> sourceLayout,
+            PlannerContext plannerContext,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session,
+            BiFunction<ResolvedFunction, AggregationImplementation, AggregationWindowFunctionSupplier> aggregationWindowFunctionSupplierProvider)
+    {
+        // prepare structures specific to PatternRecognitionNode
+        // 1. establish a two-way mapping of IrLabels to `int`
+        List<IrLabel> primaryLabels = ImmutableList.copyOf(node.getVariableDefinitions().keySet());
+        ImmutableList.Builder<String> labelNamesBuilder = ImmutableList.builder();
+        ImmutableMap.Builder<IrLabel, Integer> mappingBuilder = ImmutableMap.builder();
+        for (int i = 0; i < primaryLabels.size(); i++) {
+            IrLabel label = primaryLabels.get(i);
+            labelNamesBuilder.add(label.getName());
+            mappingBuilder.put(label, i);
+        }
+        Map<IrLabel, Integer> mapping = mappingBuilder.buildOrThrow();
+        List<String> labelNames = labelNamesBuilder.build();
+
+        // 2. rewrite pattern to program
+        Program program = IrRowPatternToProgramRewriter.rewrite(node.getPattern(), mapping);
+
+        // 3. prepare common base frame for pattern matching in window
+        Optional<FrameInfo> frame = node.getCommonBaseFrame()
+                .map(baseFrame -> {
+                    checkArgument(
+                            baseFrame.getType() == ROWS &&
+                                    baseFrame.getStartType() == CURRENT_ROW,
+                            "invalid base frame");
+                    return new FrameInfo(
+                            baseFrame.getType(),
+                            baseFrame.getStartType(),
+                            Optional.empty(),
+                            Optional.empty(),
+                            baseFrame.getEndType(),
+                            baseFrame.getEndValue().map(sourceLayout::get),
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty(),
+                            // pattern recognition does not allow frame exclusion
+                            FrameExclusion.NO_OTHERS);
+                });
+
+        ConnectorSession connectorSession = session.toConnectorSession();
+        // 4. prepare label evaluations (LabelEvaluator is to be instantiated once per Partition)
+
+        // during pattern matching, each thread will have a list of aggregations necessary for label evaluations.
+        // the list of aggregations for a thread will be produced at thread creation time from this supplier list, respecting the order.
+        // pointers in LabelEvaluator and ThreadEquivalence will access aggregations by position in list.
+        int matchAggregationIndex = 0;
+        ImmutableList.Builder<MatchAggregationInstantiator> labelEvaluationsAggregations = ImmutableList.builder();
+        // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
+        int firstUnusedChannel = sourceLayout.values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
+        ImmutableList.Builder<ArgumentComputationSupplier> labelEvaluationsAggregationArguments = ImmutableList.builder();
+        ImmutableList.Builder<List<PhysicalValueAccessor>> evaluationsValuePointers = ImmutableList.builder();
+
+        ImmutableList.Builder<MatchAggregationLabelDependency> aggregationsLabelDependencies = ImmutableList.builder();
+
+        ImmutableList.Builder<EvaluationSupplier> evaluationsBuilder = ImmutableList.builder();
+        for (ExpressionAndValuePointers expressionAndValuePointers : node.getVariableDefinitions().values()) {
+            // compile the rewritten expression
+            Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers, pageFunctionCompiler, session);
+
+            // prepare physical value accessors to provide input for the expression
+            ValueAccessors valueAccessors = preparePhysicalValuePointers(
+                    expressionAndValuePointers,
+                    mapping,
+                    sourceLayout,
+                    plannerContext,
+                    pageFunctionCompiler,
+                    session,
+                    connectorSession,
+                    aggregationWindowFunctionSupplierProvider,
+                    firstUnusedChannel,
+                    matchAggregationIndex);
+
+            firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
+            matchAggregationIndex = valueAccessors.getAggregationIndex();
+
+            // record aggregations
+            labelEvaluationsAggregations.addAll(valueAccessors.getAggregations());
+
+            // record aggregation argument computations
+            labelEvaluationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
+
+            // record aggregation label dependencies and value accessors for ThreadEquivalence
+            aggregationsLabelDependencies.addAll(valueAccessors.getLabelDependencies());
+            evaluationsValuePointers.add(valueAccessors.getValueAccessors());
+
+            // build label evaluation
+            evaluationsBuilder.add(new EvaluationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
+        }
+        List<EvaluationSupplier> labelEvaluations = evaluationsBuilder.build();
+
+        // 5. prepare measures computations
+
+        matchAggregationIndex = 0;
+        ImmutableList.Builder<MatchAggregationInstantiator> measureComputationsAggregations = ImmutableList.builder();
+        // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
+        // measure computations will use a different instance of WindowIndex than the label evaluations
+        firstUnusedChannel = sourceLayout.values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
+        ImmutableList.Builder<ArgumentComputationSupplier> measureComputationsAggregationArguments = ImmutableList.builder();
+
+        ImmutableList.Builder<MeasureComputationSupplier> measuresBuilder = ImmutableList.builder();
+        for (Measure measure : node.getMeasures().values()) {
+            ExpressionAndValuePointers expressionAndValuePointers = measure.getExpressionAndValuePointers();
+
+            // compile the rewritten expression
+            Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers, pageFunctionCompiler, session);
+
+            // prepare physical value accessors to provide input for the expression
+            ValueAccessors valueAccessors = preparePhysicalValuePointers(
+                    expressionAndValuePointers,
+                    mapping,
+                    sourceLayout,
+                    plannerContext,
+                    pageFunctionCompiler,
+                    session,
+                    connectorSession,
+                    aggregationWindowFunctionSupplierProvider,
+                    firstUnusedChannel,
+                    matchAggregationIndex);
+
+            firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
+            matchAggregationIndex = valueAccessors.getAggregationIndex();
+
+            // record aggregations
+            measureComputationsAggregations.addAll(valueAccessors.getAggregations());
+
+            // record aggregation argument computations
+            measureComputationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
+
+            // build measure computation
+            measuresBuilder.add(new MeasureComputationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
+        }
+        List<MeasureComputationSupplier> measureComputations = measuresBuilder.build();
+
+        // 6. prepare SKIP TO navigation
+        Optional<LogicalIndexNavigation> skipToNavigation = Optional.empty();
+        if (!node.getSkipToLabels().isEmpty()) {
+            boolean last = node.getSkipToPosition().equals(LAST);
+            skipToNavigation = Optional.of(new LogicalIndexPointer(node.getSkipToLabels(), last, false, 0, 0).toLogicalIndexNavigation(mapping));
+        }
+
+        // 7. pass additional info like: rowsPerMatch, skipToPosition, initial to the WindowPartition factory supplier
+        return new PatternRecognitionPartitionerSupplier(
+                measureComputations,
+                measureComputationsAggregations.build(),
+                measureComputationsAggregationArguments.build(),
+                frame,
+                node.getRowsPerMatch(),
+                skipToNavigation,
+                node.getSkipToPosition(),
+                node.isInitial(),
+                new Matcher(program, evaluationsValuePointers.build(), aggregationsLabelDependencies.build(), labelEvaluationsAggregations.build()),
+                labelEvaluations,
+                labelEvaluationsAggregationArguments.build(),
+                labelNames);
+    }
+
+    private static Supplier<PageProjection> prepareProjection(
+            ExpressionAndValuePointers expressionAndValuePointers,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session)
+    {
+        Expression rewritten = expressionAndValuePointers.getExpression();
+
+        // prepare input layout for compilation
+        ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
+
+        List<ExpressionAndValuePointers.Assignment> assignments = expressionAndValuePointers.getAssignments();
+        for (int i = 0; i < assignments.size(); i++) {
+            ExpressionAndValuePointers.Assignment assignment = assignments.get(i);
+            inputLayout.put(assignment.symbol(), i);
+        }
+
+        // compile expression using input layout and input types
+        return pageFunctionCompiler.compileProjection(rewritten, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
+    }
+
+    private static ValueAccessors preparePhysicalValuePointers(
+            ExpressionAndValuePointers expressionAndValuePointers,
+            Map<IrLabel, Integer> mapping,
+            Map<Symbol, Integer> sourceLayout,
+            PlannerContext plannerContext,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session,
+            ConnectorSession connectorSession,
+            BiFunction<ResolvedFunction, AggregationImplementation, AggregationWindowFunctionSupplier> aggregationWindowFunctionSupplierProvider,
+            int firstUnusedChannel,
+            int matchAggregationIndex)
+    {
+        ImmutableList.Builder<MatchAggregationInstantiator> matchAggregations = ImmutableList.builder();
+
+        // runtime-evaluated aggregation arguments mapped to free channel slots
+        ImmutableList.Builder<ArgumentComputationSupplier> aggregationArguments = ImmutableList.builder();
+
+        // for thread equivalence
+        ImmutableList.Builder<MatchAggregationLabelDependency> labelDependencies = ImmutableList.builder();
+
+        ImmutableList.Builder<PhysicalValueAccessor> valueAccessors = ImmutableList.builder();
+        for (ExpressionAndValuePointers.Assignment assignment : expressionAndValuePointers.getAssignments()) {
+            switch (assignment.valuePointer()) {
+                case ClassifierValuePointer pointer -> {
+                    valueAccessors.add(new PhysicalValuePointer(
+                            CLASSIFIER,
+                            VARCHAR,
+                            pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
+                }
+                case MatchNumberValuePointer _ -> {
+                    valueAccessors.add(new PhysicalValuePointer(MATCH_NUMBER, BIGINT, LogicalIndexNavigation.NO_OP));
+                }
+                case ScalarValuePointer pointer -> {
+                    valueAccessors.add(new PhysicalValuePointer(
+                            getOnlyElement(getChannelsForSymbols(ImmutableList.of(pointer.getInputSymbol()), sourceLayout)),
+                            pointer.getInputSymbol().type(),
+                            pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
+                }
+                case AggregationValuePointer pointer -> {
+                    boolean classifierInvolved = false;
+
+                    ResolvedFunction resolvedFunction = pointer.getFunction();
+                    AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(pointer.getFunction());
+
+                    ImmutableList.Builder<Entry<Expression, Type>> builder = ImmutableList.builder();
+                    List<Type> signatureTypes = resolvedFunction.signature().getArgumentTypes();
+                    for (int i = 0; i < pointer.getArguments().size(); i++) {
+                        builder.add(new SimpleEntry<>(pointer.getArguments().get(i), signatureTypes.get(i)));
+                    }
+                    Map<Boolean, List<Entry<Expression, Type>>> arguments = builder.build().stream()
+                            .collect(partitioningBy(entry -> entry.getKey() instanceof Lambda));
+
+                    // handle lambda arguments
+                    List<Lambda> lambdas = arguments.get(true).stream()
+                            .map(Entry::getKey)
+                            .map(Lambda.class::cast)
+                            .collect(toImmutableList());
+
+                    List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
+                            .filter(FunctionType.class::isInstance)
+                            .map(FunctionType.class::cast)
+                            .collect(toImmutableList());
+
+                    // TODO when we support lambda arguments: lambda cannot have runtime-evaluated symbols -- add check in the Analyzer
+                    List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
+
+                    // handle non-lambda arguments
+                    List<Integer> valueChannels = new ArrayList<>();
+
+                    Optional<Symbol> classifierArgumentSymbol = pointer.getClassifierSymbol();
+                    Optional<Symbol> matchNumberArgumentSymbol = pointer.getMatchNumberSymbol();
+                    Set<Symbol> runtimeEvaluatedSymbols = ImmutableSet.of(classifierArgumentSymbol, matchNumberArgumentSymbol).stream()
+                            .flatMap(Optional::stream)
+                            .collect(toImmutableSet());
+
+                    for (Entry<Expression, Type> argumentWithType : arguments.get(false)) {
+                        Expression argument = argumentWithType.getKey();
+                        boolean isRuntimeEvaluated = !(argument instanceof Reference) || runtimeEvaluatedSymbols.contains(Symbol.from(argument));
+                        if (isRuntimeEvaluated) {
+                            List<Symbol> argumentInputSymbols = ImmutableList.copyOf(SymbolsExtractor.extractUnique(argument));
+                            Supplier<PageProjection> argumentProjectionSupplier = prepareArgumentProjection(argument, argumentInputSymbols, pageFunctionCompiler, session);
+
+                            List<Integer> argumentInputChannels = new ArrayList<>();
+                            for (Symbol symbol : argumentInputSymbols) {
+                                if (classifierArgumentSymbol.isPresent() && symbol.equals(classifierArgumentSymbol.get())) {
+                                    classifierInvolved = true;
+                                    argumentInputChannels.add(CLASSIFIER);
+                                }
+                                else if (matchNumberArgumentSymbol.isPresent() && symbol.equals(matchNumberArgumentSymbol.get())) {
+                                    argumentInputChannels.add(MATCH_NUMBER);
+                                }
+                                else {
+                                    argumentInputChannels.add(sourceLayout.get(symbol));
+                                }
+                            }
+
+                            Type argumentType = argumentWithType.getValue();
+                            ArgumentComputationSupplier argumentComputationSupplier = new ArgumentComputationSupplier(argumentProjectionSupplier, argumentType, argumentInputChannels, connectorSession);
+                            aggregationArguments.add(argumentComputationSupplier);
+
+                            // the runtime-evaluated argument will appear in an extra channel after all input channels
+                            valueChannels.add(firstUnusedChannel);
+                            firstUnusedChannel++;
+                        }
+                        else {
+                            valueChannels.add(sourceLayout.get(Symbol.from(argument)));
+                        }
+                    }
+
+                    AggregationWindowFunctionSupplier aggregationWindowFunctionSupplier = aggregationWindowFunctionSupplierProvider.apply(resolvedFunction, aggregationImplementation);
+                    matchAggregations.add(new MatchAggregationInstantiator(
+                            resolvedFunction.signature(),
+                            aggregationWindowFunctionSupplier,
+                            valueChannels,
+                            lambdaProviders,
+                            new SetEvaluatorSupplier(pointer.getSetDescriptor(), mapping)));
+                    labelDependencies.add(new MatchAggregationLabelDependency(
+                            pointer.getSetDescriptor().getLabels().stream()
+                                    .map(mapping::get)
+                                    .collect(toImmutableSet()),
+                            classifierInvolved));
+                    valueAccessors.add(new MatchAggregationPointer(matchAggregationIndex));
+                    matchAggregationIndex++;
+                }
+            }
+        }
+
+        return new ValueAccessors(valueAccessors.build(), matchAggregations.build(), matchAggregationIndex, aggregationArguments.build(), firstUnusedChannel, labelDependencies.build());
+    }
+
+    private static Supplier<PageProjection> prepareArgumentProjection(
+            Expression argument,
+            List<Symbol> inputSymbols,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session)
+    {
+        // prepare input layout and type provider for compilation
+        ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
+        for (int i = 0; i < inputSymbols.size(); i++) {
+            inputLayout.put(inputSymbols.get(i), i);
+        }
+
+        // compile expression using input layout and input types
+        return pageFunctionCompiler.compileProjection(argument, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
     }
 
     private static List<Integer> getChannelsForSymbols(List<Symbol> symbols, Map<Symbol, Integer> layout)

@@ -45,6 +45,7 @@ import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedExcepti
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.Split;
+import io.trino.metadata.TableFunctionHandle;
 import io.trino.operator.PageOrdering;
 import io.trino.operator.PagesIndexOrdering;
 import io.trino.operator.RetryPolicy;
@@ -73,6 +74,7 @@ import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
@@ -122,19 +124,26 @@ import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.OutputNode;
+import io.trino.sql.planner.plan.PatternRecognitionNode;
+import io.trino.sql.planner.plan.PatternRecognitionNode.Measure;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.RowNumberNode;
+import io.trino.sql.planner.plan.RowsPerMatch;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SortNode;
+import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
+import io.trino.sql.planner.plan.WindowNode;
+import io.trino.sql.planner.rowpattern.ExpressionAndValuePointers;
+import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import io.trino.testing.MaterializedRow;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -152,6 +161,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -256,13 +266,23 @@ import static io.trino.sql.planner.plan.ExchangeNode.mergingExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.partitionedExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.replicatedExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.roundRobinExchange;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
+import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
+import static io.trino.sql.planner.plan.RowsPerMatch.WINDOW;
+import static io.trino.sql.planner.plan.SkipToPosition.PAST_LAST;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.DENSE_RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.sql.planner.plan.WindowNode.Frame.DEFAULT_FRAME;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
@@ -6489,6 +6509,115 @@ final class TestV2LocalExecutionPlanner
     }
 
     @Test
+    void testLeftJoinPreflight()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var key = new Symbol(BIGINT, "build_key");
+        var probeInteger = new Symbol(INTEGER, "probe_integer");
+        var buildInteger = new Symbol(INTEGER, "build_integer");
+        var probeArray = new Symbol(new ArrayType(BIGINT), "probe_array");
+        var buildArray = new Symbol(new ArrayType(BIGINT), "build_array");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(FIRST, SYMBOL, probeInteger, probeArray), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(SECOND, key, buildInteger, buildArray), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var clause = new EquiJoinClause(FIRST, key);
+        var distribution = DistributionType.PARTITIONED;
+        var join = builder.join(LEFT, distribution, probe, build, clause);
+        assertThat(prepare(session, fragment(join))).isInstanceOf(Prepared.class);
+        // A probe that scans its rows, as a join colocated with the probe table's buckets plans it
+        var scan = builder.tableScan(table -> table.setNodeId(TABLE_SCAN_NODE_ID).setSymbols(probe.getOutputSymbols()).setAssignmentsForSymbols(probe.getOutputSymbols()));
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(scan, build)), FIXED_HASH_DISTRIBUTION, ImmutableList.of(scan.getId()))))
+                .isInstanceOf(Prepared.class);
+
+        var parallel = partitionedExchange(build.getId(), LOCAL, remote, ImmutableList.of(key));
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var residual = comparison(LESS_THAN, SYMBOL.toSymbolReference(), SECOND.toSymbolReference());
+        var nestedKey = new Symbol(BIGINT, "nested_key");
+        var nestedBuild = gatheringExchange(
+                new PlanNodeId("nested_gather"),
+                LOCAL,
+                new RemoteSourceNode(new PlanNodeId("nested_build"), new PlanFragmentId("nested"), ImmutableList.of(nestedKey), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        var nested = builder.join(INNER, distribution, probe, nestedBuild, new EquiJoinClause(FIRST, nestedKey));
+        var numbered = new AssignUniqueId(new PlanNodeId("unique"), probe, new Symbol(BIGINT, "unique"));
+        var grouped = new AggregationNode(
+                new PlanNodeId("grouped"),
+                partitionedExchange(new PlanNodeId("probe_hash"), LOCAL, probe, ImmutableList.of(FIRST)),
+                ImmutableMap.of(),
+                singleGroupingSet(ImmutableList.of(FIRST)),
+                ImmutableList.of(),
+                Step.FINAL,
+                Optional.empty());
+        // A plain key-hashed build, a second BIGINT key, an INTEGER key alone or beside a BIGINT
+        // one, a deterministic filter, and a probe that is itself a join, numbers its rows, or
+        // groups them over an exchange hashing the key, as TPC-H Q17, Q20 and Q21 and TPC-DS Q72
+        // plan them. A probe read through a window keeps each row in its task, since a window
+        // emits exactly its input rows.
+        var item = new Symbol(INTEGER, "item");
+        var running = runningTotals(session, "probe_window", item, new Symbol(DATE, "date"), new Symbol(BIGINT, "running"));
+        var random = new Call(PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "random", ImmutableList.of()), ImmutableList.of());
+        var nondeterministic = comparison(LESS_THAN, random, new Constant(DOUBLE, 0.5));
+        for (var supported : ImmutableList.of(
+                join.replaceChildren(ImmutableList.of(probe, parallel)),
+                builder.join(LEFT, distribution, probe, build, clause, new EquiJoinClause(SYMBOL, SECOND)),
+                builder.join(LEFT, distribution, probe, build, new EquiJoinClause(probeInteger, buildInteger)),
+                builder.join(LEFT, distribution, probe, build, clause, new EquiJoinClause(probeInteger, buildInteger)),
+                builder.join(LEFT, probe, build, residual, clause).withDistributionType(distribution),
+                builder.join(LEFT, probe, build, nondeterministic, clause).withDistributionType(distribution),
+                builder.join(RIGHT, probe, build, nondeterministic, clause).withDistributionType(distribution),
+                builder.join(LEFT, distribution, nested, build, clause),
+                builder.join(LEFT, distribution, numbered, build, clause),
+                builder.join(LEFT, distribution, grouped, build, clause),
+                builder.join(LEFT, distribution, running, build, new EquiJoinClause(item, buildInteger)),
+                builder.join(RIGHT, distribution, probe, build, clause))) {
+            assertThat(prepare(session, fragment(supported))).isInstanceOf(Prepared.class);
+        }
+        // A filter holding a dynamic filter, a probe whose rows reach every task
+        // or one task, and a global aggregation, which emits a row in every task, do not
+        var replicatedProbe = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var gatheredProbe = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var total = new Symbol(BIGINT, "total");
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of());
+        var global = new AggregationNode(new PlanNodeId("global"), probe, ImmutableMap.of(total, aggregate(count)), globalAggregation(), ImmutableList.of(), Step.SINGLE, Optional.empty());
+        for (var unsupported : ImmutableList.of(
+                builder.join(LEFT, distribution, probe, build, new EquiJoinClause(FIRST, buildInteger)),
+                builder.join(LEFT, distribution, probe, build, new EquiJoinClause(probeInteger, key)),
+                builder.join(LEFT, distribution, probe, build, clause, new EquiJoinClause(probeArray, buildArray)),
+                builder.join(LEFT, probe, build, clause),
+                builder.join(LEFT, probe, build, and(residual, marker(DYNAMIC_FILTER_SOURCE_ID, SYMBOL)), clause).withDistributionType(distribution),
+                builder.join(LEFT, distribution, replicatedProbe, build, clause),
+                builder.join(LEFT, distribution, gatheredProbe, build, clause),
+                builder.join(LEFT, distribution, global, build, new EquiJoinClause(total, key)),
+                builder.join(
+                        LEFT,
+                        probe,
+                        build,
+                        ImmutableList.of(clause),
+                        ImmutableList.of(FIRST),
+                        ImmutableList.of(SECOND),
+                        Optional.empty(),
+                        Optional.of(distribution),
+                        ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, key)),
+                join.replaceChildren(ImmutableList.of(probe, build.replaceChildren(ImmutableList.of(replicated)))),
+                join.replaceChildren(ImmutableList.of(new ValuesNode(probe.getId(), probe.getOutputSymbols()), build)))) {
+            assertThat(prepare(session, fragment(unsupported))).isEqualTo(new Declined("Unsupported JoinNode at " + unsupported.getId()));
+        }
+        // Broadcast LEFT joins run in single-node fragments or multi-task fragments with a replicated build and partitioned probe;
+        // a multi-task REPLICATED join with a non-replicated build still declines.
+        var replicatedBuild = build.replaceChildren(ImmutableList.of(replicated));
+        var partialTopN = new TopNNode(new PlanNodeId("topn"), scan, 2, new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST)), TopNNode.Step.PARTIAL);
+        assertThat(prepare(session, fragment(builder.join(LEFT, DistributionType.REPLICATED, new ValuesNode(probe.getId(), probe.getOutputSymbols()), new ValuesNode(build.getId(), build.getOutputSymbols()), clause)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(builder.join(LEFT, DistributionType.REPLICATED, partialTopN, replicatedBuild, clause), SOURCE_DISTRIBUTION, ImmutableList.of(scan.getId())))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(join.withDistributionType(DistributionType.REPLICATED), FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isEqualTo(new Declined("Unsupported JoinNode at " + join.getId()));
+        // TopNNode in readsPartitionedRows also admits a FULL join whose probe is a partial TopN over repartitioned rows.
+        var probeTopN = new TopNNode(new PlanNodeId("probe_topn"), probe, 2, new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST)), TopNNode.Step.PARTIAL);
+        assertThat(prepare(session, fragment(builder.join(FULL, distribution, probeTopN, build, clause), FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        // A build that is neither one stream nor hashed on the keys declines where it plans
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(probe, remote)))))
+                .isEqualTo(new Declined("Single stream required above remote source " + remote.getId()));
+    }
+
+    @Test
     void testCompositeLeftJoinPreflight()
     {
         var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
@@ -6634,6 +6763,149 @@ final class TestV2LocalExecutionPlanner
     }
 
     @Test
+    void testFullJoinPreflight()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var distribution = DistributionType.PARTITIONED;
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of());
+        var total = new Symbol(BIGINT, "total");
+
+        // TPC-DS Q97 compares the customer and item pairs two channels sold, each grouped over an
+        // exchange hashing the pair, and counts a projection of the joined pairs
+        var customer = new Symbol(INTEGER, "customer");
+        var item = new Symbol(INTEGER, "item");
+        var catalogCustomer = new Symbol(INTEGER, "catalog_customer");
+        var catalogItem = new Symbol(INTEGER, "catalog_item");
+        var pairs = builder.join(
+                FULL,
+                distribution,
+                distinctRows("store", customer, item),
+                distinctRows("catalog", catalogCustomer, catalogItem),
+                new EquiJoinClause(customer, catalogCustomer),
+                new EquiJoinClause(item, catalogItem));
+        // With a join filter, only a single-key INNER join builds from the groups of each exchange stream
+        var filteredPairs = builder.join(FULL, pairs.getLeft(), pairs.getRight(), comparison(LESS_THAN, item.toSymbolReference(), catalogCustomer.toSymbolReference()), pairs.getCriteria().toArray(EquiJoinClause[]::new))
+                .withDistributionType(distribution);
+        assertThat(prepare(session, fragment(filteredPairs))).isEqualTo(new Declined("Single stream required above exchange catalog_hash"));
+        var projected = new ProjectNode(new PlanNodeId("both"), pairs, Assignments.builder().putIdentity(catalogCustomer).putIdentity(customer).build());
+        var q97 = new AggregationNode(new PlanNodeId("partial"), projected, ImmutableMap.of(total, aggregate(count)), globalAggregation(), ImmutableList.of(), Step.PARTIAL, Optional.empty());
+
+        // TPC-DS Q51 compares the running totals of two channels by item and date. Each side numbers
+        // its rows with a window partitioned by item, and the build is hashed again on both keys.
+        var webItem = new Symbol(INTEGER, "web_item");
+        var webDate = new Symbol(DATE, "web_date");
+        var webTotal = new Symbol(BIGINT, "web_total");
+        var storeItem = new Symbol(INTEGER, "store_item");
+        var storeDate = new Symbol(DATE, "store_date");
+        var storeTotal = new Symbol(BIGINT, "store_total");
+        var storeTotals = partitionedExchange(new PlanNodeId("store_rehash"), LOCAL, runningTotals(session, "store", storeItem, storeDate, storeTotal), ImmutableList.of(storeItem, storeDate));
+        var totals = builder.join(
+                FULL,
+                distribution,
+                runningTotals(session, "web", webItem, webDate, webTotal),
+                storeTotals,
+                new EquiJoinClause(webItem, storeItem),
+                new EquiJoinClause(webDate, storeDate));
+        var q51 = new ProjectNode(new PlanNodeId("cumulative"), totals, Assignments.builder().putIdentity(webTotal).putIdentity(storeTotal).build());
+        for (var supported : ImmutableList.of(q97, q51)) {
+            assertThat(prepare(session, fragment(supported))).isInstanceOf(Prepared.class);
+        }
+
+        // A plain remote probe and a gathered build on one BIGINT key
+        var probeDate = new Symbol(DATE, "probe_date");
+        var probeText = new Symbol(VARCHAR, "probe_text");
+        var probeArray = new Symbol(new ArrayType(BIGINT), "probe_array");
+        var probeExtra = new Symbol(BIGINT, "probe_extra");
+        var buildKey = new Symbol(BIGINT, "build_key");
+        var buildDate = new Symbol(DATE, "build_date");
+        var buildText = new Symbol(VARCHAR, "build_text");
+        var buildArray = new Symbol(new ArrayType(BIGINT), "build_array");
+        var buildExtra = new Symbol(BIGINT, "build_extra");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("probe"), ImmutableList.of(FIRST, probeDate, probeText, probeArray, probeExtra, SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var remote = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("build"), ImmutableList.of(buildKey, buildDate, buildText, buildArray, buildExtra, total), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var clause = new EquiJoinClause(FIRST, buildKey);
+        var join = builder.join(FULL, distribution, probe, build, clause);
+        assertThat(prepare(session, fragment(join))).isInstanceOf(Prepared.class);
+
+        // A join filter, and a probe scanned in this stage, which may leave a task with no probe drivers
+        var scanned = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(TABLE_SCAN_NODE_ID).setSymbols(probe.getOutputSymbols()).setAssignmentsForSymbols(probe.getOutputSymbols()));
+        var lessThan = comparison(LESS_THAN, SECOND.toSymbolReference(), total.toSymbolReference());
+        assertThat(prepare(session, fragment(builder.join(FULL, probe, build, lessThan, clause).withDistributionType(distribution)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(join.replaceChildren(ImmutableList.of(scanned, build)), SOURCE_DISTRIBUTION, ImmutableList.of(TABLE_SCAN_NODE_ID))))
+                .isInstanceOf(Prepared.class);
+
+        // A RIGHT join is a FULL join that drops the probe rows nothing matches, so it also takes
+        // the dynamic filters of an INNER join. A VARCHAR key is supported. An ARRAY key, a DATE
+        // key with a BIGINT one, four keys, no distribution, and build rows that reach every task
+        // or one task decline for both.
+        var replicated = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), remote.getOutputSymbols(), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        var globalBuild = new AggregationNode(new PlanNodeId("global_build"), remote, ImmutableMap.of(new Symbol(BIGINT, "build_rows"), aggregate(count)), globalAggregation(), ImmutableList.of(), Step.SINGLE, Optional.empty());
+        var date = new EquiJoinClause(probeDate, buildDate);
+        var extra = new EquiJoinClause(probeExtra, buildExtra);
+        var filtered = builder.join(RIGHT, probe, build, ImmutableList.of(clause), probe.getOutputSymbols(), build.getOutputSymbols(), Optional.of(lessThan), Optional.of(distribution), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey));
+        assertThat(prepare(session, fragment(filtered))).isInstanceOf(Prepared.class);
+        for (var type : ImmutableList.of(FULL, RIGHT)) {
+            assertThat(prepare(session, fragment(builder.join(type, distribution, probe, build, new EquiJoinClause(probeText, buildText))))).isInstanceOf(Prepared.class);
+            for (var unsupported : ImmutableList.of(
+                    builder.join(type, distribution, probe, build, new EquiJoinClause(probeArray, buildArray)),
+                    builder.join(type, distribution, probe, build, new EquiJoinClause(FIRST, buildDate)),
+                    builder.join(type, distribution, probe, build, clause, date, extra, new EquiJoinClause(SECOND, total)),
+                    builder.join(type, probe, build, clause),
+                    builder.join(type, distribution, probe, build.replaceChildren(ImmutableList.of(replicated)), clause),
+                    builder.join(type, distribution, probe, globalBuild, new EquiJoinClause(FIRST, getOnlyElement(globalBuild.getOutputSymbols()))))) {
+                assertThat(prepare(session, fragment(unsupported))).isEqualTo(new Declined("Unsupported JoinNode at " + unsupported.getId()));
+            }
+        }
+        // A FULL join pads every probe row, so each must reach one task and no dynamic filter may drop it
+        var gatheredProbe = new RemoteSourceNode(probe.getId(), probe.getSourceFragmentIds(), probe.getOutputSymbols(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var globalProbe = new AggregationNode(new PlanNodeId("global_probe"), probe, ImmutableMap.of(new Symbol(BIGINT, "rows"), aggregate(count)), globalAggregation(), ImmutableList.of(), Step.SINGLE, Optional.empty());
+        for (var unsupported : ImmutableList.of(
+                builder.join(FULL, probe, build, ImmutableList.of(clause), probe.getOutputSymbols(), build.getOutputSymbols(), Optional.empty(), Optional.of(distribution), ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, buildKey)),
+                join.replaceChildren(ImmutableList.of(gatheredProbe, build)),
+                join.replaceChildren(ImmutableList.of(new ValuesNode(probe.getId(), probe.getOutputSymbols()), build)),
+                builder.join(FULL, distribution, globalProbe, build, new EquiJoinClause(getOnlyElement(globalProbe.getOutputSymbols()), buildKey)))) {
+            assertThat(prepare(session, fragment(unsupported))).isEqualTo(new Declined("Unsupported JoinNode at " + unsupported.getId()));
+        }
+        // The outer driver runs the join's pipeline above it beside the probes. Another join above
+        // a FULL join is supported and keeps outerJoin active; a limit or a consumer that needs
+        // fixed or single streams still declines.
+        var other = new Symbol(BIGINT, "other");
+        var otherBuild = gatheringExchange(new PlanNodeId("other_gather"), LOCAL, new RemoteSourceNode(new PlanNodeId("other"), new PlanFragmentId("other"), ImmutableList.of(other), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        var groupId = new Symbol(BIGINT, "group_id");
+        var groupIdAbove = new GroupIdNode(
+                new PlanNodeId("group_id"),
+                join,
+                ImmutableList.of(ImmutableList.of(FIRST), ImmutableList.of(buildKey)),
+                ImmutableMap.of(FIRST, FIRST, buildKey, buildKey),
+                ImmutableList.of(),
+                groupId);
+        assertThat(prepare(session, fragment(groupIdAbove))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new LimitNode(new PlanNodeId("limit_above_group_id"), groupIdAbove, 10, true))))
+                .isEqualTo(new Declined("Unsupported LimitNode above FULL join " + join.getId()));
+        var innerAbove = builder.join(INNER, distribution, join, otherBuild, new EquiJoinClause(FIRST, other));
+        var leftAbove = builder.join(LEFT, distribution, join, otherBuild, new EquiJoinClause(FIRST, other));
+        var fullAbove = builder.join(FULL, distribution, join, otherBuild, new EquiJoinClause(FIRST, other));
+        assertThat(prepare(session, fragment(innerAbove))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(leftAbove))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(fullAbove))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new LimitNode(new PlanNodeId("limit"), join, 10, true))))
+                .isEqualTo(new Declined("Unsupported LimitNode above FULL join " + join.getId()));
+        assertThat(prepare(session, fragment(new LimitNode(new PlanNodeId("limit_above_inner"), innerAbove, 10, true))))
+                .isEqualTo(new Declined("Unsupported LimitNode above FULL join " + join.getId()));
+        assertThat(prepare(session, fragment(new EnforceSingleRowNode(new PlanNodeId("scalar"), join))))
+                .isEqualTo(new Declined("Incompatible stream requirement above FULL join " + join.getId()));
+        assertThat(prepare(session, fragment(new EnforceSingleRowNode(new PlanNodeId("scalar_above_inner"), innerAbove))))
+                .isEqualTo(new Declined("Incompatible stream requirement above FULL join " + join.getId()));
+        var right = builder.join(RIGHT, distribution, probe, build, clause);
+        assertThat(prepare(session, fragment(new LimitNode(new PlanNodeId("right_limit"), right, 10, true))))
+                .isEqualTo(new Declined("Unsupported LimitNode above RIGHT join " + right.getId()));
+        assertThat(prepare(session, fragment(new EnforceSingleRowNode(new PlanNodeId("right_scalar"), right))))
+                .isEqualTo(new Declined("Incompatible stream requirement above RIGHT join " + right.getId()));
+    }
+
+    @Test
     void testZeroKeyJoinPreflight()
     {
         var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
@@ -6741,6 +7013,35 @@ final class TestV2LocalExecutionPlanner
                     .as(testCase.name())
                     .isEqualTo(expectedSort);
         }
+    }
+
+    // Distinct rows grouped over a local exchange hashing them, from a remote source of them
+    private static AggregationNode distinctRows(String name, Symbol... keys)
+    {
+        var remote = new RemoteSourceNode(new PlanNodeId(name), new PlanFragmentId(name), ImmutableList.copyOf(keys), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        return new AggregationNode(
+                new PlanNodeId(name + "_distinct"),
+                partitionedExchange(new PlanNodeId(name + "_hash"), LOCAL, remote, ImmutableList.copyOf(keys)),
+                ImmutableMap.of(),
+                singleGroupingSet(ImmutableList.copyOf(keys)),
+                ImmutableList.of(),
+                Step.FINAL,
+                Optional.empty());
+    }
+
+    // The running total of each item's sales by date, over a local exchange hashing the item
+    private static WindowNode runningTotals(Session session, String name, Symbol item, Symbol date, Symbol total)
+    {
+        var sales = new Symbol(BIGINT, name + "_sales");
+        var remote = new RemoteSourceNode(new PlanNodeId(name), new PlanFragmentId(name), ImmutableList.of(item, date, sales), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(BIGINT));
+        return new WindowNode(
+                new PlanNodeId(name + "_running"),
+                partitionedExchange(new PlanNodeId(name + "_hash"), LOCAL, remote, ImmutableList.of(item)),
+                new DataOrganizationSpecification(ImmutableList.of(item), Optional.of(new OrderingScheme(ImmutableList.of(date), ImmutableMap.of(date, ASC_NULLS_LAST)))),
+                ImmutableMap.of(total, new WindowNode.Function(sum, ImmutableList.of(sales.toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false)),
+                ImmutableSet.of(),
+                0);
     }
 
     @Test
@@ -9271,6 +9572,125 @@ final class TestV2LocalExecutionPlanner
     }
 
     @Test
+    void testGlobalRanksRequireOneTaskAndOneStream()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var price = new Symbol(createDecimalType(35, 20), "price");
+        var quantity = new Symbol(price.type(), "quantity");
+        var remote = new RemoteSourceNode(new PlanNodeId("remote"), new PlanFragmentId("child"), ImmutableList.of(SYMBOL, price, quantity), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var rank = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "rank", ImmutableList.of());
+        var function = new WindowNode.Function(rank, ImmutableList.of(), Optional.empty(), DEFAULT_FRAME, false, false);
+        var byPrice = new DataOrganizationSpecification(ImmutableList.of(), Optional.of(new OrderingScheme(ImmutableList.of(price), ImmutableMap.of(price, ASC_NULLS_LAST))));
+        var byQuantity = new DataOrganizationSpecification(ImmutableList.of(), Optional.of(new OrderingScheme(ImmutableList.of(quantity), ImmutableMap.of(quantity, ASC_NULLS_LAST))));
+        var first = new WindowNode(new PlanNodeId("first"), gather, byPrice, ImmutableMap.of(FIRST, function), ImmutableSet.of(), 0);
+        var project = new ProjectNode(new PlanNodeId("project"), first, Assignments.identity(SYMBOL, quantity, FIRST));
+        var second = new WindowNode(new PlanNodeId("second"), project, byQuantity, ImmutableMap.of(SECOND, function), ImmutableSet.of(), 0);
+        var output = roundRobinExchange(new PlanNodeId("parallel"), LOCAL, second);
+        var scheme = new PartitioningScheme(Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(SYMBOL)), output.getOutputSymbols());
+        var coordinator = fragment(output, scheme);
+        assertThat(prepare(session, coordinator)).isEqualTo(new Declined("Missing output bucket mapping"));
+        var mapped = coordinator.withOutputPartitioning(Optional.of(new int[] {0, 0}), OptionalInt.empty());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var pipelines = createTestingV2Planner().bind(task, prepared(task, mapped), buffer).pipelines();
+            assertThat(pipelines).extracting(pipeline -> pipeline.getDriverInstances().orElseThrow()).containsExactly(4, 1, 4);
+            assertThat(pipelines.get(1).operators()).extracting(OperatorFactory::planNodeId).containsExactly(first.getId(), project.getId(), second.getId());
+            assertThat(pipelines.get(1).operators()).extracting(OperatorFactory::name)
+                    .containsExactly("WindowOperator", "ProjectOperator", "WindowOperator");
+            assertThat(pipelines.getLast().sink().name()).isEqualTo("PartitionedOutputSink");
+            pipelines.getFirst().remoteSplitReceiver().orElseThrow().noMoreSplits();
+            pipelines.forEach(PipelinePlan::noMoreDrivers);
+            assertClosed(task, buffer, pipelines);
+        }
+
+        var distributed = fragment(output, mapped.getOutputPartitioningScheme(), FIXED_HASH_DISTRIBUTION, ImmutableList.of());
+        assertThat(prepare(session, distributed)).isEqualTo(new Declined("Unsupported WindowNode at second"));
+        var parallel = roundRobinExchange(new PlanNodeId("split"), LOCAL, first);
+        var split = second.replaceChildren(ImmutableList.of(project.replaceChildren(ImmutableList.of(parallel))));
+        assertThat(prepare(session, fragment(split))).isEqualTo(new Declined("Single stream required above exchange split"));
+        var readers = first.replaceChildren(ImmutableList.of(remote));
+        assertThat(prepare(session, fragment(readers))).isEqualTo(new Declined("Single stream required above remote source remote"));
+
+        var declined = new Declined("Unsupported WindowNode at first");
+        var unordered = new DataOrganizationSpecification(ImmutableList.of(), Optional.empty());
+        var rows = new WindowNode.Frame(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), NO_OTHERS);
+        var framed = new WindowNode.Function(rank, ImmutableList.of(), Optional.empty(), rows, false, false);
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(BIGINT));
+        var aggregate = new WindowNode.Function(sum, ImmutableList.of(SYMBOL.toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false);
+        var mixed = new WindowNode(first.getId(), gather, byPrice, ImmutableMap.of(FIRST, function, SECOND, aggregate), ImmutableSet.of(), 0);
+        assertThat(prepare(session, fragment(mixed))).isInstanceOf(Prepared.class);
+        var missing = new ProjectNode(project.getId(), gather, Assignments.identity(SYMBOL, quantity));
+        assertThat(prepare(session, fragment(first.replaceChildren(ImmutableList.of(missing))))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(new WindowNode(first.getId(), gather, unordered, first.getWindowFunctions(), ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new WindowNode(first.getId(), gather, byPrice, first.getWindowFunctions(), ImmutableSet.of(), 1)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new WindowNode(first.getId(), gather, byPrice, ImmutableMap.of(FIRST, framed), ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+        // Missing frame bound symbol still declines cleanly.
+        var missingBound = new WindowNode.Frame(ROWS, PRECEDING, Optional.of(new Symbol(BIGINT, "absent")), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), NO_OTHERS);
+        assertThat(prepare(session, fragment(new WindowNode(first.getId(), gather, byPrice, ImmutableMap.of(FIRST, new WindowNode.Function(sum, ImmutableList.of(SYMBOL.toSymbolReference()), Optional.empty(), missingBound, false, false)), ImmutableSet.of(), 0)))).isEqualTo(declined);
+        // A global rank cannot spill, but stock holds its one partition in memory too, so it stays on V2 when spill is enabled.
+        assertThat(prepare(Session.builder(session).setSystemProperty(SPILL_ENABLED, "true").build(), fragment(first))).isInstanceOf(Prepared.class);
+
+        // PatternRecognitionNode follows WindowNode's stream and fragment rules.
+        var globalPattern = patternNode("pattern", gather, byPrice, ImmutableSet.of(), ImmutableMap.of(), Optional.empty(), ONE);
+        assertThat(prepare(session, fragment(globalPattern))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(globalPattern, new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), globalPattern.getOutputSymbols()), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Unsupported PatternRecognitionNode at pattern"));
+        // Global pattern over a UNION ALL lands in a FIXED_HASH fragment with LOCAL GATHER over REPARTITION remotes.
+        var repartitionA = new RemoteSourceNode(new PlanNodeId("repartitionA"), new PlanFragmentId("legA"), ImmutableList.of(SYMBOL, price, quantity), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var repartitionB = new RemoteSourceNode(new PlanNodeId("repartitionB"), new PlanFragmentId("legB"), ImmutableList.of(SYMBOL, price, quantity), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var gatheredUnion = new ExchangeNode(new PlanNodeId("gatheredUnion"), GATHER, LOCAL, new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), ImmutableList.of(SYMBOL, price, quantity)), ImmutableList.of(repartitionA, repartitionB), ImmutableList.of(repartitionA.getOutputSymbols(), repartitionB.getOutputSymbols()), Optional.empty());
+        var unionPattern = patternNode("pattern", gatheredUnion, byPrice, ImmutableSet.of(), ImmutableMap.of(), Optional.empty(), ONE);
+        var unionOutput = new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), unionPattern.getOutputSymbols());
+        assertThat(prepare(session, fragment(unionPattern, unionOutput, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(unionPattern, unionOutput, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Unsupported PatternRecognitionNode at pattern"));
+        var roundRobinUnion = new ExchangeNode(new PlanNodeId("roundRobinUnion"), REPARTITION, LOCAL, new PartitioningScheme(Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()), ImmutableList.of(SYMBOL, price, quantity)), ImmutableList.of(repartitionA, repartitionB), ImmutableList.of(repartitionA.getOutputSymbols(), repartitionB.getOutputSymbols()), Optional.empty());
+        assertThat(prepare(session, fragment(patternNode("pattern", roundRobinUnion, byPrice, ImmutableSet.of(), ImmutableMap.of(), Optional.empty(), ONE), unionOutput, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Single stream required above exchange roundRobinUnion"));
+        var mixedUnion = gatheredUnion.replaceChildren(ImmutableList.of(repartitionA, new ValuesNode(new PlanNodeId("values"), ImmutableList.of(SYMBOL, price, quantity), ImmutableList.of())));
+        assertThat(prepare(session, fragment(patternNode("pattern", mixedUnion, byPrice, ImmutableSet.of(), ImmutableMap.of(), Optional.empty(), ONE), unionOutput, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Unsupported PatternRecognitionNode at pattern"));
+        var byKey = new DataOrganizationSpecification(ImmutableList.of(SYMBOL), Optional.of(new OrderingScheme(ImmutableList.of(price), ImmutableMap.of(price, ASC_NULLS_LAST))));
+        var hashedInput = partitionedExchange(new PlanNodeId("hash"), LOCAL, remote, ImmutableList.of(SYMBOL));
+        var partitionedPattern = patternNode("pattern", hashedInput, byKey, ImmutableSet.of(), ImmutableMap.of(), Optional.empty(), ONE);
+        assertThat(prepare(session, fragment(partitionedPattern))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(partitionedPattern.replaceChildren(ImmutableList.of(remote)))))
+                .isEqualTo(new Declined("Unproven window partition stream at pattern"));
+        // Stacked pattern node keeps the local hash stream when ONE retains the hashed key, and declines when ONE drops it.
+        var stacked = patternNode("stacked", partitionedPattern, new DataOrganizationSpecification(ImmutableList.of(SYMBOL), Optional.empty()), ImmutableSet.of(), ImmutableMap.of(), Optional.empty(), ONE);
+        assertThat(prepare(session, fragment(stacked))).isInstanceOf(Prepared.class);
+        var dropped = patternNode(
+                "dropped",
+                hashedInput,
+                new DataOrganizationSpecification(ImmutableList.of(), Optional.empty()),
+                ImmutableSet.of(),
+                ImmutableMap.of(SYMBOL, new Measure(new ExpressionAndValuePointers(new Constant(BIGINT, 1L), ImmutableList.of()), BIGINT)),
+                Optional.empty(),
+                ONE);
+        assertThat(prepare(session, fragment(stacked.replaceChildren(ImmutableList.of(dropped)))))
+                .isEqualTo(new Declined("Unproven window partition stream at stacked"));
+        var missingEnd = new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), FOLLOWING, Optional.of(new Symbol(BIGINT, "absent")), Optional.empty(), NO_OTHERS);
+        var invalidFramePattern = patternNode("pattern", gather, byPrice, ImmutableSet.of(), ImmutableMap.of(), Optional.of(missingEnd), WINDOW);
+        assertThat(prepare(session, fragment(invalidFramePattern))).isEqualTo(new Declined("Unsupported PatternRecognitionNode at pattern"));
+    }
+
+    static PatternRecognitionNode patternNode(
+            String id,
+            PlanNode source,
+            DataOrganizationSpecification spec,
+            Set<Symbol> prePartitioned,
+            Map<Symbol, Measure> measures,
+            Optional<WindowNode.Frame> frame,
+            RowsPerMatch rows)
+    {
+        var label = new IrLabel("a");
+        var alwaysTrue = new ExpressionAndValuePointers(new Constant(BOOLEAN, true), ImmutableList.of());
+        return new PatternRecognitionNode(new PlanNodeId(id), source, spec, prePartitioned, 0, ImmutableMap.of(), measures, frame, rows, ImmutableSet.of(), PAST_LAST, true, label, ImmutableMap.of(label, alwaysTrue));
+    }
+
+    @Test
     void testGlobalTopNRankDeclinesAndExecution()
             throws Exception
     {
@@ -9349,6 +9769,60 @@ final class TestV2LocalExecutionPlanner
                             ImmutableList.of(6L, 7L, 3L));
             assertClosed(task, buffer, plan.pipelines());
         }
+    }
+
+    @Test
+    void testTableFunctionProcessorGuards()
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var spill = Session.builder(session).setSystemProperty(SPILL_ENABLED, "true").build();
+        var id = new PlanNodeId("tf");
+        var out = new Symbol(BIGINT, "out");
+        var handle = new TableFunctionHandle(TEST_CATALOG_HANDLE, new ConnectorTableFunctionHandle() {}, new ConnectorTransactionHandle() {});
+        var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST, SECOND));
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, values, ImmutableList.of(SECOND));
+        var wrongHash = partitionedExchange(new PlanNodeId("wrong"), LOCAL, values, ImmutableList.of(FIRST));
+        var roundRobin = roundRobinExchange(new PlanNodeId("rr"), LOCAL, values);
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, values);
+        var partitionedSpec = new DataOrganizationSpecification(ImmutableList.of(SECOND), Optional.empty());
+        var unpartitionedSpec = new DataOrganizationSpecification(ImmutableList.of(), Optional.empty());
+        var declined = new Declined("Unsupported TableFunctionProcessorNode at tf");
+
+        // Row semantics runs on any stream (parallel or single) and under spill, but rejects !pruneWhenEmpty.
+        var rowSemantics = new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out), Optional.of(roundRobin), true, ImmutableList.of(), ImmutableList.of(ImmutableList.of(FIRST)), Optional.empty(), Optional.empty(), ImmutableSet.of(), 0, handle);
+        assertThat(prepare(session, fragment(rowSemantics))).isInstanceOf(Prepared.class);
+        assertThat(prepare(spill, fragment(rowSemantics))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out), Optional.of(roundRobin), false, ImmutableList.of(), ImmutableList.of(ImmutableList.of(FIRST)), Optional.empty(), Optional.empty(), ImmutableSet.of(), 0, handle))))
+                .isEqualTo(declined);
+
+        // KEEP WHEN EMPTY or unpartitioned set semantics requires single-node fragment AND single stream.
+        var keepWhenEmpty = new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out), Optional.of(gather), false, ImmutableList.of(), ImmutableList.of(ImmutableList.of(FIRST)), Optional.empty(), Optional.of(partitionedSpec), ImmutableSet.of(), 0, handle);
+        assertThat(prepare(session, fragment(keepWhenEmpty))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(keepWhenEmpty, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(keepWhenEmpty.replaceChildren(ImmutableList.of(hash))))).isEqualTo(new Declined("Single stream required above exchange hash"));
+        var unpartitioned = new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out), Optional.of(gather), true, ImmutableList.of(), ImmutableList.of(ImmutableList.of(FIRST)), Optional.empty(), Optional.of(unpartitionedSpec), ImmutableSet.of(), 0, handle);
+        assertThat(prepare(session, fragment(unpartitioned))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(unpartitioned, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+        assertThat(prepare(session, fragment(unpartitioned.replaceChildren(ImmutableList.of(roundRobin))))).isEqualTo(new Declined("Single stream required above exchange rr"));
+
+        // PRUNE WHEN EMPTY with PARTITION BY runs parallel over matching hash exchange, single over gather, declines wrong/rr.
+        var prunedPartitioned = new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out), Optional.of(hash), true, ImmutableList.of(), ImmutableList.of(ImmutableList.of(FIRST)), Optional.empty(), Optional.of(partitionedSpec), ImmutableSet.of(), 0, handle);
+        assertThat(prepare(session, fragment(prunedPartitioned, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(spill, fragment(prunedPartitioned, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(prunedPartitioned.replaceChildren(ImmutableList.of(gather))))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(prunedPartitioned.replaceChildren(ImmutableList.of(wrongHash))))).isEqualTo(new Declined("Single stream required above exchange wrong"));
+        assertThat(prepare(session, fragment(prunedPartitioned.replaceChildren(ImmutableList.of(roundRobin))))).isEqualTo(new Declined("Single stream required above exchange rr"));
+
+        // Pre-partitioned inputs decline with their own reason until pre-grouped streaming is wired.
+        var prePartitioned = new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out), Optional.of(hash), true, ImmutableList.of(), ImmutableList.of(ImmutableList.of(FIRST)), Optional.empty(), Optional.of(partitionedSpec), ImmutableSet.of(SECOND), 0, handle);
+        assertThat(prepare(session, fragment(prePartitioned, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Unsupported pre-partitioned TableFunctionProcessorNode at tf"));
+
+        // Missing input symbol and duplicate output symbol decline cleanly.
+        assertThat(prepare(session, fragment(new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out), Optional.of(gather), true, ImmutableList.of(), ImmutableList.of(ImmutableList.of(SYMBOL)), Optional.empty(), Optional.empty(), ImmutableSet.of(), 0, handle))))
+                .isEqualTo(declined);
+        assertThat(prepare(session, fragment(new TableFunctionProcessorNode(id, "tf", ImmutableList.of(out, out), Optional.of(gather), true, ImmutableList.of(), ImmutableList.of(ImmutableList.of(FIRST)), Optional.empty(), Optional.empty(), ImmutableSet.of(), 0, handle))))
+                .isEqualTo(declined);
     }
 
     @Test

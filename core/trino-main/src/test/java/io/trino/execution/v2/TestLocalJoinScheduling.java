@@ -49,6 +49,7 @@ import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.HashJoin.StagingProducer;
 import io.trino.execution.v2.TestV2LocalExecutionPlanner.PageSourceFactory;
+import io.trino.execution.v2.TestV2LocalExecutionPlanner.TestingControl;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Declined;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
@@ -80,6 +81,7 @@ import io.trino.plugin.tpch.TpchTransactionHandle;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.QueryId;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
@@ -87,6 +89,7 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeOperators;
@@ -111,11 +114,13 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Step;
+import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.EnforceSingleRowNode;
 import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.JoinNode.DistributionType;
 import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
@@ -126,12 +131,17 @@ import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RemoteSourceNode;
+import io.trino.sql.planner.plan.RowNumberNode;
+import io.trino.sql.planner.plan.SampleNode;
+import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
+import io.trino.sql.planner.plan.WindowNode;
+import io.trino.testing.MaterializedRow;
 import io.trino.testing.TestingMetadata.TestingColumnHandle;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -141,6 +151,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
@@ -212,6 +223,7 @@ import static io.trino.execution.v2.TestV2LocalExecutionPlanner.outputBuffer;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.pageSourcePlanner;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.pageSourceProvider;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.pages;
+import static io.trino.execution.v2.TestV2LocalExecutionPlanner.patternNode;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.prepared;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.projectedColocatedJoin;
 import static io.trino.execution.v2.TestV2LocalExecutionPlanner.row;
@@ -224,6 +236,8 @@ import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.SPILL_A
 import static io.trino.execution.v2.memory.ReclaimPriority.ROUTINE;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.ExchangeOperator.REMOTE_CATALOG_HANDLE;
+import static io.trino.operator.OperatorAssertion.toMaterializedResult;
+import static io.trino.spi.StandardErrorCode.EXCEEDED_LOCAL_MEMORY_LIMIT;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_FIRST;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -233,7 +247,9 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SqlDecimal.decimal;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -254,12 +270,21 @@ import static io.trino.sql.planner.plan.ExchangeNode.mergingExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.partitionedExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.replicatedExchange;
 import static io.trino.sql.planner.plan.ExchangeNode.roundRobinExchange;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
+import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
+import static io.trino.sql.planner.plan.FrameExclusion.TIES;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
+import static io.trino.sql.planner.plan.RowsPerMatch.ALL_SHOW_EMPTY;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.DENSE_RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
+import static io.trino.sql.planner.plan.WindowFrameType.GROUPS;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.sql.planner.plan.WindowNode.Frame.DEFAULT_FRAME;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
@@ -2162,6 +2187,192 @@ final class TestLocalJoinScheduling
         assertThat(actual).isEqualTo(expected);
     }
 
+    private enum GuardCase
+    {
+        // Top-down reliesOnArrivalOrder on a FIXED probe: AssignUniqueId -> chained joins -> StreamingAggregation
+        STREAMING_AGGREGATION,
+        // Top-down reliesOnArrivalOrder on a FIXED probe: Values -> Join -> RowNumber
+        ROW_NUMBER,
+        // Top-down reliesOnArrivalOrder on a FIXED probe: Values -> Join -> pre-grouped PatternRecognition
+        PATTERN_RECOGNITION,
+        // Bottom-up ordered probe on a FIXED probe: Values -> Sort -> Join
+        SORTED_PROBE,
+        // Non-branch-safe consumer above a split-driven join: TableScan -> Join -> partial Sort
+        NON_BRANCH_CONSUMER,
+        // PER_SPLIT SINGLE aggregation above a split-driven scan join
+        PER_SPLIT_AGGREGATION,
+    }
+
+    @ParameterizedTest
+    @EnumSource(GuardCase.class)
+    void testGuardedJoinDoesNotSpill(GuardCase guardCase, @TempDir Path spillPath)
+            throws Exception
+    {
+        // Each guard disables join spill independently: the plan finishes with zero spill and exact
+        // results at 64 MiB, and fails at 1 MiB instead of spilling its ~2 MiB build.
+        var session = Session.builder(TEST_SESSION)
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(SPILL_ENABLED, "true")
+                .build();
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        if (guardCase == GuardCase.PER_SPLIT_AGGREGATION) {
+            verifyPerSplitGuard(session, builder, spillPath);
+            return;
+        }
+        boolean splitDriven = guardCase == GuardCase.NON_BRANCH_CONSUMER;
+        int fixedProbeRows = 64;
+        PlanNode fixedProbe = new ValuesNode(
+                new PlanNodeId("probe_values"),
+                ImmutableList.of(PROBE_KEY, PROBE_ROW),
+                range(0, fixedProbeRows).mapToObj(i -> (Expression) row(16L * i, (long) i)).toList());
+        var unique = new Symbol(BIGINT, "unique");
+        var rowNumber = new Symbol(BIGINT, "rn");
+        PlanNode probeInput = switch (guardCase) {
+            case STREAMING_AGGREGATION -> new AssignUniqueId(new PlanNodeId("assign"), fixedProbe, unique);
+            case SORTED_PROBE -> new SortNode(new PlanNodeId("sort"), fixedProbe, new OrderingScheme(ImmutableList.of(PROBE_ROW), ImmutableMap.of(PROBE_ROW, DESC_NULLS_FIRST)), false);
+            case ROW_NUMBER, PATTERN_RECOGNITION -> fixedProbe;
+            case NON_BRANCH_CONSUMER -> scan(builder, PROBE_SCAN, PROBE_KEY, PROBE_ROW);
+            case PER_SPLIT_AGGREGATION -> throw new AssertionError();
+        };
+        List<Symbol> probeOutputs = guardCase == GuardCase.STREAMING_AGGREGATION ? ImmutableList.of(unique, PROBE_ROW) : ImmutableList.of(PROBE_ROW);
+        PlanNode root = builder.join(
+                INNER,
+                probeInput,
+                joinBuild(builder, "build", BUILD_KEY, BUILD_ROW),
+                ImmutableList.of(new EquiJoinClause(PROBE_KEY, BUILD_KEY)),
+                probeOutputs,
+                ImmutableList.of(BUILD_ROW),
+                Optional.empty());
+        int probeCount = splitDriven ? PROBE_ROWS : fixedProbeRows;
+        List<List<Long>> expected = referenceJoin(range(0, probeCount).mapToObj(row -> List.of((long) row)).toList(), row -> 16 * row.getFirst(), key -> -key);
+        List<String> builds = List.of("build_scan");
+        List<Integer> drivers = switch (guardCase) {
+            case STREAMING_AGGREGATION -> {
+                var join2 = builder.join(
+                        INNER,
+                        root,
+                        joinBuild(builder, "upper", UPPER_KEY, UPPER_ROW),
+                        ImmutableList.of(new EquiJoinClause(PROBE_ROW, UPPER_KEY)),
+                        ImmutableList.of(unique, PROBE_ROW, BUILD_ROW),
+                        ImmutableList.of(UPPER_ROW),
+                        Optional.empty());
+                var keys = ImmutableList.of(PROBE_ROW, BUILD_ROW, UPPER_ROW, unique);
+                root = new AggregationNode(new PlanNodeId("distinct"), join2, ImmutableMap.of(), singleGroupingSet(keys), keys, Step.SINGLE, Optional.empty());
+                expected = referenceJoin(expected, List::getFirst, key -> 7 * key);
+                builds = List.of("upper_scan", "build_scan");
+                yield List.of(1, 4, 1, 4, 1);
+            }
+            case ROW_NUMBER -> {
+                root = new RowNumberNode(new PlanNodeId("row_number"), root, ImmutableList.of(), true, rowNumber, Optional.empty());
+                yield List.of(1, 4, 1);
+            }
+            case PATTERN_RECOGNITION -> {
+                root = patternNode("pattern", root, new DataOrganizationSpecification(ImmutableList.of(PROBE_ROW), Optional.empty()), ImmutableSet.of(PROBE_ROW), ImmutableMap.of(), Optional.empty(), ALL_SHOW_EMPTY);
+                yield List.of(1, 4, 1);
+            }
+            case SORTED_PROBE -> List.of(1, 4, 1);
+            case NON_BRANCH_CONSUMER -> {
+                root = new SortNode(new PlanNodeId("partial_sort"), root, new OrderingScheme(ImmutableList.of(PROBE_ROW), ImmutableMap.of(PROBE_ROW, ASC_NULLS_LAST)), true);
+                yield List.of(1, 4, PROBE_SPLITS);
+            }
+            case PER_SPLIT_AGGREGATION -> throw new AssertionError();
+        };
+        List<List<Long>> baseExpected = expected;
+        List<List<Long>> expectedRows = guardCase == GuardCase.ROW_NUMBER
+                ? range(0, baseExpected.size()).mapToObj(i -> Stream.concat(baseExpected.get(i).stream(), Stream.of(i + 1L)).toList()).toList()
+                : baseExpected;
+        TaskStats stats = runGuardedJoin(root, builds, splitDriven, 64, spillPath, drivers, expectedRows, guardCase == GuardCase.SORTED_PROBE);
+        assertThat(stats.spilledDataSize().toBytes()).isZero();
+        assertThat(operatorTypes(stats)).doesNotContain("ReplayAndOuterSource");
+
+        // Tight budget below the ~2 MiB build: the guarded join cannot spill and must fail at its budget
+        assertGuardedJoinFailsAtBudget(root, builds, splitDriven, 1, spillPath);
+    }
+
+    private static void verifyPerSplitGuard(Session session, PlanBuilder builder, Path spillPath)
+            throws Exception
+    {
+        DecimalType priceType = createDecimalType(18, 2);
+        var price = new Symbol(priceType, "price");
+        var probeColumns = ImmutableList.of(PROBE_KEY, price);
+        var probeScan = builder.tableScan(table -> table
+                .setTableHandle(TEST_TABLE_HANDLE)
+                .setNodeId(PROBE_SCAN)
+                .setSymbols(probeColumns)
+                .setAssignmentsForSymbols(probeColumns)
+                .setUseConnectorNodePartitioning(Optional.of(true)));
+        var dfMarker = createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(session), DYNAMIC_FILTER_SOURCE_ID, BIGINT, PROBE_KEY.toSymbolReference());
+        var probeFilter = new FilterNode(new PlanNodeId("probe_filter"), probeScan, dfMarker);
+        var buildRemoteId = new PlanNodeId("per_split_build");
+        var buildRemote = new RemoteSourceNode(buildRemoteId, new PlanFragmentId("per_split_build"), ImmutableList.of(BUILD_KEY, BUILD_ROW), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = partitionedExchange(new PlanNodeId("per_split_hash"), LOCAL, buildRemote, ImmutableList.of(BUILD_KEY));
+        var join = builder.join(
+                INNER,
+                probeFilter,
+                build,
+                ImmutableList.of(new EquiJoinClause(PROBE_KEY, BUILD_KEY)),
+                ImmutableList.of(PROBE_KEY, price),
+                ImmutableList.of(BUILD_ROW),
+                Optional.empty(),
+                Optional.of(DistributionType.PARTITIONED),
+                ImmutableMap.of(DYNAMIC_FILTER_SOURCE_ID, BUILD_KEY));
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(priceType));
+        var total = new Symbol(sum.signature().getReturnType(), "total");
+        var single = new AggregationNode(
+                new PlanNodeId("per_split_agg"),
+                join,
+                ImmutableMap.of(total, aggregate(sum, price)),
+                singleGroupingSet(ImmutableList.of(PROBE_KEY, BUILD_ROW)),
+                ImmutableList.of(),
+                Step.SINGLE,
+                Optional.empty());
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var planFragment = fragment(single, fixed, ImmutableList.of(PROBE_SCAN));
+
+        var buildTask = new TaskId(new StageId("test_query", 1), 0, 0);
+        LoadingCache<TaskId, TestingTaskBuffer> upstream = buildNonEvictableCacheWithWeakInvalidateAll(
+                CacheBuilder.newBuilder(), CacheLoader.from(TestingTaskBuffer::new));
+        upstream.getUnchecked(buildTask).addPages(
+                range(0, toIntExact(BUILD_ROWS / 1024)).mapToObj(page -> new Page(
+                        createLongsBlock(range(page * 1024, (page + 1) * 1024).mapToObj(Long::valueOf).toList()),
+                        createLongsBlock(range(page * 1024, (page + 1) * 1024).mapToObj(key -> (long) -key).toList()))).toList(),
+                true);
+        // One split per disjoint key range so each split owns complete groups
+        var splitCounter = new AtomicInteger();
+        PageSourceFactory probeSource = (_, _, memory) -> {
+            int start = splitCounter.getAndIncrement() * 16;
+            return new FixedPageSource(
+                    ImmutableList.of(new Page(
+                            createLongsBlock(range(start, start + 16).mapToObj(i -> (long) (i / 2)).toList()),
+                            createLongsBlock(range(start, start + 16).mapToObj(_ -> 100L).toList()))),
+                    memory);
+        };
+        List<SplitAssignment> splits = ImmutableList.of(
+                remoteSplitAssignment(buildRemoteId, buildTask),
+                new SplitAssignment(PROBE_SCAN, range(0, 4).mapToObj(s -> new ScheduledSplit(s, PROBE_SCAN, SPLIT.split())).collect(toImmutableSet()), true));
+
+        var task = new AtomicReference<TaskContext>();
+        List<Page> output = runRemoteAndScanSpillFragment(session, planFragment, probeSource, upstream, splits, 64, spillPath, List.of(4, 4, 4), task);
+        TaskStats stats = task.get().getTaskStats();
+        assertThat(stats.spilledDataSize().toBytes()).isZero();
+        assertThat(operatorTypes(stats)).doesNotContain("ReplayAndOuterSource");
+        assertEqualsIgnoreOrder(
+                toMaterializedResult(ImmutableList.of(BIGINT, BIGINT, sum.signature().getReturnType()), output).getMaterializedRows().stream()
+                        .map(MaterializedRow::getFields)
+                        .toList(),
+                range(0, 32).mapToObj(k -> List.<Object>of((long) k, (long) -k, decimal("2.00", (DecimalType) sum.signature().getReturnType()))).toList());
+
+        // Under a 1 MiB budget the guarded join cannot spill its ~2 MiB build and fails at the budget
+        LoadingCache<TaskId, TestingTaskBuffer> tightUpstream = buildNonEvictableCacheWithWeakInvalidateAll(
+                CacheBuilder.newBuilder(), CacheLoader.from(TestingTaskBuffer::new));
+        tightUpstream.getUnchecked(buildTask).addPages(
+                range(0, toIntExact(BUILD_ROWS / 1024)).mapToObj(page -> new Page(
+                        createLongsBlock(range(page * 1024, (page + 1) * 1024).mapToObj(Long::valueOf).toList()),
+                        createLongsBlock(range(page * 1024, (page + 1) * 1024).mapToObj(key -> (long) -key).toList()))).toList(),
+                true);
+        assertRemoteAndScanFailsAtBudget(session, planFragment, probeSource, tightUpstream, splits, 1, spillPath);
+    }
+
     private static SplitAssignment remoteSplitAssignment(PlanNodeId nodeId, TaskId upstreamTaskId)
     {
         Split split = new Split(REMOTE_CATALOG_HANDLE, new RemoteSplit(new DirectExchangeInput(upstreamTaskId, "http://localhost/" + upstreamTaskId, "node-instance")));
@@ -2231,6 +2442,24 @@ final class TestLocalJoinScheduling
             assertThat(listFiles(spillPath)).isEmpty();
             assertThat(spillSpace.getCurrentBytes()).isZero();
             return output;
+        });
+    }
+
+    private static void assertRemoteAndScanFailsAtBudget(
+            Session session,
+            PlanFragment fragment,
+            PageSourceFactory scanFactory,
+            LoadingCache<TaskId, TestingTaskBuffer> upstream,
+            List<SplitAssignment> splits,
+            int budgetMegabytes,
+            Path spillPath)
+            throws Exception
+    {
+        withRemotePlanner(session, scanFactory, upstream, spillPath, (planner, spillSpace, headroom) -> {
+            assertTaskFailsAtBudget(fragment, planner, session, splits, budgetMegabytes, spillSpace, headroom);
+            assertThat(listFiles(spillPath)).isEmpty();
+            assertThat(spillSpace.getCurrentBytes()).isZero();
+            return null;
         });
     }
 
@@ -2354,6 +2583,76 @@ final class TestLocalJoinScheduling
         assertThat(listFiles(spillPath)).isEmpty();
         assertThat(spillSpace.getCurrentBytes()).isZero();
         return task.get().getTaskStats();
+    }
+
+    private static void assertGuardedJoinFailsAtBudget(PlanNode root, List<String> builds, boolean splitDriven, int budgetMegabytes, Path spillPath)
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION)
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(SPILL_ENABLED, "true")
+                .build();
+        var splits = ImmutableList.<SplitAssignment>builder();
+        builds.forEach(build -> splits.add(new SplitAssignment(new PlanNodeId(build), ImmutableSet.of(new ScheduledSplit(0, new PlanNodeId(build), SPLIT.split())), true)));
+        var scans = ImmutableList.<PlanNodeId>builder().addAll(builds.stream().map(PlanNodeId::new).toList());
+        if (splitDriven) {
+            splits.add(new SplitAssignment(PROBE_SCAN, range(0, PROBE_SPLITS).mapToObj(split -> new ScheduledSplit(split, PROBE_SCAN, SPLIT.split())).collect(toImmutableSet()), true));
+            scans.add(PROBE_SCAN);
+        }
+        var spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
+        var headroom = new MaintenanceHeadroom(DataSize.of(2, MEGABYTE).toBytes());
+        var storage = new LocalSpillStorage(newDirectExecutorService(), TESTING_BLOCK_ENCODING_SERDE, ImmutableList.of(spillPath), 1.0, NONE, false);
+        assertTaskFailsAtBudget(
+                fragment(root, SOURCE_DISTRIBUTION, scans.build()),
+                createTestingV2Planner(pageSourceProvider(scanJoinSources()), new TaskManagerConfig().setMaxLocalExchangeBufferSize(DataSize.of(64, KILOBYTE)), storage),
+                session,
+                splits.build(),
+                budgetMegabytes,
+                spillSpace,
+                headroom);
+        assertThat(listFiles(spillPath)).isEmpty();
+        assertThat(spillSpace.getCurrentBytes()).isZero();
+    }
+
+    private static void assertTaskFailsAtBudget(
+            PlanFragment fragment,
+            V2LocalExecutionPlanner planner,
+            Session session,
+            List<SplitAssignment> splits,
+            int budgetMegabytes,
+            SpillSpaceTracker spillSpace,
+            MaintenanceHeadroom headroom)
+            throws Exception
+    {
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var taskExecutor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), FairScheduler.newInstance(1), 1, Integer.MAX_VALUE, 1);
+            taskExecutor.start();
+            try {
+                var state = new TaskStateMachine(new TaskId(new StageId("test_query", 0), 0, 0), executor);
+                var query = new QueryContext(new QueryId("test_query"), DataSize.of(budgetMegabytes, MEGABYTE), new MemoryPool(DataSize.of(256, MEGABYTE)), new TestingGcMonitor(), directExecutor(), DriverYieldScanner.NOOP, executor, DataSize.of(1, GIGABYTE), spillSpace, headroom);
+                TaskContext task = query.addV2TaskContext(state, ImmutableMap.of(), session, () -> {}, true, true, SPILL_AT_BUDGET);
+                PartitionedOutputBuffer buffer = outputBuffer(task);
+                try {
+                    V2LocalExecutionPlan plan = planner.bind(task, prepared(task, fragment), buffer);
+                    var execution = new SqlTaskExecution(state, task, Span.getInvalid(), buffer, plan.pipelines(), plan.partitionedSourceOrder(), taskExecutor, noopTracer(), executor);
+                    execution.start();
+                    execution.addSplitAssignments(splits);
+                    assertThat(state.getStateChange(TaskState.RUNNING).get(10, SECONDS)).isEqualTo(TaskState.FAILING);
+                    assertThat(state.getStateChange(TaskState.FAILING).get(10, SECONDS)).isEqualTo(TaskState.FAILED);
+                    assertThat(state.getFailureCauses())
+                            .anySatisfy(failure -> assertThat(failure)
+                                    .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(EXCEEDED_LOCAL_MEMORY_LIMIT.toErrorCode())));
+                    assertEventually(() -> assertThat(task.getTaskStats().userMemoryReservation().toBytes()).isZero());
+                    assertThat(task.getTaskStats().spilledDataSize().toBytes()).isZero();
+                }
+                finally {
+                    buffer.destroy();
+                }
+            }
+            finally {
+                taskExecutor.stop();
+            }
+        }
     }
 
     private static TableScanNode scan(PlanBuilder builder, PlanNodeId id, Symbol... symbols)
@@ -2660,6 +2959,335 @@ final class TestLocalJoinScheduling
             }
             return null;
         });
+    }
+
+    @Test
+    void testWindowPartitionAndFrame()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST, SECOND), ImmutableList.of(row(9, 1L), row(3, 1L), row(3, 1L)));
+        var keys = ImmutableList.of(SECOND);
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, values, keys);
+        var ordering = Optional.of(new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST)));
+        var spec = new DataOrganizationSpecification(keys, ordering);
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(BIGINT));
+        List<Expression> arguments = ImmutableList.of(FIRST.toSymbolReference());
+        var function = new WindowNode.Function(sum, arguments, Optional.empty(), DEFAULT_FRAME, false, false);
+        var id = new PlanNodeId("window");
+        var functions = ImmutableMap.of(SYMBOL, function);
+        var window = new WindowNode(id, hash, spec, functions, ImmutableSet.of(), 0);
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, window);
+        // A window that may spill runs on V2 too
+        Session spill = Session.builder(session).setSystemProperty(SPILL_ENABLED, "true").build();
+        for (Session windowing : List.of(session, spill)) {
+            var result = getOnlyElement(runScheduledHashReaders(windowing, fragment(gather)));
+            assertThat(range(0, result.getPositionCount()).mapToLong(i -> BIGINT.getLong(result.getBlock(2), i))).containsExactly(6L, 6L, 15L);
+        }
+
+        var rowsFrame = new WindowNode.Frame(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), NO_OTHERS);
+        var min = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "min", ImmutableList.of(BIGINT));
+        var max = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "max", ImmutableList.of(BIGINT));
+        var minSymbol = new Symbol(BIGINT, "running_min");
+        var maxSymbol = new Symbol(BIGINT, "running_max");
+        var rowsWindow = new WindowNode(
+                id,
+                hash,
+                spec,
+                ImmutableMap.of(
+                        SYMBOL, new WindowNode.Function(sum, arguments, Optional.empty(), rowsFrame, false, false),
+                        minSymbol, new WindowNode.Function(min, arguments, Optional.empty(), rowsFrame, false, false),
+                        maxSymbol, new WindowNode.Function(max, arguments, Optional.empty(), rowsFrame, false, false)),
+                ImmutableSet.of(),
+                0);
+        var rowsResult = getOnlyElement(runScheduledHashReaders(session, fragment(gatheringExchange(new PlanNodeId("gather_rows"), LOCAL, rowsWindow))));
+        // ROWS distinguishes the two tied 3s (3, 6, 15) whereas RANGE sums both peers (6, 6, 15).
+        assertThat(range(0, rowsResult.getPositionCount()).mapToLong(i -> BIGINT.getLong(rowsResult.getBlock(2), i))).containsExactly(3L, 6L, 15L);
+        assertThat(range(0, rowsResult.getPositionCount()).mapToLong(i -> BIGINT.getLong(rowsResult.getBlock(3), i))).containsExactly(3L, 3L, 3L);
+        assertThat(range(0, rowsResult.getPositionCount()).mapToLong(i -> BIGINT.getLong(rowsResult.getBlock(4), i))).containsExactly(3L, 3L, 9L);
+
+        var declined = new Declined("Unsupported WindowNode at window");
+        var unprovenStream = new Declined("Unproven window partition stream at window");
+        var singleStream = new Declined("Single stream required above exchange hash");
+        var wrong = partitionedExchange(hash.getId(), LOCAL, values, ImmutableList.of(FIRST));
+        var arbitrary = roundRobinExchange(hash.getId(), LOCAL, values);
+        for (var source : ImmutableList.of(wrong, arbitrary)) {
+            assertThat(prepare(session, fragment(window.replaceChildren(ImmutableList.of(source))))).isEqualTo(unprovenStream);
+        }
+        // AddExchanges guarantees task-level partition ownership for partitioned windows.
+        assertThat(prepare(session, fragment(window, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new WindowNode(id, hash, spec, functions, ImmutableSet.of(SECOND), 1)))).isInstanceOf(Prepared.class);
+        var global = new DataOrganizationSpecification(ImmutableList.of(), ordering);
+        assertThat(prepare(session, fragment(new WindowNode(id, hash, global, functions, ImmutableSet.of(), 0)))).isEqualTo(singleStream);
+        var groups = new WindowNode.Frame(GROUPS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), NO_OTHERS);
+        var unboundedFollowing = new WindowNode.Frame(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS);
+        var excluded = new WindowNode.Frame(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), TIES);
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "count", ImmutableList.of(BIGINT));
+        var varcharMin = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "min", ImmutableList.of(VARCHAR));
+        var text = new Symbol(VARCHAR, "text");
+        for (var generalized : ImmutableList.of(
+                new WindowNode.Function(sum, arguments, Optional.empty(), groups, false, false),
+                new WindowNode.Function(sum, arguments, Optional.empty(), unboundedFollowing, false, false),
+                new WindowNode.Function(sum, arguments, Optional.empty(), excluded, false, false),
+                new WindowNode.Function(sum, arguments, ordering, DEFAULT_FRAME, false, false),
+                new WindowNode.Function(sum, arguments, Optional.empty(), DEFAULT_FRAME, false, true),
+                new WindowNode.Function(count, arguments, Optional.empty(), DEFAULT_FRAME, false, false))) {
+            assertThat(prepare(session, fragment(new WindowNode(id, hash, spec, ImmutableMap.of(SYMBOL, generalized), ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+        }
+        // Missing input symbol still declines cleanly.
+        assertThat(prepare(session, fragment(new WindowNode(id, hash, spec, ImmutableMap.of(SYMBOL, new WindowNode.Function(varcharMin, ImmutableList.of(text.toSymbolReference()), Optional.empty(), rowsFrame, false, false)), ImmutableSet.of(), 0)))).isEqualTo(declined);
+    }
+
+    @Test
+    void testStackedPrePartitionedWindow()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var year = new Symbol(BIGINT, "year");
+        var rankSymbol = new Symbol(BIGINT, "r");
+        var avgSymbol = new Symbol(DOUBLE, "avg_val");
+        List<Expression> inputRows = ImmutableList.of(
+                new Row(ImmutableList.of(new Constant(BIGINT, 10L), new Constant(BIGINT, 1L), new Constant(BIGINT, 1999L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 20L), new Constant(BIGINT, 1L), new Constant(BIGINT, 1999L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 99L), new Constant(BIGINT, 1L), new Constant(BIGINT, 1998L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 40L), new Constant(BIGINT, 2L), new Constant(BIGINT, 1999L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 60L), new Constant(BIGINT, 2L), new Constant(BIGINT, 1999L))));
+        var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST, SECOND, year), inputRows);
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, values, ImmutableList.of(SECOND));
+        var rank = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "rank", ImmutableList.of());
+        var avg = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "avg", ImmutableList.of(BIGINT));
+        var firstWindow = new WindowNode(
+                new PlanNodeId("inner_window"),
+                hash,
+                new DataOrganizationSpecification(ImmutableList.of(SECOND), Optional.of(new OrderingScheme(ImmutableList.of(year, FIRST), ImmutableMap.of(year, ASC_NULLS_LAST, FIRST, ASC_NULLS_LAST)))),
+                ImmutableMap.of(rankSymbol, new WindowNode.Function(rank, ImmutableList.of(), Optional.empty(), DEFAULT_FRAME, false, false)),
+                ImmutableSet.of(),
+                0);
+        var filter = new FilterNode(new PlanNodeId("filter"), firstWindow, comparison(EQUAL, year.toSymbolReference(), new Constant(BIGINT, 1999L)));
+        var outerSpec = new DataOrganizationSpecification(ImmutableList.of(SECOND, year), Optional.empty());
+        var outerId = new PlanNodeId("outer_window");
+        var avgFunctions = ImmutableMap.of(avgSymbol, new WindowNode.Function(avg, ImmutableList.of(FIRST.toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false));
+        var outerWindow = new WindowNode(outerId, filter, outerSpec, avgFunctions, ImmutableSet.of(SECOND, year), 0);
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, outerWindow);
+        var rows = toMaterializedResult(ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, DOUBLE), runScheduledHashReaders(session, fragment(gather))).getMaterializedRows();
+        assertThat(rows).extracting(MaterializedRow::getFields).containsExactlyInAnyOrder(
+                ImmutableList.of(10L, 1L, 1999L, 2L, 15.0),
+                ImmutableList.of(20L, 1L, 1999L, 3L, 15.0),
+                ImmutableList.of(40L, 2L, 1999L, 1L, 50.0),
+                ImmutableList.of(60L, 2L, 1999L, 2L, 50.0));
+
+        // Negative controls: wider hash than outer partitionBy, mutated hash column, and round-robin exchange decline with a window-specific reason.
+        var unprovenOuter = new Declined("Unproven window partition stream at outer_window");
+        var wideHash = partitionedExchange(new PlanNodeId("wide_hash"), LOCAL, values, ImmutableList.of(SECOND, year));
+        var wideInner = new WindowNode(new PlanNodeId("wide_inner"), wideHash, outerSpec, ImmutableMap.of(rankSymbol, new WindowNode.Function(rank, ImmutableList.of(), Optional.empty(), DEFAULT_FRAME, false, false)), ImmutableSet.of(), 0);
+        var narrowSpec = new DataOrganizationSpecification(ImmutableList.of(SECOND), Optional.empty());
+        assertThat(prepare(session, fragment(new WindowNode(outerId, wideInner, narrowSpec, avgFunctions, ImmutableSet.of(SECOND), 0)))).isEqualTo(unprovenOuter);
+
+        var mutateKey = new ProjectNode(
+                new PlanNodeId("mutate"),
+                filter,
+                Assignments.builder()
+                        .putIdentity(FIRST)
+                        .put(SECOND, FIRST.toSymbolReference())
+                        .putIdentity(year)
+                        .putIdentity(rankSymbol)
+                        .build());
+        assertThat(prepare(session, fragment(new WindowNode(outerId, mutateKey, outerSpec, avgFunctions, ImmutableSet.of(SECOND, year), 0)))).isEqualTo(unprovenOuter);
+
+        var arbitraryInner = new WindowNode(new PlanNodeId("arb_inner"), roundRobinExchange(new PlanNodeId("arb"), LOCAL, values), outerSpec, ImmutableMap.of(rankSymbol, new WindowNode.Function(rank, ImmutableList.of(), Optional.empty(), DEFAULT_FRAME, false, false)), ImmutableSet.of(), 0);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, arbitraryInner, outerSpec, avgFunctions, ImmutableSet.of(SECOND, year), 0)))).isEqualTo(new Declined("Unproven window partition stream at arb_inner"));
+        var orderedOuterSpec = new DataOrganizationSpecification(ImmutableList.of(SECOND, year), Optional.of(new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST))));
+        assertThat(prepare(session, fragment(new WindowNode(outerId, filter, orderedOuterSpec, avgFunctions, ImmutableSet.of(SECOND, year), 1)))).isInstanceOf(Prepared.class);
+
+        // Window-scoped stream partitioning passes through UnnestNode only on replicate symbols, and through AssignUniqueId.
+        var array = new Symbol(new ArrayType(BIGINT), "arr");
+        var element = new Symbol(BIGINT, "elem");
+        var unnestValues = new ValuesNode(new PlanNodeId("u_values"), ImmutableList.of(FIRST, SECOND, array));
+        var unnestHash = partitionedExchange(new PlanNodeId("u_hash"), LOCAL, unnestValues, ImmutableList.of(SECOND));
+        var unnestMapping = new UnnestNode.Mapping(array, ImmutableList.of(element));
+        var unnestReplicated = new UnnestNode(new PlanNodeId("unnest_rep"), unnestHash, ImmutableList.of(FIRST, SECOND), ImmutableList.of(unnestMapping), Optional.empty(), INNER);
+        var unnestDropped = new UnnestNode(new PlanNodeId("unnest_drop"), unnestHash, ImmutableList.of(FIRST), ImmutableList.of(unnestMapping), Optional.empty(), INNER);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, unnestReplicated, narrowSpec, avgFunctions, ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, unnestDropped, new DataOrganizationSpecification(ImmutableList.of(element), Optional.empty()), avgFunctions, ImmutableSet.of(), 0))))
+                .isEqualTo(unprovenOuter);
+        var uniqueId = new AssignUniqueId(new PlanNodeId("uid"), hash, new Symbol(BIGINT, "row_uid"));
+        assertThat(prepare(session, fragment(new WindowNode(outerId, uniqueId, narrowSpec, avgFunctions, ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+
+        // Window-scoped stream partitioning also walks SemiJoin source, INNER/LEFT Join probe, FINAL TopNRanking, and covering FINAL Aggregation.
+        var semiFilterKey = new Symbol(BIGINT, "semi_key");
+        var semiOut = new Symbol(BOOLEAN, "semi_out");
+        var semiFilterValues = new ValuesNode(new PlanNodeId("semi_filter"), ImmutableList.of(semiFilterKey));
+        var semiOnSource = new SemiJoinNode(new PlanNodeId("semi_src"), hash, semiFilterValues, SECOND, semiFilterKey, semiOut, Optional.of(SemiJoinNode.DistributionType.REPLICATED), Optional.empty());
+        assertThat(prepare(session, fragment(new WindowNode(outerId, semiOnSource, narrowSpec, avgFunctions, ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+        var semiHashOnFilter = new SemiJoinNode(
+                new PlanNodeId("semi_flt_hash"),
+                roundRobinExchange(new PlanNodeId("semi_rr"), LOCAL, values),
+                partitionedExchange(new PlanNodeId("semi_f_hash"), LOCAL, new ValuesNode(new PlanNodeId("semi_f_vals"), ImmutableList.of(SECOND)), ImmutableList.of(SECOND)),
+                SECOND,
+                SECOND,
+                semiOut,
+                Optional.of(SemiJoinNode.DistributionType.REPLICATED),
+                Optional.empty());
+        assertThat(prepare(session, fragment(new WindowNode(outerId, semiHashOnFilter, narrowSpec, avgFunctions, ImmutableSet.of(), 0)))).isEqualTo(unprovenOuter);
+
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
+        var buildKey = new Symbol(BIGINT, "build_key");
+        var buildValues = new ValuesNode(new PlanNodeId("j_build"), ImmutableList.of(buildKey));
+        var buildHash = partitionedExchange(new PlanNodeId("j_build_hash"), LOCAL, buildValues, ImmutableList.of(buildKey));
+        var joinClause = new EquiJoinClause(SECOND, buildKey);
+        var joinOnProbe = builder.join(INNER, hash, buildHash, ImmutableList.of(joinClause), ImmutableList.of(FIRST, SECOND), ImmutableList.of(buildKey), Optional.empty());
+        var windowOverJoin = new WindowNode(outerId, joinOnProbe, narrowSpec, avgFunctions, ImmutableSet.of(), 0);
+        assertThat(prepare(session, fragment(windowOverJoin))).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(session).setSystemProperty(SPILL_ENABLED, "true").build(), fragment(windowOverJoin))).isInstanceOf(Prepared.class);
+        var joinHashOnBuild = builder.join(
+                INNER,
+                roundRobinExchange(new PlanNodeId("j_probe_rr"), LOCAL, values),
+                buildHash,
+                ImmutableList.of(joinClause),
+                ImmutableList.of(FIRST, SECOND),
+                ImmutableList.of(buildKey),
+                Optional.empty());
+        assertThat(prepare(session, fragment(joinHashOnBuild))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, joinHashOnBuild, new DataOrganizationSpecification(ImmutableList.of(buildKey), Optional.empty()), avgFunctions, ImmutableSet.of(), 0))))
+                .isEqualTo(unprovenOuter);
+
+        var rankingSpec = new DataOrganizationSpecification(ImmutableList.of(SECOND), Optional.of(new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST))));
+        var topNRanking = new TopNRankingNode(new PlanNodeId("topn_final"), hash, rankingSpec, RANK, rankSymbol, 3, false);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, topNRanking, narrowSpec, avgFunctions, ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(BIGINT));
+        var aggTotal = new Symbol(BIGINT, "agg_total");
+        var aggCovered = new AggregationNode(new PlanNodeId("agg_covered"), hash, ImmutableMap.of(aggTotal, aggregate(sum, FIRST)), singleGroupingSet(ImmutableList.of(SECOND)), ImmutableList.of(), Step.FINAL, Optional.empty());
+        var aggAvg = ImmutableMap.of(avgSymbol, new WindowNode.Function(avg, ImmutableList.of(aggTotal.toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false));
+        assertThat(prepare(session, fragment(new WindowNode(outerId, aggCovered, narrowSpec, aggAvg, ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+        var aggUncovered = new AggregationNode(new PlanNodeId("agg_uncovered"), hash, ImmutableMap.of(SECOND, aggregate(sum, FIRST)), singleGroupingSet(ImmutableList.of(FIRST)), ImmutableList.of(), Step.FINAL, Optional.empty());
+        assertThat(prepare(session, fragment(new WindowNode(outerId, aggUncovered, narrowSpec, avgFunctions, ImmutableSet.of(), 0)))).isEqualTo(unprovenOuter);
+        // A single aggregation grouped on the hashed key also keeps the streams above an unnest replicating it, unique ids, and grouping sets that all hold it
+        var sums = ImmutableMap.of(aggTotal, aggregate(sum, FIRST));
+        assertThat(prepare(session, fragment(new AggregationNode(new PlanNodeId("agg_unnest"), unnestReplicated, sums, singleGroupingSet(ImmutableList.of(SECOND)), ImmutableList.of(), Step.SINGLE, Optional.empty())))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new AggregationNode(new PlanNodeId("agg_uid"), uniqueId, sums, singleGroupingSet(ImmutableList.of(SECOND)), ImmutableList.of(), Step.SINGLE, Optional.empty())))).isInstanceOf(Prepared.class);
+        var gid = new Symbol(BIGINT, "gid");
+        var setKeys = singleGroupingSet(ImmutableList.of(SECOND, year, gid));
+        var everySet = new GroupIdNode(new PlanNodeId("gid_every"), hash, ImmutableList.of(ImmutableList.of(SECOND, year), ImmutableList.of(SECOND)), ImmutableMap.of(SECOND, SECOND, year, year), ImmutableList.of(FIRST), gid);
+        assertThat(prepare(session, fragment(new AggregationNode(new PlanNodeId("agg_gid"), everySet, sums, setKeys, ImmutableList.of(), Step.SINGLE, Optional.empty())))).isInstanceOf(Prepared.class);
+        var oneSet = new GroupIdNode(new PlanNodeId("gid_one"), hash, ImmutableList.of(ImmutableList.of(SECOND, year), ImmutableList.of(year)), ImmutableMap.of(SECOND, SECOND, year, year), ImmutableList.of(FIRST), gid);
+        assertThat(prepare(session, fragment(new AggregationNode(new PlanNodeId("agg_gid"), oneSet, sums, setKeys, ImmutableList.of(), Step.SINGLE, Optional.empty()))))
+                .isEqualTo(new Declined("Single stream required above exchange hash"));
+
+        var rnSymbol = new Symbol(BIGINT, "rn");
+        var rowNumber = new RowNumberNode(new PlanNodeId("rn_node"), hash, ImmutableList.of(SECOND), false, rnSymbol, Optional.empty());
+        assertThat(prepare(session, fragment(new WindowNode(outerId, rowNumber, narrowSpec, avgFunctions, ImmutableSet.of(), 0)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, rowNumber, new DataOrganizationSpecification(ImmutableList.of(rnSymbol), Optional.empty()), avgFunctions, ImmutableSet.of(), 0))))
+                .isEqualTo(unprovenOuter);
+        // Row numbers and rankings partitioned on the hashed key also keep the streams above a unique id or an unnest replicating it
+        assertThat(prepare(session, fragment(new RowNumberNode(new PlanNodeId("rn_uid"), uniqueId, ImmutableList.of(SECOND), false, rnSymbol, Optional.empty())))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new TopNRankingNode(new PlanNodeId("topn_unnest"), unnestReplicated, rankingSpec, RANK, rankSymbol, 3, false)))).isInstanceOf(Prepared.class);
+
+        // Connector-partitioned single-split-per-partition scans run partitioned windows PER_SPLIT across Project/Filter only.
+        var fixed = new PartitioningHandle(Optional.of(TEST_CATALOG_HANDLE), Optional.of(new TpchTransactionHandle()), new TpchPartitioningHandle("orders", 15000));
+        var partitionedScan = builder.tableScan(table -> table.setTableHandle(TEST_TABLE_HANDLE).setNodeId(PROBE_SCAN).setSymbols(ImmutableList.of(FIRST, SECOND)).setAssignmentsForSymbols(ImmutableList.of(FIRST, SECOND)).setUseConnectorNodePartitioning(Optional.of(true)));
+        var scanFilter = new FilterNode(new PlanNodeId("scan_flt"), partitionedScan, comparison(EQUAL, FIRST.toSymbolReference(), new Constant(BIGINT, 1L)));
+        var scanProject = new ProjectNode(new PlanNodeId("scan_prj"), scanFilter, Assignments.identity(SECOND, FIRST));
+        var scanWindow = new WindowNode(outerId, scanProject, narrowSpec, avgFunctions, ImmutableSet.of(SECOND), 0);
+        assertThat(prepare(session, fragment(scanWindow, fixed, ImmutableList.of(PROBE_SCAN)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(scanWindow, SOURCE_DISTRIBUTION, ImmutableList.of(PROBE_SCAN)))).isEqualTo(unprovenOuter);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, scan(builder, PROBE_SCAN, FIRST, SECOND), narrowSpec, avgFunctions, ImmutableSet.of(), 0), fixed, ImmutableList.of(PROBE_SCAN)))).isEqualTo(unprovenOuter);
+        assertThat(prepare(session, fragment(new LimitNode(new PlanNodeId("lim"), scanWindow, 5, false), fixed, ImmutableList.of(PROBE_SCAN)))).isEqualTo(unprovenOuter);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, new AssignUniqueId(new PlanNodeId("scan_uid"), partitionedScan, new Symbol(BIGINT, "suid")), narrowSpec, avgFunctions, ImmutableSet.of(), 0), fixed, ImmutableList.of(PROBE_SCAN)))).isEqualTo(unprovenOuter);
+        assertThat(prepare(session, fragment(new WindowNode(outerId, partitionedScan, new DataOrganizationSpecification(ImmutableList.of(), Optional.empty()), avgFunctions, ImmutableSet.of(), 0), fixed, ImmutableList.of(PROBE_SCAN))))
+                .isEqualTo(new Declined("Unsupported WindowNode at outer_window"));
+        // A single-step grouped aggregation over the same scan runs PER_SPLIT too, and only in a connector-partitioned fragment
+        var scanAggregation = new AggregationNode(new PlanNodeId("scan_agg"), scanProject, ImmutableMap.of(aggTotal, aggregate(sum, FIRST)), singleGroupingSet(ImmutableList.of(SECOND)), ImmutableList.of(), Step.SINGLE, Optional.empty());
+        assertThat(prepare(session, fragment(scanAggregation, fixed, ImmutableList.of(PROBE_SCAN)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(scanAggregation, SOURCE_DISTRIBUTION, ImmutableList.of(PROBE_SCAN)))).isEqualTo(new Declined("Single stream required above scan " + PROBE_SCAN));
+        // GroupId and SYSTEM sampling stay split-local above the same connector-partitioned scan, while BERNOULLI sampling still declines
+        var scanGroupId = new GroupIdNode(new PlanNodeId("scan_gid"), scanProject, ImmutableList.of(ImmutableList.of(SECOND, year), ImmutableList.of(SECOND)), ImmutableMap.of(SECOND, SECOND, year, FIRST), ImmutableList.of(FIRST), gid);
+        var scanGroupIdAggregation = new AggregationNode(new PlanNodeId("scan_gid_agg"), scanGroupId, sums, setKeys, ImmutableList.of(), Step.SINGLE, Optional.empty());
+        assertThat(prepare(session, fragment(scanGroupIdAggregation, fixed, ImmutableList.of(PROBE_SCAN)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(scanGroupIdAggregation, SOURCE_DISTRIBUTION, ImmutableList.of(PROBE_SCAN)))).isEqualTo(new Declined("Single stream required above scan " + PROBE_SCAN));
+        var scanSystemSample = new SampleNode(new PlanNodeId("scan_sample"), scanFilter, 0.5, SampleNode.Type.SYSTEM);
+        var scanSystemSampleAggregation = new AggregationNode(new PlanNodeId("scan_sample_agg"), scanSystemSample, ImmutableMap.of(aggTotal, aggregate(sum, FIRST)), singleGroupingSet(ImmutableList.of(SECOND)), ImmutableList.of(), Step.SINGLE, Optional.empty());
+        assertThat(prepare(session, fragment(scanSystemSampleAggregation, fixed, ImmutableList.of(PROBE_SCAN)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(scanSystemSampleAggregation, SOURCE_DISTRIBUTION, ImmutableList.of(PROBE_SCAN)))).isEqualTo(new Declined("Single stream required above scan " + PROBE_SCAN));
+        var scanSystemSampleWindow = new WindowNode(outerId, scanSystemSample, narrowSpec, avgFunctions, ImmutableSet.of(SECOND), 0);
+        assertThat(prepare(session, fragment(scanSystemSampleWindow, fixed, ImmutableList.of(PROBE_SCAN)))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(scanSystemSampleWindow, SOURCE_DISTRIBUTION, ImmutableList.of(PROBE_SCAN)))).isEqualTo(unprovenOuter);
+        var scanBernoulliSample = new SampleNode(new PlanNodeId("scan_bernoulli"), scanFilter, 0.5, SampleNode.Type.BERNOULLI);
+        var scanBernoulliSampleAggregation = new AggregationNode(new PlanNodeId("scan_bernoulli_agg"), scanBernoulliSample, ImmutableMap.of(aggTotal, aggregate(sum, FIRST)), singleGroupingSet(ImmutableList.of(SECOND)), ImmutableList.of(), Step.SINGLE, Optional.empty());
+        assertThat(prepare(session, fragment(scanBernoulliSampleAggregation, fixed, ImmutableList.of(PROBE_SCAN)))).isEqualTo(new Declined("Unsupported SampleNode at scan_bernoulli"));
+    }
+
+    @Test
+    void testBatchWindowPartitionsAndLimit()
+            throws Exception
+    {
+        var session = Session.builder(TEST_SESSION).setSystemProperty(TASK_CONCURRENCY, "4").build();
+        var sumSymbol = new Symbol(BIGINT, "running_sum");
+        var rankSymbol = new Symbol(BIGINT, "running_rank");
+        List<Expression> inputRows = ImmutableList.of(
+                new Row(ImmutableList.of(new Constant(BIGINT, 9L), new Constant(BIGINT, 1L), new Constant(BIGINT, 1L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 99L), new Constant(BIGINT, 1L), new Constant(BIGINT, 0L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 4L), new Constant(BIGINT, 2L), new Constant(BIGINT, 1L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 3L), new Constant(BIGINT, 1L), new Constant(BIGINT, 1L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 2L), new Constant(BIGINT, 2L), new Constant(BIGINT, 1L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 3L), new Constant(BIGINT, 1L), new Constant(BIGINT, 1L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 5L), new Constant(BIGINT, 3L), new Constant(BIGINT, 1L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 6L), new Constant(BIGINT, 4L), new Constant(BIGINT, 1L))),
+                new Row(ImmutableList.of(new Constant(BIGINT, 7L), new Constant(BIGINT, 5L), new Constant(BIGINT, 1L))));
+        var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(FIRST, SECOND, SYMBOL), inputRows);
+        var filter = new FilterNode(new PlanNodeId("filter"), values, comparison(EQUAL, SYMBOL.toSymbolReference(), new Constant(BIGINT, 1L)));
+        var hash = partitionedExchange(new PlanNodeId("hash"), LOCAL, filter, ImmutableList.of(SECOND));
+        var ordering = Optional.of(new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST)));
+        var sum = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "sum", ImmutableList.of(BIGINT));
+        var rank = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(session), "rank", ImmutableList.of());
+        var window = new WindowNode(
+                new PlanNodeId("window"),
+                hash,
+                new DataOrganizationSpecification(ImmutableList.of(SECOND), ordering),
+                ImmutableMap.of(
+                        sumSymbol, new WindowNode.Function(sum, ImmutableList.of(FIRST.toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false),
+                        rankSymbol, new WindowNode.Function(rank, ImmutableList.of(), Optional.empty(), DEFAULT_FRAME, false, false)),
+                ImmutableSet.of(),
+                0);
+        var project = new ProjectNode(new PlanNodeId("project"), window, Assignments.identity(SECOND, FIRST, sumSymbol, rankSymbol));
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, project);
+        var rows = toMaterializedResult(ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT), runScheduledHashReaders(session, fragment(gather))).getMaterializedRows();
+        assertThat(rows).extracting(MaterializedRow::getFields).containsExactlyInAnyOrder(
+                ImmutableList.of(1L, 3L, 6L, 1L),
+                ImmutableList.of(1L, 3L, 6L, 1L),
+                ImmutableList.of(1L, 9L, 15L, 3L),
+                ImmutableList.of(2L, 2L, 2L, 1L),
+                ImmutableList.of(2L, 4L, 6L, 2L),
+                ImmutableList.of(3L, 5L, 5L, 1L),
+                ImmutableList.of(4L, 6L, 6L, 1L),
+                ImmutableList.of(5L, 7L, 7L, 1L));
+
+        // A limit above global WindowOperator must not truncate input before ranking all surviving rows.
+        var globalWindow = new WindowNode(
+                new PlanNodeId("global"),
+                filter,
+                new DataOrganizationSpecification(ImmutableList.of(), ordering),
+                ImmutableMap.of(rankSymbol, new WindowNode.Function(rank, ImmutableList.of(), Optional.empty(), DEFAULT_FRAME, false, false)),
+                ImmutableSet.of(),
+                0);
+        var globalProject = new ProjectNode(new PlanNodeId("global_project"), globalWindow, Assignments.identity(FIRST, rankSymbol));
+        var limit = new LimitNode(new PlanNodeId("limit"), globalProject, 2, false);
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, TEST_SESSION);
+            var buffer = outputBuffer(task);
+            var pipeline = getOnlyElement(createTestingV2Planner().bind(task, prepared(task, fragment(limit)), buffer).pipelines());
+            var driver = task.addPipelineContext(pipeline.getPipelineId(), true, true, false).addDriverContext();
+            Driver.run(driver, new TestingControl(), pipeline.source(), pipeline.operators(), pipeline.sink(), Optional.empty(), pipeline::noMoreDrivers);
+            driver.finished();
+            assertThat(driver.getV2Accounting().operators()).extracting(V2OperatorStats::operatorType)
+                    .containsExactly("ValuesSource", "FilterOperator", "WindowOperator", "ProjectOperator", "LimitOperator", "TaskOutputSink");
+            assertThat(driver.getV2Accounting().operators().get(2).inputPositions()).isEqualTo(8L);
+            assertThat(toMaterializedResult(ImmutableList.of(BIGINT, BIGINT), pages(buffer)).getMaterializedRows())
+                    .extracting(MaterializedRow::getFields)
+                    .containsExactly(ImmutableList.of(2L, 1L), ImmutableList.of(3L, 2L));
+            buffer.destroy();
+            assertThat(task.getQueryContext().getMemoryPool().getReservedBytes()).isZero();
+        }
     }
 
     @Test
