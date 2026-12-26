@@ -15,6 +15,8 @@ package io.trino.execution;
 
 import com.google.inject.Key;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.trino.Session;
+import io.trino.client.ClientCapabilities;
 import io.trino.execution.v2.V2SessionProperties;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.MemoryPool;
@@ -26,12 +28,25 @@ import io.trino.testing.StandaloneQueryRunner;
 import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.tracing.TrinoAttributes.QUERY_ID;
+import static java.util.Arrays.stream;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public final class TestingV2Tasks
 {
+    // Like SessionTestUtils.TEST_SESSION, for planning V2 tasks without a V2-enabled server
+    public static final Session TEST_SESSION = testSessionBuilder(v2SessionPropertyManager())
+            .setCatalog("tpch")
+            .setSchema(TINY_SCHEMA_NAME)
+            .setClientCapabilities(stream(ClientCapabilities.values())
+                    .map(ClientCapabilities::toString)
+                    .collect(toImmutableSet()))
+            .build();
+
     private TestingV2Tasks() {}
 
     // Stock and V2 system session properties, for sessions built without a V2-enabled server

@@ -13,6 +13,7 @@
  */
 package io.trino.execution.v2;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -72,6 +73,7 @@ final class TestingHashAggregation
                 hashStrategyCompiler,
                 spillStorage,
                 Optional.empty(),
-                false);
+                false,
+                ImmutableList.of());
     }
 }

@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.SetMultimap;
+import com.google.common.collect.Streams;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.inject.Inject;
@@ -220,6 +221,7 @@ import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
 import static io.trino.execution.v2.UnnestOperator.unnestOutputTypes;
+import static io.trino.execution.v2.V2SessionProperties.isV2FastPartialAggregationBypassEnabled;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.MergeProcessorOperator.createRowChangeProcessor;
 import static io.trino.operator.RetryPolicy.NONE;
@@ -4077,12 +4079,20 @@ public final class V2LocalExecutionPlanner
                 input.builder.add(GlobalAggregationOperator.createOperatorFactory(input.nextOperatorId++, node.getId(), factories, general));
             }
             else {
-                Optional<PartialAggregationController> partialAggregationController =
-                        node.getStep().isOutputPartial() && isAdaptivePartialAggregationEnabled(session)
-                                ? Optional.of(new PartialAggregationController(
-                                maxPartialMemory,
-                                getAdaptivePartialAggregationUniqueRowsRatioThreshold(session)))
-                                : Optional.empty();
+                Optional<PartialAggregationController> partialAggregationController = Optional.empty();
+                List<Optional<SingleRowState>> singleRowStates = ImmutableList.of();
+                if (node.getStep().isOutputPartial() && isAdaptivePartialAggregationEnabled(session)) {
+                    partialAggregationController = Optional.of(new PartialAggregationController(
+                            maxPartialMemory,
+                            getAdaptivePartialAggregationUniqueRowsRatioThreshold(session)));
+                    if (isV2FastPartialAggregationBypassEnabled(session)) {
+                        singleRowStates = Streams.zip(
+                                        node.getAggregations().values().stream(),
+                                        factories.stream(),
+                                        (aggregation, factory) -> SingleRowState.forAggregation(aggregation, node.getStep(), factory.getOutputType(), input.layout))
+                                .collect(toImmutableList());
+                    }
+                }
                 boolean decomposable = !general || node.getAggregations().values().stream()
                         .allMatch(aggregation -> plannerContext.getFunctionManager()
                                 .getAggregationImplementation(aggregation.getResolvedFunction())
@@ -4102,7 +4112,8 @@ public final class V2LocalExecutionPlanner
                         hashStrategyCompiler,
                         decomposable ? spillStorage.orElse(null) : null,
                         partialAggregationController,
-                        general));
+                        general,
+                        singleRowStates));
             }
             input.layout = new ChannelLayout(node.getOutputSymbols());
         }
