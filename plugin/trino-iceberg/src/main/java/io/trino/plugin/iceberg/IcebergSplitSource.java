@@ -122,6 +122,7 @@ import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.iceberg.ExpressionConverter.isConvertibleToIcebergExpression;
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
+import static io.trino.plugin.iceberg.IcebergColumnHandle.lastUpdatedSequenceNumberColumnHandle;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergExceptions.translateMetadataException;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getDynamicFilteringWaitTimeout;
@@ -139,6 +140,7 @@ import static io.trino.plugin.iceberg.TransformUtils.ICEBERG_BUCKET_PATTERN;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.predicate.FloatingPointValueSet.nanValue;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
@@ -191,6 +193,7 @@ public class IcebergSplitSource
     private final PartitionFieldPredicate partitionFieldPredicate;
     private final Domain pathDomain;
     private final Domain fileModifiedTimeDomain;
+    private final Domain lastUpdatedSequenceNumberDomain;
     private final OptionalLong limit;
     private final Set<Integer> predicatedColumnIds;
     private final ListeningExecutorService executor;
@@ -273,6 +276,7 @@ public class IcebergSplitSource
                 .map(IcebergColumnHandle::getId)
                 .collect(toImmutableSet());
         this.fileModifiedTimeDomain = getFileModifiedTimeDomain(tableHandle.getEnforcedPredicate());
+        this.lastUpdatedSequenceNumberDomain = tableHandle.getUnenforcedPredicate().getDomain(lastUpdatedSequenceNumberColumnHandle(), BIGINT);
         this.splitAffinityProvider = requireNonNull(splitAffinityProvider, "splitAffinityProvider is null");
         this.metricsReporter = requireNonNull(metricsReporter, "metricsReporter is null");
         this.executor = requireNonNull(executor, "executor is null");
@@ -320,7 +324,10 @@ public class IcebergSplitSource
                     .intersect(partitionDynamicFilterPredicate);
 
             TupleDomain<IcebergColumnHandle> effectivePredicate = TupleDomain.intersect(
-                    ImmutableList.of(dataColumnPredicate, tableHandle.getUnenforcedPredicate(), pushedDownDynamicFilterPredicate));
+                    ImmutableList.of(
+                            dataColumnPredicate,
+                            tableHandle.getUnenforcedPredicate().filter((column, _) -> !column.isMetadataColumn()),
+                            pushedDownDynamicFilterPredicate));
 
             if (effectivePredicate.isNone()) {
                 finish();
@@ -373,11 +380,18 @@ public class IcebergSplitSource
             finish();
             return ImmutableList.of();
         }
+        Domain fullLastUpdatedSequenceNumberDomain = lastUpdatedSequenceNumberDomain.intersect(
+                dynamicFilterPredicate.getDomain(lastUpdatedSequenceNumberColumnHandle(), BIGINT));
+        if (fullLastUpdatedSequenceNumberDomain.isNone()) {
+            finish();
+            return ImmutableList.of();
+        }
         boolean needsDynamicFilterPruning = !dynamicFilterPredicate.isAll() && !dynamicFilterPredicate.equals(pushedDownDynamicFilterPredicate);
         DynamicFilterContext dynamicFilterContext = new DynamicFilterContext(
                 dynamicFilterPredicate,
                 pathDomain.intersect(getPathDomain(dynamicFilterPredicate)),
                 fileModifiedTimeDomain.intersect(getFileModifiedTimeDomain(dynamicFilterPredicate)),
+                fullLastUpdatedSequenceNumberDomain,
                 needsDynamicFilterPruning);
 
         List<ConnectorSplit> splits = new ArrayList<>(maxSize);
@@ -541,6 +555,17 @@ public class IcebergSplitSource
         if (!fullPathDomain.isAll() && !fullPathDomain.includesNullableValue(utf8Slice(fileScanTask.file().location()))) {
             return true;
         }
+        Domain fullLastUpdatedSequenceNumberDomain = dynamicFilterContext.fullLastUpdatedSequenceNumberDomain();
+        if (!fullLastUpdatedSequenceNumberDomain.isAll()) {
+            Long dataSequenceNumber = fileScanTask.file().dataSequenceNumber();
+            if (dataSequenceNumber != null) {
+                Long fileSequenceNumber = fileScanTask.file().fileSequenceNumber();
+                long upperBoundSequenceNumber = fileSequenceNumber != null ? max(dataSequenceNumber, fileSequenceNumber) : dataSequenceNumber;
+                if (!canMatchSequenceNumberUpperBound(fullLastUpdatedSequenceNumberDomain, upperBoundSequenceNumber)) {
+                    return true;
+                }
+            }
+        }
         Domain fullFileModifiedTimeDomain = dynamicFilterContext.fullFileModifiedTimeDomain();
         if (!fullFileModifiedTimeDomain.isAll()) {
             long fileModifiedTime = getModificationTime(fileScanTask.file().location(), fileSystemFactory.create(session.getIdentity(), tableCredentials));
@@ -565,11 +590,29 @@ public class IcebergSplitSource
         return !partitionConstraintMatcher.matches(identityPartitionColumns, partitionValues);
     }
 
+    private static boolean canMatchSequenceNumberUpperBound(Domain domain, long upperBoundSequenceNumber)
+    {
+        if (domain.isAll()) {
+            return true;
+        }
+        ValueSet values = domain.getValues();
+        if (values.isNone()) {
+            return false;
+        }
+        Range span = values.getRanges().getSpan();
+        if (span.isLowUnbounded()) {
+            return true;
+        }
+        long lowValue = (long) span.getLowBoundedValue();
+        return span.isLowInclusive() ? upperBoundSequenceNumber >= lowValue : upperBoundSequenceNumber > lowValue;
+    }
+
     // dynamic filter state shared by every file of one batch
     private record DynamicFilterContext(
             TupleDomain<IcebergColumnHandle> predicate,
             Domain fullPathDomain,
             Domain fullFileModifiedTimeDomain,
+            Domain fullLastUpdatedSequenceNumberDomain,
             boolean needsPruning)
     {
         private DynamicFilterContext
@@ -577,6 +620,7 @@ public class IcebergSplitSource
             requireNonNull(predicate, "predicate is null");
             requireNonNull(fullPathDomain, "fullPathDomain is null");
             requireNonNull(fullFileModifiedTimeDomain, "fullFileModifiedTimeDomain is null");
+            requireNonNull(fullLastUpdatedSequenceNumberDomain, "fullLastUpdatedSequenceNumberDomain is null");
         }
     }
 
