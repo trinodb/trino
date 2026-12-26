@@ -42,11 +42,13 @@ create them.
 - **Default value:** `AUTOMATIC`
 - **Session property:** `distinct_aggregations_strategy`
 
-The strategy to use for multiple distinct aggregations.
+The strategy to use for multiple distinct aggregations, for a mix of distinct and non-distinct
+aggregations, and for global distinct aggregations with a filter.
 - `SINGLE_STEP` Computes distinct aggregations in single-step without any pre-aggregations.
 This strategy will perform poorly if the number of distinct grouping keys is small.
 - `MARK_DISTINCT` uses `MarkDistinct` for multiple distinct aggregations or for mix of distinct and non-distinct aggregations.
-- `PRE_AGGREGATE` Computes distinct aggregations using a combination of aggregation and pre-aggregation steps.
+- `PRE_AGGREGATE` Computes distinct aggregations, and non-distinct aggregations mixed with them, using a combination of aggregation and pre-aggregation steps.
+This includes global distinct aggregations with a filter.
 - `SPLIT_TO_SUBQUERIES` Splits the aggregation input to independent sub-queries, where each subquery computes single distinct aggregation thus improving parallelism
 - `AUTOMATIC` chooses the strategy automatically.
 

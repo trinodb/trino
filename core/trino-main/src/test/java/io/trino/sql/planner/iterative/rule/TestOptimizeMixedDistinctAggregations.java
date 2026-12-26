@@ -21,31 +21,42 @@ import io.trino.cost.TaskCountEstimator;
 import io.trino.spi.type.RowType;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
+import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ValuesNode;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Optional;
 
 import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
+import static io.trino.sql.ir.Logical.Operator.AND;
+import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregationFunction;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.expression;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.globalAggregation;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.groupId;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.singleGroupingSet;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.symbol;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.iterative.rule.test.PlanBuilder.aggregation;
+import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 
 public class TestOptimizeMixedDistinctAggregations
         extends BaseRuleTest
@@ -229,6 +240,142 @@ public class TestOptimizeMixedDistinctAggregations
                                                         ImmutableList.of("c")),
                                                 "group_id",
                                                 values("b", "c"))))));
+    }
+
+    @Test
+    public void testGlobalWithMasks()
+    {
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .on(p -> p.aggregation(builder -> builder
+                        .globalGrouping()
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT), p.symbol("mask1", BOOLEAN))
+                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("masked-distinct", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT), p.symbol("mask2", BOOLEAN))
+                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("mask1", BOOLEAN), p.symbol("mask2", BOOLEAN)))))
+                .matches(aggregation(
+                        globalAggregation(),
+                        ImmutableMap.of(
+                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
+                                "distinct-final", aggregationFunction("count", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
+                                "masked-distinct-final", aggregationFunction("count", false, ImmutableList.of(symbol("b")), "gid-filter-1-masked")),
+                        project(
+                                ImmutableMap.of(
+                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
+                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
+                                        "gid-filter-1-masked", expression(new Logical(AND, ImmutableList.of(
+                                                comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)),
+                                                comparison(GREATER_THAN, new Reference(BIGINT, "masked_row_count"), new Constant(BIGINT, 0L)))))),
+                                aggregation(
+                                        singleGroupingSet("b", "group_id"),
+                                        ImmutableMap.of(
+                                                Optional.of("non-distinct"), aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                Optional.of("masked_row_count"), aggregationFunction("count", ImmutableList.of())),
+                                        ImmutableList.of(),
+                                        ImmutableList.of("mask1-non-distinct", "group_mask2"),
+                                        Optional.empty(),
+                                        SINGLE,
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct", "mask1-non-distinct"),
+                                                        ImmutableList.of("group_mask2", "b")),
+                                                ImmutableMap.of("a-non-distinct", "a", "mask1-non-distinct", "mask1", "group_mask2", "mask2"),
+                                                ImmutableList.of(),
+                                                "group_id",
+                                                values("a", "b", "mask1", "mask2"))))));
+
+        // values that no mask accepts are not aggregated
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .on(p -> p.aggregation(builder -> builder
+                        .globalGrouping()
+                        .addAggregation(p.symbol("count", BIGINT), aggregation("count", ImmutableList.of()), ImmutableList.of())
+                        .addAggregation(p.symbol("masked-distinct", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT), p.symbol("mask", BOOLEAN))
+                        .source(p.values(p.symbol("a", BIGINT), p.symbol("mask", BOOLEAN)))))
+                .matches(project(node(AggregationNode.class, project(node(AggregationNode.class,
+                        filter(
+                                new Logical(OR, ImmutableList.of(
+                                        comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L)),
+                                        new Logical(AND, ImmutableList.of(
+                                                comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)),
+                                                new Reference(BOOLEAN, "group_mask"))))),
+                                groupId(
+                                        ImmutableList.of(
+                                                ImmutableList.of(),
+                                                ImmutableList.of("group_mask", "a")),
+                                        ImmutableMap.of("group_mask", "mask"),
+                                        ImmutableList.of(),
+                                        "group_id",
+                                        values("a", "mask"))))))));
+
+        // without non-distinct aggregations, the first distinct argument has group 0
+        // the values of an argument are all aggregated when one of its aggregations has no mask
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .on(p -> p.aggregation(builder -> builder
+                        .globalGrouping()
+                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT), p.symbol("mask1", BOOLEAN))
+                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT), p.symbol("mask2", BOOLEAN))
+                        .addAggregation(p.symbol("distinct3", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT), p.symbol("mask1", BOOLEAN))
+                        .addAggregation(p.symbol("distinct4", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
+                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("mask1", BOOLEAN), p.symbol("mask2", BOOLEAN)))))
+                .matches(node(AggregationNode.class, project(node(AggregationNode.class,
+                        filter(
+                                new Logical(OR, ImmutableList.of(
+                                        new Logical(AND, ImmutableList.of(
+                                                comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L)),
+                                                new Reference(BOOLEAN, "group_mask1"))),
+                                        new Logical(AND, ImmutableList.of(
+                                                comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)),
+                                                new Reference(BOOLEAN, "group_mask2"))),
+                                        comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
+                                groupId(
+                                        ImmutableList.of(
+                                                ImmutableList.of("group_mask1", "group_mask2", "a"),
+                                                ImmutableList.of("group_mask1", "group_mask2", "b"),
+                                                ImmutableList.of("group_mask1", "group_mask2", "c")),
+                                        ImmutableMap.of("group_mask1", "mask1", "group_mask2", "mask2"),
+                                        ImmutableList.of(),
+                                        "group_id",
+                                        values("a", "b", "c", "mask1", "mask2")))))));
+
+        // a single distinct argument, whose values are aggregated when any of the masks accepts them
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .on(p -> p.aggregation(builder -> builder
+                        .globalGrouping()
+                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT), p.symbol("mask1", BOOLEAN))
+                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT), p.symbol("mask2", BOOLEAN))
+                        .source(p.values(p.symbol("a", BIGINT), p.symbol("mask1", BOOLEAN), p.symbol("mask2", BOOLEAN)))))
+                .matches(node(AggregationNode.class, project(node(AggregationNode.class,
+                        filter(
+                                new Logical(AND, ImmutableList.of(
+                                        comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L)),
+                                        new Logical(OR, ImmutableList.of(
+                                                new Reference(BOOLEAN, "group_mask1"),
+                                                new Reference(BOOLEAN, "group_mask2"))))),
+                                groupId(
+                                        ImmutableList.of(ImmutableList.of("group_mask1", "group_mask2", "a")),
+                                        ImmutableMap.of("group_mask1", "mask1", "group_mask2", "mask2"),
+                                        ImmutableList.of(),
+                                        "group_id",
+                                        values("a", "mask1", "mask2")))))));
+
+        // grouped aggregation with a mask
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(p.symbol("groupingKey", BIGINT))
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT), p.symbol("mask", BOOLEAN))
+                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("groupingKey", BIGINT), p.symbol("mask", BOOLEAN)))))
+                .doesNotFire();
+
+        // non-distinct aggregation whose result for empty input is not known to be restored
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .globalGrouping()
+                        .addAggregation(p.symbol("non-distinct", HYPER_LOG_LOG), aggregation("approx_set", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT), p.symbol("mask", BOOLEAN))
+                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("mask", BOOLEAN)))))
+                .doesNotFire();
     }
 
     @Test
@@ -445,6 +592,16 @@ public class TestOptimizeMixedDistinctAggregations
                                                 ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b"))))));
+
+        // only the non-distinct aggregation has a mask
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "automatic")
+                .on(p -> p.aggregation(builder -> builder
+                        .globalGrouping()
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT), p.symbol("mask", BOOLEAN))
+                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("mask", BOOLEAN)))))
+                .doesNotFire();
     }
 
     @Test

@@ -50,6 +50,8 @@ import static io.trino.sql.planner.iterative.rule.MultipleDistinctAggregationToM
 import static io.trino.sql.planner.iterative.rule.MultipleDistinctAggregationsToSubqueries.isAggregationCandidateForSplittingToSubqueries;
 import static io.trino.sql.planner.iterative.rule.OptimizeMixedDistinctAggregations.canUsePreAggregate;
 import static io.trino.sql.planner.iterative.rule.OptimizeMixedDistinctAggregations.distinctAggregationsUniqueArgumentCount;
+import static io.trino.sql.planner.iterative.rule.OptimizeMixedDistinctAggregations.hasMaskedDistinct;
+import static io.trino.sql.planner.iterative.rule.OptimizeMixedDistinctAggregations.noMasks;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
@@ -102,7 +104,7 @@ public class DistinctAggregationStrategyChooser
             if (distinctAggregationsStrategy == MARK_DISTINCT && canUseMarkDistinct(aggregationNode)) {
                 return MARK_DISTINCT;
             }
-            if (distinctAggregationsStrategy == PRE_AGGREGATE && canUsePreAggregate(aggregationNode)) {
+            if (prefersPreAggregate(aggregationNode, distinctAggregationsStrategy)) {
                 return PRE_AGGREGATE;
             }
             if (distinctAggregationsStrategy == SPLIT_TO_SUBQUERIES && isAggregationCandidateForSplittingToSubqueries(aggregationNode) && isAggregationSourceSupportedForSubqueries(aggregationNode.getSource(), session, lookup)) {
@@ -133,9 +135,7 @@ public class DistinctAggregationStrategyChooser
             return SPLIT_TO_SUBQUERIES;
         }
 
-        // mark-distinct is better than pre-aggregate if the number of group-by keys is bigger than 2
-        // because group-by keys are added to every grouping set and this makes partial aggregation behaves badly
-        if (canUsePreAggregate(aggregationNode) && aggregationNode.getGroupingKeys().size() <= 2) {
+        if (prefersPreAggregate(aggregationNode, distinctAggregationsStrategy)) {
             return PRE_AGGREGATE;
         }
         else if (canUseMarkDistinct(aggregationNode)) {
@@ -144,6 +144,24 @@ public class DistinctAggregationStrategyChooser
 
         // if no strategy found, use single_step by default
         return SINGLE_STEP;
+    }
+
+    /**
+     * Tests whether pre-aggregate is used for the aggregation, unless the automatic strategy finds that the aggregation can be parallelized
+     * without it, or can be split to subqueries.
+     */
+    public static boolean prefersPreAggregate(AggregationNode aggregationNode, DistinctAggregationsStrategy strategy)
+    {
+        return switch (strategy) {
+            case PRE_AGGREGATE -> canUsePreAggregate(aggregationNode);
+            // mark-distinct is better than pre-aggregate if the number of group-by keys is bigger than 2
+            // because group-by keys are added to every grouping set and this makes partial aggregation behave badly
+            // masks of non-distinct aggregations do not prevent mark-distinct, which keeps less state than a pre-aggregation by the distinct values
+            case AUTOMATIC -> canUsePreAggregate(aggregationNode)
+                    && (noMasks(aggregationNode) || hasMaskedDistinct(aggregationNode))
+                    && aggregationNode.getGroupingKeys().size() <= 2;
+            case SINGLE_STEP, MARK_DISTINCT, SPLIT_TO_SUBQUERIES -> false;
+        };
     }
 
     private int getMaxNumberOfConcurrentThreadsForAggregation(Session session)
