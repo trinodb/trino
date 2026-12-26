@@ -10,7 +10,6 @@
     - plugin/trino-base-jdbc
     - plugin/trino-geospatial
     - plugin/trino-memory
-    - plugin/trino-thrift
 - modules:
     - lib/trino-orc
     - lib/trino-parquet
@@ -30,8 +29,23 @@
     - plugin/trino-openlineage
     - plugin/trino-redis
     - plugin/trino-redshift
+- modules:
+    - core/trino-parser
+    - lib/trino-geospatial-epsg
+    - plugin/trino-ai-functions
+    - plugin/trino-blackhole
+    - plugin/trino-exchange-filesystem
+    - plugin/trino-functions-python
+    - plugin/trino-loki
+    - plugin/trino-opa
+    - plugin/trino-password-authenticators
+    - plugin/trino-prometheus
+    - plugin/trino-ranger
+    - plugin/trino-thrift
+    - plugin/trino-tpcds
 - { modules: core/trino-main, profile: test-core }
-- { modules: core/trino-main, profile: test-operators-and-types }
+- { modules: core/trino-main, profile: test-operators }
+- { modules: core/trino-main, profile: test-aggregations-and-types }
 - { modules: lib/trino-filesystem-azure, profile: cloud-tests }
 - { modules: lib/trino-filesystem-gcs, profile: cloud-tests }
 - { modules: lib/trino-filesystem-s3, profile: cloud-tests }
@@ -39,10 +53,13 @@
 # `when.impacted: false` means this profile isn't run just because trino-bigquery changed, so it only runs on its default triggers (nightly schedule, or manual dispatch), not the merge queue.
 # C07ABNN828M is the #core-dev Slack channel.
 - { modules: plugin/trino-bigquery, profile: cloud-tests-2, when: { impacted: false, scheduled: nightly }, notify-channels: [C07ABNN828M] }
-- { modules: plugin/trino-cassandra }
+- { modules: plugin/trino-cassandra, profile: test-core }
+- { modules: plugin/trino-cassandra, profile: test-smoke }
 - { modules: plugin/trino-clickhouse }
 - { modules: plugin/trino-delta-lake, profile: test-core }
-- { modules: plugin/trino-delta-lake, profile: test-smoke-and-metastore }
+- { modules: plugin/trino-delta-lake, profile: test-connector }
+- { modules: plugin/trino-delta-lake, profile: test-smoke }
+- { modules: plugin/trino-delta-lake, profile: test-metastore }
 - { modules: plugin/trino-delta-lake, profile: cloud-tests }
 - { modules: plugin/trino-delta-lake, profile: fte-tests }
 - { modules: plugin/trino-druid }
@@ -52,15 +69,21 @@
 - { modules: plugin/trino-exasol }
 - { modules: plugin/trino-google-sheets, profile: cloud-tests }
 - { modules: plugin/trino-hive, profile: test-core }
-- { modules: plugin/trino-hive, profile: test-metastore-and-datalake }
+- { modules: plugin/trino-hive, profile: test-connector }
+- { modules: plugin/trino-hive, profile: test-metastore }
+- { modules: plugin/trino-hive, profile: test-datalake }
 - { modules: plugin/trino-hive, profile: fte-tests }
 - { modules: plugin/trino-hive, profile: test-parquet }
 - { modules: plugin/trino-hudi }
 - { modules: plugin/trino-iceberg, profile: test-core }
-- { modules: plugin/trino-iceberg, profile: test-parquet }
-- { modules: plugin/trino-iceberg, profile: test-catalog }
-- { modules: plugin/trino-iceberg, profile: test-avro }
-- { modules: plugin/trino-iceberg, profile: test-orc }
+- { modules: plugin/trino-iceberg, profile: test-v2-parquet }
+- { modules: plugin/trino-iceberg, profile: test-v3-parquet }
+- { modules: plugin/trino-iceberg, profile: test-catalog-rest }
+- { modules: plugin/trino-iceberg, profile: test-catalog-metastore }
+- { modules: plugin/trino-iceberg, profile: test-v2-avro }
+- { modules: plugin/trino-iceberg, profile: test-v3-avro }
+- { modules: plugin/trino-iceberg, profile: test-v2-orc }
+- { modules: plugin/trino-iceberg, profile: test-v3-orc }
 - { modules: plugin/trino-iceberg, profile: cloud-tests }
 - { modules: plugin/trino-iceberg, profile: floci }
 - { modules: plugin/trino-iceberg, profile: fte-tests }
@@ -69,11 +92,13 @@
 - { modules: plugin/trino-lakehouse }
 - { modules: plugin/trino-mariadb }
 - { modules: plugin/trino-mongodb }
-- { modules: plugin/trino-mysql }
+- { modules: plugin/trino-mysql, profile: test-core }
+- { modules: plugin/trino-mysql, profile: test-connector }
 - { modules: plugin/trino-opensearch }
 - { modules: plugin/trino-oracle }
 - { modules: plugin/trino-pinot }
-- { modules: plugin/trino-postgresql }
+- { modules: plugin/trino-postgresql, profile: test-core }
+- { modules: plugin/trino-postgresql, profile: test-connector }
 - { modules: plugin/trino-redshift, profile: cloud-tests }
 - { modules: plugin/trino-redshift, profile: fte-tests }
 - { modules: plugin/trino-resource-group-managers }
@@ -87,9 +112,11 @@
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-delta }
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-hive }
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-hive-adaptive }
+- { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-hive-adaptive-connector }
 - { modules: testing/trino-faulttolerant-tests, profile: test-fault-tolerant-iceberg }
 - { modules: testing/trino-tests, profile: test-core }
-- { modules: testing/trino-tests, profile: test-execution-and-joins }
+- { modules: testing/trino-tests, profile: test-execution }
+- { modules: testing/trino-tests, profile: test-queries }
 - { modules: testing/trino-tests, profile: test-protocol }
 - { modules: testing/trino-tests, profile: test-protocol-retrieval }
 - { modules: testing/trino-tests, profile: test-tpc }

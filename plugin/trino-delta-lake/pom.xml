@@ -549,8 +549,12 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <!-- Keep in sync with the test-smoke-and-metastore profile -->
+                            <!-- Keep in sync with the test-connector, test-smoke, and test-metastore profiles -->
                             <excludes combine.children="append">
+                                <exclude>**/TestDeltaLakeBasic.java</exclude>
+                                <exclude>**/TestDeltaLakeConnectorTest.java</exclude>
+                                <exclude>**/TestDeltaLakeDelete.java</exclude>
+                                <exclude>**/TestDeltaLakeUpdate.java</exclude>
                                 <exclude>**/Test*SmokeTest.java</exclude>
                                 <exclude>io/trino/plugin/deltalake/metastore/**/*.java</exclude>
                                 <exclude>**/Test*Metastore*.java</exclude>
@@ -563,7 +567,7 @@
         </profile>
 
         <profile>
-            <id>test-smoke-and-metastore</id>
+            <id>test-connector</id>
             <build>
                 <plugins>
                     <plugin>
@@ -572,11 +576,52 @@
                         <configuration>
                             <!-- Keep in sync with the test-core profile -->
                             <includes>
+                                <include>**/TestDeltaLakeBasic.java</include>
+                                <include>**/TestDeltaLakeConnectorTest.java</include>
+                                <include>**/TestDeltaLakeDelete.java</include>
+                                <include>**/TestDeltaLakeUpdate.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-smoke</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core and test-metastore profiles -->
+                            <includes>
                                 <include>**/Test*SmokeTest.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-metastore</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core and test-smoke profiles -->
+                            <includes>
                                 <include>io/trino/plugin/deltalake/metastore/**/*.java</include>
                                 <include>**/Test*Metastore*.java</include>
                                 <include>**/Test*Compatibility.java</include>
                             </includes>
+                            <excludes combine.children="append">
+                                <exclude>**/Test*SmokeTest.java</exclude>
+                            </excludes>
                         </configuration>
                     </plugin>
                 </plugins>

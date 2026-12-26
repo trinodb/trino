@@ -616,11 +616,13 @@
                         <groupId>org.apache.maven.plugins</groupId>
                         <artifactId>maven-surefire-plugin</artifactId>
                         <configuration>
-                            <!-- Keep in sync with the test-metastore-and-datalake profile -->
+                            <!-- Keep in sync with the test-connector, test-metastore, and test-datalake profiles -->
                             <excludes combine.children="append">
                                 <exclude>io/trino/plugin/hive/metastore/**/*.java</exclude>
                                 <exclude>io/trino/plugin/hive/parquet/**/*.java</exclude>
                                 <exclude>io/trino/plugin/hive/s3/**/*.java</exclude>
+                                <exclude>**/TestHiveConnectorTest.java</exclude>
+                                <exclude>**/TestHiveDistributed*.java</exclude>
                                 <exclude>**/TestHive*OnDataLake.java</exclude>
                                 <exclude>**/TestHive*Floci*.java</exclude>
                                 <exclude>**/Test*SmokeTest.java</exclude>
@@ -632,7 +634,7 @@
         </profile>
 
         <profile>
-            <id>test-metastore-and-datalake</id>
+            <id>test-connector</id>
             <build>
                 <plugins>
                     <plugin>
@@ -641,9 +643,50 @@
                         <configuration>
                             <!-- Keep in sync with the test-core profile -->
                             <includes>
+                                <include>**/TestHiveConnectorTest.java</include>
+                                <include>**/TestHiveDistributed*.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-metastore</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core and test-datalake profiles -->
+                            <includes>
                                 <include>io/trino/plugin/hive/metastore/**/*.java</include>
                                 <include>io/trino/plugin/hive/parquet/**/*.java</include>
                                 <include>io/trino/plugin/hive/s3/**/*.java</include>
+                            </includes>
+                            <excludes combine.children="append">
+                                <exclude>**/TestHive*OnDataLake.java</exclude>
+                                <exclude>**/TestHive*Floci*.java</exclude>
+                                <exclude>**/Test*SmokeTest.java</exclude>
+                            </excludes>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-datalake</id>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <!-- Keep in sync with the test-core and test-metastore profiles -->
+                            <includes>
                                 <include>**/TestHive*OnDataLake.java</include>
                                 <include>**/TestHive*Floci*.java</include>
                                 <include>**/Test*SmokeTest.java</include>
