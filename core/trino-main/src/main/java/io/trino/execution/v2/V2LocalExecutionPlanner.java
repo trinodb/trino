@@ -41,6 +41,7 @@ import io.trino.execution.v2.HashJoin.SortedSearchSpec;
 import io.trino.execution.v2.HashJoin.StagingProducer;
 import io.trino.execution.v2.join.JoinRowFormat;
 import io.trino.execution.v2.spill.SpillStorage;
+import io.trino.geospatial.KdbTreeUtils;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableFunctionHandle;
 import io.trino.operator.DirectExchangeClientSupplier;
@@ -81,6 +82,7 @@ import io.trino.split.PageSourceManager;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.JoinFilterFunctionCompiler;
+import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
@@ -137,6 +139,7 @@ import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.type.BlockTypeOperators;
 import io.trino.type.CharVarcharCoercion;
+import io.trino.util.SpatialJoinUtils.SpatialRelationship;
 
 import java.lang.reflect.Constructor;
 import java.util.ArrayDeque;
@@ -146,6 +149,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -217,6 +221,7 @@ import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
@@ -734,8 +739,94 @@ public final class V2LocalExecutionPlanner
                     yield remote.getOrderingScheme().isPresent() ? ordered(prepared) : prepared;
                 }
                 case ExchangeNode exchange when exchange.getScope() == LOCAL && exchange.getType() != REPLICATE -> exchange(exchange, required);
+                case SemiJoinNode join when join.getDynamicFilterId().isEmpty() -> {
+                    Preparation build = withJoinSpill(true, true, () -> prepare(join.getFilteringSource(), StreamRequirement.SINGLE));
+                    if (!(build instanceof Prepared prepared)) {
+                        yield build;
+                    }
+                    yield append(join.getSource(), required, (binding, probe) -> binding.semiJoin(join, probe, prepared.bind(binding), Optional.empty()));
+                }
+                case SemiJoinNode join -> {
+                    // The build collects the semi join's filter for other stages and for a probe scan
+                    // below the semi join, which waits for the build as stock's does.
+                    DynamicFilterId id = join.getDynamicFilterId().orElseThrow();
+                    Set<PlanNodeId> consumers = searchFrom(join.getSource())
+                            .where(candidate -> candidate instanceof FilterNode filter && conjuncts(filter).dynamicConjuncts().stream().anyMatch(descriptor -> descriptor.getId().equals(id)))
+                            .findAll().stream()
+                            .map(filter -> getOnlyElement(filter.getSources()).getId())
+                            .collect(toImmutableSet());
+                    Set<PlanNodeId> localProbes = nestedLocalProbes(join.getSource()).stream()
+                            .filter(consumers::contains)
+                            .collect(toImmutableSet());
+                    // Only a build that scans nothing in this stage can finish before the probe scan opens
+                    if (!consumers.equals(localProbes) ||
+                            (!localProbes.isEmpty() && searchFrom(join.getFilteringSource()).whereIsInstanceOfAny(TableScanNode.class).matches())) {
+                        yield new Declined("Unsupported semi join dynamic filter at " + join.getId());
+                    }
+                    if (expectedConsumers.putIfAbsent(id, consumers) != null) {
+                        yield new Declined("Duplicate dynamic filter " + id);
+                    }
+                    var filters = new JoinDynamicFilters(ImmutableMap.of(id, join.getFilteringSourceJoinSymbol()), consumers, isBuildSideReplicated(join));
+                    Preparation build = withJoinSpill(true, true, () -> prepare(join.getFilteringSource(), StreamRequirement.SINGLE));
+                    if (!(build instanceof Prepared prepared)) {
+                        yield build;
+                    }
+                    if (localProbes.isEmpty()) {
+                        yield append(join.getSource(), required, (binding, probe) -> binding.semiJoin(join, probe, prepared.bind(binding), Optional.of(filters)));
+                    }
+                    // The scan binds after its build dependency is registered
+                    Preparation probe = prepare(join.getSource(), required);
+                    if (!(probe instanceof Prepared preparedProbe)) {
+                        yield probe;
+                    }
+                    yield new Prepared(session, fragment, binding -> binding.semiJoin(join, prepared.bind(binding), preparedProbe, filters))
+                            .continuing(preparedProbe);
+                }
                 case JoinNode join when !join.getCriteria().isEmpty() -> hashJoin(join, required);
+                case JoinNode join when supportsCrossJoin(join) -> {
+                    // The build collects the join's own filters for other stages and for a
+                    // probe scan below the join, which waits for the build as stock's does.
+                    Optional<JoinDynamicFilters> filters = Optional.empty();
+                    if (!join.getDynamicFilters().isEmpty()) {
+                        Optional<PlanNodeId> localProbe = crossJoinLocalProbe(join.getLeft());
+                        Set<PlanNodeId> expected = localProbe.stream().collect(toImmutableSet());
+                        for (DynamicFilterId id : join.getDynamicFilters().keySet()) {
+                            if (expectedConsumers.putIfAbsent(id, expected) != null) {
+                                yield new Declined("Duplicate dynamic filter " + id);
+                            }
+                        }
+                        filters = Optional.of(new JoinDynamicFilters(join.getDynamicFilters(), expected, true));
+                    }
+                    Preparation build = withJoinSpill(true, true, () -> prepare(join.getRight(), StreamRequirement.SINGLE));
+                    if (!(build instanceof Prepared prepared)) {
+                        yield build;
+                    }
+                    Optional<JoinDynamicFilters> dynamicFilters = filters;
+                    if (dynamicFilters.map(JoinDynamicFilters::localProbes).orElse(ImmutableSet.of()).isEmpty()) {
+                        yield append(join.getLeft(), required, (binding, probe) -> binding.crossJoin(join, probe, prepared.bind(binding), dynamicFilters));
+                    }
+                    // The scan binds after its build dependency is registered
+                    Preparation probe = prepare(join.getLeft(), required);
+                    if (!(probe instanceof Prepared preparedProbe)) {
+                        yield probe;
+                    }
+                    yield new Prepared(session, fragment, binding -> binding.crossJoin(join, prepared.bind(binding), preparedProbe, dynamicFilters.orElseThrow()))
+                            .continuing(preparedProbe);
+                }
                 case JoinNode join when supportsZeroKeyJoin(join) -> hashJoin(join, new JoinKeys(ImmutableList.of(), ImmutableList.of()), required);
+                // Stock fails a spatial join whose filter has no relationship its index can
+                // evaluate. The build is one stream, as stock's builder cannot be duplicated.
+                case SpatialJoinNode join -> {
+                    Optional<SpatialRelationship> relationship = findSpatialRelationship(join);
+                    if (relationship.isEmpty()) {
+                        yield new Declined("Unsupported SpatialJoinNode at " + join.getId());
+                    }
+                    Preparation build = withJoinSpill(true, true, () -> prepare(join.getRight(), StreamRequirement.SINGLE));
+                    if (!(build instanceof Prepared prepared)) {
+                        yield build;
+                    }
+                    yield append(join.getLeft(), required, (binding, probe) -> binding.spatialJoin(join, relationship.orElseThrow(), probe, prepared.bind(binding)));
+                }
                 // Only the coordinator plans this fragment
                 case ExplainAnalyzeNode explain -> append(explain.getSource(), StreamRequirement.SINGLE, (binding, input) -> binding.explainAnalyze(explain, input));
                 case OutputNode output when ImmutableSet.copyOf(output.getSource().getOutputSymbols()).containsAll(output.getOutputSymbols()) -> prepare(output.getSource(), required);
@@ -1079,6 +1170,20 @@ public final class V2LocalExecutionPlanner
                 }
             }
             return Optional.of(matched.build());
+        }
+
+        // The scan of a validated source probe that consumes the join's own filters, below any
+        // static filters and broadcast links
+        private static Optional<PlanNodeId> crossJoinLocalProbe(PlanNode probe)
+        {
+            return switch (probe) {
+                case ProjectNode project -> crossJoinLocalProbe(project.getSource());
+                case AssignUniqueId assign -> crossJoinLocalProbe(assign.getSource());
+                case FilterNode filter when !containsDynamicFilter(ImmutableList.of(filter.getPredicate())) -> crossJoinLocalProbe(filter.getSource());
+                case FilterNode filter when filter.getSource() instanceof TableScanNode scan -> Optional.of(scan.getId());
+                case JoinNode link -> crossJoinLocalProbe(link.getLeft());
+                default -> Optional.empty();
+            };
         }
 
         private boolean supports(JoinNode join, JoinKeys keys)
@@ -3624,6 +3729,166 @@ public final class V2LocalExecutionPlanner
                     pageFunctionCompiler.compileProjection(expression, probeFilterLayout.channels(), getCharVarcharCoercion(session), Optional.empty()),
                     bound.upper(),
                     bound.inclusive());
+        }
+
+        private void crossJoin(JoinNode join, Pipeline probe, Pipeline build, Optional<JoinDynamicFilters> dynamicFilters)
+        {
+            var shared = new NestedLoopJoin(dynamicFilters.flatMap(filters -> crossJoinCollector(filters, build)));
+            UncheckedCloseable noMoreProbes = onFailure.register(shared::noMoreProbes);
+            List<Integer> probeBuild = finishCrossJoinBuild(join, build, shared);
+            addCrossJoinProbe(join, probe, probeBuild, shared, noMoreProbes);
+        }
+
+        // A probe scan that consumes the join's own filters binds after its build dependency
+        private Pipeline crossJoin(JoinNode join, Pipeline build, Prepared preparedProbe, JoinDynamicFilters dynamicFilters)
+        {
+            var shared = new NestedLoopJoin(crossJoinCollector(dynamicFilters, build));
+            UncheckedCloseable noMoreProbes = onFailure.register(shared::noMoreProbes);
+            List<Integer> probeBuild = finishCrossJoinBuild(join, build, shared);
+            awaitBuild(dynamicFilters.localProbes()).setFuture(shared.localBuildReady());
+            Pipeline probe = preparedProbe.bind(this);
+            addCrossJoinProbe(join, probe, probeBuild, shared, noMoreProbes);
+            return probe;
+        }
+
+        private List<Integer> finishCrossJoinBuild(JoinNode join, Pipeline build, NestedLoopJoin shared)
+        {
+            checkState(build.branches.isEmpty(), "Build of join %s holds a branch", join.getId());
+            List<Integer> buildOutputs = build.layout.channels(join.getRightOutputSymbols());
+            List<Integer> retainedBuild = new ArrayList<>(buildOutputs.size());
+            List<Integer> probeBuild = new ArrayList<>(buildOutputs.size());
+            for (int channel : buildOutputs) {
+                int slot = retainedBuild.indexOf(channel);
+                if (slot < 0) {
+                    slot = retainedBuild.size();
+                    retainedBuild.add(channel);
+                }
+                probeBuild.add(slot);
+            }
+            finish(build, false, shared.buildFactory(build.nextOperatorId, join.getId(), retainedBuild));
+            return probeBuild;
+        }
+
+        // One build driver collects the replicated build's filters with the stock limits
+        private Optional<JoinDomainCollector> crossJoinCollector(JoinDynamicFilters filters, Pipeline build)
+        {
+            checkState(filters.replicated() && build.drivers.orElse(1) == 1, "Cross join filters need one replicated build driver");
+            return JoinDomainCollector.create(
+                    task,
+                    dynamicFilterConfig,
+                    plannerContext.getTypeOperators(),
+                    filters.buildSymbols().entrySet().stream()
+                            .collect(toImmutableMap(Map.Entry::getKey, entry -> build.layout.channel(entry.getValue()))),
+                    build.layout.types(),
+                    filters.localFilters(),
+                    true,
+                    true);
+        }
+
+        private static void addCrossJoinProbe(JoinNode join, Pipeline probe, List<Integer> buildChannels, NestedLoopJoin shared, UncheckedCloseable noMoreProbes)
+        {
+            var operator = shared.probeFactory(
+                    probe.nextOperatorId++,
+                    join.getId(),
+                    probe.layout.channels(join.getLeftOutputSymbols()),
+                    buildChannels);
+            probe.addProbe(operator, noMoreProbes, shared::addProbePipeline);
+            probe.layout = new ChannelLayout(join.getOutputSymbols());
+        }
+
+        // The node emits its probe outputs before its build outputs
+        private void spatialJoin(SpatialJoinNode join, SpatialRelationship relationship, Pipeline probe, Pipeline build)
+        {
+            checkState(build.branches.isEmpty() && build.drivers.orElse(1) == 1, "Build of spatial join %s needs one driver", join.getId());
+            Set<Symbol> filterSymbols = relationship.filter().map(SymbolsExtractor::extractUnique).orElse(ImmutableSet.of());
+            List<Symbol> buildOutputs = join.getOutputSymbols().stream().filter(join.getRight().getOutputSymbols()::contains).collect(toImmutableList());
+            List<Symbol> probeOutputs = join.getOutputSymbols().stream().filter(join.getLeft().getOutputSymbols()::contains).collect(toImmutableList());
+            // The index keeps the build outputs, the build columns the filter reads and a radius column
+            Set<Symbol> retained = new LinkedHashSet<>(buildOutputs);
+            build.layout.symbols().stream().filter(filterSymbols::contains).forEach(retained::add);
+            relationship.radiusSymbol().ifPresent(retained::add);
+            ChannelLayout index = new ChannelLayout(ImmutableList.copyOf(retained));
+            // The index reads the probe geometry, then its partition and the probe columns the filter reads
+            Set<Symbol> probeIndex = new LinkedHashSet<>();
+            probeIndex.add(relationship.probeSymbol());
+            join.getLeftPartitionSymbol().ifPresent(probeIndex::add);
+            probe.layout.symbols().stream().filter(filterSymbols::contains).forEach(probeIndex::add);
+            Optional<JoinFilterFunctionFactory> filter = relationship.filter().map(expression -> joinFilterCompiler.compileJoinFilterFunction(
+                    expression,
+                    new ChannelLayout(ImmutableList.<Symbol>builder().addAll(index.symbols()).addAll(probeIndex).build()).channels(),
+                    index.symbols().size(),
+                    getCharVarcharCoercion(session)));
+            var shared = new SpatialJoin(
+                    join.getType(),
+                    relationship.predicate(),
+                    relationship.constantRadius(),
+                    join.getKdbTree().map(tree -> KdbTreeUtils.fromJson(tree).getLeaves()).orElse(ImmutableMap.of()),
+                    filter,
+                    index.types(),
+                    index.channels(buildOutputs),
+                    relationship.radiusSymbol().map(symbol -> OptionalInt.of(index.channel(symbol))).orElse(OptionalInt.empty()),
+                    pagesIndexFactory);
+            UncheckedCloseable noMoreProbes = onFailure.register(shared::noMoreProbes);
+            finish(build, false, shared.buildFactory(
+                    build.nextOperatorId,
+                    join.getId(),
+                    build.layout.channels(index.symbols()),
+                    build.layout.channel(relationship.buildSymbol()),
+                    relationship.radiusSymbol().map(symbol -> OptionalInt.of(build.layout.channel(symbol))).orElse(OptionalInt.empty()),
+                    join.getRightPartitionSymbol().map(symbol -> OptionalInt.of(build.layout.channel(symbol))).orElse(OptionalInt.empty())));
+            var operator = shared.probeFactory(
+                    probe.nextOperatorId++,
+                    join.getId(),
+                    probe.layout.channels(probeOutputs),
+                    types(probeOutputs),
+                    probe.layout.channels(ImmutableList.copyOf(probeIndex)),
+                    join.getLeftPartitionSymbol().isPresent());
+            probe.addProbe(operator, noMoreProbes, shared::addProbePipeline);
+            probe.layout = new ChannelLayout(join.getOutputSymbols());
+        }
+
+        private void semiJoin(SemiJoinNode join, Pipeline probe, Pipeline build, Optional<JoinDynamicFilters> dynamicFilters)
+        {
+            addSemiJoinProbe(join, probe, finishSemiJoinBuild(join, build, dynamicFilters));
+        }
+
+        // A probe scan that consumes the semi join's filter binds after its build dependency
+        private Pipeline semiJoin(SemiJoinNode join, Pipeline build, Prepared preparedProbe, JoinDynamicFilters dynamicFilters)
+        {
+            SemiJoin shared = finishSemiJoinBuild(join, build, Optional.of(dynamicFilters));
+            awaitBuild(dynamicFilters.localProbes()).setFuture(shared.localBuildReady());
+            Pipeline probe = preparedProbe.bind(this);
+            addSemiJoinProbe(join, probe, shared);
+            return probe;
+        }
+
+        private SemiJoin finishSemiJoinBuild(SemiJoinNode join, Pipeline build, Optional<JoinDynamicFilters> dynamicFilters)
+        {
+            checkState(build.branches.isEmpty(), "Build of semi join %s holds a branch", join.getId());
+            int setChannel = build.layout.channel(join.getFilteringSourceJoinSymbol());
+            // Stock collects a semi join's filter with the per-driver limits, never scaled to its one build driver
+            Optional<JoinDomainCollector> collector = dynamicFilters.flatMap(filters -> JoinDomainCollector.create(
+                    task,
+                    dynamicFilterConfig,
+                    plannerContext.getTypeOperators(),
+                    filters.buildSymbols().entrySet().stream()
+                            .collect(toImmutableMap(Map.Entry::getKey, entry -> build.layout.channel(entry.getValue()))),
+                    build.layout.types(),
+                    filters.localFilters(),
+                    filters.replicated(),
+                    false));
+            var shared = new SemiJoin(join.getFilteringSourceJoinSymbol().type(), plannerContext.getTypeOperators(), collector);
+            finish(build, false, shared.buildFactory(build.nextOperatorId, join.getId(), setChannel));
+            return shared;
+        }
+
+        private void addSemiJoinProbe(SemiJoinNode join, Pipeline probe, SemiJoin shared)
+        {
+            probe.addProbe(
+                    shared.probeFactory(probe.nextOperatorId++, join.getId(), probe.layout.channel(join.getSourceJoinSymbol())),
+                    onFailure.register(shared::noMoreProbes),
+                    shared::addProbePipeline);
+            probe.layout = new ChannelLayout(join.getOutputSymbols());
         }
     }
 

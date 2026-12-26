@@ -13,11 +13,14 @@
  */
 package io.trino.operator;
 
+import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+
+import java.util.function.Consumer;
 
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
@@ -68,9 +71,20 @@ public class ChannelSet
     public static class ChannelSetBuilder
     {
         private final LocalMemoryContext memoryContext;
+        private final Consumer<ListenableFuture<Void>> awaitMemory;
         private final FlatSet set;
+        private ListenableFuture<Void> memoryFuture;
 
         public ChannelSetBuilder(Type type, TypeOperators typeOperators, LocalMemoryContext memoryContext)
+        {
+            // the caller waits for the memory future between pages
+            this(type, typeOperators, memoryContext, _ -> {});
+        }
+
+        /**
+         * @param awaitMemory waits for the reservation of a growth before the set allocates it
+         */
+        public ChannelSetBuilder(Type type, TypeOperators typeOperators, LocalMemoryContext memoryContext, Consumer<ListenableFuture<Void>> awaitMemory)
         {
             set = new FlatSet(
                     type,
@@ -79,7 +93,13 @@ public class ChannelSet
                     typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, BLOCK_POSITION_NOT_NULL)),
                     typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL)));
             this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
-            updateMemoryReservation();
+            this.awaitMemory = requireNonNull(awaitMemory, "awaitMemory is null");
+            memoryFuture = memoryContext.setBytes(set.getEstimatedSize());
+        }
+
+        public ListenableFuture<Void> getMemoryFuture()
+        {
+            return memoryFuture;
         }
 
         public ChannelSet build()
@@ -104,13 +124,28 @@ public class ChannelSet
                 }
             }
 
-            updateMemoryReservation();
+            ListenableFuture<Void> future = memoryContext.setBytes(set.getEstimatedSize());
+            // settling to the retained size does not wait, so keep waiting for a growth the pool has not granted
+            if (memoryFuture.isDone()) {
+                memoryFuture = future;
+            }
         }
 
         private void updateMemoryReservation()
         {
             // while the set grows, its estimate also counts the tables or chunk it is about to allocate
-            memoryContext.setBytes(set.getEstimatedSize());
+            long estimatedSize = set.getEstimatedSize();
+            boolean growth = estimatedSize > memoryContext.getBytes();
+            ListenableFuture<Void> future = memoryContext.setBytes(estimatedSize);
+            if (growth) {
+                // wait before the set allocates the growth
+                memoryFuture = future;
+                awaitMemory.accept(memoryFuture);
+            }
+            else if (memoryFuture.isDone()) {
+                // the set calls again once a rehash frees the old tables, which needs no wait
+                memoryFuture = future;
+            }
         }
     }
 }
