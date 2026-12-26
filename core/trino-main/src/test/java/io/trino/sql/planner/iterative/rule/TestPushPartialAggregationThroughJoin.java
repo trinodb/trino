@@ -21,6 +21,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
@@ -56,33 +57,34 @@ public class TestPushPartialAggregationThroughJoin
 
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
+    private static final ResolvedFunction DIVIDE_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.DIVIDE, ImmutableList.of(DOUBLE, DOUBLE));
 
     @Test
     public void testPushesPartialAggregationThroughJoinToLeftChildWithoutProjection()
     {
-        // push to left child
+        // push to left child; a join filter that only compares double columns treats 0.0 and -0.0 alike
         tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
                 .on(p -> p.aggregation(ab -> ab
                         .source(
                                 p.join(
                                         INNER,
-                                        p.values(p.symbol("LEFT_EQUI"), p.symbol("LEFT_NON_EQUI"), p.symbol("LEFT_GROUP_BY"), p.symbol("LEFT_AGGR")),
-                                        p.values(p.symbol("RIGHT_EQUI"), p.symbol("RIGHT_NON_EQUI")),
+                                        p.values(p.symbol("LEFT_EQUI"), p.symbol("LEFT_NON_EQUI", DOUBLE), p.symbol("LEFT_GROUP_BY"), p.symbol("LEFT_AGGR")),
+                                        p.values(p.symbol("RIGHT_EQUI"), p.symbol("RIGHT_NON_EQUI", DOUBLE)),
                                         ImmutableList.of(new EquiJoinClause(p.symbol("LEFT_EQUI"), p.symbol("RIGHT_EQUI"))),
-                                        ImmutableList.of(p.symbol("LEFT_EQUI"), p.symbol("LEFT_NON_EQUI"), p.symbol("LEFT_GROUP_BY"), p.symbol("LEFT_AGGR")),
+                                        ImmutableList.of(p.symbol("LEFT_EQUI"), p.symbol("LEFT_NON_EQUI", DOUBLE), p.symbol("LEFT_GROUP_BY"), p.symbol("LEFT_AGGR")),
                                         ImmutableList.of(),
-                                        Optional.of(comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "LEFT_NON_EQUI"), new Reference(BIGINT, "RIGHT_NON_EQUI")))))
+                                        Optional.of(comparison(LESS_THAN_OR_EQUAL, new Reference(DOUBLE, "LEFT_NON_EQUI"), new Reference(DOUBLE, "RIGHT_NON_EQUI")))))
                         .addAggregation(p.symbol("AVG", DOUBLE), aggregation("AVG", ImmutableList.of(new Reference(BIGINT, "LEFT_AGGR"))), ImmutableList.of(DOUBLE))
-                        .singleGroupingSet(p.symbol("LEFT_GROUP_BY"), p.symbol("LEFT_EQUI"), p.symbol("LEFT_NON_EQUI"))
+                        .singleGroupingSet(p.symbol("LEFT_GROUP_BY"), p.symbol("LEFT_EQUI"), p.symbol("LEFT_NON_EQUI", DOUBLE))
                         .step(PARTIAL)))
                 .matches(project(ImmutableMap.of(
                                 "LEFT_GROUP_BY", PlanMatchPattern.expression(new Reference(BIGINT, "LEFT_GROUP_BY")),
                                 "LEFT_EQUI", PlanMatchPattern.expression(new Reference(BIGINT, "LEFT_EQUI")),
-                                "LEFT_NON_EQUI", PlanMatchPattern.expression(new Reference(BIGINT, "LEFT_NON_EQUI")),
+                                "LEFT_NON_EQUI", PlanMatchPattern.expression(new Reference(DOUBLE, "LEFT_NON_EQUI")),
                                 "AVG", PlanMatchPattern.expression(new Reference(DOUBLE, "AVG"))),
                         join(INNER, builder -> builder
                                 .equiCriteria("LEFT_EQUI", "RIGHT_EQUI")
-                                .filter(comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, "LEFT_NON_EQUI"), new Reference(BIGINT, "RIGHT_NON_EQUI")))
+                                .filter(comparison(LESS_THAN_OR_EQUAL, new Reference(DOUBLE, "LEFT_NON_EQUI"), new Reference(DOUBLE, "RIGHT_NON_EQUI")))
                                 .left(
                                         aggregation(
                                                 singleGroupingSet("LEFT_GROUP_BY", "LEFT_EQUI", "LEFT_NON_EQUI"),
@@ -224,6 +226,25 @@ public class TestPushPartialAggregationThroughJoin
                                                 PARTIAL,
                                                 values("FACT_DATE_ID", "AMOUNT")))
                                 .right(values("DATE_DIM_DATE_ID", "DATE_DIM_YEAR")))));
+    }
+
+    @Test
+    public void testDoesNotPushPartialAggregationIfJoinFilterReadsDistinguishableEqualValues()
+    {
+        // 0.0 and -0.0 share a group, so below the join, a filter that tells them apart, as 1 / PRICE does, would see only one of them
+        tester().assertThat(new PushPartialAggregationThroughJoin().pushPartialAggregationThroughJoinWithoutProjection())
+                .on(p -> p.aggregation(ab -> ab
+                        .source(
+                                p.join(
+                                        INNER,
+                                        p.values(p.symbol("FACT_DATE_ID"), p.symbol("AMOUNT"), p.symbol("PRICE", DOUBLE)),
+                                        p.values(p.symbol("DATE_DIM_DATE_ID"), p.symbol("DATE_DIM_YEAR"), p.symbol("MAX_PRICE", DOUBLE)),
+                                        comparison(LESS_THAN_OR_EQUAL, new Call(DIVIDE_DOUBLE, ImmutableList.of(new Constant(DOUBLE, 1.0), new Reference(DOUBLE, "PRICE"))), new Reference(DOUBLE, "MAX_PRICE")),
+                                        new EquiJoinClause(p.symbol("FACT_DATE_ID"), p.symbol("DATE_DIM_DATE_ID"))))
+                        .addAggregation(p.symbol("AVG", DOUBLE), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "AMOUNT"))), ImmutableList.of(DOUBLE))
+                        .singleGroupingSet(p.symbol("DATE_DIM_YEAR"), p.symbol("MAX_PRICE", DOUBLE))
+                        .step(PARTIAL)))
+                .doesNotFire();
     }
 
     @Test

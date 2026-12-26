@@ -49,6 +49,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Sets.intersection;
 import static io.trino.SystemSessionProperties.isPushPartialAggregationThroughJoin;
+import static io.trino.sql.planner.EqualityInference.extractDistinguishingSymbols;
 import static io.trino.sql.planner.iterative.rule.PushProjectionThroughJoin.pushProjectionThroughJoin;
 import static io.trino.sql.planner.iterative.rule.Util.restrictOutputs;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
@@ -190,6 +191,10 @@ public class PushPartialAggregationThroughJoin
     private Optional<AggregationNode> getPushedAggregation(AggregationNode node, JoinNode child, PlanNode joinSource, Context context)
     {
         Set<Symbol> joinSourceSymbols = ImmutableSet.copyOf(joinSource.getOutputSymbols());
+        if (joinFilterDistinguishesEqualValues(child, joinSourceSymbols)) {
+            // The pushed aggregation keeps one of the equal values in a group, and the filter would see only that one
+            return Optional.empty();
+        }
         List<Symbol> groupingSet = getPushedDownGroupingSet(node, joinSourceSymbols, intersection(getJoinRequiredSymbols(child), joinSourceSymbols));
         AggregationNode pushedAggregation = replaceAggregationSource(node, joinSource, groupingSet);
         if (skipPartialAggregationPushdown(child, node, pushedAggregation, context)) {
@@ -244,6 +249,13 @@ public class PushPartialAggregationThroughJoin
         }
 
         return false;
+    }
+
+    private static boolean joinFilterDistinguishesEqualValues(JoinNode join, Set<Symbol> joinSourceSymbols)
+    {
+        return join.getFilter().stream()
+                .flatMap(filter -> extractDistinguishingSymbols(filter).stream())
+                .anyMatch(joinSourceSymbols::contains);
     }
 
     private Set<Symbol> getJoinRequiredSymbols(JoinNode node)

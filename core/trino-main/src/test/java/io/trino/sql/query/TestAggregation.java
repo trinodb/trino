@@ -267,6 +267,29 @@ public class TestAggregation
     }
 
     @Test
+    void testPartialAggregationThroughJoinWithFilterOnDistinguishableEqualValues()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN, "true")
+                .build();
+        // sales at the same instant are in one group, but the filter sees a different hour depending on the time zone
+        assertThat(assertions.query(session,
+                """
+                SELECT country, city, count(*)
+                FROM (VALUES
+                    (1, TIMESTAMP '2020-01-01 00:00:00 UTC'), (1, TIMESTAMP '2020-01-01 00:00:00 UTC'), (1, TIMESTAMP '2020-01-02 00:00:00 UTC'),
+                    (1, TIMESTAMP '2020-01-01 01:00:00 +01:00'), (1, TIMESTAMP '2020-01-01 01:00:00 +01:00'), (1, TIMESTAMP '2020-01-02 00:00:00 UTC'),
+                    (2, TIMESTAMP '2020-01-01 00:00:00 UTC'), (2, TIMESTAMP '2020-01-01 00:00:00 UTC'), (2, TIMESTAMP '2020-01-02 00:00:00 UTC'),
+                    (2, TIMESTAMP '2020-01-01 01:00:00 +01:00'), (2, TIMESTAMP '2020-01-01 01:00:00 +01:00'), (2, TIMESTAMP '2020-01-02 00:00:00 UTC')) sales(store_id, sold_at),
+                    (VALUES (1, 'US', 'Boston', 0), (2, 'FR', 'Paris', 1)) stores(id, country, city, closing_hour)
+                -- in the ON clause, the planner would compute the hour below the join
+                WHERE store_id = id AND hour(sold_at) <> closing_hour
+                GROUP BY country, city
+                """))
+                .matches("VALUES ('US', 'Boston', BIGINT '2'), ('FR', 'Paris', 4)");
+    }
+
+    @Test
     void testStddevWithVariance()
     {
         assertThat(assertions.query(
