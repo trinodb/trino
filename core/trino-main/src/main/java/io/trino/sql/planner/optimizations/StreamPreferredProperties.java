@@ -135,8 +135,9 @@ public class StreamPreferredProperties
                 }
             }
             else {
-                // If there are common columns between our requirements and the desired partitionSymbols, both can be satisfied in one shot
-                Set<Symbol> common = Sets.intersection(ImmutableSet.copyOf(desiredPartitioning), ImmutableSet.copyOf(partitioningColumns.get()));
+                // If there are common columns between our requirements and the desired partitionSymbols, both can be satisfied in one shot.
+                // The common columns keep the order of our requirements.
+                Set<Symbol> common = Sets.intersection(ImmutableSet.copyOf(partitioningColumns.get()), ImmutableSet.copyOf(desiredPartitioning));
 
                 // If we find common partitioning columns, use them, else use child's partitioning columns
                 if (!common.isEmpty()) {
@@ -205,6 +206,17 @@ public class StreamPreferredProperties
     public boolean isParallelPreferred()
     {
         return distribution.isPresent() && distribution.get() != SINGLE;
+    }
+
+    /**
+     * Returns the exactly required partitioning columns when all of them are among the given symbols.
+     */
+    public Optional<List<Symbol>> exactPartitioningWithin(List<Symbol> symbols)
+    {
+        if (!exactColumnOrder) {
+            return Optional.empty();
+        }
+        return partitioningColumns.filter(symbols::containsAll);
     }
 
     public Optional<List<Symbol>> getPartitioningColumns()

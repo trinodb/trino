@@ -30,7 +30,9 @@ import org.junit.jupiter.api.Timeout;
 import java.util.List;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
@@ -2460,6 +2462,55 @@ public abstract class AbstractTestJoinQueries
                         "WHERE lineitem.orderkey = 31718 " +
                         "AND customer.name >= 'Customer#000001463' ",
                 "VALUES 3");
+    }
+
+    @Test
+    public void testPartitionedJoinBuildOverAggregation()
+    {
+        Session session = Session.builder(noJoinReordering())
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
+                .build();
+        // aggregation grouped on the join keys in another order
+        assertQuery(
+                session,
+                """
+                SELECT o.orderkey, a.c
+                FROM orders o
+                JOIN (SELECT orderstatus, custkey, count(*) c FROM orders GROUP BY orderstatus, custkey) a
+                ON o.custkey = a.custkey AND o.orderstatus = a.orderstatus
+                """);
+        // aggregation grouped on more columns than the join keys
+        assertQuery(
+                session,
+                """
+                SELECT l.orderkey, l.linenumber, a.linestatus, a.c
+                FROM lineitem l
+                JOIN (SELECT partkey, linestatus, orderkey, count(*) c FROM lineitem GROUP BY partkey, linestatus, orderkey) a
+                ON l.orderkey = a.orderkey AND l.partkey = a.partkey
+                """);
+        // distinct aggregation grouped on the join keys in another order
+        assertQuery(
+                session,
+                """
+                SELECT l.orderkey, l.linenumber, a.suppliers
+                FROM lineitem l
+                JOIN (SELECT partkey, orderkey, count(DISTINCT suppkey) suppliers FROM lineitem GROUP BY partkey, orderkey) a
+                ON l.orderkey = a.orderkey AND l.partkey = a.partkey
+                """);
+        // aggregation below an inner join probe
+        assertQuery(
+                session,
+                """
+                SELECT o.orderkey, a.linestatus, a.c
+                FROM orders o
+                JOIN (
+                    SELECT g.orderkey, g.linestatus, g.c
+                    FROM (SELECT orderkey, linestatus, count(*) c FROM lineitem GROUP BY orderkey, linestatus) g
+                    JOIN orders urgent ON g.orderkey = urgent.orderkey
+                    WHERE urgent.orderpriority = '1-URGENT') a
+                ON o.orderkey = a.orderkey
+                """);
     }
 
     @Test

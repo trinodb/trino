@@ -361,12 +361,26 @@ public class AddLocalExchanges
                 return rebaseAndDeriveProperties(node, ImmutableList.of(exchange));
             }
 
-            StreamPreferredProperties childRequirements = parentPreferences
+            StreamPreferredProperties sourcePreferences = parentPreferences
                     .constrainTo(node.getSource().getOutputSymbols())
-                    .withDefaultParallelism(session)
-                    .withPartitioning(groupingKeys);
+                    .withDefaultParallelism(session);
+            StreamPreferredProperties childRequirements = sourcePreferences.withPartitioning(groupingKeys);
 
-            PlanWithProperties child = planAndEnforce(node.getSource(), childRequirements, childRequirements);
+            // When the parent needs exact partitioning on a reordering or subset of the grouping keys, partition the input that way.
+            // That satisfies this aggregation and lets the parent skip its own exchange.
+            Optional<List<Symbol>> parentPartitioning = sourcePreferences.exactPartitioningWithin(groupingKeys)
+                    .filter(partitioning -> !partitioning.equals(groupingKeys));
+            PlanWithProperties child;
+            if (parentPartitioning.isPresent()) {
+                child = node.getSource().accept(this, partitionedOn(parentPartitioning.get()));
+                if (!childRequirements.isSatisfiedBy(child.getProperties())) {
+                    child = enforce(child, sourcePreferences);
+                }
+                checkState(childRequirements.isSatisfiedBy(child.getProperties()), "required properties not enforced");
+            }
+            else {
+                child = planAndEnforce(node.getSource(), childRequirements, childRequirements);
+            }
 
             List<Symbol> preGroupedSymbols = ImmutableList.of();
             if (LocalProperties.match(child.getProperties().getLocalProperties(), LocalProperties.grouped(groupingKeys)).get(0).isEmpty()) {
