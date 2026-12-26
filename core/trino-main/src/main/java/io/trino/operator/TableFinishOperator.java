@@ -45,6 +45,7 @@ import java.util.function.Supplier;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.operator.ComputedStatisticsPages.getComputedStatistics;
 import static io.trino.operator.TableWriterOperator.FRAGMENT_CHANNEL;
 import static io.trino.operator.TableWriterOperator.ROW_COUNT_CHANNEL;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -315,7 +316,7 @@ public class TableFinishOperator
                 return null;
             }
             for (int position = 0; position < page.getPositionCount(); position++) {
-                computedStatisticsBuilder.add(getComputedStatistics(page, position));
+                computedStatisticsBuilder.add(getComputedStatistics(descriptor, page, position));
             }
             return null;
         }
@@ -350,25 +351,6 @@ public class TableFinishOperator
             BIGINT.writeLong(page.getBlockBuilder(0), rowCount);
         }
         return page.build();
-    }
-
-    private ComputedStatistics getComputedStatistics(Page page, int position)
-    {
-        ImmutableList.Builder<String> groupingColumns = ImmutableList.builder();
-        ImmutableList.Builder<Block> groupingValues = ImmutableList.builder();
-        descriptor.getGrouping().forEach((column, channel) -> {
-            groupingColumns.add(column);
-            groupingValues.add(page.getBlock(channel).getSingleValueBlock(position));
-        });
-
-        ComputedStatistics.Builder statistics = ComputedStatistics.builder(groupingColumns.build(), groupingValues.build());
-
-        descriptor.getTableStatistics().forEach((type, channel) ->
-                statistics.addTableStatistic(type, page.getBlock(channel).getSingleValueBlock(position)));
-
-        descriptor.getColumnStatistics().forEach((metadata, channel) -> statistics.addColumnStatistic(metadata, page.getBlock(channel).getSingleValueBlock(position)));
-
-        return statistics.build();
     }
 
     private static Supplier<TableFinishInfo> createTableFinishInfoSupplier(AtomicReference<Optional<ConnectorOutputMetadata>> outputMetadata, OperationTiming statisticsTiming)

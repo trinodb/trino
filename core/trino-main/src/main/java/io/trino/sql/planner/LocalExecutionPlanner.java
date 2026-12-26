@@ -39,16 +39,15 @@ import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.exchange.ExchangeEncryptionKey;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterLimits;
 import io.trino.execution.ExplainAnalyzeContext;
 import io.trino.execution.StageId;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBuffer;
-import io.trino.metadata.MergeHandle;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
-import io.trino.metadata.TableExecuteHandle;
 import io.trino.metadata.TableHandle;
 import io.trino.operator.AggregationOperator.AggregationOperatorFactory;
 import io.trino.operator.AssignUniqueIdOperator;
@@ -94,7 +93,6 @@ import io.trino.operator.SpatialJoinOperator.SpatialJoinOperatorFactory;
 import io.trino.operator.StatisticsWriterOperator.StatisticsWriterOperatorFactory;
 import io.trino.operator.StreamingAggregationOperator;
 import io.trino.operator.TableFinishOperator.TableFinishOperatorFactory;
-import io.trino.operator.TableFinishOperator.TableFinisher;
 import io.trino.operator.TableMutationOperator.TableMutationOperatorFactory;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
 import io.trino.operator.TableWriterOperator.TableWriterOperatorFactory;
@@ -135,6 +133,7 @@ import io.trino.operator.join.NestedLoopJoinPagesSupplier;
 import io.trino.operator.join.nonspilling.HashBuilderOperator;
 import io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory;
 import io.trino.operator.join.spilling.PartitionedLookupSourceFactory;
+import io.trino.operator.output.PartitionArguments;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputFactory;
 import io.trino.operator.output.PositionsAppenderFactory;
 import io.trino.operator.output.SkewedPartitionRebalancer;
@@ -182,7 +181,6 @@ import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
-import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionKind;
 import io.trino.spi.function.Signature;
@@ -191,7 +189,6 @@ import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowFunctionSupplier;
 import io.trino.spi.function.table.TableFunctionProcessorProvider;
 import io.trino.spi.predicate.Domain;
-import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.spool.SpoolingManager;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.RowType;
@@ -211,11 +208,7 @@ import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.columnar.DynamicPageFilter;
-import io.trino.sql.ir.Call;
-import io.trino.sql.ir.ComparisonOperator;
-import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
@@ -269,9 +262,6 @@ import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TableUpdateNode;
 import io.trino.sql.planner.plan.TableWriterNode;
-import io.trino.sql.planner.plan.TableWriterNode.CreateTarget;
-import io.trino.sql.planner.plan.TableWriterNode.InsertTarget;
-import io.trino.sql.planner.plan.TableWriterNode.MergeTarget;
 import io.trino.sql.planner.plan.TableWriterNode.TableExecuteTarget;
 import io.trino.sql.planner.plan.TableWriterNode.WriterTarget;
 import io.trino.sql.planner.plan.TopNNode;
@@ -290,6 +280,7 @@ import io.trino.sql.planner.rowpattern.ScalarValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import io.trino.type.BlockTypeOperators;
 import io.trino.type.BlockTypeOperators.ValueBlockPositionComparison;
+import io.trino.util.SpatialJoinUtils.SpatialRelationship;
 
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
@@ -352,7 +343,6 @@ import static io.trino.SystemSessionProperties.isVectorizedExpressionsEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
-import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.HashArraySizeSupplier.incrementalLoadFactorHashArraySizeSupplier;
 import static io.trino.operator.OperatorFactories.join;
 import static io.trino.operator.OperatorFactories.spillingJoin;
@@ -383,18 +373,15 @@ import static io.trino.spiller.PartitioningSpillerFactory.unsupportedPartitionin
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.compileLambdaProvider;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
-import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
-import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.ExpressionExtractor.extractExpressions;
-import static io.trino.sql.planner.ExpressionNodeInliner.replaceExpression;
 import static io.trino.sql.planner.SortExpressionExtractor.extractSortExpression;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
+import static io.trino.sql.planner.TableFinishers.createTableFinisher;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
@@ -411,12 +398,7 @@ import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.MoreLists.mappedCopy;
 import static io.trino.util.MoreMath.previousPowerOfTwo;
-import static io.trino.util.SpatialJoinUtils.ST_CONTAINS;
-import static io.trino.util.SpatialJoinUtils.ST_DISTANCE;
-import static io.trino.util.SpatialJoinUtils.ST_INTERSECTS;
-import static io.trino.util.SpatialJoinUtils.ST_WITHIN;
-import static io.trino.util.SpatialJoinUtils.extractSupportedSpatialComparisons;
-import static io.trino.util.SpatialJoinUtils.extractSupportedSpatialFunctions;
+import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
 import static java.lang.Math.ceil;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -463,14 +445,8 @@ public class LocalExecutionPlanner
     private final FlatHashStrategyCompiler hashStrategyCompiler;
     private final OrderingCompiler orderingCompiler;
     private final FlatSortCodecCompiler flatSortCodecCompiler;
-    private final int maxDistinctValuesPerDriver;
-    private final int partitionedMaxDistinctValuesPerDriver;
-    private final DataSize maxSizePerDriver;
-    private final DataSize partitionedMaxSizePerDriver;
-    private final int rangeRowLimitPerDriver;
-    private final int partitionedRangeRowLimitPerDriver;
-    private final DataSize maxSizePerOperator;
-    private final DataSize partitionedMaxSizePerOperator;
+    private final DynamicFilterLimits dynamicFilterLimits;
+    private final DynamicFilterLimits partitionedDynamicFilterLimits;
     private final BlockTypeOperators blockTypeOperators;
     private final TypeOperators typeOperators;
     private final NullSafeHashCompiler hashCompiler;
@@ -546,14 +522,8 @@ public class LocalExecutionPlanner
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.flatSortCodecCompiler = requireNonNull(flatSortCodecCompiler, "flatSortCodecCompiler is null");
-        this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
-        this.maxSizePerDriver = dynamicFilterConfig.getMaxSizePerDriver();
-        this.partitionedMaxSizePerDriver = dynamicFilterConfig.getPartitionedMaxSizePerDriver();
-        this.rangeRowLimitPerDriver = dynamicFilterConfig.getRangeRowLimitPerDriver();
-        this.partitionedRangeRowLimitPerDriver = dynamicFilterConfig.getPartitionedRangeRowLimitPerDriver();
-        this.maxSizePerOperator = dynamicFilterConfig.getMaxSizePerOperator();
-        this.partitionedMaxSizePerOperator = dynamicFilterConfig.getPartitionedMaxSizePerOperator();
-        this.partitionedMaxDistinctValuesPerDriver = dynamicFilterConfig.getPartitionedMaxDistinctValuesPerDriver();
+        this.dynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, false);
+        this.partitionedDynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, true);
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
@@ -582,31 +552,8 @@ public class LocalExecutionPlanner
             return plan(taskContext, plan, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
         }
 
-        // We can convert the symbols directly into channels, because the root must be a sink and therefore the layout is fixed
-        List<Integer> partitionChannels = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return -1;
-                    }
-                    return outputLayout.indexOf(argument.getColumn());
-                })
-                .collect(toImmutableList());
-        List<Optional<NullableValue>> partitionConstants = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return Optional.of(argument.getConstant());
-                    }
-                    return Optional.<NullableValue>empty();
-                })
-                .collect(toImmutableList());
-        List<Type> partitionChannelTypes = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return argument.getConstant().getType();
-                    }
-                    return argument.getColumn().type();
-                })
-                .collect(toImmutableList());
+        PartitionArguments partitionArguments = PartitionArguments.create(partitioningScheme);
+        List<Type> partitionChannelTypes = partitionArguments.types();
 
         PartitionFunction partitionFunction;
         Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer = Optional.empty();
@@ -631,15 +578,6 @@ public class LocalExecutionPlanner
                     partitioningScheme.getBucketToPartition()
                             .orElseThrow(() -> new IllegalArgumentException("Bucket to partition must be set before a partition function can be created")));
         }
-        OptionalInt nullChannel = OptionalInt.empty();
-        Set<Symbol> partitioningColumns = partitioningScheme.getPartitioning().getColumns();
-
-        // partitioningColumns expected to have one column in the normal case, and zero columns when partitioning on a constant
-        checkArgument(!partitioningScheme.isReplicateNullsAndAny() || partitioningColumns.size() <= 1);
-        if (partitioningScheme.isReplicateNullsAndAny() && partitioningColumns.size() == 1) {
-            nullChannel = OptionalInt.of(outputLayout.indexOf(getOnlyElement(partitioningColumns)));
-        }
-
         Optional<Slice> exchangeEncryptionKey = ExchangeEncryptionKey.keyFor(taskContext.getSession(), outputBuffer);
 
         return plan(
@@ -649,10 +587,10 @@ public class LocalExecutionPlanner
                 partitionedSourceOrder,
                 new PartitionedOutputFactory(
                         partitionFunction,
-                        partitionChannels,
-                        partitionConstants,
+                        partitionArguments.channels(),
+                        partitionArguments.constants(),
                         partitioningScheme.isReplicateNullsAndAny(),
-                        nullChannel,
+                        partitionArguments.nullChannel(),
                         outputBuffer,
                         maxPagePartitioningBufferSize,
                         positionsAppenderFactory,
@@ -2666,138 +2604,19 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitSpatialJoin(SpatialJoinNode node, LocalExecutionPlanContext context)
         {
-            Expression filterExpression = node.getFilter();
-            List<Call> spatialFunctions = extractSupportedSpatialFunctions(filterExpression);
-            for (Call spatialFunction : spatialFunctions) {
-                Optional<PhysicalOperation> operation = tryCreateSpatialJoin(context, node, removeExpressionFromFilter(filterExpression, spatialFunction), spatialFunction, Optional.empty(), Optional.empty());
-                if (operation.isPresent()) {
-                    return operation.get();
-                }
-            }
-
-            List<Call> spatialComparisons = extractSupportedSpatialComparisons(filterExpression);
-            for (Call spatialComparison : spatialComparisons) {
-                Comparison comparison = matchComparison(spatialComparison);
-                // ExtractSpatialJoins canonicalizes these into ST_Distance(a, b) <= r, with the ST_Distance call on the left
-                if ((comparison instanceof Comparison.LessThan || comparison instanceof Comparison.LessThanOrEqual)
-                        && comparison.left() instanceof Call spatialFunction) {
-                    Expression radius = comparison.right();
-                    if ((radius instanceof Reference && getSymbolReferences(node.getRight().getOutputSymbols()).contains(radius)) || radius instanceof Constant) {
-                        Optional<PhysicalOperation> operation = tryCreateSpatialJoin(context, node, removeExpressionFromFilter(filterExpression, spatialComparison), spatialFunction, Optional.of(radius), Optional.of(comparison.operator()));
-                        if (operation.isPresent()) {
-                            return operation.get();
-                        }
-                    }
-                }
-            }
-
-            throw new VerifyException("No valid spatial relationship found for spatial join");
-        }
-
-        private Optional<PhysicalOperation> tryCreateSpatialJoin(
-                LocalExecutionPlanContext context,
-                SpatialJoinNode node,
-                Optional<Expression> filterExpression,
-                Call spatialFunction,
-                Optional<Expression> radius,
-                Optional<ComparisonOperator> comparisonOperator)
-        {
-            List<Expression> arguments = spatialFunction.arguments();
-            verify(arguments.size() == 2);
-
-            if (!(arguments.get(0) instanceof Reference firstSymbol) || !(arguments.get(1) instanceof Reference secondSymbol)) {
-                return Optional.empty();
-            }
-
-            PlanNode probeNode = node.getLeft();
-            Set<Reference> probeSymbols = getSymbolReferences(probeNode.getOutputSymbols());
-
-            PlanNode buildNode = node.getRight();
-            Set<Reference> buildSymbols = getSymbolReferences(buildNode.getOutputSymbols());
-
-            Optional<Symbol> radiusSymbol = Optional.empty();
-            OptionalDouble constantRadius = OptionalDouble.empty();
-            if (radius.isPresent()) {
-                Expression expression = radius.get();
-                if (expression instanceof Reference reference) {
-                    radiusSymbol = Optional.of(Symbol.from(reference));
-                }
-                else if (expression instanceof Constant constant) {
-                    constantRadius = OptionalDouble.of((Double) constant.value());
-                }
-                else {
-                    throw new IllegalArgumentException("Unexpected expression for radius: " + expression);
-                }
-            }
-
-            if (probeSymbols.contains(firstSymbol) && buildSymbols.contains(secondSymbol)) {
-                return Optional.of(createSpatialLookupJoin(
-                        node,
-                        probeNode,
-                        Symbol.from(firstSymbol),
-                        buildNode,
-                        Symbol.from(secondSymbol),
-                        radiusSymbol,
-                        constantRadius,
-                        spatialTest(spatialFunction, true, comparisonOperator),
-                        filterExpression,
-                        context));
-            }
-            if (probeSymbols.contains(secondSymbol) && buildSymbols.contains(firstSymbol)) {
-                return Optional.of(createSpatialLookupJoin(
-                        node,
-                        probeNode,
-                        Symbol.from(secondSymbol),
-                        buildNode,
-                        Symbol.from(firstSymbol),
-                        radiusSymbol,
-                        constantRadius,
-                        spatialTest(spatialFunction, false, comparisonOperator),
-                        filterExpression,
-                        context));
-            }
-            return Optional.empty();
-        }
-
-        private Optional<Expression> removeExpressionFromFilter(Expression filter, Expression expression)
-        {
-            Expression updatedJoinFilter = replaceExpression(filter, ImmutableMap.of(expression, TRUE));
-            return updatedJoinFilter.equals(TRUE) ? Optional.empty() : Optional.of(updatedJoinFilter);
-        }
-
-        private SpatialPredicate spatialTest(Call call, boolean probeFirst, Optional<ComparisonOperator> comparisonOperator)
-        {
-            CatalogSchemaFunctionName functionName = call.function().name();
-            if (functionName.equals(builtinFunctionName(ST_CONTAINS))) {
-                return probeFirst ? SpatialPredicate.BUILD_WITHIN_PROBE : SpatialPredicate.BUILD_CONTAINS_PROBE;
-            }
-            if (functionName.equals(builtinFunctionName(ST_WITHIN))) {
-                return probeFirst ? SpatialPredicate.BUILD_CONTAINS_PROBE : SpatialPredicate.BUILD_WITHIN_PROBE;
-            }
-            if (functionName.equals(builtinFunctionName(ST_INTERSECTS))) {
-                return SpatialPredicate.INTERSECTS;
-            }
-            if (functionName.equals(builtinFunctionName(ST_DISTANCE))) {
-                if (comparisonOperator.orElseThrow() == LESS_THAN) {
-                    if (probeFirst) {
-                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN;
-                    }
-                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN;
-                }
-                if (comparisonOperator.get() == LESS_THAN_OR_EQUAL) {
-                    if (probeFirst) {
-                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL;
-                    }
-                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
-                }
-                throw new UnsupportedOperationException("Unsupported comparison operator: " + comparisonOperator.get());
-            }
-            throw new UnsupportedOperationException("Unsupported spatial function: " + functionName);
-        }
-
-        private Set<Reference> getSymbolReferences(Collection<Symbol> symbols)
-        {
-            return symbols.stream().map(Symbol::toSymbolReference).collect(toImmutableSet());
+            SpatialRelationship relationship = findSpatialRelationship(node)
+                    .orElseThrow(() -> new VerifyException("No valid spatial relationship found for spatial join"));
+            return createSpatialLookupJoin(
+                    node,
+                    node.getLeft(),
+                    relationship.probeSymbol(),
+                    node.getRight(),
+                    relationship.buildSymbol(),
+                    relationship.radiusSymbol(),
+                    relationship.constantRadius(),
+                    relationship.predicate(),
+                    relationship.filter(),
+                    context);
         }
 
         private PhysicalOperation createNestedLoopJoin(JoinNode node, Set<DynamicFilterId> localDynamicFilters, LocalExecutionPlanContext context)
@@ -3243,7 +3062,7 @@ public class LocalExecutionPlanner
                     // In fault-tolerant execution, all tasks need to collect dynamic filters even if the join has
                     // broadcast distribution type because the collection takes place before the remote exchange
                     ImmutableList.of(taskContext::updateDomains),
-                    getDynamicFilteringMaxSizePerOperator(false));
+                    getDynamicFilterLimits(false).maxSizePerOperator());
             return createDynamicFilterSourceOperatorFactory(
                     context.getNextOperatorId(),
                     dynamicFilterSourceConsumer,
@@ -3269,29 +3088,22 @@ public class LocalExecutionPlanner
                         return new DynamicFilterSourceOperator.Channel(filterId, type, index);
                     })
                     .collect(toImmutableList());
-            int taskConcurrency = getTaskConcurrency(session);
+            DynamicFilterLimits limits = getDynamicFilterLimits(partitioned);
+            if (isBuildSideSingle) {
+                limits = limits.forSingleDriver(getTaskConcurrency(session));
+            }
             return new PhysicalOperation(
                     new DynamicFilterSourceOperatorFactory(
                             operatorId,
                             node.getId(),
                             dynamicFilter,
                             filterBuildChannels,
-                            multipleIf(getDynamicFilteringMaxDistinctValuesPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringMaxSizePerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringRangeRowLimitPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
+                            limits.maxDistinctValuesPerDriver(),
+                            limits.maxSizePerDriver(),
+                            limits.rangeRowLimitPerDriver(),
                             typeOperators),
                     buildSource.getLayout(),
                     buildSource);
-        }
-
-        private int multipleIf(int value, int multiplier, boolean shouldMultiply)
-        {
-            return shouldMultiply ? value * multiplier : value;
-        }
-
-        private DataSize multipleIf(DataSize value, int multiplier, boolean shouldMultiply)
-        {
-            return shouldMultiply ? DataSize.ofBytes(value.toBytes() * multiplier) : value;
         }
 
         private void abandonDynamicFilterWhenBuildNotNeeded(LocalDynamicFilterConsumer dynamicFilter, boolean partitioned, JoinBridgeManager<?> joinBridgeManager)
@@ -3334,7 +3146,7 @@ public class LocalExecutionPlanner
                     buildSource.getTypes(),
                     collectedDynamicFilters,
                     collectors.build(),
-                    getDynamicFilteringMaxSizePerOperator(partitioned));
+                    getDynamicFilterLimits(partitioned).maxSizePerOperator());
 
             return Optional.of(filterConsumer);
         }
@@ -3399,20 +3211,21 @@ public class LocalExecutionPlanner
                     collectors.add(getCoordinatorDynamicFilterDomainsCollector(taskContext, ImmutableSet.of(filterId)));
                 }
                 boolean partitioned = !isBuildSideReplicated(node);
+                DynamicFilterLimits limits = getDynamicFilterLimits(partitioned);
                 LocalDynamicFilterConsumer filterConsumer = new LocalDynamicFilterConsumer(
                         ImmutableMap.of(filterId, buildChannel),
                         ImmutableMap.of(filterId, buildSource.getTypes().get(buildChannel)),
                         collectors.build(),
-                        getDynamicFilteringMaxSizePerOperator(partitioned));
+                        limits.maxSizePerOperator());
                 buildSource = new PhysicalOperation(
                         new DynamicFilterSourceOperatorFactory(
                                 operatorId,
                                 node.getId(),
                                 filterConsumer,
                                 ImmutableList.of(new DynamicFilterSourceOperator.Channel(filterId, buildSource.getTypes().get(buildChannel), buildChannel)),
-                                getDynamicFilteringMaxDistinctValuesPerDriver(partitioned),
-                                getDynamicFilteringMaxSizePerDriver(partitioned),
-                                getDynamicFilteringRangeRowLimitPerDriver(partitioned),
+                                limits.maxDistinctValuesPerDriver(),
+                                limits.maxSizePerDriver(),
+                                limits.rangeRowLimitPerDriver(),
                                 typeOperators),
                         buildSource.getLayout(),
                         buildSource);
@@ -4300,36 +4113,9 @@ public class LocalExecutionPlanner
                 Optional.empty();
     }
 
-    private int getDynamicFilteringMaxDistinctValuesPerDriver(boolean partitioned)
+    private DynamicFilterLimits getDynamicFilterLimits(boolean partitioned)
     {
-        if (partitioned) {
-            return partitionedMaxDistinctValuesPerDriver;
-        }
-        return maxDistinctValuesPerDriver;
-    }
-
-    private DataSize getDynamicFilteringMaxSizePerDriver(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedMaxSizePerDriver;
-        }
-        return maxSizePerDriver;
-    }
-
-    private int getDynamicFilteringRangeRowLimitPerDriver(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedRangeRowLimitPerDriver;
-        }
-        return rangeRowLimitPerDriver;
-    }
-
-    private DataSize getDynamicFilteringMaxSizePerOperator(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedMaxSizePerOperator;
-        }
-        return maxSizePerOperator;
+        return partitioned ? partitionedDynamicFilterLimits : dynamicFilterLimits;
     }
 
     private static List<Type> getTypes(List<Expression> expressions)
@@ -4337,41 +4123,6 @@ public class LocalExecutionPlanner
         return expressions.stream()
                 .map(Expression::type)
                 .collect(toImmutableList());
-    }
-
-    private static TableFinisher createTableFinisher(Session session, TableFinishNode node, Metadata metadata)
-    {
-        WriterTarget target = node.getTarget();
-        return (fragments, statistics, tableExecuteContext) -> {
-            if (target instanceof CreateTarget createTarget) {
-                return metadata.finishCreateTable(session, createTarget.getHandle(), fragments, statistics);
-            }
-            if (target instanceof InsertTarget insertTarget) {
-                return metadata.finishInsert(session, insertTarget.getHandle(), insertTarget.getSourceTableHandles(), fragments, statistics);
-            }
-            if (target instanceof TableWriterNode.RefreshMaterializedViewTarget refreshTarget) {
-                return metadata.finishRefreshMaterializedView(
-                        session,
-                        refreshTarget.getTableHandle(),
-                        refreshTarget.getInsertHandle(),
-                        fragments,
-                        statistics,
-                        refreshTarget.getSourceTableHandles(),
-                        refreshTarget.getSourceTableFunctions(),
-                        refreshTarget.hasNonDeterministicFunctions());
-            }
-            if (target instanceof TableExecuteTarget tableExecuteTarget) {
-                TableExecuteHandle tableExecuteHandle = tableExecuteTarget.getExecuteHandle();
-                Map<String, Long> metrics = metadata.finishTableExecute(session, tableExecuteHandle, fragments, tableExecuteContext.getSplitsInfo());
-                tableExecuteContext.setMetrics(metrics);
-                return Optional.empty();
-            }
-            if (target instanceof MergeTarget mergeTarget) {
-                MergeHandle mergeHandle = mergeTarget.getMergeHandle().orElseThrow(() -> new IllegalArgumentException("mergeHandle not present"));
-                return metadata.finishMerge(session, mergeHandle, mergeTarget.getSourceTableHandles(), fragments, statistics);
-            }
-            throw new AssertionError("Unhandled target type: " + target.getClass().getName());
-        };
     }
 
     private static boolean shouldOutputRowCount(TableFinishNode node)
