@@ -47,6 +47,7 @@ import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.String.format;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REPEATED;
+import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 
 public final class ParquetTypeUtils
 {
@@ -325,6 +326,15 @@ public final class ParquetTypeUtils
         }
         if (type instanceof MapType mapType) {
             GroupColumnIO groupColumnIO = (GroupColumnIO) columnIO;
+            // Parquet allows the repeated key_value group to omit value. The key itself may be a group.
+            if (groupColumnIO.getChildrenCount() == 1 &&
+                    groupColumnIO.getChild(0) instanceof GroupColumnIO entries &&
+                    entries.getType().isRepetition(REPEATED) &&
+                    entries.getChildrenCount() == 1 &&
+                    entries.getChild(0).getType().isRepetition(REQUIRED)) {
+                Optional<Field> keyField = constructField(mapType.getKeyType(), entries.getChild(0), false);
+                return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(keyField, Optional.empty())));
+            }
             GroupColumnIO keyValueColumnIO = getMapKeyValueColumn(groupColumnIO);
             if (keyValueColumnIO.getChildrenCount() != 2) {
                 return Optional.empty();

@@ -1339,6 +1339,40 @@ public class TestParquetReader
     }
 
     @Test
+    public void testMapWithoutValueField(@TempDir Path directory)
+            throws IOException
+    {
+        MessageType schema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group m (MAP) {
+                    repeated group key_value {
+                      required binary key (STRING);
+                    }
+                  }
+                }
+                """);
+        Path file = directory.resolve("map_keys_only.parquet");
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file)).withType(schema).build()) {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group row = factory.newGroup();
+            Group map = row.addGroup("m");
+            map.addGroup("key_value").append("key", "k");
+            map.addGroup("key_value").append("key", "j");
+            writer.write(row);
+            writer.write(factory.newGroup());
+            Group empty = factory.newGroup();
+            empty.addGroup("m");
+            writer.write(empty);
+        }
+
+        Map<String, Integer> expected = new HashMap<>();
+        expected.put("k", null);
+        expected.put("j", null);
+        assertReadValues(file.toFile(), ImmutableList.of("m"), new MapType(VARCHAR, INTEGER, new TypeOperators()), Arrays.asList(expected, null, Map.of()));
+    }
+
+    @Test
     public void testBackwardsCompatibleNestedListField(@TempDir Path directory)
             throws IOException
     {

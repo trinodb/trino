@@ -1217,15 +1217,15 @@ public class ParquetReader
             throw new ParquetCorruptionException(dataSource.getId(), "Expected map type, found: %s", field.getType());
         }
 
-        Block[] blocks = new Block[2];
-
-        ColumnChunk columnChunk = readColumnChunk(field.getChildren().get(0).get());
-        blocks[0] = columnChunk.getBlock();
+        ColumnChunk keyChunk = readColumnChunk(field.getChildren().get(0).orElseThrow());
+        Block keys = keyChunk.getBlock();
         Optional<Field> valueField = field.getChildren().get(1);
-        blocks[1] = valueField.isPresent() ? readColumnChunk(valueField.get()).getBlock() : mapType.getValueType().createNullBlock();
-        ListColumnReader.BlockPositions collectionPositions = calculateCollectionOffsets(field, columnChunk.getDefinitionLevels(), columnChunk.getRepetitionLevels());
-        Block mapBlock = ((MapType) field.getType()).createBlockFromKeyValue(collectionPositions.valueIsValid(), collectionPositions.offsets(), blocks[0], blocks[1]);
-        return new ColumnChunk(mapBlock, columnChunk.getDefinitionLevels(), columnChunk.getRepetitionLevels());
+        Block values = valueField.isPresent()
+                ? readColumnChunk(valueField.get()).getBlock()
+                : RunLengthEncodedBlock.create(mapType.getValueType(), null, keys.getPositionCount());
+        ListColumnReader.BlockPositions collectionPositions = calculateCollectionOffsets(field, keyChunk.getDefinitionLevels(), keyChunk.getRepetitionLevels());
+        Block mapBlock = mapType.createBlockFromKeyValue(collectionPositions.valueIsValid(), collectionPositions.offsets(), keys, values);
+        return new ColumnChunk(mapBlock, keyChunk.getDefinitionLevels(), keyChunk.getRepetitionLevels());
     }
 
     private ColumnChunk readStruct(GroupField field)
