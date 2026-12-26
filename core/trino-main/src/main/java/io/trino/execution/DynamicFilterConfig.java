@@ -18,14 +18,17 @@ import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.airlift.units.MaxDataSize;
 import io.airlift.units.MaxRatio;
+import io.airlift.units.MinDuration;
 import io.airlift.units.Ratio;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 @DefunctConfig({
         "dynamic-filtering-max-per-driver-row-count",
@@ -83,6 +86,9 @@ public class DynamicFilterConfig
     private int partitionedRangeRowLimitPerDriver = 30_000;
     private DataSize partitionedMaxSizePerOperator = DataSize.of(5, MEGABYTE);
     private DataSize maxSizePerFilter = DataSize.of(10, MEGABYTE);
+    private DynamicFilterWaitPolicy waitPolicy = DynamicFilterWaitPolicy.FIXED;
+    private Duration maxWait = new Duration(60, SECONDS);
+    private Duration breakerMaxWait = new Duration(10, SECONDS);
 
     public boolean isEnableDynamicFiltering()
     {
@@ -247,5 +253,62 @@ public class DynamicFilterConfig
     {
         this.maxSizePerFilter = maxSizePerFilter;
         return this;
+    }
+
+    @NotNull
+    public DynamicFilterWaitPolicy getWaitPolicy()
+    {
+        return waitPolicy;
+    }
+
+    @Config("dynamic-filtering.wait-policy")
+    @ConfigDescription("How long table scans wait for dynamic filters before enumerating splits: FIXED waits for the time the connector requests, ADAPTIVE also uses the query plan")
+    public DynamicFilterConfig setWaitPolicy(DynamicFilterWaitPolicy waitPolicy)
+    {
+        this.waitPolicy = waitPolicy;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("0s")
+    public Duration getMaxWait()
+    {
+        return maxWait;
+    }
+
+    @Config("dynamic-filtering.max-wait")
+    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time a table scan waits for a dynamic filter when waiting does not delay the query")
+    public DynamicFilterConfig setMaxWait(Duration maxWait)
+    {
+        this.maxWait = maxWait;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("0s")
+    public Duration getBreakerMaxWait()
+    {
+        return breakerMaxWait;
+    }
+
+    @Config("dynamic-filtering.breaker-max-wait")
+    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time after query scheduling starts that a table scan waits for a dynamic filter predicted to be beneficial")
+    public DynamicFilterConfig setBreakerMaxWait(Duration breakerMaxWait)
+    {
+        this.breakerMaxWait = breakerMaxWait;
+        return this;
+    }
+
+    public enum DynamicFilterWaitPolicy
+    {
+        /**
+         * Table scans wait for dynamic filters for the time their connector requests.
+         */
+        FIXED,
+        /**
+         * Table scans also wait longer when the query plan shows that waiting does not delay the query,
+         * or predicts that the dynamic filter is worth the delay.
+         */
+        ADAPTIVE,
     }
 }
