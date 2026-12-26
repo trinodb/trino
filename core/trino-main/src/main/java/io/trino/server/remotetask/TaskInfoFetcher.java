@@ -355,6 +355,7 @@ public class TaskInfoFetcher
     private synchronized void updateTaskInfo(TaskInfo newTaskInfo, boolean taskInstanceMismatch)
     {
         TaskStatus localTaskStatus = taskStatusFetcher.getTaskStatus();
+        newTaskInfo = newTaskInfo.withTaskStatus(newTaskInfo.taskStatus().withoutOutputSkew());
 
         if (taskInstanceMismatch) {
             // Defer until TaskStatusFetcher (running in loop) detects the mismatch and marks the task done (FAILED) locally.

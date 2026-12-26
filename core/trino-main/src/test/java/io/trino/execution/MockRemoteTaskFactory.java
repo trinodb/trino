@@ -23,6 +23,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.configuration.secrets.SecretsResolver;
+import io.airlift.slice.Slice;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.tracing.Tracing;
 import io.airlift.units.DataSize;
@@ -33,6 +34,8 @@ import io.trino.Session;
 import io.trino.cost.StatsAndCosts;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
+import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.LazyOutputBuffer;
@@ -81,6 +84,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -461,6 +465,24 @@ public class MockRemoteTaskFactory
         public void setSaltedKeys(SaltedKeys saltedKeys)
         {
             // ignore
+        }
+
+        @Override
+        public void setOutputSkewListener(Consumer<OutputSkewReport> listener)
+        {
+            // ignore
+        }
+
+        @Override
+        public ListenableFuture<ExtractedKey> extractJoinKey(PlanNodeId joinId, Slice key, List<Integer> keyOrder, long maxBytes)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public ListenableFuture<InstallationStatus> installJoinKey(PlanNodeId joinId, Slice rows)
+        {
+            throw new UnsupportedOperationException();
         }
 
         @Override

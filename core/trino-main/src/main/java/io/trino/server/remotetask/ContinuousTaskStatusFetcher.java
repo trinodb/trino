@@ -24,6 +24,7 @@ import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.SpanBuilder;
+import io.trino.execution.OutputSkewReport;
 import io.trino.execution.StateMachine;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskStatus;
@@ -58,6 +59,7 @@ class ContinuousTaskStatusFetcher
     private final TaskId taskId;
     private final RemoteTaskNodeInstance nodeInstance;
     private final Consumer<Throwable> onFail;
+    private final Consumer<OutputSkewReport> onOutputSkew;
     private final StateMachine<TaskStatus> taskStatus;
     private final AtomicLong expectedTaskInstanceId = new AtomicLong();
     private final AtomicBoolean remoteTaskDone = new AtomicBoolean();
@@ -82,6 +84,7 @@ class ContinuousTaskStatusFetcher
 
     public ContinuousTaskStatusFetcher(
             Consumer<Throwable> onFail,
+            Consumer<OutputSkewReport> onOutputSkew,
             TaskStatus initialTaskStatus,
             RemoteTaskNodeInstance nodeInstance,
             Duration refreshMaxWait,
@@ -99,6 +102,7 @@ class ContinuousTaskStatusFetcher
         this.taskId = initialTaskStatus.taskId();
         this.nodeInstance = requireNonNull(nodeInstance, "nodeInstance is null");
         this.onFail = requireNonNull(onFail, "onFail is null");
+        this.onOutputSkew = requireNonNull(onOutputSkew, "onOutputSkew is null");
         this.taskStatus = new StateMachine<>("task-" + taskId, executor, initialTaskStatus);
         this.expectedTaskInstanceId.set(initialTaskStatus.taskInstanceId());
 
@@ -324,8 +328,9 @@ class ContinuousTaskStatusFetcher
     private void updateTaskStatus(TaskStatus newValue, boolean taskMismatch)
     {
         if (!taskMismatch) {
+            newValue.outputSkew().ifPresent(onOutputSkew);
             // change to new value if old value is not changed and new value has a newer version
-            taskStatus.setIf(newValue, oldValue -> {
+            taskStatus.setIf(newValue.withoutOutputSkew(), oldValue -> {
                 if (oldValue.state().isDone()) {
                     // never update if the task has reached a terminal state
                     return false;

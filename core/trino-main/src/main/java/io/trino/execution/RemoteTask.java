@@ -15,13 +15,18 @@ package io.trino.execution;
 
 import com.google.common.collect.Multimap;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.slice.Slice;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
+import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.StateMachine.StateChangeListener;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.SpoolingOutputStats;
 import io.trino.metadata.Split;
 import io.trino.sql.planner.plan.PlanNodeId;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 public interface RemoteTask
 {
@@ -47,6 +52,25 @@ public interface RemoteTask
      * Sends the keys the task is to salt. Only a higher version replaces the current keys, so calls can be repeated or arrive out of order.
      */
     void setSaltedKeys(SaltedKeys saltedKeys);
+
+    /**
+     * Sets the listener for the hot keys the task reports. Reports are cumulative, may repeat, and may arrive out of order.
+     * The listener runs on a request thread and must not block. The reports are not part of the task status or info here,
+     * because they hold values of the user's data.
+     */
+    void setOutputSkewListener(Consumer<OutputSkewReport> listener);
+
+    /**
+     * Gets the build rows of a key from a join of the task, see {@link JoinKeySalting#extractKey}.
+     * The request is sent once. If it fails, the future fails, but the task does not.
+     */
+    ListenableFuture<ExtractedKey> extractJoinKey(PlanNodeId joinId, Slice key, List<Integer> keyOrder, long maxBytes);
+
+    /**
+     * Installs the build rows of a key in a join of the task, see {@link JoinKeySalting#installKey}.
+     * The request is sent once. If it fails, the future fails, but the task does not.
+     */
+    ListenableFuture<InstallationStatus> installJoinKey(PlanNodeId joinId, Slice rows);
 
     void setSpeculative(boolean speculative);
 

@@ -27,12 +27,14 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.concurrent.SetThreadName;
+import io.airlift.http.client.ByteBufferBodyGenerator;
 import io.airlift.http.client.FullJsonResponseHandler.JsonResponse;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.HttpUriBuilder;
 import io.airlift.http.client.Request;
 import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
@@ -45,7 +47,10 @@ import io.trino.execution.DynamicFiltersCollector;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.FutureStateChange;
+import io.trino.execution.JoinKeySalting.ExtractedKey;
+import io.trino.execution.JoinKeySalting.InstallationStatus;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
+import io.trino.execution.OutputSkewReport;
 import io.trino.execution.PartitionedSplitsInfo;
 import io.trino.execution.RemoteTask;
 import io.trino.execution.SaltedKeys;
@@ -66,7 +71,9 @@ import io.trino.operator.RetryPolicy;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskStats;
 import io.trino.server.DynamicFilterService;
+import io.trino.server.ExtractJoinKeyRequest;
 import io.trino.server.FailTaskRequest;
+import io.trino.server.InstallJoinKeyResponse;
 import io.trino.server.RuntimeConstraintService;
 import io.trino.server.TaskUpdateRequest;
 import io.trino.spi.SplitWeight;
@@ -111,6 +118,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -120,11 +128,13 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpStatus.OK;
 import static io.airlift.http.client.HttpStatus.PRECONDITION_FAILED;
 import static io.airlift.http.client.HttpStatus.SERVICE_UNAVAILABLE;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
+import static io.airlift.http.client.JsonResponseHandler.createJsonResponseHandler;
 import static io.airlift.http.client.Request.Builder.prepareDelete;
 import static io.airlift.http.client.Request.Builder.preparePost;
 import static io.airlift.http.client.StaticBodyGenerator.createStaticBodyGenerator;
@@ -135,6 +145,7 @@ import static io.trino.SystemSessionProperties.getRemoteTaskGuaranteedSplitsPerR
 import static io.trino.SystemSessionProperties.getRemoteTaskRequestSizeHeadroom;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.SystemSessionProperties.isRemoteTaskAdaptiveUpdateRequestSizeEnabled;
+import static io.trino.TrinoMediaTypes.TRINO_PAGES;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
 import static io.trino.execution.TaskInfo.createInitialTask;
 import static io.trino.execution.TaskState.FAILED;
@@ -157,12 +168,17 @@ import static java.lang.String.format;
 import static java.net.HttpURLConnection.HTTP_UNAVAILABLE;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class HttpRemoteTask
         implements RemoteTask
 {
     private static final Logger log = Logger.get(HttpRemoteTask.class);
     private static final int MAX_RUNTIME_CONSTRAINTS_PER_UPDATE = 128;
+
+    // The worker waits up to 10 seconds, and 5 more when it is busy, for the join to have the key ready
+    private static final Duration EXTRACT_JOIN_KEY_TIMEOUT = new Duration(20, SECONDS);
+    private static final Duration INSTALL_JOIN_KEY_TIMEOUT = new Duration(20, SECONDS);
 
     private final TaskId taskId;
 
@@ -202,6 +218,7 @@ public final class HttpRemoteTask
     private final AtomicReference<SaltedKeys> saltedKeys = new AtomicReference<>();
     // The version of salted keys that has been successfully sent to the worker
     private final AtomicLong sentSaltedKeysVersion = new AtomicLong();
+    private volatile Consumer<OutputSkewReport> outputSkewListener = _ -> {};
     private final AtomicLong terminationStartedNanos = new AtomicLong();
     private final AtomicReference<ScheduledFuture<?>> terminationTimerFuture = new AtomicReference<>();
 
@@ -239,6 +256,8 @@ public final class HttpRemoteTask
     private final JsonCodec<TaskInfo> taskInfoCodec;
     private final JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec;
     private final JsonCodec<FailTaskRequest> failTaskRequestCodec;
+    private final JsonCodec<ExtractJoinKeyRequest> extractJoinKeyRequestCodec;
+    private final JsonCodec<InstallJoinKeyResponse> installJoinKeyResponseCodec;
 
     private final RequestErrorTracker updateErrorTracker;
 
@@ -282,6 +301,8 @@ public final class HttpRemoteTask
             JsonCodec<TaskInfo> taskInfoCodec,
             JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec,
             JsonCodec<FailTaskRequest> failTaskRequestCodec,
+            JsonCodec<ExtractJoinKeyRequest> extractJoinKeyRequestCodec,
+            JsonCodec<InstallJoinKeyResponse> installJoinKeyResponseCodec,
             PartitionedSplitCountTracker partitionedSplitCountTracker,
             Tracer tracer,
             RemoteTaskStats stats,
@@ -333,6 +354,8 @@ public final class HttpRemoteTask
             this.taskInfoCodec = taskInfoCodec;
             this.taskUpdateRequestCodec = taskUpdateRequestCodec;
             this.failTaskRequestCodec = failTaskRequestCodec;
+            this.extractJoinKeyRequestCodec = requireNonNull(extractJoinKeyRequestCodec, "extractJoinKeyRequestCodec is null");
+            this.installJoinKeyResponseCodec = requireNonNull(installJoinKeyResponseCodec, "installJoinKeyResponseCodec is null");
             this.updateErrorTracker = new RequestErrorTracker(taskId, location, maxErrorDuration, errorScheduledExecutor, "updating task");
             this.partitionedSplitCountTracker = requireNonNull(partitionedSplitCountTracker, "partitionedSplitCountTracker is null");
             this.tracer = requireNonNull(tracer, "tracer is null");
@@ -415,6 +438,7 @@ public final class HttpRemoteTask
 
             this.taskStatusFetcher = new ContinuousTaskStatusFetcher(
                     this::fatalUnacknowledgedFailure,
+                    report -> outputSkewListener.accept(report),
                     initialTask.taskStatus(),
                     nodeInstance,
                     taskStatusRefreshMaxWait,
@@ -638,6 +662,50 @@ public final class HttpRemoteTask
         if (previousSaltedKeys == null || newSaltedKeys.version() > previousSaltedKeys.version()) {
             triggerUpdate();
         }
+    }
+
+    @Override
+    public void setOutputSkewListener(Consumer<OutputSkewReport> listener)
+    {
+        outputSkewListener = requireNonNull(listener, "listener is null");
+    }
+
+    @Override
+    public ListenableFuture<ExtractedKey> extractJoinKey(PlanNodeId joinId, Slice key, List<Integer> keyOrder, long maxBytes)
+    {
+        Request request = prepareJoinKeyRequest(joinId, "extract-key")
+                .setHeader(CONTENT_TYPE, MediaType.JSON_UTF_8.toString())
+                .setBodyGenerator(createStaticBodyGenerator(extractJoinKeyRequestCodec.toJsonBytes(new ExtractJoinKeyRequest(key, keyOrder, maxBytes))))
+                .setRequestTimeout(EXTRACT_JOIN_KEY_TIMEOUT)
+                .setSpanBuilder(createSpanBuilder("task-extract-join-key", span))
+                .build();
+        return httpClient.executeAsync(request, new ExtractedKeyResponseHandler());
+    }
+
+    @Override
+    public ListenableFuture<InstallationStatus> installJoinKey(PlanNodeId joinId, Slice rows)
+    {
+        Request request = prepareJoinKeyRequest(joinId, "install-key")
+                .setHeader(CONTENT_TYPE, TRINO_PAGES)
+                .setBodyGenerator(new ByteBufferBodyGenerator(rows.toByteBuffer()))
+                .setRequestTimeout(INSTALL_JOIN_KEY_TIMEOUT)
+                .setSpanBuilder(createSpanBuilder("task-install-join-key", span))
+                .build();
+        return Futures.transform(
+                httpClient.executeAsync(request, createJsonResponseHandler(installJoinKeyResponseCodec)),
+                InstallJoinKeyResponse::status,
+                directExecutor());
+    }
+
+    private Request.Builder prepareJoinKeyRequest(PlanNodeId joinId, String action)
+    {
+        return preparePost()
+                .setUri(uriBuilderFrom(getTaskStatus().self())
+                        .appendPath("join")
+                        .appendPath(joinId.toString())
+                        .appendPath(action)
+                        .build())
+                .setHeader(TRINO_NODE_INSTANCE_ID_HEADER, nodeInstance.nodeInstanceId());
     }
 
     @Override
@@ -1226,6 +1294,7 @@ public final class HttpRemoteTask
 
         if (taskState.isDone()) {
             taskStatusFetcher.stop();
+            outputSkewListener = _ -> {};
             cancelCurrentUpdateRequest();
             resumePollingForTermination();
 
