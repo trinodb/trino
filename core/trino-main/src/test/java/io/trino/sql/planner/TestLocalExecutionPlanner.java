@@ -16,6 +16,7 @@ package io.trino.sql.planner;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.execution.QueryInfo;
 import io.trino.memory.MemoryPool;
@@ -23,6 +24,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.HashAggregationOperator;
 import io.trino.operator.OperatorStats;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskContext;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
@@ -35,6 +37,7 @@ import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.planner.plan.WindowNode.Frame;
+import io.trino.testing.NullOutputOperator.NullOutputFactory;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
@@ -51,6 +54,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
@@ -190,6 +196,44 @@ public class TestLocalExecutionPlanner
             })).isSameAs(failOnSecondProvider ? providerFailure : outputFailure);
             assertThat(providers.get()).isEqualTo(2);
             assertThat(memoryPool.getReservedBytes()).isZero();
+        }
+    }
+
+    @Test
+    public void testRuntimeConstraintsWiredOnlyWithBloomFilters()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        Symbol probeKey = builder.symbol("probe", BIGINT);
+        Symbol buildKey = builder.symbol("build", BIGINT);
+        JoinNode join = builder.join(INNER, PARTITIONED, builder.tableScan(ImmutableList.of(probeKey), false), builder.tableScan(ImmutableList.of(buildKey), false), new JoinNode.EquiJoinClause(probeKey, buildKey));
+        Session bloomSession = Session.builder(TEST_SESSION)
+                .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
+                .build();
+        Session dynamicFilteringDisabledSession = Session.builder(bloomSession)
+                .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
+                .build();
+        Session queryRetrySession = Session.builder(bloomSession)
+                .setSystemProperty(RETRY_POLICY, "QUERY")
+                .build();
+        Session taskRetrySession = Session.builder(bloomSession)
+                .setSystemProperty(RETRY_POLICY, "TASK")
+                .build();
+
+        try (ScheduledExecutorService executor = newSingleThreadScheduledExecutor()) {
+            // without Bloom filters or dynamic filtering, or with retries, no operator is wired and the task holds no
+            // runtime constraint state
+            for (Session session : ImmutableList.of(TEST_SESSION, dynamicFilteringDisabledSession, queryRetrySession, taskRetrySession)) {
+                TaskContext taskContext = createTaskContext(executor, executor, session);
+                createTestingPlanner().plan(taskContext, join, join.getOutputSymbols(), scheduleOrder(join), new NullOutputFactory());
+                assertThat(taskContext.getRuntimeConstraintManagerIfCreated()).isEmpty();
+            }
+
+            // with them, the output is wired while the task is planned, and rejects a request that none of its operators consumes
+            TaskContext taskContext = createTaskContext(executor, executor, bloomSession);
+            createTestingPlanner().plan(taskContext, join, join.getOutputSymbols(), scheduleOrder(join), new NullOutputFactory());
+            RuntimeConstraintRequest request = RuntimeConstraintRequest.bloomFilter(join.getId(), ImmutableList.of(0));
+            taskContext.addRuntimeConstraintWiringRequests(ImmutableList.of(request));
+            assertThat(taskContext.getRuntimeConstraintWiringReport().rejectedOutputRequests()).containsExactly(request);
         }
     }
 
