@@ -53,9 +53,11 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.IntervalField.SECOND;
 import static io.trino.spi.type.NumberType.NUMBER;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
+import static io.trino.type.IntervalYearMonthType.INTERVAL_YEAR_MONTH;
 import static io.trino.type.TDigestType.TDIGEST;
 import static java.lang.Math.abs;
 import static java.lang.Math.max;
@@ -112,6 +114,7 @@ public class TestWindowSegmentTree
         assertMatchesFreshAggregation("bool_or", new Column(BOOLEAN, withNulls(row -> random(row, 100) == 0)));
         // every 16th row clears a bit of its own
         assertMatchesFreshAggregation("bitwise_and_agg", new Column(BIGINT, withNulls(row -> row % 16 == 0 ? ~(1L << (row / 16)) : -1L)));
+        assertMatchesFreshAggregation("sum", new Column(INTERVAL_YEAR_MONTH, withNulls(row -> random(row, 1000))));
         assertMatchesFreshAggregation("checksum", new Column(VARCHAR, withNulls(row -> utf8Slice("value %03d".formatted(random(row, 1000))))));
         // the sum of a few values overflows 128 bits
         assertMatchesFreshAggregation("avg", new Column(createDecimalType(38), withNulls(row -> Int128.valueOf(LARGE_DECIMAL.add(BigInteger.valueOf(random(row, 1000)))))));
@@ -246,6 +249,10 @@ public class TestWindowSegmentTree
         // the state is a large object
         assertThat(isCombinable("approx_distinct", BIGINT)).isFalse();
         assertThat(isCombinable("any_value", TDIGEST)).isFalse();
+        // these sums have a window accumulator that removes rows instead
+        assertThat(isCombinable("sum", BIGINT)).isFalse();
+        assertThat(isCombinable("sum", DOUBLE)).isFalse();
+        assertThat(isCombinable("sum", REAL)).isFalse();
         // the sum of a part of the frame can overflow
         assertThat(isCombinable("sum", createIntervalDayTimeType(DAY, SECOND, 9, 12))).isFalse();
 

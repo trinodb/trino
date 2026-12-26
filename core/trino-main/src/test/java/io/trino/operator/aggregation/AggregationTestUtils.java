@@ -339,6 +339,11 @@ public final class AggregationTestUtils
         return groupValue;
     }
 
+    public static Object groupedPartialAggregation(TestingAggregationFunction function, Page... pages)
+    {
+        return groupedPartialAggregation(Objects::equals, function, pages);
+    }
+
     private static Object groupedPartialAggregation(BiFunction<Object, Object, Boolean> isEqual, TestingAggregationFunction function, Page... pages)
     {
         // execute with args in positions: arg0, arg1, arg2
