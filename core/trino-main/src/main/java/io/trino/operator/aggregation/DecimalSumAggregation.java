@@ -102,22 +102,16 @@ public final class DecimalSumAggregation
         long[] otherDecimal = otherState.getDecimalArray();
         int otherOffset = otherState.getDecimalArrayOffset();
 
-        if (state.isNotNull()) {
-            long overflow = addWithOverflow(
-                    decimal[offset],
-                    decimal[offset + 1],
-                    otherDecimal[otherOffset],
-                    otherDecimal[otherOffset + 1],
-                    decimal,
-                    offset);
-            state.addOverflow(Math.addExact(overflow, otherState.getOverflow()));
-        }
-        else {
-            state.setNotNull();
-            decimal[offset] = otherDecimal[otherOffset];
-            decimal[offset + 1] = otherDecimal[otherOffset + 1];
-            state.setOverflow(otherState.getOverflow());
-        }
+        // An empty state is zero, so adding to it needs no branch on whether the group has a value
+        state.setNotNull();
+        long overflow = addWithOverflow(
+                decimal[offset],
+                decimal[offset + 1],
+                otherDecimal[otherOffset],
+                otherDecimal[otherOffset + 1],
+                decimal,
+                offset);
+        state.addOverflow(Math.addExact(overflow, otherState.getOverflow()));
     }
 
     @SqlNullable
