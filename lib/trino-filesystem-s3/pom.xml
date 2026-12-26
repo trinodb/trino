@@ -211,6 +211,11 @@
         </dependency>
 
         <dependency>
+            <groupId>software.amazon.lakeformation.plugin.accessgrants</groupId>
+            <artifactId>aws-lakeformation-accessgrants-java-plugin</artifactId>
+        </dependency>
+
+        <dependency>
             <groupId>com.adobe.testing</groupId>
             <artifactId>s3mock-testcontainers</artifactId>
             <scope>test</scope>
