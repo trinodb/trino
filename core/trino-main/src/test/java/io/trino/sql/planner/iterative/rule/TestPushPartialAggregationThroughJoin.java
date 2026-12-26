@@ -60,6 +60,7 @@ public class TestPushPartialAggregationThroughJoin
 
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
+    private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", ImmutableList.of());
 
     @Test
     public void testPushesPartialAggregationThroughJoinToLeftChildWithoutProjection()
@@ -286,6 +287,25 @@ public class TestPushPartialAggregationThroughJoin
                                                         PARTIAL,
                                                         values("AMOUNT"))))
                                 .right(values("GROUP_BY")))));
+    }
+
+    @Test
+    public void testDoesNotPushPartialAggregationIfJoinFilterIsNonDeterministic()
+    {
+        // below the join, one random value would decide for all rows of a group
+        tester().assertThat(new PushPartialAggregationThroughJoin(tester().getPlannerContext()).pushPartialAggregationThroughJoinWithoutProjection())
+                .on(p -> p.aggregation(ab -> ab
+                        .source(
+                                p.join(
+                                        INNER,
+                                        p.values(p.symbol("FACT_DATE_ID"), p.symbol("AMOUNT")),
+                                        p.values(p.symbol("DATE_DIM_DATE_ID"), p.symbol("DATE_DIM_YEAR")),
+                                        comparison(LESS_THAN_OR_EQUAL, new Call(RANDOM, ImmutableList.of()), new Constant(DOUBLE, 0.5)),
+                                        new EquiJoinClause(p.symbol("FACT_DATE_ID"), p.symbol("DATE_DIM_DATE_ID"))))
+                        .addAggregation(p.symbol("AVG", DOUBLE), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "AMOUNT"))), ImmutableList.of(DOUBLE))
+                        .singleGroupingSet(p.symbol("DATE_DIM_YEAR"))
+                        .step(PARTIAL)))
+                .doesNotFire();
     }
 
     @Test

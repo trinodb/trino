@@ -237,6 +237,25 @@ public class TestAggregation
     }
 
     @Test
+    void testPartialAggregationThroughJoinWithRandomFilter()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN, "true")
+                .build();
+        // the filter keeps each customer with a fresh draw, so every nation keeps some customers
+        assertThat(assertions.query(session,
+                """
+                SELECT count(customers)
+                FROM (
+                    SELECT n.name, count(c.custkey) customers
+                    FROM customer c
+                    JOIN nation n ON c.nationkey = n.nationkey AND random() < 0.5
+                    GROUP BY n.name)
+                """))
+                .matches("VALUES BIGINT '25'");
+    }
+
+    @Test
     void testStddevWithVariance()
     {
         assertThat(assertions.query(
