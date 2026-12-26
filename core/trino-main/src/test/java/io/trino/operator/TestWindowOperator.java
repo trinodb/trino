@@ -31,10 +31,15 @@ import io.trino.operator.window.RegularPartitionerSupplier;
 import io.trino.operator.window.RowNumberFunction;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlock;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.function.RankingWindowFunction;
 import io.trino.spi.metrics.Metric;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillerFactory;
@@ -52,18 +57,24 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createStringSequenceBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.assertOperatorEqualsIgnoreOrder;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.OperatorAssertion.toPages;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WindowFunctionDefinition.window;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -74,6 +85,7 @@ import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static java.lang.Math.min;
 import static java.lang.String.format;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
@@ -88,6 +100,8 @@ public class TestWindowOperator
 {
     private static final TypeOperators TYPE_OPERATORS_CACHE = new TypeOperators();
     private static final FrameInfo UNBOUNDED_FRAME = new FrameInfo(RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), NO_OTHERS);
+
+    private static final int WIDE_VALUE_SIZE = 100_000;
 
     public static final List<WindowFunctionDefinition> ROW_NUMBER = ImmutableList.of(
             window(new ReflectionWindowFunctionSupplier(0, RowNumberFunction.class), BIGINT, UNBOUNDED_FRAME, false, ImmutableList.of()));
@@ -166,6 +180,72 @@ public class TestWindowOperator
         assertThat(spillEnabled == (spillerFactory.getSpillsCount() > 0))
                 .describedAs(format("Spill state mismatch. Expected spill: %s, spill count: %s", spillEnabled, spillerFactory.getSpillsCount()))
                 .isTrue();
+    }
+
+    @Test
+    public void testPageSizeWithWideRowsAfterNarrowRows()
+    {
+        // 200 narrow values followed by 40 wide values
+        Block narrowValues = createStringSequenceBlock(0, 200);
+        Block wideValue = createStringsBlock("w".repeat(WIDE_VALUE_SIZE));
+        int[] ids = IntStream.range(0, 240)
+                .map(row -> min(row, 200))
+                .toArray();
+        BlockBuilder dictionaryBuilder = VARCHAR.createBlockBuilder(null, 201);
+        dictionaryBuilder.appendBlockRange(narrowValues, 0, 200);
+        dictionaryBuilder.appendBlockRange(wideValue, 0, 1);
+        Block dictionary = dictionaryBuilder.build();
+        Block dictionaryValues = DictionaryBlock.create(240, dictionary, ids);
+        Block values = dictionary.copyPositions(ids, 0, 240);
+
+        // the page is filled by the sum of the columns
+        assertPageSizeWithWideRowsAfterNarrowRows(VARCHAR, Ints.asList(2, 1, 1), ROW_NUMBER, values);
+        assertPageSizeWithWideRowsAfterNarrowRows(VARCHAR, Ints.asList(2, 1, 1), ROW_NUMBER, dictionaryValues);
+        assertPageSizeWithWideRowsAfterNarrowRows(VARCHAR, Ints.asList(2, 1, 1), ROW_NUMBER, narrowValues, RunLengthEncodedBlock.create(wideValue, 40));
+
+        // each array has one element from the dictionary, which only knows the average size of its values
+        Block arrays = ArrayBlock.fromElementBlock(240, Optional.empty(), IntStream.rangeClosed(0, 240).toArray(), dictionaryValues);
+        assertPageSizeWithWideRowsAfterNarrowRows(new ArrayType(VARCHAR), Ints.asList(2, 1, 1), ROW_NUMBER, arrays);
+
+        // the function result is wide
+        assertPageSizeWithWideRowsAfterNarrowRows(VARCHAR, Ints.asList(2), FIRST_VALUE, values);
+    }
+
+    private void assertPageSizeWithWideRowsAfterNarrowRows(Type valueType, List<Integer> outputChannels, List<WindowFunctionDefinition> functions, Block... valueBlocks)
+    {
+        // partition key for first_value, which separates the narrow and wide values
+        ImmutableList.Builder<Page> input = ImmutableList.builder();
+        int inputRows = 0;
+        for (Block values : valueBlocks) {
+            int firstRow = inputRows;
+            int[] partitions = IntStream.range(0, values.getPositionCount())
+                    .map(position -> firstRow + position < 200 ? 0 : 1)
+                    .toArray();
+            input.add(new Page(createLongsBlock(partitions), values, createLongSequenceBlock(firstRow, firstRow + values.getPositionCount())));
+            inputRows += values.getPositionCount();
+        }
+
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, valueType, BIGINT),
+                outputChannels,
+                functions,
+                functions == FIRST_VALUE ? Ints.asList(0) : Ints.asList(),
+                Ints.asList(2),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                new DummySpillerFactory(),
+                false);
+
+        int row = 0;
+        for (Page page : toPages(operatorFactory, createDriverContext(), input.build(), false)) {
+            // the row that fills the page can have two wide values
+            assertThat(page.getSizeInBytes()).isLessThan(DEFAULT_MAX_PAGE_SIZE_IN_BYTES + 2 * WIDE_VALUE_SIZE + 10_000);
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                assertThat(BIGINT.getLong(page.getBlock(0), position)).isEqualTo(row);
+                assertThat(page.getBlock(1).getRegionSizeInBytes(position, 1) > WIDE_VALUE_SIZE).isEqualTo(row >= 200);
+                row++;
+            }
+        }
+        assertThat(row).isEqualTo(inputRows);
     }
 
     @Test

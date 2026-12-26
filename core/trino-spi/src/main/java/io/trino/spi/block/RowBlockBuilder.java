@@ -29,6 +29,7 @@ import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.RowBlock.createRowBlockInternal;
+import static java.lang.Math.multiplyExact;
 import static java.lang.String.format;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
@@ -37,6 +38,7 @@ public class RowBlockBuilder
         implements BlockBuilder
 {
     private static final int INSTANCE_SIZE = instanceSize(RowBlockBuilder.class);
+    private static final int SIZE_IN_BYTES_PER_POSITION = Integer.BYTES + Byte.BYTES;
 
     @Nullable
     private final BlockBuilderStatus blockBuilderStatus;
@@ -89,7 +91,7 @@ public class RowBlockBuilder
     @Override
     public long getSizeInBytes()
     {
-        long sizeInBytes = (Integer.BYTES + Byte.BYTES) * (long) positionCount;
+        long sizeInBytes = SIZE_IN_BYTES_PER_POSITION * (long) positionCount;
         for (BlockBuilder fieldBlockBuilder : fieldBlockBuilders) {
             sizeInBytes += fieldBlockBuilder.getSizeInBytes();
         }
@@ -236,6 +238,10 @@ public class RowBlockBuilder
             hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset + offset, length);
         }
         positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            blockBuilderStatus.addBytes(multiplyExact(length, SIZE_IN_BYTES_PER_POSITION));
+        }
     }
 
     private static void appendRangeToField(Block fieldBlock, int offset, int length, BlockBuilder fieldBlockBuilder)
@@ -291,7 +297,7 @@ public class RowBlockBuilder
         positionCount += count;
 
         if (blockBuilderStatus != null) {
-            blockBuilderStatus.addBytes(Integer.BYTES + Byte.BYTES);
+            blockBuilderStatus.addBytes(multiplyExact(count, SIZE_IN_BYTES_PER_POSITION));
         }
     }
 
@@ -357,6 +363,10 @@ public class RowBlockBuilder
             hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset, positions, offset, length);
         }
         positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            blockBuilderStatus.addBytes(multiplyExact(length, SIZE_IN_BYTES_PER_POSITION));
+        }
     }
 
     private static void appendPositionsToField(Block fieldBlock, int[] positions, int offset, int length, BlockBuilder fieldBlockBuilder)
@@ -427,7 +437,7 @@ public class RowBlockBuilder
         }
 
         if (blockBuilderStatus != null) {
-            blockBuilderStatus.addBytes(Integer.BYTES + Byte.BYTES);
+            blockBuilderStatus.addBytes(SIZE_IN_BYTES_PER_POSITION);
         }
     }
 

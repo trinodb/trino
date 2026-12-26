@@ -20,6 +20,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -161,6 +162,35 @@ final class TestRowBlockBuilder
         List<BlockBuilder> fields = fieldLists.getFirst();
         assertThat(fieldLists.getLast()).isSameAs(fields);
         assertThatThrownBy(() -> fields.set(0, fields.get(1))).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void testBulkAppendReportsSameBytesAsSingleAppends()
+    {
+        List<TestRow> rows = new ArrayList<>(getTestValues());
+        rows.add(null);
+        ValueBlock block = blockFromValues(rows);
+        int[] allPositions = {0, 1, 2, 3, 4, 5};
+        long expectedBytes = appendedBytes(builder -> {
+            for (int position : allPositions) {
+                builder.append(block, position);
+            }
+        });
+        assertThat(appendedBytes(builder -> builder.appendRange(block, 0, allPositions.length))).isEqualTo(expectedBytes);
+        assertThat(appendedBytes(builder -> builder.appendPositions(block, allPositions, 0, allPositions.length))).isEqualTo(expectedBytes);
+
+        // a row, and a null
+        for (int position : new int[] {3, 5}) {
+            long rowBytes = appendedBytes(builder -> builder.append(block, position));
+            assertThat(appendedBytes(builder -> builder.appendRepeated(block, position, 4))).isEqualTo(4 * rowBytes);
+        }
+    }
+
+    private static long appendedBytes(Consumer<BlockBuilder> appender)
+    {
+        PageBuilderStatus pageBuilderStatus = new PageBuilderStatus(Integer.MAX_VALUE);
+        appender.accept(new RowBlockBuilder(List.of(VARCHAR, INTEGER, BOOLEAN), pageBuilderStatus.createBlockBuilderStatus(), 1));
+        return pageBuilderStatus.getSizeInBytes();
     }
 
     private static BlockBuilder blockBuilder()

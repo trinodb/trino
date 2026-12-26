@@ -17,7 +17,11 @@ import com.google.common.collect.ImmutableList;
 import io.trino.operator.join.JoinFilterFunction;
 import io.trino.operator.join.LookupSource;
 import io.trino.spi.Page;
+import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.JoinFilterFunctionCompiler;
 import org.junit.jupiter.api.Test;
@@ -32,7 +36,11 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.assertBlockEquals;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
+import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.String.format;
@@ -168,6 +176,57 @@ public class TestPagesIndex
                 }
                 long actualAdditionalSize = actualLookupSourceSize - (addressesSize + channelsArraySize + blocksSize);
                 assertThat(estimatedAdditionalSize).isCloseTo(actualAdditionalSize, withPercentage(2));
+            }
+        }
+    }
+
+    @Test
+    public void testAppendRows()
+    {
+        Block strings = createStringsBlock("a", null, "ccc", "", "eeeee", "ff", null, "h", "i", "jjjj", "", "l");
+        Block longs = createLongsBlock(0L, null, 2L, 3L, 4L, 5L, null, 7L, 8L, 9L, 10L, 11L);
+        int[] ids = {7, 7, 1, 4, 0, 2, 3, 6, 9, 11, 11, 5};
+        PagesIndex pagesIndex = newPagesIndex(ImmutableList.of(BIGINT, VARCHAR), 50, false);
+        pagesIndex.addPage(new Page(longs, strings));
+        pagesIndex.addPage(new Page(DictionaryBlock.create(12, longs, ids), DictionaryBlock.create(12, strings, ids)).getRegion(1, 11));
+        pagesIndex.addPage(new Page(RunLengthEncodedBlock.create(longs.getSingleValueBlock(4), 12), RunLengthEncodedBlock.create(strings.getSingleValueBlock(4), 12)));
+
+        // rows in input order, with ranges that cross pages
+        assertAppendRows(pagesIndex);
+
+        // the first and the last row of a possible range match, but not the rows between them
+        pagesIndex.swap(1, 2);
+        assertAppendRows(pagesIndex);
+
+        // short ranges between scattered rows
+        for (int position = 0; position < pagesIndex.getPositionCount(); position += 4) {
+            pagesIndex.swap(position, pagesIndex.getPositionCount() - position - 1);
+        }
+        assertAppendRows(pagesIndex);
+    }
+
+    private static void assertAppendRows(PagesIndex pagesIndex)
+    {
+        // a value that leaves 60 bytes of the page
+        Block filler = createStringsBlock("x".repeat(DEFAULT_MAX_PAGE_SIZE_IN_BYTES - 60 - Integer.BYTES - Byte.BYTES));
+
+        for (int start = 0; start < pagesIndex.getPositionCount(); start++) {
+            for (int end = start; end <= pagesIndex.getPositionCount(); end++) {
+                BlockBuilder expectedLongs = BIGINT.createBlockBuilder(null, 10);
+                BlockBuilder expectedStrings = VARCHAR.createBlockBuilder(null, 10);
+                // the last row is the one that fills the page
+                for (int position = start; position < end && expectedStrings.getSizeInBytes() < 60; position++) {
+                    pagesIndex.appendTo(0, position, expectedLongs);
+                    pagesIndex.appendTo(1, position, expectedStrings);
+                }
+
+                PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(BIGINT, VARCHAR, VARCHAR));
+                pageBuilder.getBlockBuilder(2).appendBlockRange(filler, 0, 1);
+                int rowCount = pagesIndex.appendRows(new int[] {0, 1}, start, end - start, pageBuilder);
+                assertThat(rowCount).isEqualTo(expectedStrings.getPositionCount());
+                assertThat(pageBuilder.getPositionCount()).isEqualTo(rowCount);
+                assertBlockEquals(BIGINT, pageBuilder.getBlockBuilder(0).build(), expectedLongs.build());
+                assertBlockEquals(VARCHAR, pageBuilder.getBlockBuilder(1).build(), expectedStrings.build());
             }
         }
     }
