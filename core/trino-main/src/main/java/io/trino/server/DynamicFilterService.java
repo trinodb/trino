@@ -275,6 +275,21 @@ public class DynamicFilterService
         return getDynamicFilteringWaitPolicy(session) == ADAPTIVE && getRetryPolicy(session) != RetryPolicy.TASK;
     }
 
+    /**
+     * Let the filters of replicated joins in the given stage complete with the first task that collects them.
+     * A join that is registered as partitioned can become replicated, but only before its stage has a task.
+     * The other direction would lose rows, because a filter could complete with the build rows of one task.
+     */
+    public void registerReplicatedJoins(QueryId queryId, PlanFragment plan)
+    {
+        DynamicFilterContext context = dynamicFilterContexts.get(queryId);
+        if (context == null) {
+            // query has been removed or not registered (e.g. dynamic filtering is disabled)
+            return;
+        }
+        getReplicatedDynamicFilters(plan.getRoot()).forEach(context::setReplicated);
+    }
+
     public void registerQueryRetry(QueryId queryId, int attemptId)
     {
         DynamicFilterContext context = dynamicFilterContexts.get(queryId);
@@ -818,7 +833,7 @@ public class DynamicFilterService
 
     private static class DynamicFilterCollectionContext
     {
-        private final boolean replicated;
+        private volatile boolean replicated;
         private final long domainSizeLimitInBytes;
         @GuardedBy("collectedTasks")
         private final RoaringBitmap collectedTasks = new RoaringBitmap();
@@ -841,6 +856,12 @@ public class DynamicFilterService
         {
             this.replicated = replicated;
             this.domainSizeLimitInBytes = domainSizeLimitInBytes;
+        }
+
+        public synchronized void setReplicated()
+        {
+            checkState(replicated || (collectedTaskCount == 0 && !collected), "Dynamic filter is already collected from a partitioned join");
+            replicated = true;
         }
 
         public void collect(TaskId taskId, Domain domain)
@@ -1111,7 +1132,8 @@ public class DynamicFilterService
             requireNonNull(lazyDynamicFilters, "lazyDynamicFilters is null");
             this.lazyDynamicFilters = lazyDynamicFilters.stream()
                     .collect(toImmutableMap(identity(), _ -> SettableFuture.create()));
-            this.replicatedDynamicFilters = requireNonNull(replicatedDynamicFilters, "replicatedDynamicFilters is null");
+            this.replicatedDynamicFilters = ConcurrentHashMap.newKeySet();
+            this.replicatedDynamicFilters.addAll(requireNonNull(replicatedDynamicFilters, "replicatedDynamicFilters is null"));
             this.dynamicFiltersConsumedByOtherStages = requireNonNull(dynamicFiltersConsumedByOtherStages, "dynamicFiltersConsumedByOtherStages is null");
             this.adaptiveWait = requireNonNull(adaptiveWait, "adaptiveWait is null");
             this.dynamicFilterSizeLimit = requireNonNull(dynamicFilterSizeLimit, "dynamicFilterSizeLimit is null");
@@ -1322,6 +1344,14 @@ public class DynamicFilterService
         private Set<DynamicFilterId> getReplicatedDynamicFilters()
         {
             return replicatedDynamicFilters;
+        }
+
+        private void setReplicated(DynamicFilterId dynamicFilterId)
+        {
+            DynamicFilterCollectionContext collectionContext = dynamicFilterCollectionContexts.get(dynamicFilterId);
+            verify(collectionContext != null, "collectionContext is missing for %s", dynamicFilterId);
+            collectionContext.setReplicated();
+            replicatedDynamicFilters.add(dynamicFilterId);
         }
 
         private Set<DynamicFilterId> getDynamicFiltersConsumedByOtherStages()
