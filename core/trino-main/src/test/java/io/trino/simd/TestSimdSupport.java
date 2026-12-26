@@ -21,6 +21,7 @@ import java.util.Set;
 import static io.trino.simd.SimdCapability.COMPRESS_BYTE;
 import static io.trino.simd.SimdCapability.COMPRESS_INT;
 import static io.trino.simd.SimdCapability.COMPRESS_LONG;
+import static io.trino.simd.SimdCapability.COMPRESS_POSITIONS;
 import static io.trino.simd.SimdCapability.COMPRESS_SHORT;
 import static io.trino.simd.SimdCapability.EXPAND_INT;
 import static io.trino.simd.SimdCapability.EXPAND_LONG;
@@ -40,10 +41,19 @@ final class TestSimdSupport
                         COMPRESS_INT,
                         EXPAND_INT,
                         COMPRESS_LONG,
-                        EXPAND_LONG)));
+                        EXPAND_LONG,
+                        COMPRESS_POSITIONS)));
         // Support compress / expand for all types with avx512vbmi2
         assertThat(determineSimdSupport(osArch, vectorBitsPreferred, Set.of("avx512f", "avx512vbmi2")))
                 .isEqualTo(SimdSupport.ALL);
+    }
+
+    @Test
+    void testAvx2Detection()
+    {
+        // Only the positions of a filter, not the block encodings
+        assertThat(determineSimdSupport("amd64", 256, Set.of("avx2", "bmi2")))
+                .isEqualTo(new SimdSupport(EnumSet.of(COMPRESS_POSITIONS)));
     }
 
     @Test
@@ -64,7 +74,8 @@ final class TestSimdSupport
                 COMPRESS_BYTE,
                 COMPRESS_SHORT,
                 COMPRESS_INT,
-                COMPRESS_LONG));
+                COMPRESS_LONG,
+                COMPRESS_POSITIONS));
         assertThat(determineSimdSupport(osArch, vectorBitsPreferred, flags)).isEqualTo(expected);
     }
 
@@ -79,7 +90,8 @@ final class TestSimdSupport
                 COMPRESS_BYTE,
                 COMPRESS_SHORT,
                 COMPRESS_INT,
-                EXPAND_INT));
+                EXPAND_INT,
+                COMPRESS_POSITIONS));
         assertThat(determineSimdSupport(osArch, vectorBitsPreferred, flags)).isEqualTo(expected);
     }
 }
