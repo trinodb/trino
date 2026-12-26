@@ -51,6 +51,7 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
@@ -68,6 +69,7 @@ public class TestEqualityInference
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
     private static final ResolvedFunction MULTIPLY_BIGINT = FUNCTIONS.resolveOperator(OperatorType.MULTIPLY, ImmutableList.of(BIGINT, BIGINT));
+    private static final ResolvedFunction DIVIDE_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.DIVIDE, ImmutableList.of(DOUBLE, DOUBLE));
 
     private final TestingFunctionResolution functionResolution = new TestingFunctionResolution();
 
@@ -146,6 +148,31 @@ public class TestEqualityInference
 
         assertThat(inference.rewrite(someExpression("a1", "a2"), symbols("b1", "c1"))).isNull();
         assertThat(inference.rewrite(someExpression("c1", "c2"), symbols("a1", "a2"))).isNull();
+    }
+
+    @Test
+    public void testDistinguishableEqualValuesAreOnlySubstitutedInComparisons()
+    {
+        // 0.0 = -0.0, but 1 / 0.0 <> 1 / -0.0
+        Reference a = new Reference(DOUBLE, "a");
+        Reference b = new Reference(DOUBLE, "b");
+        EqualityInference inference = new EqualityInference(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, equals(a, b));
+        Set<Symbol> scope = ImmutableSet.of(new Symbol(DOUBLE, "b"));
+
+        assertThat(inference.rewrite(comparison(GREATER_THAN, a, new Constant(DOUBLE, 0.0)), scope))
+                .isEqualTo(comparison(GREATER_THAN, b, new Constant(DOUBLE, 0.0)));
+        assertThat(inference.rewrite(new In(a, ImmutableList.of(new Constant(DOUBLE, 1.0), new Constant(DOUBLE, 2.0))), scope))
+                .isEqualTo(new In(b, ImmutableList.of(new Constant(DOUBLE, 1.0), new Constant(DOUBLE, 2.0))));
+        assertThat(inference.rewrite(a, scope)).isNull();
+        Expression reciprocal = new Call(DIVIDE_DOUBLE, ImmutableList.of(new Constant(DOUBLE, 1.0), a));
+        assertThat(inference.rewrite(comparison(GREATER_THAN, reciprocal, new Constant(DOUBLE, 0.0)), scope))
+                .isNull();
+
+        // c = 1 / a must not lead to c = 1 / b
+        Reference c = new Reference(DOUBLE, "c");
+        EqualityInference derived = new EqualityInference(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, equals(a, b), equals(c, reciprocal));
+        assertThat(derived.getEqualitySets())
+                .noneMatch(set -> set.contains(new Call(DIVIDE_DOUBLE, ImmutableList.of(new Constant(DOUBLE, 1.0), b))));
     }
 
     @Test

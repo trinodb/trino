@@ -172,6 +172,28 @@ public class TestJoin
     }
 
     @Test
+    public void testFilterOnDistinguishableEqualJoinKeys()
+    {
+        // The keys match, but a filter that tells them apart must not be copied to the other side
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(t, x) AS (VALUES (TIMESTAMP '2020-01-01 00:00:00 UTC', 1), (TIMESTAMP '2021-01-01 00:00:00 UTC', 2)),
+                    b(t, y) AS (VALUES (TIMESTAMP '2020-01-01 01:00:00 +01:00', 10), (TIMESTAMP '2021-01-01 00:00:00 UTC', 20))
+                SELECT a.x FROM a JOIN b ON a.t = b.t WHERE CAST(a.t AS varchar) = '2020-01-01 00:00:00 UTC'
+                """))
+                .matches("VALUES 1");
+        assertThat(assertions.query(
+                """
+                WITH
+                    a(k, x) AS (VALUES (DOUBLE '0.0', 1), (DOUBLE '5.0', 2)),
+                    b(k, y) AS (VALUES (DOUBLE '-0.0', 10), (DOUBLE '5.0', 20))
+                SELECT a.x FROM a JOIN b ON a.k = b.k WHERE 1 / a.k > 0
+                """))
+                .matches("VALUES 1, 2");
+    }
+
+    @Test
     public void testJoinWithComplexCriteria()
     {
         // Test for https://github.com/trinodb/trino/issues/13145

@@ -21,6 +21,9 @@ import io.trino.metadata.Metadata;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.ExpressionRewriter;
+import io.trino.sql.ir.ExpressionTreeRewriter;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.IrUtils;
 import io.trino.sql.ir.Reference;
@@ -46,7 +49,7 @@ import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.mayReturnNullOnNonNullInput;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
-import static io.trino.sql.planner.ExpressionNodeInliner.replaceExpression;
+import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -119,9 +122,11 @@ public class EqualityInference
                             .stream()
                             .filter(e -> !e.equals(subExpression))
                             .forEach(equivalentSubExpression -> {
-                                Expression rewritten = replaceExpression(expression, ImmutableMap.of(subExpression, equivalentSubExpression));
-                                equalities.findAndUnion(expression, rewritten);
-                                derivedExpressions.add(rewritten);
+                                Expression rewritten = substitute(expression, ImmutableMap.of(subExpression, equivalentSubExpression));
+                                if (!rewritten.equals(expression)) {
+                                    equalities.findAndUnion(expression, rewritten);
+                                    derivedExpressions.add(rewritten);
+                                }
                             }));
         }
 
@@ -358,12 +363,33 @@ public class EqualityInference
         // larger subtrees over smaller subtrees
         // TODO: this rewrite can probably be made more sophisticated
         // no substitution leaves the expression as it is
-        Expression rewritten = expressionRemap == null ? expression : replaceExpression(expression, expressionRemap);
+        Expression rewritten = expressionRemap == null ? expression : substitute(expression, expressionRemap);
         if (!isScoped(rewritten, symbolScope)) {
             // If the rewritten is still not compliant with the symbol scope, just give up
             return null;
         }
         return rewritten;
+    }
+
+    /**
+     * Replaces sub-expressions with the equal expressions in {@code mappings}. Equal values of some
+     * types can still be told apart, as {@code 0.0} and {@code -0.0} by {@code 1 / x}, so a
+     * sub-expression of such a type is replaced only where its value is compared.
+     */
+    private static Expression substitute(Expression expression, Map<Expression, Expression> mappings)
+    {
+        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
+        {
+            @Override
+            protected Expression rewriteExpression(Expression node, Boolean compared, ExpressionTreeRewriter<Boolean> treeRewriter)
+            {
+                Expression replacement = mappings.get(node);
+                if (replacement != null && (compared || equalValuesAreIndistinguishable(node.type()))) {
+                    return replacement;
+                }
+                return treeRewriter.defaultRewrite(node, matchComparison(node) != null || node instanceof In);
+            }
+        }, expression, false);
     }
 
     /**
