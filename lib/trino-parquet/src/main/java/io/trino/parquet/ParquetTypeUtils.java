@@ -354,6 +354,14 @@ public final class ParquetTypeUtils
                 return Optional.of(new GroupField(type, repetitionLevel - 1, definitionLevel - 1, true, ImmutableList.of(Optional.of(primitiveFieldElement))));
             }
             GroupColumnIO groupColumnIO = (GroupColumnIO) columnIO;
+            if (arrayType.getElementType() instanceof RowType &&
+                    groupColumnIO.getType().getRepetition() == REPEATED &&
+                    groupColumnIO.getType().getLogicalTypeAnnotation() == null &&
+                    groupColumnIO.getParent().getType().getLogicalTypeAnnotation() == null) {
+                // The repeated group itself is the required row, even when it has only one child.
+                Optional<Field> element = constructField(arrayType.getElementType(), groupColumnIO, false);
+                return Optional.of(new GroupField(type, repetitionLevel - 1, definitionLevel - 1, true, ImmutableList.of(element)));
+            }
             if (groupColumnIO.getChildrenCount() != 1) {
                 return Optional.empty();
             }
