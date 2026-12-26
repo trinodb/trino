@@ -1178,7 +1178,7 @@ public final class SystemSessionProperties
                         false),
                 booleanProperty(
                         FLAT_SORT_BUFFER_ENABLED,
-                        "Use a flat sort buffer for ORDER BY and ordered aggregations",
+                        "Use a flat sort buffer where supported",
                         featuresConfig.isFlatSortBufferEnabled(),
                         false),
                 integerProperty(
