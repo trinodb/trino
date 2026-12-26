@@ -36,6 +36,7 @@ import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.TaskStats;
 import io.trino.server.DynamicFilterService;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -744,7 +745,8 @@ public class TestTaskInfoFetcher
                 ImmutableSet.of(),
                 new TaskStats(Instant.now(), null),
                 Optional.empty(),
-                false);
+                false,
+                RuntimeConstraintWiringReport.EMPTY);
     }
 
     private static final class ManualExecutorService

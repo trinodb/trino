@@ -56,6 +56,7 @@ import io.trino.metadata.LanguageFunctionProvider;
 import io.trino.operator.DriverYieldScanner;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.RuntimeConstraintPayloadLoader;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.scalar.JoniRegexpFunctions;
 import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
 import io.trino.spi.QueryId;
@@ -643,12 +644,13 @@ public class SqlTaskManager
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             boolean speculative,
+            List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
             Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
             long runtimeConstraintContributionAcknowledgement,
             boolean summarize)
     {
         try {
-            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize)).call();
+            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize)).call();
         }
         catch (Exception e) {
             throwIfUnchecked(e);
@@ -667,6 +669,7 @@ public class SqlTaskManager
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             boolean speculative,
+            List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
             Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
             long runtimeConstraintContributionAcknowledgement,
             boolean summarize)
@@ -694,7 +697,7 @@ public class SqlTaskManager
                 });
 
         sqlTask.recordHeartbeat();
-        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize);
+        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize);
     }
 
     private void initializeMemoryLimits(Session session, QueryContext queryContext)

@@ -44,6 +44,7 @@ import io.trino.memory.QueryContext;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.PipelineStatus;
 import io.trino.operator.RuntimeConstraintPayloadLoader;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskContext;
 import io.trino.operator.TaskRuntimeConstraintManager;
 import io.trino.operator.TaskStats;
@@ -55,6 +56,7 @@ import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.tracing.TrinoAttributes;
 import jakarta.annotation.Nullable;
 
@@ -568,8 +570,20 @@ public class SqlTask
                 noMoreSplits,
                 taskStats,
                 Optional.empty(),
-                needsPlan.get());
+                needsPlan.get(),
+                getRuntimeConstraintWiringReport(taskHolder));
         return summarize && !summarizeRunning ? taskInfo.summarize() : taskInfo;
+    }
+
+    private static RuntimeConstraintWiringReport getRuntimeConstraintWiringReport(TaskHolder taskHolder)
+    {
+        if (taskHolder.getFinalTaskInfo() != null) {
+            return taskHolder.getFinalTaskInfo().runtimeConstraintWiringReport();
+        }
+        if (taskHolder.getTaskExecution() != null) {
+            return taskHolder.getTaskExecution().getTaskContext().getRuntimeConstraintWiringReport();
+        }
+        return RuntimeConstraintWiringReport.EMPTY;
     }
 
     public synchronized ListenableFuture<TaskStatus> getTaskStatus(long callersCurrentVersion)
@@ -610,6 +624,7 @@ public class SqlTask
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             boolean speculative,
+            List<RuntimeConstraintRequest> runtimeConstraintWiringRequests,
             Optional<RuntimeConstraintUpdateBatch> runtimeConstraintUpdates,
             long runtimeConstraintContributionAcknowledgement,
             boolean summarize)
@@ -633,12 +648,14 @@ public class SqlTask
             SqlTaskExecution taskExecution = taskHolder.getTaskExecution();
             if (taskExecution == null) {
                 checkState(fragment.isPresent(), "fragment must be present");
-                taskExecution = tryCreateSqlTaskExecution(session, stageSpan, fragment.get(), tableCredentials);
+                taskExecution = tryCreateSqlTaskExecution(session, stageSpan, fragment.get(), tableCredentials, runtimeConstraintWiringRequests);
             }
             // taskExecution can still be null if the creation was skipped
             if (taskExecution != null) {
                 TaskContext taskContext = taskExecution.getTaskContext();
                 taskContext.addDynamicFilter(dynamicFilterDomains);
+                // the output applies the requests before it receives the snapshots of their constraints
+                taskContext.addRuntimeConstraintWiringRequests(runtimeConstraintWiringRequests);
                 runtimeConstraintUpdates.ifPresent(updates -> taskContext.addRuntimeConstraintUpdates(updates, runtimeConstraintPayloadLoader));
                 taskContext.acknowledgeRuntimeConstraintContributions(runtimeConstraintContributionAcknowledgement);
                 taskExecution.addSplitAssignments(splitAssignments);
@@ -659,7 +676,12 @@ public class SqlTask
     }
 
     @Nullable
-    private SqlTaskExecution tryCreateSqlTaskExecution(Session session, Span stageSpan, PlanFragment fragment, Map<PlanNodeId, ConnectorTableCredentials> tableCredentials)
+    private SqlTaskExecution tryCreateSqlTaskExecution(
+            Session session,
+            Span stageSpan,
+            PlanFragment fragment,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            List<RuntimeConstraintRequest> runtimeConstraintWiringRequests)
     {
         SqlTaskExecution execution;
         synchronized (taskHolderLock) {
@@ -697,6 +719,8 @@ public class SqlTask
                     tableCredentials,
                     this::notifyStatusChanged);
             needsPlan.set(false);
+            // the output applies the requests before it produces its first page
+            execution.getTaskContext().addRuntimeConstraintWiringRequests(runtimeConstraintWiringRequests);
             execution.start();
             // this must happen after taskExecution.start(), otherwise it could become visible to a
             // concurrent update without being fully initialized

@@ -22,6 +22,8 @@ import io.trino.execution.TaskId;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.spi.QueryId;
+import io.trino.sql.planner.plan.PlanFragmentId;
+import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload.Partition;
 import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
@@ -34,11 +36,16 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintProtocol;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshotReference;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.CollectedConstraint;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.RemoteRequest;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.Source;
 import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -142,6 +149,42 @@ public class TestTaskRuntimeConstraintManager
         assertThat(next.contributions()).extracting(RuntimeConstraintContribution::payload).containsExactly(payload);
         manager.acknowledgeContributions(next.sequence());
         assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testReportsWiringAndWhichRequestsTheOutputApplies()
+    {
+        TaskRuntimeConstraintManager manager = new TaskRuntimeConstraintManager(taskId(), GENERATION, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"), () -> {});
+        RuntimeConstraintRequest early = RuntimeConstraintRequest.bloomFilter(new PlanNodeId("early"), ImmutableList.of(0));
+        RuntimeConstraintRequest applied = RuntimeConstraintRequest.bloomFilter(new PlanNodeId("applied"), ImmutableList.of(1));
+        RuntimeConstraintRequest rejected = RuntimeConstraintRequest.bloomFilter(new PlanNodeId("rejected"), ImmutableList.of(2));
+
+        // an output that consumes no constraint rejects every request
+        manager.addWiringRequests(ImmutableList.of(early));
+
+        // the output decides once per request, however often the coordinator resends it
+        List<RuntimeConstraintRequest> offered = new ArrayList<>();
+        manager.registerOutputWiring(request -> {
+            offered.add(request);
+            return request.equals(applied);
+        });
+        manager.addWiringRequests(ImmutableList.of(early, applied, rejected));
+        manager.addWiringRequests(ImmutableList.of(applied, rejected));
+        assertThat(offered).containsExactly(applied, rejected);
+
+        Source source = new Source(new PlanNodeId("build"), ImmutableList.of(new CollectedConstraint(CONSTRAINT_ID)), Optional.empty(), OptionalLong.empty());
+        RemoteRequest remoteRequest = new RemoteRequest(ImmutableList.of(new PlanFragmentId("1")), applied);
+        manager.registerSource(source);
+        manager.addRemoteRequest(remoteRequest);
+        assertThat(manager.getWiringReport()).isEqualTo(new RuntimeConstraintWiringReport(
+                ImmutableList.of(source),
+                ImmutableList.of(remoteRequest),
+                ImmutableList.of(applied),
+                ImmutableList.of(early, rejected)));
+
+        // a finished task releases its output, which consumes no more requests
+        manager.taskFinished();
+        assertThat(manager.hasOutputWiring()).isFalse();
     }
 
     @Test

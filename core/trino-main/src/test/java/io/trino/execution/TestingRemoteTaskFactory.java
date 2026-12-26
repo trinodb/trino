@@ -41,6 +41,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 
 import java.net.URI;
 import java.time.Instant;
@@ -238,7 +239,8 @@ public class TestingRemoteTaskFactory
                     ImmutableSet.copyOf(noMoreSplits),
                     taskStatsSupplier.get(),
                     Optional.empty(),
-                    false);
+                    false,
+                    RuntimeConstraintWiringReport.EMPTY);
         }
 
         @Override

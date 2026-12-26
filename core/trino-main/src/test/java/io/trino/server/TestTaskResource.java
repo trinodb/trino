@@ -348,6 +348,7 @@ final class TestTaskResource
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
+                ImmutableList.of(),
                 updates,
                 0);
     }
@@ -505,6 +506,7 @@ final class TestTaskResource
                 outputBuffers,
                 ImmutableMap.of(),
                 false,
+                ImmutableList.of(),
                 Optional.empty(),
                 0,
                 false);

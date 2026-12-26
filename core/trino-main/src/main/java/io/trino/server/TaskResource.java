@@ -199,6 +199,7 @@ public class TaskResource
                 taskUpdateRequest.outputIds(),
                 taskUpdateRequest.dynamicFilterDomains(),
                 taskUpdateRequest.speculative(),
+                taskUpdateRequest.runtimeConstraintWiringRequests(),
                 taskUpdateRequest.runtimeConstraintUpdates(),
                 taskUpdateRequest.runtimeConstraintContributionAcknowledgement(),
                 shouldSummarize(uriInfo));

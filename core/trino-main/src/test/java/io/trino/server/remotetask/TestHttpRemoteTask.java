@@ -2094,7 +2094,8 @@ public class TestHttpRemoteTask
                     initialTaskInfo.noMoreSplits(),
                     initialTaskInfo.stats(),
                     initialTaskInfo.estimatedMemory(),
-                    initialTaskInfo.needsPlan() && !planReceived);
+                    initialTaskInfo.needsPlan() && !planReceived,
+                    initialTaskInfo.runtimeConstraintWiringReport());
         }
 
         private TaskStatus buildTaskStatus()

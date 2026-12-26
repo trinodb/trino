@@ -47,6 +47,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
 import io.trino.tracing.TrinoAttributes;
 import jakarta.annotation.Nullable;
 
@@ -601,7 +602,7 @@ public final class V2WorkerTask
             stats = new TaskStats(taskStateMachine.getCreatedTime(), endTime);
         }
         Set<PlanNodeId> noMoreSplits = running == null ? ImmutableSet.of() : running.getNoMoreSplits();
-        TaskInfo taskInfo = new TaskInfo(status, lastHeartbeat.get(), summarizeRunning ? outputBuffer.getSummarizedInfo() : outputBuffer.getInfo(), noMoreSplits, stats, Optional.empty(), false);
+        TaskInfo taskInfo = new TaskInfo(status, lastHeartbeat.get(), summarizeRunning ? outputBuffer.getSummarizedInfo() : outputBuffer.getInfo(), noMoreSplits, stats, Optional.empty(), false, RuntimeConstraintWiringReport.EMPTY);
         return summarize && !summarizeRunning ? taskInfo.summarize() : taskInfo;
     }
 
