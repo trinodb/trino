@@ -16,7 +16,9 @@ package io.trino.plugin.iceberg.catalog.nessie;
 import com.google.common.collect.ImmutableMap;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.hdfs.HdfsFileSystemFactory;
+import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
+import io.trino.plugin.iceberg.catalog.TableMetadataReader;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.containers.NessieContainer;
 import io.trino.spi.catalog.CatalogName;
@@ -57,6 +59,7 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 public class TestTrinoNessieCatalog
         extends BaseTrinoCatalogTest
 {
+    private final TableMetadataReader tableMetadataReader = new TableMetadataReader(new IcebergConfig());
     private NessieContainer nessieContainer;
 
     @BeforeAll
@@ -97,7 +100,7 @@ public class TestTrinoNessieCatalog
                 TESTING_TYPE_MANAGER,
                 fileSystemFactory,
                 FILE_IO_FACTORY,
-                new IcebergNessieTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, nessieClient, ENCRYPTION_MANAGER_FACTORY),
+                new IcebergNessieTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, nessieClient, ENCRYPTION_MANAGER_FACTORY, tableMetadataReader),
                 nessieClient,
                 defaultWarehouseDir,
                 useUniqueTableLocations);
@@ -110,12 +113,6 @@ public class TestTrinoNessieCatalog
                 .withUri(nessieContainer.getRestApiUri())
                 .build(NessieApiV2.class);
         return new NessieIcebergClient(nessieApi, icebergNessieCatalogConfig.getDefaultReferenceName(), null, ImmutableMap.of());
-    }
-
-    @Override
-    protected boolean supportsSharedTableMetadata()
-    {
-        return false;
     }
 
     @Test
