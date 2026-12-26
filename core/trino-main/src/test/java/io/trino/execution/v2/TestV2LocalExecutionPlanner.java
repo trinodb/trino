@@ -40,11 +40,14 @@ import io.trino.execution.v2.V2LocalExecutionPlanner.Declined;
 import io.trino.execution.v2.V2LocalExecutionPlanner.JoinBinding;
 import io.trino.execution.v2.V2LocalExecutionPlanner.JoinDynamicFilters;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
+import io.trino.execution.v2.V2LocalExecutionPlanner.StreamRequirement;
 import io.trino.execution.v2.scheduler.DriverScheduler;
 import io.trino.execution.v2.scheduler.DriverScheduler.DownstreamFinishedException;
 import io.trino.memory.context.SimpleLocalMemoryContext;
+import io.trino.metadata.OutputTableHandle;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.Split;
+import io.trino.metadata.TableExecuteHandle;
 import io.trino.metadata.TableFunctionHandle;
 import io.trino.operator.PageOrdering;
 import io.trino.operator.PagesIndexOrdering;
@@ -63,17 +66,21 @@ import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ConnectorOutputTableHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorTableCredentials;
+import io.trino.spi.connector.ConnectorTableExecuteHandle;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
@@ -103,6 +110,7 @@ import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.TestingWriterTarget;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.AdaptivePlanNode;
 import io.trino.sql.planner.plan.AggregationNode;
@@ -135,8 +143,16 @@ import io.trino.sql.planner.plan.RowNumberNode;
 import io.trino.sql.planner.plan.RowsPerMatch;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SortNode;
+import io.trino.sql.planner.plan.StatisticAggregations;
+import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
+import io.trino.sql.planner.plan.TableExecuteNode;
+import io.trino.sql.planner.plan.TableFinishNode;
 import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.TableUpdateNode;
+import io.trino.sql.planner.plan.TableWriterNode;
+import io.trino.sql.planner.plan.TableWriterNode.CreateTarget;
+import io.trino.sql.planner.plan.TableWriterNode.TableExecuteTarget;
 import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnnestNode;
@@ -184,9 +200,14 @@ import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLE
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_ROW_FILTERING;
 import static io.trino.SystemSessionProperties.FLAT_SORT_BUFFER_ENABLED;
 import static io.trino.SystemSessionProperties.JOIN_SHORT_CIRCUIT_ENABLED;
+import static io.trino.SystemSessionProperties.MAX_MEMORY_PER_PARTITION_WRITER;
+import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
+import static io.trino.SystemSessionProperties.SCALE_WRITERS;
 import static io.trino.SystemSessionProperties.SPILL_ENABLED;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
+import static io.trino.SystemSessionProperties.TASK_MIN_WRITER_COUNT;
+import static io.trino.SystemSessionProperties.TASK_SCALE_WRITERS_ENABLED;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getExchangeCompressionCodec;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
@@ -248,6 +269,7 @@ import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
@@ -9454,6 +9476,249 @@ final class TestV2LocalExecutionPlanner
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void testWriterWidth(int writers)
+    {
+        Session session = Session.builder(writeSession())
+                .setSystemProperty(QUERY_MAX_MEMORY_PER_NODE, writers + "GB")
+                .setSystemProperty(MAX_MEMORY_PER_PARTITION_WRITER, "1GB")
+                .build();
+        var writer = tableWriter();
+        var fragment = fragment(writer, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of());
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, session);
+            var prepared = prepared(task, fragment);
+            assertThat(task.getMaxWriterCount()).isEmpty();
+            var buffer = outputBuffer(task);
+            // The test planner has no page sink provider. Creating the plan must not open a sink.
+            var pipeline = getOnlyElement(createTestingV2Planner().bind(task, prepared, buffer).pipelines());
+            assertThat(task.getMaxWriterCount()).hasValue(writers);
+            assertThat(pipeline.getDriverInstances()).hasValue(writers);
+            assertThat(pipeline.getSourceId()).contains(writer.getSource().getId());
+            assertThat(pipeline.operators()).extracting(OperatorFactory::name).containsExactly("TableWriterOperator");
+            pipeline.remoteSplitReceiver().orElseThrow().noMoreSplits();
+            pipeline.noMoreDrivers();
+            assertThat(task.getMemoryReservation().toBytes()).isZero();
+            assertClosed(task, buffer, List.of(pipeline));
+        }
+    }
+
+    @Test
+    void testUnsupportedWriters()
+    {
+        var writer = tableWriter();
+        var fragment = fragment(writer, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of());
+        var declined = new Declined("Unsupported TableWriterNode at writer");
+        // Including the default periodic close of idle writers
+        var session = writeSession();
+        assertThat(prepare(session, fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(writer, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(session).setSystemProperty(SCALE_WRITERS, "true").build(), fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(session).setSystemProperty(TASK_SCALE_WRITERS_ENABLED, "true").build(), fragment)).isInstanceOf(Prepared.class);
+        var encoded = Session.builder(session).setQueryDataEncoding(Optional.of("json")).build();
+        assertThat(prepare(encoded, fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(encoded).setSystemProperty(RETRY_POLICY, "TASK").build(), fragment)).isInstanceOf(Prepared.class);
+        var input = writer.getSource();
+        var id = writer.getId();
+        var target = writer.getTarget();
+        var rows = writer.getRowCountSymbol();
+        var data = writer.getFragmentSymbol();
+        var columns = writer.getColumns();
+        var names = writer.getColumnNames();
+        var empty = Optional.<PartitioningScheme>empty();
+        // A table procedure such as optimize writes the data it rewrites with the same writers
+        var execute = new TableExecuteHandle(TEST_CATALOG_HANDLE, new ConnectorTransactionHandle() {}, TEST_TABLE_HANDLE.connectorHandle(), new ConnectorTableExecuteHandle() {});
+        var executeTarget = new TableExecuteTarget(execute, Optional.empty(), new SchemaTableName("schema", "table"), WriterScalingOptions.DISABLED);
+        assertThat(prepare(session, fragment.withRoot(new TableExecuteNode(id, input, executeTarget, rows, data, columns, names, empty)))).isInstanceOf(Prepared.class);
+        var order = new OrderingScheme(ImmutableList.of(FIRST), ImmutableMap.of(FIRST, ASC_NULLS_LAST));
+        var child = new PlanFragmentId("child");
+        var single = new RemoteSourceNode(input.getId(), child, columns, Optional.empty(), GATHER, RetryPolicy.NONE);
+        var ordered = new RemoteSourceNode(input.getId(), child, columns, Optional.of(order), REPARTITION, RetryPolicy.NONE);
+        var retry = new RemoteSourceNode(input.getId(), child, columns, Optional.empty(), REPARTITION, RetryPolicy.TASK);
+        var missing = new RemoteSourceNode(input.getId(), child, ImmutableList.of(FIRST), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var merge = mergingExchange(new PlanNodeId("exchange"), LOCAL, input, order);
+        // With writes neither redistributed nor scaled, one writer reads a final limit's single stream
+        var limit = new LimitNode(new PlanNodeId("limit"), gatheringExchange(merge.getId(), LOCAL, single), 1, false);
+        assertThat(prepare(session, fragment.withRoot(writer.replaceChildren(ImmutableList.of(limit))))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment.withRoot(writer.replaceChildren(ImmutableList.of(retry))))).isInstanceOf(Prepared.class);
+        for (var source : ImmutableList.of(single, ordered, missing, merge, replicatedExchange(merge.getId(), LOCAL, input))) {
+            assertThat(prepare(session, fragment.withRoot(writer.replaceChildren(ImmutableList.of(source))))).isEqualTo(declined);
+        }
+        for (var unsupported : ImmutableList.of(
+                new TableWriterNode(id, input, new TestingWriterTarget(), rows, data, columns, names, empty, Optional.empty(), Optional.empty()),
+                new TableWriterNode(id, input, target, data, rows, columns, names, empty, Optional.empty(), Optional.empty()),
+                new TableWriterNode(id, input, target, rows, data, columns, names, Optional.of(fragment.getOutputPartitioningScheme()), Optional.empty(), Optional.empty()),
+                new TableWriterNode(id, input, target, rows, data, columns, names, empty, Optional.of(new StatisticAggregations(ImmutableMap.of(), ImmutableList.of())), Optional.of(StatisticAggregationsDescriptor.empty())))) {
+            assertThat(prepare(session, fragment.withRoot(unsupported))).isEqualTo(declined);
+        }
+        // Hive-style statistics group by partition, which must be a written column
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "count", ImmutableList.of(BIGINT));
+        var statistic = ImmutableMap.of(new Symbol(BIGINT, "count"), aggregate(count, SECOND));
+        var grouped = new TableWriterNode(id, input, target, rows, data, columns, names, empty, Optional.of(new StatisticAggregations(statistic, ImmutableList.of(FIRST))), Optional.of(StatisticAggregationsDescriptor.empty()));
+        assertThat(prepare(session, fragment(grouped, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        var unwritten = new TableWriterNode(id, input, target, rows, data, columns, names, empty, Optional.of(new StatisticAggregations(statistic, ImmutableList.of(new Symbol(BIGINT, "unwritten")))), Optional.of(StatisticAggregationsDescriptor.empty()));
+        assertThat(prepare(session, fragment(unwritten, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+        var reversed = new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), ImmutableList.of(data, rows));
+        assertThat(prepare(session, fragment(writer, reversed, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+    }
+
+    // A write through UNION ALL writes each leg in its own writers, and a local exchange at the root merges them
+    @Test
+    void testUnionLegWriters()
+    {
+        var session = writeSession();
+        var first = tableWriter();
+        var input = new RemoteSourceNode(new PlanNodeId("second_input"), new PlanFragmentId("second_child"), ImmutableList.of(FIRST, SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var second = new TableWriterNode(
+                new PlanNodeId("second"),
+                input,
+                first.getTarget(),
+                new Symbol(BIGINT, "second_row_count"),
+                new Symbol(VARBINARY, "second_fragment"),
+                first.getColumns(),
+                first.getColumnNames(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+        var output = new PartitioningScheme(Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()), ImmutableList.of(new Symbol(BIGINT, "rows"), new Symbol(VARBINARY, "fragments")));
+        var sources = ImmutableList.<PlanNode>of(first, second);
+        var union = new ExchangeNode(new PlanNodeId("union"), REPARTITION, LOCAL, output, sources, ImmutableList.of(first.getOutputSymbols(), second.getOutputSymbols()), Optional.empty());
+        assertThat(prepare(session, fragment(union, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        // A writer under any other root, or whose rows the union reads in another layout, still runs on stock
+        var declined = new Declined("Unsupported TableWriterNode at writer");
+        assertThat(prepare(session, fragment(new LimitNode(new PlanNodeId("limit"), union, 1, true), FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+        var reordered = new ExchangeNode(union.getId(), REPARTITION, LOCAL, output, sources, ImmutableList.of(ImmutableList.copyOf(first.getOutputSymbols()).reverse(), second.getOutputSymbols()), Optional.empty());
+        assertThat(prepare(session, fragment(reordered, FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+
+        // With writes not redistributed, a leg written in its source fragment reaches the union through a gather, in the
+        // writer's layout. A gathered leg in another layout, or with a column more than the union reads, still runs on stock.
+        var written = ImmutableList.of(new Symbol(BIGINT, "gathered_row_count"), new Symbol(VARBINARY, "gathered_fragment"));
+        Function<List<Symbol>, PlanFragment> gathered = layout -> fragment(
+                new ExchangeNode(
+                        union.getId(),
+                        REPARTITION,
+                        LOCAL,
+                        output,
+                        ImmutableList.of(first, new RemoteSourceNode(new PlanNodeId("gathered"), new PlanFragmentId("leg"), layout, Optional.empty(), GATHER, RetryPolicy.NONE)),
+                        ImmutableList.of(first.getOutputSymbols(), layout.subList(0, written.size())),
+                        Optional.empty()),
+                FIXED_ARBITRARY_DISTRIBUTION,
+                ImmutableList.of());
+        assertThat(prepare(session, gathered.apply(written))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, gathered.apply(written.reverse()))).isEqualTo(declined);
+        assertThat(prepare(session, gathered.apply(ImmutableList.<Symbol>builder().addAll(written).add(FIRST).build()))).isEqualTo(declined);
+    }
+
+    @Test
+    void testFinishRequiresOneCoordinatorGather()
+    {
+        var session = writeSession();
+        var writer = tableWriter();
+        var columns = ImmutableList.copyOf(writer.getOutputSymbols());
+        var remote = new RemoteSourceNode(new PlanNodeId("input"), new PlanFragmentId("child"), columns, Optional.empty(), GATHER, RetryPolicy.NONE);
+        var gather = gatheringExchange(new PlanNodeId("gather"), LOCAL, remote);
+        var id = new PlanNodeId("finish");
+        var target = writer.getTarget();
+        var rows = ImmutableList.of(new Symbol(BIGINT, "rows"));
+        var finish = new TableFinishNode(id, gather, target, rows, Optional.empty(), Optional.empty());
+        var output = new OutputNode(new PlanNodeId("output"), finish, ImmutableList.of("rows"), rows);
+        var fragment = fragment(output, COORDINATOR_DISTRIBUTION, ImmutableList.of());
+        var declined = new Declined("Unsupported TableFinishNode at finish");
+        // The coordinator may finish a stock writer with periodic idle checks.
+        assertThat(prepare(session, fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(output))).isEqualTo(declined);
+        // EXPLAIN ANALYZE gathers the finish from a fragment of its own, but no other node may read it
+        assertThat(prepare(session, fragment(finish, COORDINATOR_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        assertThat(prepare(session, fragment(new LimitNode(new PlanNodeId("limit"), finish, 1, false), COORDINATOR_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+        assertThat(prepare(Session.builder(session).setQueryDataEncoding(Optional.of("json")).build(), fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(session).setSystemProperty(SCALE_WRITERS, "true").build(), fragment)).isInstanceOf(Prepared.class);
+        assertThat(prepare(Session.builder(session).setSystemProperty(TASK_SCALE_WRITERS_ENABLED, "true").build(), fragment)).isInstanceOf(Prepared.class);
+        // Under task retries, the coordinator reads the writers through a source that retries tasks
+        var retried = gatheringExchange(gather.getId(), LOCAL, new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), columns, Optional.empty(), GATHER, RetryPolicy.TASK));
+        assertThat(prepare(Session.builder(session).setSystemProperty(RETRY_POLICY, "TASK").build(), fragment.withRoot(output.replaceChildren(ImmutableList.of(finish.replaceChildren(ImmutableList.of(retried)))))))
+                .isInstanceOf(Prepared.class);
+
+        var repartition = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), columns, Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var reversed = new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), columns.reverse(), Optional.empty(), GATHER, RetryPolicy.NONE);
+        var split = new RemoteSourceNode(remote.getId(), ImmutableList.of(new PlanFragmentId("a"), new PlanFragmentId("b")), columns, Optional.empty(), GATHER, RetryPolicy.NONE);
+        var wrongLayout = new ExchangeNode(gather.getId(), GATHER, LOCAL, gather.getPartitioningScheme(), ImmutableList.of(remote), ImmutableList.of(columns.reverse()), Optional.empty());
+        for (var source : ImmutableList.of(
+                remote,
+                roundRobinExchange(gather.getId(), LOCAL, remote),
+                wrongLayout,
+                gatheringExchange(gather.getId(), LOCAL, repartition),
+                gatheringExchange(gather.getId(), LOCAL, reversed),
+                gatheringExchange(gather.getId(), LOCAL, split))) {
+            var candidate = output.replaceChildren(ImmutableList.of(finish.replaceChildren(ImmutableList.of(source))));
+            assertThat(prepare(session, fragment.withRoot(candidate))).isEqualTo(declined);
+        }
+
+        for (var unsupported : ImmutableList.of(
+                new TableFinishNode(id, gather, new TestingWriterTarget(), rows, Optional.empty(), Optional.empty()),
+                new TableFinishNode(id, gather, target, ImmutableList.of(writer.getFragmentSymbol()), Optional.empty(), Optional.empty()),
+                new TableFinishNode(id, gather, target, rows, Optional.of(new StatisticAggregations(ImmutableMap.of(), ImmutableList.of())), Optional.of(StatisticAggregationsDescriptor.empty())))) {
+            var result = new OutputNode(output.getId(), unsupported, output.getColumnNames(), unsupported.getOutputSymbols());
+            assertThat(prepare(session, fragment(result, COORDINATOR_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+        }
+        // Hive-style statistics group by partition, which the writers must send beside their partial statistics
+        var partial = new Symbol(BIGINT, "partial");
+        var statistics = gatheringExchange(gather.getId(), LOCAL, new RemoteSourceNode(remote.getId(), remote.getSourceFragmentIds(), ImmutableList.<Symbol>builder().addAll(columns).add(FIRST, partial).build(), Optional.empty(), GATHER, RetryPolicy.NONE));
+        var count = PLANNER_CONTEXT.getMetadata().resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "count", ImmutableList.of(BIGINT));
+        var statistic = ImmutableMap.of(new Symbol(BIGINT, "count"), aggregate(count, partial));
+        var grouped = new TableFinishNode(id, statistics, target, rows, Optional.of(new StatisticAggregations(statistic, ImmutableList.of(FIRST))), Optional.of(StatisticAggregationsDescriptor.empty()));
+        assertThat(prepare(session, fragment(output.replaceChildren(ImmutableList.of(grouped)), COORDINATOR_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        var unsent = new TableFinishNode(id, statistics, target, rows, Optional.of(new StatisticAggregations(statistic, ImmutableList.of(SECOND))), Optional.of(StatisticAggregationsDescriptor.empty()));
+        assertThat(prepare(session, fragment(output.replaceChildren(ImmutableList.of(unsent)), COORDINATOR_DISTRIBUTION, ImmutableList.of()))).isEqualTo(declined);
+    }
+
+    // No connector the parity tests load pushes an UPDATE into its metadata. As in stock, one driver makes the change.
+    @Test
+    void testTableUpdateRunsInOneDriver()
+    {
+        var rows = new Symbol(BIGINT, "rows");
+        var update = new TableUpdateNode(new PlanNodeId("update"), TEST_TABLE_HANDLE, rows);
+        var output = new OutputNode(new PlanNodeId("output"), update, ImmutableList.of("rows"), ImmutableList.of(rows));
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            TaskContext task = v2TaskContext(executor, executor, TEST_SESSION);
+            PartitionedOutputBuffer buffer = outputBuffer(task);
+            PipelinePlan pipeline = getOnlyElement(createTestingV2Planner().bind(task, prepared(task, fragment(output, COORDINATOR_DISTRIBUTION, ImmutableList.of())), buffer).pipelines());
+            assertThat(pipeline.source().name()).isEqualTo("TableMutationSource");
+            assertThat(pipeline.getDriverInstances()).hasValue(1);
+            pipeline.noMoreDrivers();
+            assertClosed(task, buffer, List.of(pipeline));
+        }
+    }
+
+    private static Session writeSession()
+    {
+        return Session.builder(TEST_SESSION)
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(SCALE_WRITERS, "false")
+                .setSystemProperty(TASK_SCALE_WRITERS_ENABLED, "false")
+                .setSystemProperty(TASK_MIN_WRITER_COUNT, "2")
+                .build();
+    }
+
+    private static TableWriterNode tableWriter()
+    {
+        var table = new SchemaTableName("schema", "table");
+        var handle = new OutputTableHandle(TEST_CATALOG_HANDLE, table, new ConnectorTransactionHandle() {}, new ConnectorOutputTableHandle() {});
+        var target = new CreateTarget(handle, table, false, OptionalInt.empty(), WriterScalingOptions.DISABLED, false);
+        var input = new RemoteSourceNode(new PlanNodeId("input"), new PlanFragmentId("child"), ImmutableList.of(FIRST, SECOND), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        return new TableWriterNode(
+                new PlanNodeId("writer"),
+                input,
+                target,
+                new Symbol(BIGINT, "row_count"),
+                new Symbol(VARBINARY, "fragment"),
+                ImmutableList.of(SECOND, FIRST),
+                ImmutableList.of("second", "first"),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+    }
+
     @Test
     void testRemoteReadersAreSeparateFromScanSplits()
     {
@@ -10465,6 +10730,53 @@ final class TestV2LocalExecutionPlanner
         assertThat(prepare(TEST_SESSION, fragment(new UnnestNode(
                 new PlanNodeId("u5"), source, ImmutableList.of(id), ImmutableList.of(new UnnestNode.Mapping(arr, ImmutableList.of(id))), Optional.empty(), INNER))))
                 .isEqualTo(new Declined("Unsupported UnnestNode at u5"));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("adaptivePlans")
+    void testUnwrapsAdaptivePlanNodes(String name, PlanFragment fragment, List<PlanNodeId> expectedSources, Optional<StreamRequirement> expectedBuild)
+    {
+        var session = writeSession();
+        assertThat(prepare(session, fragment)).as(name).isInstanceOf(Prepared.class);
+        expectedBuild.ifPresent(streams -> assertThat(getOnlyElement(joinBindings(session, fragment).values()).buildStreams()).isEqualTo(streams));
+        try (var executor = newSingleThreadScheduledExecutor()) {
+            var task = v2TaskContext(executor, executor, session);
+            var buffer = outputBuffer(task);
+            var plan = createTestingV2Planner().bind(task, prepared(task, fragment), buffer);
+            assertThat(plan.pipelines().stream().filter(PipelinePlan::isOutputDriver))
+                    .allSatisfy(pipeline -> assertThat(pipeline.sink().planNodeId()).isEqualTo(fragment.getRoot().getId()));
+            assertEqualsIgnoreOrder(plan.pipelines().stream().flatMap(pipeline -> pipeline.getSourceId().stream()).toList(), expectedSources);
+            plan.pipelines().forEach(pipeline -> {
+                pipeline.remoteSplitReceiver().ifPresent(RemoteSplitReceiver::noMoreSplits);
+                pipeline.noMoreDrivers();
+            });
+            assertClosed(task, buffer, plan.pipelines());
+        }
+    }
+
+    private static Stream<Arguments> adaptivePlans()
+    {
+        var leftKey = new Symbol(BIGINT, "left_key");
+        var rightKey = new Symbol(BIGINT, "right_key");
+        var probe = new RemoteSourceNode(new PlanNodeId("probe"), new PlanFragmentId("left"), ImmutableList.of(leftKey), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var build = new RemoteSourceNode(new PlanNodeId("build"), new PlanFragmentId("right"), ImmutableList.of(rightKey), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        var adaptiveProbe = adaptive("probe_adaptive", probe);
+        var adaptiveBuild = gatheringExchange(new PlanNodeId("gather"), LOCAL, adaptive("build_adaptive", build));
+        var leftEqui = new JoinNode(new PlanNodeId("join"), LEFT, adaptiveProbe, adaptiveBuild, ImmutableList.of(new EquiJoinClause(leftKey, rightKey)), ImmutableList.of(leftKey), ImmutableList.of(rightKey), false, Optional.empty(), Optional.of(DistributionType.PARTITIONED), Optional.empty(), ImmutableMap.of(), Optional.empty());
+        var rightZeroKey = new JoinNode(new PlanNodeId("join"), RIGHT, adaptiveProbe, adaptiveBuild, ImmutableList.of(), ImmutableList.of(leftKey), ImmutableList.of(rightKey), false, Optional.empty(), Optional.of(DistributionType.PARTITIONED), Optional.empty(), ImmutableMap.of(), Optional.empty());
+        var grouped = groupedBuildJoin(BIGINT).withoutDynamicFilters();
+        var groupedAgg = (AggregationNode) grouped.getRight();
+        var groupedExchange = (ExchangeNode) groupedAgg.getSource();
+        var groupedJoin = grouped.replaceChildren(ImmutableList.of(
+                adaptive("probe_adaptive", grouped.getLeft()),
+                groupedAgg.replaceChildren(ImmutableList.of(groupedExchange.replaceChildren(ImmutableList.of(adaptive("build_adaptive", getOnlyElement(groupedExchange.getSources()))))))));
+        var writer = tableWriter();
+        var remoteIds = ImmutableList.of(new PlanNodeId("probe"), new PlanNodeId("build"));
+        return Stream.of(
+                Arguments.of("left_equi_join", fragment(leftEqui, FIXED_HASH_DISTRIBUTION, ImmutableList.of()), remoteIds, Optional.of(SINGLE)),
+                Arguments.of("right_zero_key_join", fragment(rightZeroKey, FIXED_HASH_DISTRIBUTION, ImmutableList.of()), remoteIds, Optional.of(SINGLE)),
+                Arguments.of("inner_grouped_final_build", fragment(groupedJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of()), remoteIds, Optional.of(FIXED)),
+                Arguments.of("adaptive_root", fragment(adaptive("adaptive_root", writer), FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()), ImmutableList.of(writer.getSource().getId()), Optional.empty()));
     }
 
     private static AdaptivePlanNode adaptive(String id, PlanNode current)

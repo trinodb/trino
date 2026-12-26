@@ -129,7 +129,7 @@ public class TableWriterOperator
             boolean statisticsCpuTimerEnabled = !(statisticsAggregationOperator instanceof DevNullOperator);
             return new TableWriterOperator(
                     context,
-                    createPageSink(driverContext),
+                    createPageSink(pageSinkManager, session, target, tableCredentials, PageSinkId.fromTaskId(driverContext.getTaskId())),
                     columnChannels,
                     statisticsAggregationOperator,
                     types,
@@ -137,19 +137,19 @@ public class TableWriterOperator
                     getIdleWriterMinDataSizeThreshold(session));
         }
 
-        private ConnectorPageSink createPageSink(DriverContext driverContext)
+        public static ConnectorPageSink createPageSink(PageSinkManager pageSinkManager, Session session, WriterTarget target, Optional<ConnectorTableCredentials> tableCredentials, PageSinkId pageSinkId)
         {
             if (target instanceof CreateTarget createTarget) {
-                return pageSinkManager.createPageSink(session, createTarget.getHandle(), tableCredentials, PageSinkId.fromTaskId(driverContext.getTaskId()));
+                return pageSinkManager.createPageSink(session, createTarget.getHandle(), tableCredentials, pageSinkId);
             }
             if (target instanceof InsertTarget insertTarget) {
-                return pageSinkManager.createPageSink(session, insertTarget.getHandle(), tableCredentials, PageSinkId.fromTaskId(driverContext.getTaskId()));
+                return pageSinkManager.createPageSink(session, insertTarget.getHandle(), tableCredentials, pageSinkId);
             }
             if (target instanceof TableWriterNode.RefreshMaterializedViewTarget refreshMaterializedViewTarget) {
-                return pageSinkManager.createPageSink(session, refreshMaterializedViewTarget.getInsertHandle(), tableCredentials, PageSinkId.fromTaskId(driverContext.getTaskId()));
+                return pageSinkManager.createPageSink(session, refreshMaterializedViewTarget.getInsertHandle(), tableCredentials, pageSinkId);
             }
             if (target instanceof TableWriterNode.TableExecuteTarget tableExecuteTarget) {
-                return pageSinkManager.createPageSink(session, tableExecuteTarget.getExecuteHandle(), tableCredentials, PageSinkId.fromTaskId(driverContext.getTaskId()));
+                return pageSinkManager.createPageSink(session, tableExecuteTarget.getExecuteHandle(), tableCredentials, pageSinkId);
             }
             throw new UnsupportedOperationException("Unhandled target type: " + target.getClass().getName());
         }

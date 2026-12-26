@@ -19,17 +19,23 @@ import io.trino.spi.block.Block;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
 
+import java.util.Collection;
+import java.util.Objects;
+
+import static io.trino.spi.statistics.TableStatisticType.ROW_COUNT;
+import static io.trino.spi.type.BigintType.BIGINT;
+
 /**
  * Reads the statistics a statistics aggregation computed, one entry per output position.
  */
-final class ComputedStatisticsPages
+public final class ComputedStatisticsPages
 {
     private ComputedStatisticsPages() {}
 
     /**
      * Copies each value into its own single-value block, so the entry does not retain the page.
      */
-    static ComputedStatistics getComputedStatistics(StatisticAggregationsDescriptor<Integer> descriptor, Page page, int position)
+    public static ComputedStatistics getComputedStatistics(StatisticAggregationsDescriptor<Integer> descriptor, Page page, int position)
     {
         ImmutableList.Builder<String> groupingColumns = ImmutableList.builder();
         ImmutableList.Builder<Block> groupingValues = ImmutableList.builder();
@@ -46,5 +52,15 @@ final class ComputedStatisticsPages
         descriptor.getColumnStatistics().forEach((metadata, channel) -> statistics.addColumnStatistic(metadata, page.getBlock(channel).getSingleValueBlock(position)));
 
         return statistics.build();
+    }
+
+    public static long getRowCount(Collection<ComputedStatistics> computedStatistics)
+    {
+        return computedStatistics.stream()
+                .map(statistics -> statistics.getTableStatistics().get(ROW_COUNT))
+                .filter(Objects::nonNull)
+                .mapToLong(block -> BIGINT.getLong(block, 0))
+                .reduce(Long::sum)
+                .orElse(0L);
     }
 }

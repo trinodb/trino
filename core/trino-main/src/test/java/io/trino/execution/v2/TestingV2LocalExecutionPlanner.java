@@ -20,6 +20,7 @@ import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.BaseTestSqlTaskManager.MockDirectExchangeClientSupplier;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.TestingPageSourceProvider;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -32,6 +33,7 @@ import io.trino.server.protocol.spooling.QueryDataEncoders;
 import io.trino.server.protocol.spooling.SpoolingEnabledConfig;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.connector.ConnectorPageSourceProviderFactory;
+import io.trino.split.PageSinkManager;
 import io.trino.split.PageSourceManager;
 import io.trino.sql.gen.JoinFilterFunctionCompiler;
 import io.trino.sql.gen.OrderingCompiler;
@@ -109,6 +111,8 @@ public final class TestingV2LocalExecutionPlanner
         return new V2LocalExecutionPlanner(
                 PLANNER_CONTEXT,
                 new PageSourceManager(CatalogServiceProvider.singleton(TEST_TABLE_HANDLE.catalogHandle(), provider)),
+                new PageSinkManager(CatalogServiceProvider.fail()),
+                new TableExecuteContextManager(),
                 new PartitionFunctionProvider(hashCompiler, CatalogServiceProvider.fail()),
                 new BlockTypeOperators(PLANNER_CONTEXT.getTypeOperators()),
                 taskManagerConfig,

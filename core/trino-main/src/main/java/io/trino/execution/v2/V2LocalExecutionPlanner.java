@@ -32,6 +32,7 @@ import io.trino.cache.NonEvictableCache;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.ExplainAnalyzeContext;
+import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBuffer;
@@ -48,9 +49,11 @@ import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.FlatSortCodecCompiler.CompiledSort;
+import io.trino.operator.MergeRowChangeProcessor;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.TableMutationOperator.Operation;
 import io.trino.operator.TaskContext;
 import io.trino.operator.WindowFunctionDefinition;
 import io.trino.operator.aggregation.AccumulatorFactory;
@@ -76,6 +79,7 @@ import io.trino.spi.block.SqlRow;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
@@ -93,6 +97,7 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimeWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import io.trino.split.PageSinkManager;
 import io.trino.split.PageSourceManager;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.PlannerContext;
@@ -110,10 +115,12 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.AdaptivePlanner;
 import io.trino.sql.planner.CompilerConfig;
 import io.trino.sql.planner.LocalExecutionPlanner;
+import io.trino.sql.planner.MergePartitioningHandle;
 import io.trino.sql.planner.OrderingScheme;
 import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningHandle;
+import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SortExpressionContext;
 import io.trino.sql.planner.Symbol;
@@ -135,6 +142,8 @@ import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.sql.planner.plan.MarkDistinctNode;
+import io.trino.sql.planner.plan.MergeProcessorNode;
+import io.trino.sql.planner.plan.MergeWriterNode;
 import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PatternRecognitionNode.Measure;
@@ -145,12 +154,28 @@ import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.RowNumberNode;
 import io.trino.sql.planner.plan.SampleNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
+import io.trino.sql.planner.plan.SimpleTableExecuteNode;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.SpatialJoinNode;
+import io.trino.sql.planner.plan.StatisticAggregations;
+import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
+import io.trino.sql.planner.plan.StatisticsWriterNode;
+import io.trino.sql.planner.plan.StatisticsWriterNode.WriteStatisticsHandle;
+import io.trino.sql.planner.plan.TableDeleteNode;
+import io.trino.sql.planner.plan.TableExecuteNode;
+import io.trino.sql.planner.plan.TableFinishNode;
 import io.trino.sql.planner.plan.TableFunctionNode.PassThroughColumn;
 import io.trino.sql.planner.plan.TableFunctionNode.PassThroughSpecification;
 import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.TableUpdateNode;
+import io.trino.sql.planner.plan.TableWriterNode;
+import io.trino.sql.planner.plan.TableWriterNode.CreateTarget;
+import io.trino.sql.planner.plan.TableWriterNode.InsertTarget;
+import io.trino.sql.planner.plan.TableWriterNode.MergeTarget;
+import io.trino.sql.planner.plan.TableWriterNode.RefreshMaterializedViewTarget;
+import io.trino.sql.planner.plan.TableWriterNode.TableExecuteTarget;
+import io.trino.sql.planner.plan.TableWriterNode.WriterTarget;
 import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnnestNode;
@@ -197,6 +222,8 @@ import static io.trino.SystemSessionProperties.getAdaptivePartialAggregationUniq
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getDynamicRowFilterSelectivityThreshold;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
+import static io.trino.SystemSessionProperties.getTaskMaxWriterCount;
+import static io.trino.SystemSessionProperties.getTaskMinWriterCount;
 import static io.trino.SystemSessionProperties.getWriterScalingMinDataProcessed;
 import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled;
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
@@ -206,6 +233,7 @@ import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.operator.MergeProcessorOperator.createRowChangeProcessor;
 import static io.trino.operator.RetryPolicy.NONE;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
@@ -230,11 +258,15 @@ import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.planner.LocalExecutionPlanner.getWriterCount;
+import static io.trino.sql.planner.LocalExecutionPlanner.shouldOutputRowCount;
 import static io.trino.sql.planner.SortExpressionExtractor.extractSortExpression;
+import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SOURCE_DISTRIBUTION;
+import static io.trino.sql.planner.TableFinishers.createTableFinisher;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
@@ -282,6 +314,8 @@ public final class V2LocalExecutionPlanner
 {
     private final PlannerContext plannerContext;
     private final PageSourceManager pageSourceManager;
+    private final PageSinkManager pageSinkManager;
+    private final TableExecuteContextManager tableExecuteContextManager;
     private final PartitionFunctionProvider partitionFunctionProvider;
     private final BlockTypeOperators blockTypeOperators;
     private final TaskOutputEndpoints outputs;
@@ -319,6 +353,8 @@ public final class V2LocalExecutionPlanner
     public V2LocalExecutionPlanner(
             PlannerContext plannerContext,
             PageSourceManager pageSourceManager,
+            PageSinkManager pageSinkManager,
+            TableExecuteContextManager tableExecuteContextManager,
             PartitionFunctionProvider partitionFunctionProvider,
             BlockTypeOperators blockTypeOperators,
             TaskManagerConfig config,
@@ -342,6 +378,8 @@ public final class V2LocalExecutionPlanner
     {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.pageSourceManager = requireNonNull(pageSourceManager, "pageSourceManager is null");
+        this.pageSinkManager = requireNonNull(pageSinkManager, "pageSinkManager is null");
+        this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
         this.partitionFunctionProvider = requireNonNull(partitionFunctionProvider, "partitionFunctionProvider is null");
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         this.outputs = new TaskOutputEndpoints(partitionFunctionProvider, blockTypeOperators, config);
@@ -408,6 +446,26 @@ public final class V2LocalExecutionPlanner
 
     // A local exchange hashing a stream, and the nodes from the stream down to it
     private record LocalStream(ExchangeNode exchange, List<PlanNode> path) {}
+
+    // A table writer, or the writer of a table procedure that rewrites the table's data or of a
+    // row-level change, both without statistics. A merge writer's columns are the changes it stores.
+    private record Writer(PlanNode node, WriterTarget target, Symbol rowCount, Symbol fragment, List<Symbol> columns, Optional<PartitioningScheme> partitioningScheme, Optional<StatisticAggregations> statistics)
+    {
+        Writer(TableWriterNode writer)
+        {
+            this(writer, writer.getTarget(), writer.getRowCountSymbol(), writer.getFragmentSymbol(), writer.getColumns(), writer.getPartitioningScheme(), writer.getStatisticsAggregation());
+        }
+
+        Writer(TableExecuteNode execute)
+        {
+            this(execute, execute.getTarget(), execute.getRowCountSymbol(), execute.getFragmentSymbol(), execute.getColumns(), execute.getPartitioningScheme(), Optional.empty());
+        }
+
+        Writer(MergeWriterNode merge)
+        {
+            this(merge, merge.getTarget(), merge.getOutputSymbols().get(0), merge.getOutputSymbols().get(1), merge.getProjectedSymbols(), merge.getPartitioningScheme(), Optional.empty());
+        }
+    }
 
     public sealed interface Preparation
             permits Declined, Prepared {}
@@ -930,6 +988,22 @@ public final class V2LocalExecutionPlanner
                     }
                     yield append(join.getLeft(), required, (binding, probe) -> binding.spatialJoin(join, relationship.orElseThrow(), probe, prepared.bind(binding)));
                 }
+                case TableWriterNode writer when writer.getSource() instanceof RemoteSourceNode remote && supports(new Writer(writer), remote) -> write(new Writer(writer), remote);
+                case TableWriterNode writer when writer.getSource() instanceof ExchangeNode exchange && supports(new Writer(writer), exchange) -> write(new Writer(writer), exchange);
+                case TableWriterNode writer when supportsSingleStream(new Writer(writer), writer.getSource()) -> append(writer.getSource(), StreamRequirement.SINGLE, (binding, input) -> binding.write(new Writer(writer), input, 1));
+                // A table procedure such as optimize rewrites the data it scans through the same writer
+                case TableExecuteNode execute when execute.getSource() instanceof RemoteSourceNode remote && supports(new Writer(execute), remote) -> write(new Writer(execute), remote);
+                case TableExecuteNode execute when execute.getSource() instanceof ExchangeNode exchange && supports(new Writer(execute), exchange) -> write(new Writer(execute), exchange);
+                // A DELETE, UPDATE or MERGE the connector cannot run itself stores the changes the processor derives
+                case MergeWriterNode merge when merge.getSource() instanceof RemoteSourceNode remote && supports(new Writer(merge), remote) -> write(new Writer(merge), remote);
+                case MergeWriterNode merge when merge.getSource() instanceof ExchangeNode exchange && supports(new Writer(merge), exchange) -> write(new Writer(merge), exchange);
+                case MergeProcessorNode processor -> append(processor.getSource(), required, (binding, input) -> binding.mergeProcessor(processor, input));
+                case TableFinishNode finish when supports(finish) -> append(finish.getSource(), StreamRequirement.SINGLE, (binding, input) -> binding.tableFinish(finish, input));
+                // Only the coordinator plans these fragments. As in stock, each change to a table runs in one driver.
+                case TableDeleteNode delete -> new Prepared(session, fragment, binding -> binding.tableDelete(delete));
+                case TableUpdateNode update -> new Prepared(session, fragment, binding -> binding.tableUpdate(update));
+                case SimpleTableExecuteNode execute -> new Prepared(session, fragment, binding -> binding.simpleTableExecute(execute));
+                case StatisticsWriterNode writer -> append(writer.getSource(), StreamRequirement.SINGLE, (binding, input) -> binding.statisticsWriter(writer, input));
                 // Only the coordinator plans this fragment
                 case ExplainAnalyzeNode explain -> append(explain.getSource(), StreamRequirement.SINGLE, (binding, input) -> binding.explainAnalyze(explain, input));
                 case OutputNode output when ImmutableSet.copyOf(output.getSource().getOutputSymbols()).containsAll(output.getOutputSymbols()) -> prepare(output.getSource(), required);
@@ -1054,6 +1128,170 @@ public final class V2LocalExecutionPlanner
                     .where(node -> node instanceof ExchangeNode merge && merge.getScope() == LOCAL &&
                             merge.getOrderingScheme().equals(Optional.of(sort.getOrderingScheme())) && merge.getSources().contains(sort))
                     .matches();
+        }
+
+        private boolean supportsWrite(WriterTarget target)
+        {
+            return target instanceof InsertTarget || target instanceof CreateTarget || target instanceof RefreshMaterializedViewTarget || target instanceof TableExecuteTarget || target instanceof MergeTarget;
+        }
+
+        private boolean supports(Writer writer, RemoteSourceNode remote)
+        {
+            // The remote readers are the writers, as many as stock binds without a local exchange
+            return supportsWriter(writer) &&
+                    writer.partitioningScheme().isEmpty() && remote.getOutputSymbols().containsAll(writer.columns()) &&
+                    isRepartitionedRemoteSource(remote) &&
+                    remote.getOrderingScheme().isEmpty() && supports(remote);
+        }
+
+        // The exchange readers are the writers. Stock's local exchange routes the rows: gathered,
+        // spread, partitioned on the table's layout or a merge's, or spread over writers that scale up.
+        private boolean supports(Writer writer, ExchangeNode exchange)
+        {
+            PartitioningHandle handle = exchange.getPartitioningScheme().getPartitioning().getHandle();
+            return supportsWriter(writer) &&
+                    exchange.getScope() == LOCAL && exchange.getType() != REPLICATE && exchange.getOrderingScheme().isEmpty() &&
+                    !exchange.getPartitioningScheme().isReplicateNullsAndAny() && exchange.getOutputSymbols().containsAll(writer.columns()) &&
+                    (handle.equals(SINGLE_DISTRIBUTION) || handle.equals(FIXED_ARBITRARY_DISTRIBUTION) || handle.equals(FIXED_HASH_DISTRIBUTION) ||
+                            handle.isScaleWriters() || handle.getCatalogHandle().isPresent() || handle.getConnectorHandle() instanceof MergePartitioningHandle);
+        }
+
+        // With writes neither redistributed nor scaled, stock's one writer reads the single stream
+        // below it, such as a final limit's. A remote or exchange source binds only through its own arm.
+        private boolean supportsSingleStream(Writer writer, PlanNode source)
+        {
+            return !(source instanceof RemoteSourceNode) && !(source instanceof ExchangeNode) &&
+                    supportsWriter(writer) && writer.partitioningScheme().isEmpty() &&
+                    source.getOutputSymbols().containsAll(writer.columns()) && writerCount(writer, source) == 1;
+        }
+
+        // The writers' row counts, fragments and statistics are the fragment's output, which the finisher gathers
+        private boolean supportsWriter(Writer writer)
+        {
+            return fragment.getOutputPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION) &&
+                    (isRootWriter(writer.node()) || isUnionLegWriter(writer)) &&
+                    supportsWrite(writer.target()) &&
+                    writer.statistics().map(statistics -> supportsStatistics(statistics, writer.columns())).orElse(true) &&
+                    writer.rowCount().type().equals(BIGINT) && writer.fragment().type().equals(VARBINARY) &&
+                    !writer.columns().isEmpty();
+        }
+
+        private boolean isRootWriter(PlanNode writer)
+        {
+            return fragment.getRoot() == writer && fragment.getOutputPartitioningScheme().getOutputLayout().equals(writer.getOutputSymbols());
+        }
+
+        // Pushing an unpartitioned write through UNION ALL (PushTableWriteThroughUnion) gives each leg its own writer,
+        // and a local exchange at the root merges the rows of every leg's writers into the fragment's output. With
+        // writes not redistributed, a leg the planner leaves in its source fragment writes there, and the union gathers
+        // that fragment's writer rows, in this writer's layout.
+        private boolean isUnionLegWriter(Writer writer)
+        {
+            if (!(writer.node() instanceof TableWriterNode) || writer.partitioningScheme().isPresent() ||
+                    !(fragment.getRoot() instanceof ExchangeNode union) || union.getScope() != LOCAL || union.getType() != REPARTITION ||
+                    !union.getPartitioningScheme().getPartitioning().getHandle().equals(FIXED_ARBITRARY_DISTRIBUTION) ||
+                    union.getPartitioningScheme().isReplicateNullsAndAny() || union.getOrderingScheme().isPresent() ||
+                    !union.getOutputSymbols().equals(fragment.getOutputPartitioningScheme().getOutputLayout())) {
+                return false;
+            }
+            for (int i = 0; i < union.getSources().size(); i++) {
+                PlanNode source = union.getSources().get(i);
+                if (!(source instanceof TableWriterNode) &&
+                        !(isGatheredRemoteSource(source) && union.getInputs().get(i).equals(source.getOutputSymbols()) &&
+                                types(source.getOutputSymbols()).equals(types(writer.node().getOutputSymbols())))) {
+                    return false;
+                }
+            }
+            int leg = union.getSources().indexOf(writer.node());
+            return leg >= 0 && union.getInputs().get(leg).equals(writer.node().getOutputSymbols());
+        }
+
+        // Statistics are plain aggregations of the inputs, global or grouped by some of them as Hive's are by
+        // partition, and a writer or finisher binds them only when there are some
+        private static boolean supportsStatistics(StatisticAggregations statistics, List<Symbol> inputs)
+        {
+            return inputs.containsAll(statistics.getGroupingSymbols()) && !statistics.getAggregations().isEmpty() &&
+                    statistics.getAggregations().values().stream().allMatch(aggregation ->
+                            aggregation.getResolvedFunction().functionKind() == FunctionKind.AGGREGATE &&
+                                    aggregation.getMask().isEmpty() && isSimpleAggregation(aggregation) &&
+                                    aggregation.getArguments().stream().map(Symbol::from).allMatch(inputs::contains));
+        }
+
+        private Preparation write(Writer writer, RemoteSourceNode remote)
+        {
+            int writers = writerCount(writer, remote);
+            if (writers < 1) {
+                return new Declined("No writer capacity at " + writer.node().getId());
+            }
+            return new Prepared(session, fragment, binding -> binding.write(writer, remote, writers));
+        }
+
+        // The exchange has a reader for each writer stock binds
+        private Preparation write(Writer writer, ExchangeNode exchange)
+        {
+            int writers = writerCount(writer, exchange);
+            if (writers < 1) {
+                return new Declined("No writer capacity at " + writer.node().getId());
+            }
+            Preparation input = exchange(exchange, writers);
+            if (input instanceof Prepared prepared) {
+                prepared.operations.add((binding, pipeline) -> binding.write(writer, pipeline, writers));
+            }
+            return input;
+        }
+
+        // Stock's writer count. A merge never scales its writers or bounds them by memory (#14622),
+        // and its gathering exchange has one reader, as every local gather does in stock.
+        private int writerCount(Writer writer, PlanNode source)
+        {
+            if (writer.target() instanceof MergeTarget) {
+                if (source instanceof ExchangeNode exchange && exchange.getType() == GATHER) {
+                    return 1;
+                }
+                return writer.partitioningScheme().isPresent() ? getTaskMaxWriterCount(session) : getTaskMinWriterCount(session);
+            }
+            WriterScalingOptions scaling = switch (writer.target()) {
+                case CreateTarget create -> create.getWriterScalingOptions();
+                case InsertTarget insert -> insert.getWriterScalingOptions();
+                case RefreshMaterializedViewTarget refresh -> refresh.getWriterScalingOptions();
+                case TableExecuteTarget execute -> execute.getWriterScalingOptions();
+                default -> throw new IllegalArgumentException("Unsupported writer target: " + writer.target());
+            };
+            return getWriterCount(session, scaling, writer.partitioningScheme(), source);
+        }
+
+        private boolean supports(TableFinishNode finish)
+        {
+            // Only the single coordinator stream can complete the write, as its last operator: under
+            // the query's output, or at the root of a fragment EXPLAIN ANALYZE gathers into its own.
+            // Preserve the writer's row-count, fragment and statistics channels through both gathers.
+            // A table procedure's finish emits the name and value of each metric it reports instead
+            // of a row count.
+            return fragment.getPartitioning().equals(COORDINATOR_DISTRIBUTION) &&
+                    (fragment.getRoot() == finish || (fragment.getRoot() instanceof OutputNode output && output.getSource() == finish)) &&
+                    fragment.getOutputPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION) &&
+                    fragment.getOutputPartitioningScheme().getOutputLayout().equals(finish.getOutputSymbols()) &&
+                    supportsWrite(finish.getTarget()) &&
+                    types(finish.getOutputSymbols()).equals(shouldOutputRowCount(finish) ? ImmutableList.of(BIGINT) : ImmutableList.of(VARCHAR, BIGINT)) &&
+                    finish.getSource() instanceof ExchangeNode gather && gather.getType() == GATHER &&
+                    gather.getPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION) &&
+                    gather.getOrderingScheme().isEmpty() && gather.getSources().size() == 1 &&
+                    getOnlyElement(gather.getSources()) instanceof RemoteSourceNode remote &&
+                    isGatheredRemoteSource(remote) &&
+                    getOnlyElement(gather.getInputs()).equals(remote.getOutputSymbols()) &&
+                    gather.getOutputSymbols().equals(remote.getOutputSymbols()) &&
+                    supportsFinishInput(finish, remote.getOutputSymbols());
+        }
+
+        // The writers send a row count and a fragment, then any partial statistics the finisher combines
+        private static boolean supportsFinishInput(TableFinishNode finish, List<Symbol> inputs)
+        {
+            if (inputs.size() < 2 || !types(inputs.subList(0, 2)).equals(ImmutableList.of(BIGINT, VARBINARY))) {
+                return false;
+            }
+            return finish.getStatisticsAggregation()
+                    .map(statistics -> supportsStatistics(statistics, inputs.subList(2, inputs.size())))
+                    .orElse(inputs.size() == 2);
         }
 
         private static boolean supports(RemoteSourceNode remote)
@@ -1551,6 +1789,12 @@ public final class V2LocalExecutionPlanner
         private static boolean isRepartitionedRemoteSource(PlanNode node)
         {
             return node instanceof RemoteSourceNode remote && remote.getExchangeType() == REPARTITION && remote.getSourceFragmentIds().size() == 1;
+        }
+
+        private static boolean isGatheredRemoteSource(PlanNode node)
+        {
+            return node instanceof RemoteSourceNode remote && remote.getExchangeType() == GATHER &&
+                    remote.getOrderingScheme().isEmpty() && remote.getSourceFragmentIds().size() == 1;
         }
 
         private StreamRequirement buildStreams(JoinNode join, JoinKeys keys)
@@ -4155,6 +4399,136 @@ public final class V2LocalExecutionPlanner
                     task.getTableCredentials(function.getId()),
                     types(function.getOutputSymbols()));
             return new Pipeline(source, new ChannelLayout(function.getOutputSymbols()), true, Optional.of(source.planNodeId()), OptionalInt.empty());
+        }
+
+        private Pipeline write(Writer writer, RemoteSourceNode source, int writers)
+        {
+            Pipeline input = remote(source, writers);
+            write(writer, input, writers);
+            return input;
+        }
+
+        private void write(Writer writer, Pipeline input, int writers)
+        {
+            List<Integer> columns = input.layout.channels(writer.columns());
+            if (writer.target() instanceof MergeTarget merge) {
+                // As in stock, the task reports no writer count, since a merge sink closes no idle writers
+                PlanNodeId id = writer.node().getId();
+                input.builder.add(MergeWriterOperator.createOperatorFactory(input.nextOperatorId++, id, pageSinkManager, merge, task.getTableCredentials(id), columns, session));
+                input.layout = new ChannelLayout(writer.node().getOutputSymbols());
+                return;
+            }
+            task.setMaxWriterCount(writers);
+            // The statistics read the page of columns the sink writes, and group by some of them
+            List<AggregatorFactory> statistics = statistics(writer.statistics(), Step.PARTIAL, input.layout).stream()
+                    .map(factory -> factory.mapInputChannels(columns::indexOf))
+                    .collect(toImmutableList());
+            List<Symbol> grouping = writer.statistics().map(StatisticAggregations::getGroupingSymbols).orElse(ImmutableList.of());
+            PlanNodeId id = writer.node().getId();
+            input.builder.add(TableWriterOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    id,
+                    pageSinkManager,
+                    writer.target(),
+                    task.getTableCredentials(id),
+                    columns,
+                    statistics,
+                    types(grouping),
+                    input.layout.channels(grouping).stream().map(columns::indexOf).collect(toImmutableList()),
+                    hashStrategyCompiler,
+                    session));
+            input.layout = new ChannelLayout(writer.node().getOutputSymbols());
+        }
+
+        // As in stock, the processor reads the rows in its source's layout and writes the changes
+        // in the node's layout
+        private void mergeProcessor(MergeProcessorNode processor, Pipeline input)
+        {
+            List<Symbol> inputs = processor.getSource().getOutputSymbols();
+            List<Symbol> outputs = processor.getOutputSymbols();
+            MergeRowChangeProcessor rowChangeProcessor = createRowChangeProcessor(
+                    processor.getTarget().getMergeParadigmAndTypes(),
+                    inputs.indexOf(processor.getRowIdSymbol()),
+                    inputs.indexOf(processor.getMergeRowSymbol()),
+                    processor.getRedistributionColumnSymbols().stream().map(outputs::indexOf).collect(toImmutableList()),
+                    processor.getDataColumnSymbols().stream().map(outputs::indexOf).collect(toImmutableList()));
+            input.builder.add(MergeProcessorOperator.createOperatorFactory(input.nextOperatorId++, processor.getId(), rowChangeProcessor, input.layout.channels(inputs)));
+            input.layout = new ChannelLayout(outputs);
+        }
+
+        private void tableFinish(TableFinishNode finish, Pipeline input)
+        {
+            // As in stock, the final aggregation outputs any grouping keys, then the statistics, and the
+            // descriptor names each by its channel in that output
+            List<Symbol> grouping = finish.getStatisticsAggregation().map(StatisticAggregations::getGroupingSymbols).orElse(ImmutableList.of());
+            List<Symbol> outputs = finish.getStatisticsAggregation()
+                    .map(statistics -> ImmutableList.<Symbol>builder().addAll(grouping).addAll(statistics.getAggregations().keySet()).build())
+                    .orElse(ImmutableList.of());
+            input.builder.add(TableFinishOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    finish.getId(),
+                    createTableFinisher(session, finish, plannerContext.getMetadata()),
+                    statistics(finish.getStatisticsAggregation(), Step.FINAL, input.layout),
+                    types(grouping),
+                    input.layout.channels(grouping),
+                    hashStrategyCompiler,
+                    finish.getStatisticsAggregationDescriptor()
+                            .map(descriptor -> descriptor.map(outputs::indexOf))
+                            .orElseGet(StatisticAggregationsDescriptor::empty),
+                    tableExecuteContextManager,
+                    shouldOutputRowCount(finish)));
+            input.layout = new ChannelLayout(finish.getOutputSymbols());
+        }
+
+        private Pipeline tableDelete(TableDeleteNode delete)
+        {
+            return tableMutation(delete, () -> plannerContext.getMetadata().executeDelete(session, delete.getTarget()));
+        }
+
+        private Pipeline tableUpdate(TableUpdateNode update)
+        {
+            return tableMutation(update, () -> plannerContext.getMetadata().executeUpdate(session, update.getTarget()));
+        }
+
+        private Pipeline tableMutation(PlanNode mutation, Operation operation)
+        {
+            return new Pipeline(
+                    TableMutationSource.createOperatorFactory(0, mutation.getId(), operation),
+                    new ChannelLayout(mutation.getOutputSymbols()),
+                    true,
+                    Optional.empty(),
+                    OptionalInt.of(1));
+        }
+
+        private Pipeline simpleTableExecute(SimpleTableExecuteNode execute)
+        {
+            return new Pipeline(
+                    SimpleTableExecuteSource.createOperatorFactory(0, execute.getId(), plannerContext.getMetadata(), session, execute.getExecuteHandle(), types(execute.getOutputSymbols())),
+                    new ChannelLayout(execute.getOutputSymbols()),
+                    true,
+                    Optional.empty(),
+                    OptionalInt.of(1));
+        }
+
+        private void statisticsWriter(StatisticsWriterNode writer, Pipeline input)
+        {
+            WriteStatisticsHandle target = (WriteStatisticsHandle) writer.getTarget();
+            input.builder.add(StatisticsWriterOperator.createOperatorFactory(
+                    input.nextOperatorId++,
+                    writer.getId(),
+                    statistics -> plannerContext.getMetadata().finishStatisticsCollection(session, target.getHandle(), statistics),
+                    writer.isRowCountEnabled(),
+                    writer.getDescriptor().map(input.layout::channel)));
+            input.layout = new ChannelLayout(writer.getOutputSymbols());
+        }
+
+        private List<AggregatorFactory> statistics(Optional<StatisticAggregations> statistics, Step step, ChannelLayout input)
+        {
+            return statistics
+                    .map(aggregations -> aggregations.getAggregations().entrySet().stream()
+                            .map(entry -> generalAggregator(entry.getKey(), entry.getValue(), step, input, session))
+                            .collect(toImmutableList()))
+                    .orElse(ImmutableList.of());
         }
 
         private void spool(OutputNode output, Pipeline input)
