@@ -39,16 +39,15 @@ import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.exchange.ExchangeEncryptionKey;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterLimits;
 import io.trino.execution.ExplainAnalyzeContext;
 import io.trino.execution.StageId;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBuffer;
-import io.trino.metadata.MergeHandle;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
-import io.trino.metadata.TableExecuteHandle;
 import io.trino.metadata.TableHandle;
 import io.trino.operator.AggregationOperator.AggregationOperatorFactory;
 import io.trino.operator.AssignUniqueIdOperator;
@@ -94,7 +93,6 @@ import io.trino.operator.SpatialJoinOperator.SpatialJoinOperatorFactory;
 import io.trino.operator.StatisticsWriterOperator.StatisticsWriterOperatorFactory;
 import io.trino.operator.StreamingAggregationOperator;
 import io.trino.operator.TableFinishOperator.TableFinishOperatorFactory;
-import io.trino.operator.TableFinishOperator.TableFinisher;
 import io.trino.operator.TableMutationOperator.TableMutationOperatorFactory;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
 import io.trino.operator.TableWriterOperator.TableWriterOperatorFactory;
@@ -135,6 +133,7 @@ import io.trino.operator.join.NestedLoopJoinPagesSupplier;
 import io.trino.operator.join.nonspilling.HashBuilderOperator;
 import io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory;
 import io.trino.operator.join.spilling.PartitionedLookupSourceFactory;
+import io.trino.operator.output.PartitionArguments;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputFactory;
 import io.trino.operator.output.PositionsAppenderFactory;
 import io.trino.operator.output.SkewedPartitionRebalancer;
@@ -191,7 +190,6 @@ import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowFunctionSupplier;
 import io.trino.spi.function.table.TableFunctionProcessorProvider;
 import io.trino.spi.predicate.Domain;
-import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.spool.SpoolingManager;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.RowType;
@@ -269,9 +267,6 @@ import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TableUpdateNode;
 import io.trino.sql.planner.plan.TableWriterNode;
-import io.trino.sql.planner.plan.TableWriterNode.CreateTarget;
-import io.trino.sql.planner.plan.TableWriterNode.InsertTarget;
-import io.trino.sql.planner.plan.TableWriterNode.MergeTarget;
 import io.trino.sql.planner.plan.TableWriterNode.TableExecuteTarget;
 import io.trino.sql.planner.plan.TableWriterNode.WriterTarget;
 import io.trino.sql.planner.plan.TopNNode;
@@ -395,6 +390,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DIST
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
+import static io.trino.sql.planner.TableFinishers.createTableFinisher;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
@@ -463,14 +459,8 @@ public class LocalExecutionPlanner
     private final FlatHashStrategyCompiler hashStrategyCompiler;
     private final OrderingCompiler orderingCompiler;
     private final FlatSortCodecCompiler flatSortCodecCompiler;
-    private final int maxDistinctValuesPerDriver;
-    private final int partitionedMaxDistinctValuesPerDriver;
-    private final DataSize maxSizePerDriver;
-    private final DataSize partitionedMaxSizePerDriver;
-    private final int rangeRowLimitPerDriver;
-    private final int partitionedRangeRowLimitPerDriver;
-    private final DataSize maxSizePerOperator;
-    private final DataSize partitionedMaxSizePerOperator;
+    private final DynamicFilterLimits dynamicFilterLimits;
+    private final DynamicFilterLimits partitionedDynamicFilterLimits;
     private final BlockTypeOperators blockTypeOperators;
     private final TypeOperators typeOperators;
     private final NullSafeHashCompiler hashCompiler;
@@ -546,14 +536,8 @@ public class LocalExecutionPlanner
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.flatSortCodecCompiler = requireNonNull(flatSortCodecCompiler, "flatSortCodecCompiler is null");
-        this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
-        this.maxSizePerDriver = dynamicFilterConfig.getMaxSizePerDriver();
-        this.partitionedMaxSizePerDriver = dynamicFilterConfig.getPartitionedMaxSizePerDriver();
-        this.rangeRowLimitPerDriver = dynamicFilterConfig.getRangeRowLimitPerDriver();
-        this.partitionedRangeRowLimitPerDriver = dynamicFilterConfig.getPartitionedRangeRowLimitPerDriver();
-        this.maxSizePerOperator = dynamicFilterConfig.getMaxSizePerOperator();
-        this.partitionedMaxSizePerOperator = dynamicFilterConfig.getPartitionedMaxSizePerOperator();
-        this.partitionedMaxDistinctValuesPerDriver = dynamicFilterConfig.getPartitionedMaxDistinctValuesPerDriver();
+        this.dynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, false);
+        this.partitionedDynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, true);
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
@@ -582,31 +566,8 @@ public class LocalExecutionPlanner
             return plan(taskContext, plan, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
         }
 
-        // We can convert the symbols directly into channels, because the root must be a sink and therefore the layout is fixed
-        List<Integer> partitionChannels = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return -1;
-                    }
-                    return outputLayout.indexOf(argument.getColumn());
-                })
-                .collect(toImmutableList());
-        List<Optional<NullableValue>> partitionConstants = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return Optional.of(argument.getConstant());
-                    }
-                    return Optional.<NullableValue>empty();
-                })
-                .collect(toImmutableList());
-        List<Type> partitionChannelTypes = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return argument.getConstant().getType();
-                    }
-                    return argument.getColumn().type();
-                })
-                .collect(toImmutableList());
+        PartitionArguments partitionArguments = PartitionArguments.create(partitioningScheme);
+        List<Type> partitionChannelTypes = partitionArguments.types();
 
         PartitionFunction partitionFunction;
         Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer = Optional.empty();
@@ -631,15 +592,6 @@ public class LocalExecutionPlanner
                     partitioningScheme.getBucketToPartition()
                             .orElseThrow(() -> new IllegalArgumentException("Bucket to partition must be set before a partition function can be created")));
         }
-        OptionalInt nullChannel = OptionalInt.empty();
-        Set<Symbol> partitioningColumns = partitioningScheme.getPartitioning().getColumns();
-
-        // partitioningColumns expected to have one column in the normal case, and zero columns when partitioning on a constant
-        checkArgument(!partitioningScheme.isReplicateNullsAndAny() || partitioningColumns.size() <= 1);
-        if (partitioningScheme.isReplicateNullsAndAny() && partitioningColumns.size() == 1) {
-            nullChannel = OptionalInt.of(outputLayout.indexOf(getOnlyElement(partitioningColumns)));
-        }
-
         Optional<Slice> exchangeEncryptionKey = ExchangeEncryptionKey.keyFor(taskContext.getSession(), outputBuffer);
 
         return plan(
@@ -649,10 +601,10 @@ public class LocalExecutionPlanner
                 partitionedSourceOrder,
                 new PartitionedOutputFactory(
                         partitionFunction,
-                        partitionChannels,
-                        partitionConstants,
+                        partitionArguments.channels(),
+                        partitionArguments.constants(),
                         partitioningScheme.isReplicateNullsAndAny(),
-                        nullChannel,
+                        partitionArguments.nullChannel(),
                         outputBuffer,
                         maxPagePartitioningBufferSize,
                         positionsAppenderFactory,
@@ -3243,7 +3195,7 @@ public class LocalExecutionPlanner
                     // In fault-tolerant execution, all tasks need to collect dynamic filters even if the join has
                     // broadcast distribution type because the collection takes place before the remote exchange
                     ImmutableList.of(taskContext::updateDomains),
-                    getDynamicFilteringMaxSizePerOperator(false));
+                    getDynamicFilterLimits(false).maxSizePerOperator());
             return createDynamicFilterSourceOperatorFactory(
                     context.getNextOperatorId(),
                     dynamicFilterSourceConsumer,
@@ -3269,29 +3221,22 @@ public class LocalExecutionPlanner
                         return new DynamicFilterSourceOperator.Channel(filterId, type, index);
                     })
                     .collect(toImmutableList());
-            int taskConcurrency = getTaskConcurrency(session);
+            DynamicFilterLimits limits = getDynamicFilterLimits(partitioned);
+            if (isBuildSideSingle) {
+                limits = limits.forSingleDriver(getTaskConcurrency(session));
+            }
             return new PhysicalOperation(
                     new DynamicFilterSourceOperatorFactory(
                             operatorId,
                             node.getId(),
                             dynamicFilter,
                             filterBuildChannels,
-                            multipleIf(getDynamicFilteringMaxDistinctValuesPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringMaxSizePerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringRangeRowLimitPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
+                            limits.maxDistinctValuesPerDriver(),
+                            limits.maxSizePerDriver(),
+                            limits.rangeRowLimitPerDriver(),
                             typeOperators),
                     buildSource.getLayout(),
                     buildSource);
-        }
-
-        private int multipleIf(int value, int multiplier, boolean shouldMultiply)
-        {
-            return shouldMultiply ? value * multiplier : value;
-        }
-
-        private DataSize multipleIf(DataSize value, int multiplier, boolean shouldMultiply)
-        {
-            return shouldMultiply ? DataSize.ofBytes(value.toBytes() * multiplier) : value;
         }
 
         private void abandonDynamicFilterWhenBuildNotNeeded(LocalDynamicFilterConsumer dynamicFilter, boolean partitioned, JoinBridgeManager<?> joinBridgeManager)
@@ -3334,7 +3279,7 @@ public class LocalExecutionPlanner
                     buildSource.getTypes(),
                     collectedDynamicFilters,
                     collectors.build(),
-                    getDynamicFilteringMaxSizePerOperator(partitioned));
+                    getDynamicFilterLimits(partitioned).maxSizePerOperator());
 
             return Optional.of(filterConsumer);
         }
@@ -3399,20 +3344,21 @@ public class LocalExecutionPlanner
                     collectors.add(getCoordinatorDynamicFilterDomainsCollector(taskContext, ImmutableSet.of(filterId)));
                 }
                 boolean partitioned = !isBuildSideReplicated(node);
+                DynamicFilterLimits limits = getDynamicFilterLimits(partitioned);
                 LocalDynamicFilterConsumer filterConsumer = new LocalDynamicFilterConsumer(
                         ImmutableMap.of(filterId, buildChannel),
                         ImmutableMap.of(filterId, buildSource.getTypes().get(buildChannel)),
                         collectors.build(),
-                        getDynamicFilteringMaxSizePerOperator(partitioned));
+                        limits.maxSizePerOperator());
                 buildSource = new PhysicalOperation(
                         new DynamicFilterSourceOperatorFactory(
                                 operatorId,
                                 node.getId(),
                                 filterConsumer,
                                 ImmutableList.of(new DynamicFilterSourceOperator.Channel(filterId, buildSource.getTypes().get(buildChannel), buildChannel)),
-                                getDynamicFilteringMaxDistinctValuesPerDriver(partitioned),
-                                getDynamicFilteringMaxSizePerDriver(partitioned),
-                                getDynamicFilteringRangeRowLimitPerDriver(partitioned),
+                                limits.maxDistinctValuesPerDriver(),
+                                limits.maxSizePerDriver(),
+                                limits.rangeRowLimitPerDriver(),
                                 typeOperators),
                         buildSource.getLayout(),
                         buildSource);
@@ -4264,12 +4210,12 @@ public class LocalExecutionPlanner
         }
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(Session session)
+    public static int getPartitionedWriterCountBasedOnMemory(Session session)
     {
         return getPartitionedWriterCountBasedOnMemory(getTaskMaxWriterCount(session), session);
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
+    private static int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
     {
         return min(partitionedWriterCount, previousPowerOfTwo(getMaxWritersBasedOnMemory(session)));
     }
@@ -4300,36 +4246,9 @@ public class LocalExecutionPlanner
                 Optional.empty();
     }
 
-    private int getDynamicFilteringMaxDistinctValuesPerDriver(boolean partitioned)
+    private DynamicFilterLimits getDynamicFilterLimits(boolean partitioned)
     {
-        if (partitioned) {
-            return partitionedMaxDistinctValuesPerDriver;
-        }
-        return maxDistinctValuesPerDriver;
-    }
-
-    private DataSize getDynamicFilteringMaxSizePerDriver(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedMaxSizePerDriver;
-        }
-        return maxSizePerDriver;
-    }
-
-    private int getDynamicFilteringRangeRowLimitPerDriver(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedRangeRowLimitPerDriver;
-        }
-        return rangeRowLimitPerDriver;
-    }
-
-    private DataSize getDynamicFilteringMaxSizePerOperator(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedMaxSizePerOperator;
-        }
-        return maxSizePerOperator;
+        return partitioned ? partitionedDynamicFilterLimits : dynamicFilterLimits;
     }
 
     private static List<Type> getTypes(List<Expression> expressions)
@@ -4337,41 +4256,6 @@ public class LocalExecutionPlanner
         return expressions.stream()
                 .map(Expression::type)
                 .collect(toImmutableList());
-    }
-
-    private static TableFinisher createTableFinisher(Session session, TableFinishNode node, Metadata metadata)
-    {
-        WriterTarget target = node.getTarget();
-        return (fragments, statistics, tableExecuteContext) -> {
-            if (target instanceof CreateTarget createTarget) {
-                return metadata.finishCreateTable(session, createTarget.getHandle(), fragments, statistics);
-            }
-            if (target instanceof InsertTarget insertTarget) {
-                return metadata.finishInsert(session, insertTarget.getHandle(), insertTarget.getSourceTableHandles(), fragments, statistics);
-            }
-            if (target instanceof TableWriterNode.RefreshMaterializedViewTarget refreshTarget) {
-                return metadata.finishRefreshMaterializedView(
-                        session,
-                        refreshTarget.getTableHandle(),
-                        refreshTarget.getInsertHandle(),
-                        fragments,
-                        statistics,
-                        refreshTarget.getSourceTableHandles(),
-                        refreshTarget.getSourceTableFunctions(),
-                        refreshTarget.hasNonDeterministicFunctions());
-            }
-            if (target instanceof TableExecuteTarget tableExecuteTarget) {
-                TableExecuteHandle tableExecuteHandle = tableExecuteTarget.getExecuteHandle();
-                Map<String, Long> metrics = metadata.finishTableExecute(session, tableExecuteHandle, fragments, tableExecuteContext.getSplitsInfo());
-                tableExecuteContext.setMetrics(metrics);
-                return Optional.empty();
-            }
-            if (target instanceof MergeTarget mergeTarget) {
-                MergeHandle mergeHandle = mergeTarget.getMergeHandle().orElseThrow(() -> new IllegalArgumentException("mergeHandle not present"));
-                return metadata.finishMerge(session, mergeHandle, mergeTarget.getSourceTableHandles(), fragments, statistics);
-            }
-            throw new AssertionError("Unhandled target type: " + target.getClass().getName());
-        };
     }
 
     private static boolean shouldOutputRowCount(TableFinishNode node)
@@ -4394,7 +4278,7 @@ public class LocalExecutionPlanner
         return new PageChannelSelector(channels);
     }
 
-    private static Page validateSpooledLayoutProcessor(Page page)
+    public static Page validateSpooledLayoutProcessor(Page page)
     {
         verify(page.getPositionCount() > 0, "Expected at least one position in spooled metadata block");
         verify(page.getChannelCount() == 1, "Expected a single output channel when spooling");

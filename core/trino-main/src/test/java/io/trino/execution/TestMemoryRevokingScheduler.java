@@ -31,6 +31,7 @@ import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.memory.MemoryPool;
+import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.DriverContext;
@@ -52,6 +53,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ScheduledExecutorService;
@@ -103,8 +105,12 @@ public class TestMemoryRevokingScheduler
                 executor,
                 taskExecutor,
                 planner,
+                Optional.empty(),
                 noopTracer(),
-                new TaskManagerConfig());
+                new TaskManagerConfig(),
+                false,
+                V2BudgetMode.FIXED,
+                () -> {});
 
         allOperatorContexts = null;
     }

@@ -297,6 +297,11 @@ public final class HttpPageBufferClient
         return future != null;
     }
 
+    public synchronized boolean isCompleted()
+    {
+        return completed;
+    }
+
     @Override
     public void close()
     {

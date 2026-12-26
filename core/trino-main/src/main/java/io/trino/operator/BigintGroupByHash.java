@@ -66,6 +66,7 @@ public class BigintGroupByHash
 
     // reserve enough memory before rehash
     private final UpdateMemory updateMemory;
+    private final boolean borrowedInput;
     private long preallocatedMemoryInBytes;
     private long currentPageSizeInBytes;
 
@@ -86,6 +87,7 @@ public class BigintGroupByHash
         // This interface is used for actively reserving memory (push model) for rehash.
         // The caller can also query memory usage on this object (pull model)
         this.updateMemory = requireNonNull(updateMemory, "updateMemory is null");
+        borrowedInput = updateMemory.isInputBorrowed();
     }
 
     private BigintGroupByHash(BigintGroupByHash other)
@@ -100,6 +102,7 @@ public class BigintGroupByHash
         nextGroupId = other.nextGroupId;
         dictionaryLookBack = other.dictionaryLookBack == null ? null : other.dictionaryLookBack.copy();
         updateMemory = other.updateMemory;
+        borrowedInput = other.borrowedInput;
         preallocatedMemoryInBytes = other.preallocatedMemoryInBytes;
         currentPageSizeInBytes = other.currentPageSizeInBytes;
     }
@@ -112,7 +115,8 @@ public class BigintGroupByHash
                 sizeOf(values) +
                 sizeOf(valuesByGroupId) +
                 getDictionaryLookBackSizeInBytes() +
-                preallocatedMemoryInBytes;
+                preallocatedMemoryInBytes +
+                (borrowedInput ? currentPageSizeInBytes : 0);
     }
 
     @Override
@@ -152,12 +156,12 @@ public class BigintGroupByHash
     @Override
     public Work<?> addPage(Page page)
     {
-        currentPageSizeInBytes = page.getRetainedSizeInBytes();
+        currentPageSizeInBytes = borrowedInput ? 0 : page.getRetainedSizeInBytes();
         Block block = page.getBlock(0);
         if (block instanceof RunLengthEncodedBlock rleBlock) {
             return new AddRunLengthEncodedPageWork(rleBlock);
         }
-        if (block instanceof DictionaryBlock dictionaryBlock) {
+        if (!borrowedInput && block instanceof DictionaryBlock dictionaryBlock) {
             return new AddDictionaryPageWork(dictionaryBlock);
         }
 
@@ -167,13 +171,14 @@ public class BigintGroupByHash
     @Override
     public Work<int[]> getGroupIds(Page page)
     {
-        // the page and the group ids it returns are reserved as part of a growth request
-        currentPageSizeInBytes = page.getRetainedSizeInBytes() + sizeOfIntArray(page.getPositionCount());
+        // the page and the group ids it returns are reserved as part of a growth request;
+        // the caller charges a borrowed page, but the work owns its group ids
+        currentPageSizeInBytes = (borrowedInput ? 0 : page.getRetainedSizeInBytes()) + sizeOfIntArray(page.getPositionCount());
         Block block = page.getBlock(0);
         if (block instanceof RunLengthEncodedBlock rleBlock) {
             return new GetRunLengthEncodedGroupIdsWork(rleBlock);
         }
-        if (block instanceof DictionaryBlock dictionaryBlock) {
+        if (!borrowedInput && block instanceof DictionaryBlock dictionaryBlock) {
             return new GetDictionaryGroupIdsWork(dictionaryBlock);
         }
 
@@ -256,8 +261,10 @@ public class BigintGroupByHash
         int newCapacity = toIntExact(newCapacityLong);
 
         // An estimate of how much extra memory is needed before we can go ahead and expand the hash table.
-        // This includes the new capacity for values, groupIds, and valuesByGroupId as well as the page in progress plus the group ids it returns
-        preallocatedMemoryInBytes = newCapacity * (long) (Long.BYTES + Integer.BYTES) + ((long) calculateMaxFill(newCapacity)) * Long.BYTES + currentPageSizeInBytes;
+        // This includes the new capacity for values, groupIds, and valuesByGroupId as well as the page in progress plus the group ids it returns.
+        // For borrowed input the group ids stay charged separately until handover.
+        preallocatedMemoryInBytes = newCapacity * (long) (Long.BYTES + Integer.BYTES) + ((long) calculateMaxFill(newCapacity)) * Long.BYTES +
+                (borrowedInput ? 0 : currentPageSizeInBytes);
         if (!updateMemory.update()) {
             // reserved memory but has exceeded the limit
             return false;
@@ -521,6 +528,10 @@ public class BigintGroupByHash
             checkState(lastPosition == block.getPositionCount(), "process has not yet finished");
             checkState(!finished, "result has produced");
             finished = true;
+            if (borrowedInput) {
+                // the caller now owns the group ids
+                currentPageSizeInBytes = 0;
+            }
             return groupIds;
         }
     }
@@ -624,6 +635,10 @@ public class BigintGroupByHash
 
             int[] result = new int[block.getPositionCount()];
             Arrays.fill(result, groupId);
+            if (borrowedInput) {
+                // the caller now owns the group ids
+                currentPageSizeInBytes = 0;
+            }
             return result;
         }
     }

@@ -19,6 +19,14 @@ import io.opentelemetry.api.trace.Tracer;
 import io.trino.Session;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.executor.TaskExecutor;
+import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
+import io.trino.execution.v2.V2LocalExecutionPlan;
+import io.trino.execution.v2.V2LocalExecutionPlanner;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Declined;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Preparation;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
+import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
+import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.TaskContext;
 import io.trino.spi.connector.ConnectorTableCredentials;
@@ -26,11 +34,16 @@ import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.tracing.TrinoAttributes;
 
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.Executor;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static io.trino.SystemSessionProperties.isSpillEnabled;
+import static io.trino.execution.v2.V2SessionProperties.isV2ExecutionEnabled;
 import static io.trino.tracing.ScopedSpan.scopedSpan;
 import static java.util.Objects.requireNonNull;
 
@@ -41,23 +54,35 @@ public class SqlTaskExecutionFactory
     private final TaskExecutor taskExecutor;
 
     private final LocalExecutionPlanner planner;
+    private final Optional<V2LocalExecutionPlanner> v2Planner;
     private final Tracer tracer;
     private final boolean perOperatorCpuTimerEnabled;
     private final boolean cpuTimerEnabled;
+    private final boolean spillPathsConfigured;
+    private final V2BudgetMode v2BudgetMode;
+    private final Runnable onV2TaskBound;
 
     public SqlTaskExecutionFactory(
             Executor taskNotificationExecutor,
             TaskExecutor taskExecutor,
             LocalExecutionPlanner planner,
+            Optional<V2LocalExecutionPlanner> v2Planner,
             Tracer tracer,
-            TaskManagerConfig config)
+            TaskManagerConfig config,
+            boolean spillPathsConfigured,
+            V2BudgetMode v2BudgetMode,
+            Runnable onV2TaskBound)
     {
         this.taskNotificationExecutor = requireNonNull(taskNotificationExecutor, "taskNotificationExecutor is null");
         this.taskExecutor = requireNonNull(taskExecutor, "taskExecutor is null");
         this.planner = requireNonNull(planner, "planner is null");
+        this.v2Planner = requireNonNull(v2Planner, "v2Planner is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
         this.perOperatorCpuTimerEnabled = config.isPerOperatorCpuTimerEnabled();
         this.cpuTimerEnabled = config.isTaskCpuTimerEnabled();
+        this.spillPathsConfigured = spillPathsConfigured;
+        this.v2BudgetMode = requireNonNull(v2BudgetMode, "v2BudgetMode is null");
+        this.onV2TaskBound = requireNonNull(onV2TaskBound, "onV2TaskBound is null");
     }
 
     public SqlTaskExecution create(
@@ -70,7 +95,9 @@ public class SqlTaskExecutionFactory
             Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             Runnable notifyStatusChanged)
     {
-        TaskContext taskContext = queryContext.addTaskContext(
+        TaskContext taskContext = v2Planner.isPresent() && isV2ExecutionEnabled(session)
+                ? null
+                : queryContext.addTaskContext(
                 taskStateMachine,
                 tableCredentials,
                 session,
@@ -78,16 +105,64 @@ public class SqlTaskExecutionFactory
                 perOperatorCpuTimerEnabled,
                 cpuTimerEnabled);
 
-        LocalExecutionPlan localExecutionPlan;
+        List<? extends TaskPipeline> pipelines;
+        List<PlanNodeId> partitionedSourceOrder;
         try (SetThreadName _ = new SetThreadName("Task-" + taskStateMachine.getTaskId())) {
             try (var ignoredSpan = scopedSpan(tracer, "local-planner")) {
-                localExecutionPlan = planner.plan(
-                        taskContext,
-                        fragment.getRoot(),
-                        fragment.getOutputPartitioningScheme(),
-                        fragment.getOutputSkewedBucketCount(),
-                        fragment.getPartitionedSources(),
-                        outputBuffer);
+                // Only preflight can fall back. Planning can evaluate expressions and acquire resources.
+                Optional<Prepared> prepared = taskContext == null ? prepareV2(session, fragment, taskSpan) : Optional.empty();
+                if (prepared.isPresent()) {
+                    V2LocalExecutionPlanner activeV2Planner = v2Planner.orElseThrow();
+                    BudgetMode budgetMode = spillPathsConfigured && isSpillEnabled(session)
+                            && queryContext.getMaintenanceHeadroom().maxTicketBytes() > 0
+                            ? BudgetMode.SPILL_AT_BUDGET
+                            : BudgetMode.FAIL_AT_BUDGET;
+                    taskContext = queryContext.addV2TaskContext(
+                            taskStateMachine,
+                            tableCredentials,
+                            session,
+                            notifyStatusChanged,
+                            perOperatorCpuTimerEnabled,
+                            cpuTimerEnabled,
+                            budgetMode,
+                            v2BudgetMode == V2BudgetMode.ELASTIC);
+                    // Signal after the query's DynamicQueryBudget is published so a concurrent controller pass sees it.
+                    onV2TaskBound.run();
+                    if (budgetMode == BudgetMode.SPILL_AT_BUDGET) {
+                        // A task is done only once every driver has ended, whether it finished, failed or was canceled.
+                        TaskId taskId = taskStateMachine.getTaskId();
+                        taskStateMachine.addStateChangeListener(state -> {
+                            if (state.isDone()) {
+                                activeV2Planner.deleteTaskSpill(taskId);
+                            }
+                        });
+                    }
+                    taskSpan.setAttribute(TrinoAttributes.EXECUTION_ENGINE, "v2");
+                    V2LocalExecutionPlan plan = activeV2Planner.bind(taskContext, prepared.orElseThrow(), outputBuffer);
+                    pipelines = plan.pipelines();
+                    partitionedSourceOrder = plan.partitionedSourceOrder();
+                }
+                else {
+                    if (taskContext == null) {
+                        taskContext = queryContext.addTaskContext(
+                                taskStateMachine,
+                                tableCredentials,
+                                session,
+                                notifyStatusChanged,
+                                perOperatorCpuTimerEnabled,
+                                cpuTimerEnabled);
+                    }
+                    taskSpan.setAttribute(TrinoAttributes.EXECUTION_ENGINE, "stock");
+                    LocalExecutionPlan plan = planner.plan(
+                            taskContext,
+                            fragment.getRoot(),
+                            fragment.getOutputPartitioningScheme(),
+                            fragment.getOutputSkewedBucketCount(),
+                            fragment.getPartitionedSources(),
+                            outputBuffer);
+                    pipelines = plan.getDriverFactories();
+                    partitionedSourceOrder = plan.getPartitionedSourceOrder();
+                }
             }
             catch (Throwable e) {
                 // planning failed
@@ -101,10 +176,24 @@ public class SqlTaskExecutionFactory
                 taskContext,
                 taskSpan,
                 outputBuffer,
-                localExecutionPlan.getDriverFactories(),
-                localExecutionPlan.getPartitionedSourceOrder(),
+                pipelines,
+                partitionedSourceOrder,
                 taskExecutor,
                 tracer,
                 taskNotificationExecutor);
+    }
+
+    private Optional<Prepared> prepareV2(Session session, PlanFragment fragment, Span taskSpan)
+    {
+        Preparation preparation = taskExecutor instanceof ThreadPerDriverTaskExecutor
+                ? V2LocalExecutionPlanner.prepare(session, fragment)
+                : new Declined("V2 requires the thread-per-driver executor");
+        return switch (preparation) {
+            case Prepared prepared -> Optional.of(prepared);
+            case Declined(String reason) -> {
+                taskSpan.setAttribute(TrinoAttributes.EXECUTION_FALLBACK, reason);
+                yield Optional.empty();
+            }
+        };
     }
 }

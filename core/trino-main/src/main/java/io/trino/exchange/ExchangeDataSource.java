@@ -28,6 +28,11 @@ public interface ExchangeDataSource
 
     boolean isFinished();
 
+    /**
+     * Surface a stored exchange failure even when the next page is no longer needed.
+     */
+    default void throwIfFailed() {}
+
     ListenableFuture<Void> isBlocked();
 
     void addInput(ExchangeInput input);

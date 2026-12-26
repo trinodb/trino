@@ -170,13 +170,39 @@ public class PagePartitioner
         return partitionFunction;
     }
 
+    @FunctionalInterface
+    public interface OutputRecorder
+    {
+        void recordOutput(long sizeInBytes, long positionCount);
+    }
+
     public void partitionPage(Page page, OperatorContext operatorContext)
     {
         if (page.getPositionCount() == 0) {
             return;
         }
+        int outputPositionCount = outputPositionCount(page);
+        long outputSizeInBytes = partitionNonEmptyPage(page);
+        operatorContext.recordOutput(outputSizeInBytes, outputPositionCount);
+    }
 
-        int outputPositionCount = replicatesAnyRow && !hasAnyRowBeenReplicated ? page.getPositionCount() + positionsAppenders.length - 1 : page.getPositionCount();
+    public void partitionPage(Page page, OutputRecorder outputRecorder)
+    {
+        if (page.getPositionCount() == 0) {
+            return;
+        }
+        int outputPositionCount = outputPositionCount(page);
+        long outputSizeInBytes = partitionNonEmptyPage(page);
+        outputRecorder.recordOutput(outputSizeInBytes, outputPositionCount);
+    }
+
+    private int outputPositionCount(Page page)
+    {
+        return replicatesAnyRow && !hasAnyRowBeenReplicated ? page.getPositionCount() + positionsAppenders.length - 1 : page.getPositionCount();
+    }
+
+    private long partitionNonEmptyPage(Page page)
+    {
         long outputSizeInBytes = flushOrSealStaleDictionaries(page);
         if (positionsAppenders.length == 1) {
             // single output partition, skip partition calculation
@@ -199,7 +225,7 @@ public class PagePartitioner
         }
         outputSizeInBytes += flushPositionsAppenders(false);
         updateMemoryUsage();
-        operatorContext.recordOutput(outputSizeInBytes, outputPositionCount);
+        return outputSizeInBytes;
     }
 
     private long adjustFlushedOutputSizeWithEagerlyReportedBytes(long flushedOutputSize)
@@ -243,6 +269,11 @@ public class PagePartitioner
      */
     Metrics prepareForRelease(OperatorContext operatorContext)
     {
+        return prepareForRelease(operatorContext::recordOutput);
+    }
+
+    Metrics prepareForRelease(OutputRecorder outputRecorder)
+    {
         long bufferedSizeInBytes = 0;
         long outputSizeInBytes = 0;
         for (int partition = 0; partition < positionsAppenders.length; partition++) {
@@ -266,7 +297,7 @@ public class PagePartitioner
         // Adjust flushed and buffered values against the previously eagerly reported sizes
         outputSizeInBytes = adjustFlushedOutputSizeWithEagerlyReportedBytes(outputSizeInBytes);
         bufferedSizeInBytes = adjustEagerlyReportedBytesWithBufferedBytesOnRelease(bufferedSizeInBytes);
-        operatorContext.recordOutput(outputSizeInBytes + bufferedSizeInBytes, 0 /* no new positions */);
+        outputRecorder.recordOutput(outputSizeInBytes + bufferedSizeInBytes, 0 /* no new positions */);
         return serializer.getAndResetMetrics();
     }
 

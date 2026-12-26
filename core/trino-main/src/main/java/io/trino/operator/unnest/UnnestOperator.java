@@ -21,7 +21,6 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorFactory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
-import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
@@ -30,15 +29,12 @@ import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.spi.block.Bitmap.set;
-import static io.trino.spi.block.Bitmap.wordsForBits;
 import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 
@@ -94,7 +90,6 @@ public class UnnestOperator
     }
 
     private static final int INSTANCE_SIZE = instanceSize(UnnestOperator.class);
-    private static final int MAX_ROWS_PER_BLOCK = 1000;
 
     private final OperatorContext operatorContext;
     private final LocalMemoryContext memoryContext;
@@ -121,8 +116,6 @@ public class UnnestOperator
     // (1) outputEntriesPerPosition[i]=1 because at least one unnester provides length 1
     // (2) outputEntriesPerPosition[i]=1 because all unnesters provide length 0 and this is an outer join
     private boolean[] ordinalityNull = new boolean[0];
-
-    private int currentBatchOutputRowCount;
 
     public UnnestOperator(OperatorContext operatorContext, List<Integer> replicateChannels, List<Type> replicateTypes, List<Integer> unnestChannels, List<Type> unnestTypes, boolean withOrdinality, boolean outer)
     {
@@ -233,53 +226,23 @@ public class UnnestOperator
             return null;
         }
 
-        int batchSize = calculateNextBatchSize();
-        Block[] outputBlocks = buildOutputBlocks(batchSize);
-
-        return new Page(outputBlocks);
+        UnnestBatch batch = UnnestBatch.next(outputEntriesPerPosition, currentPosition, currentPage.getPositionCount());
+        return new Page(buildOutputBlocks(batch));
     }
 
-    private int calculateNextBatchSize()
-    {
-        int positionCount = currentPage.getPositionCount();
-
-        int outputRowCount = 0;
-        int position = currentPosition;
-
-        while (position < positionCount) {
-            int length = outputEntriesPerPosition[position];
-            if (outputRowCount + length >= MAX_ROWS_PER_BLOCK) {
-                break;
-            }
-            outputRowCount += length;
-            position++;
-        }
-
-        // grab at least a single position
-        if (position == currentPosition) {
-            // currentPosition is guaranteed to be less than positionCount (i.e. within array bounds)
-            // because of checks in getOutput
-            currentBatchOutputRowCount = outputEntriesPerPosition[currentPosition];
-            return 1;
-        }
-
-        currentBatchOutputRowCount = outputRowCount;
-        return position - currentPosition;
-    }
-
-    private Block[] buildOutputBlocks(int batchSize)
+    private Block[] buildOutputBlocks(UnnestBatch batch)
     {
         Block[] outputBlocks = new Block[outputChannelCount];
         int channel = 0;
 
         for (int replicateIndex = 0; replicateIndex < replicateTypes.size(); replicateIndex++) {
             outputBlocks[channel++] = replicatedBlockBuilders.get(replicateIndex)
-                    .buildOutputBlock(outputEntriesPerPosition, currentPosition, batchSize, currentBatchOutputRowCount);
+                    .buildOutputBlock(outputEntriesPerPosition, currentPosition, batch.inputCount(), batch.outputCount());
         }
 
         for (int unnestIndex = 0; unnestIndex < unnesters.size(); unnestIndex++) {
             Unnester unnester = unnesters.get(unnestIndex);
-            Block[] blocks = unnester.buildOutputBlocks(outputEntriesPerPosition, currentPosition, batchSize, currentBatchOutputRowCount);
+            Block[] blocks = unnester.buildOutputBlocks(outputEntriesPerPosition, currentPosition, batch.inputCount(), batch.outputCount());
             for (int j = 0; j < unnester.getChannelCount(); j++) {
                 outputBlocks[channel++] = blocks[j];
             }
@@ -287,52 +250,15 @@ public class UnnestOperator
 
         if (withOrdinality) {
             if (outer) {
-                outputBlocks[channel] = buildOrdinalityBlockWithNulls(outputEntriesPerPosition, ordinalityNull, currentPosition, batchSize, currentBatchOutputRowCount);
+                outputBlocks[channel] = batch.buildOrdinalityBlockWithNulls(outputEntriesPerPosition, ordinalityNull, currentPosition);
             }
             else {
-                outputBlocks[channel] = buildOrdinalityBlock(outputEntriesPerPosition, currentPosition, batchSize, currentBatchOutputRowCount);
+                outputBlocks[channel] = batch.buildOrdinalityBlock(outputEntriesPerPosition, currentPosition);
             }
         }
 
-        currentPosition += batchSize;
+        currentPosition += batch.inputCount();
         return outputBlocks;
-    }
-
-    private static Block buildOrdinalityBlock(int[] outputEntriesPerPosition, int offset, int inputEntryCount, int outputEntryCount)
-    {
-        long[] values = new long[outputEntryCount];
-        int outputPosition = 0;
-        for (int i = 0; i < inputEntryCount; i++) {
-            int currentOutputEntries = outputEntriesPerPosition[offset + i];
-            for (int j = 1; j <= currentOutputEntries; j++) {
-                values[outputPosition++] = j;
-            }
-        }
-
-        return new LongArrayBlock(outputEntryCount, Optional.empty(), values);
-    }
-
-    private static Block buildOrdinalityBlockWithNulls(int[] outputEntriesPerPosition, boolean[] ordinalityNull, int offset, int inputEntryCount, int outputEntryCount)
-    {
-        long[] values = new long[outputEntryCount];
-        long[] validity = new long[wordsForBits(outputEntryCount)];
-
-        int outputPosition = 0;
-        for (int i = 0; i < inputEntryCount; i++) {
-            if (ordinalityNull[offset + i]) {
-                outputPosition++;
-            }
-            else {
-                int currentOutputEntries = outputEntriesPerPosition[offset + i];
-                for (int j = 1; j <= currentOutputEntries; j++) {
-                    values[outputPosition] = j;
-                    set(validity, 0, outputPosition);
-                    outputPosition++;
-                }
-            }
-        }
-
-        return new LongArrayBlock(outputEntryCount, Optional.of(validity), values);
     }
 
     private static Unnester createUnnester(Type nestedType)

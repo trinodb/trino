@@ -32,6 +32,8 @@ public final class TrinoAttributes
     public static final AttributeKey<String> PIPELINE_ID = stringKey("trino.pipeline_id");
     public static final AttributeKey<String> SPLIT_ID = stringKey("trino.split_id");
 
+    public static final AttributeKey<String> EXECUTION_ENGINE = stringKey("trino.execution_engine");
+    public static final AttributeKey<String> EXECUTION_FALLBACK = stringKey("trino.execution_fallback");
     public static final AttributeKey<List<String>> EXECUTION_NATIVE_OPERATORS = stringArrayKey("trino.execution_native_operators");
 
     public static final AttributeKey<String> QUERY_TYPE = stringKey("trino.query_type");

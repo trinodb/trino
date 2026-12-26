@@ -57,6 +57,10 @@ import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.timesharing.MultilevelSplitQueue;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
+import io.trino.execution.v2.V2LocalExecutionPlanner;
+import io.trino.execution.v2.V2SessionProperties;
+import io.trino.execution.v2.spill.LocalSpillStorage;
+import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.jsonpath.ir.IrJsonPath;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.LocalMemoryManagerExporter;
@@ -312,8 +316,13 @@ public class ServerMainModule
             binder.bind(TimeSharingTaskExecutor.class).in(Scopes.SINGLETON);
         }
 
+        // V2 execution, bound only when enabled
+        newOptionalBinder(binder, V2LocalExecutionPlanner.class);
         if (taskManagerConfig.isV2ExecutionEnabled()) {
             binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
+            binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
+            newOptionalBinder(binder, SpillStorage.class).setBinding().to(LocalSpillStorage.class).in(Scopes.SINGLETON);
+            newSetBinder(binder, SystemSessionPropertiesProvider.class).addBinding().to(V2SessionProperties.class).in(Scopes.SINGLETON);
         }
 
         if (retryPolicy == TASK) {
