@@ -19,6 +19,7 @@ import io.trino.Session;
 import io.trino.execution.QueryInfo;
 import io.trino.execution.StageInfo;
 import io.trino.plugin.base.metrics.LongCount;
+import io.trino.plugin.memory.MemoryPlugin;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.QueryId;
@@ -55,6 +56,9 @@ import static io.trino.SystemSessionProperties.DEFAULT_FILTER_FACTOR_ENABLED;
 import static io.trino.SystemSessionProperties.EXECUTION_POLICY;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.MAX_WRITER_TASK_COUNT;
+import static io.trino.SystemSessionProperties.REDISTRIBUTE_WRITES;
+import static io.trino.SystemSessionProperties.SCALE_WRITERS;
 import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
 import static io.trino.SystemSessionProperties.USE_EXACT_PARTITIONING;
 import static io.trino.SystemSessionProperties.USE_TABLE_SCAN_NODE_PARTITIONING;
@@ -112,6 +116,8 @@ final class TestSpilledSharedFragments
         try {
             queryRunner.installPlugin(new TpchPlugin());
             queryRunner.createCatalog("tpch", "tpch");
+            queryRunner.installPlugin(new MemoryPlugin());
+            queryRunner.createCatalog("memory", "memory");
         }
         catch (Throwable e) {
             closeAllSuppress(e, queryRunner);
@@ -260,6 +266,31 @@ final class TestSpilledSharedFragments
                 .filter(stage -> sourceFragments(stage).anyMatch(shared::contains))
                 .map(stage -> stage.tasks().stream().anyMatch(task -> task.taskStatus().state() == CANCELED)))
                 .containsExactlyInAnyOrder(true, false);
+    }
+
+    @Test
+    void testConsumerThatWrites()
+    {
+        // The scheduler gives the stage that writes the table fewer partitions than the one with the other reference of t, so they cannot share.
+        Session session = Session.builder(getSession())
+                .setSystemProperty(MAX_WRITER_TASK_COUNT, "1")
+                .setSystemProperty(REDISTRIBUTE_WRITES, "false")
+                .setSystemProperty(SCALE_WRITERS, "false")
+                .build();
+        @Language("SQL") String sql =
+                """
+                CREATE TABLE memory.default.written AS
+                WITH t AS (SELECT custkey, count(*) orders FROM orders GROUP BY custkey)
+                SELECT a.custkey, a.orders, b.max_orders
+                FROM t a CROSS JOIN (SELECT max(orders) max_orders FROM t) b
+                """;
+        assertUpdate(session, sql, 1000);
+        MaterializedResult actual = computeActual("TABLE memory.default.written");
+        assertUpdate("DROP TABLE memory.default.written");
+
+        assertUpdate(Session.builder(session).setSystemProperty(SHARE_COMMON_FRAGMENTS, "false").build(), sql, 1000);
+        assertEqualsIgnoreOrder(actual.getMaterializedRows(), computeActual("TABLE memory.default.written").getMaterializedRows());
+        assertUpdate("DROP TABLE memory.default.written");
     }
 
     @Test
