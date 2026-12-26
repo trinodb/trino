@@ -799,6 +799,9 @@ public class UnwrapCastInComparison
                     // Cast from TIMESTAMP to TIMESTAMP WITH TIME ZONE is not monotonic when there is a forward DST change in the session zone
                     return isTimestampToTimestampWithTimeZoneInjectiveAt(session.getTimeZoneKey().getZoneId(), getInstantWithTruncation(timestampWithTimeZoneType, value));
                 }
+                if (source instanceof TimestampWithTimeZoneType sourceType) {
+                    return sourceType.getPrecision() <= timestampWithTimeZoneType.getPrecision();
+                }
                 // CAST from TIMESTAMP WITH TIME ZONE to d and back to TIMESTAMP WITH TIME ZONE does not round trip for most types d
                 // TODO add test coverage
                 return false;
